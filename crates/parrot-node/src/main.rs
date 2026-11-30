@@ -63,6 +63,13 @@ async fn run() -> Result<(), NodeError> {
         return runtime::healthcheck(&settings).await;
     }
     let mut signal = ShutdownSignal::install()?;
+    #[cfg(unix)]
+    let mut reload = match settings.resolved.remote.security {
+        parrot_config::RemoteSecurityResolved::MutualTls { .. } => Some(
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
+        ),
+        _ => None,
+    };
     let options = parrot_node::HostOptions {
         #[cfg(feature = "dylib")]
         native_messaging,
@@ -91,10 +98,25 @@ async fn run() -> Result<(), NodeError> {
         use std::io::Write;
         writeln!(std::io::stdout(), "PARROT_NODE_READY={endpoint}")?;
         std::io::stdout().flush()?;
-        tokio::select! {
-            biased;
-            _ = signal.wait() => {},
-            error = node.wait_directory_failure() => return Err(error),
+        loop {
+            let reload_requested = async {
+                #[cfg(unix)]
+                if let Some(signal) = &mut reload {
+                    if signal.recv().await.is_some() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                biased;
+                _ = signal.wait() => break,
+                error = node.wait_directory_failure() => return Err(error),
+                _ = reload_requested => match node.reload_mtls(&settings).await {
+                    Ok(()) => eprintln!("[parrot-node] mTLS credentials reloaded"),
+                    Err(error) => eprintln!("[parrot-node] mTLS reload rejected: {error}"),
+                }
+            }
         }
         Ok::<(), NodeError>(())
     }

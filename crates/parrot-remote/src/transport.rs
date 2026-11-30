@@ -433,6 +433,11 @@ pub trait Transport: Send + Sync + 'static {
 /// Built-in system ownership can fence admission before any close notification.
 pub(crate) trait OwnedTransport: Transport {
     fn close_admission(&self);
+    fn reload_mtls(&self, _cfg: &crate::tls::TlsConfig) -> Result<(), RemoteError> {
+        Err(RemoteError::Transport(
+            "credential reload requires mTLS".into(),
+        ))
+    }
 }
 
 /// 一条已建立的连接（握手完成后产出）。
@@ -826,8 +831,10 @@ where
         }
         Ok::<_, RemoteError>(peer_body)
     };
+    let connection_token = peer.connection_token();
     let peer_body = tokio::select! {
         biased;
+        _ = connection_token.cancelled() => return Err(RemoteError::Transport("TLS credentials retired during handshake".into())),
         _ = wait_shutdown(&mut shutdown) => return Err(RemoteError::Transport("connection shut down during handshake".into())),
         result = tokio::time::timeout(Duration::from_secs(5), handshake) => {
             result.map_err(|_| RemoteError::Handshake("handshake timeout 5s".into()))??
@@ -857,6 +864,7 @@ where
 
     // ---- 驱动循环 ----
     let mut back_sender = FrameSender::new(tx.clone(), remote_node_id.as_str());
+    back_sender.cancelled = connection_token;
     back_sender.authentication = peer.authentication();
     back_sender.peer_capabilities = peer_body.capabilities;
     back_sender.negotiated_capabilities = local_handshake.capabilities & peer_body.capabilities;

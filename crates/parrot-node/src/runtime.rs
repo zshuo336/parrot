@@ -50,6 +50,29 @@ pub struct RunningNode {
     shard_install: tokio::sync::Mutex<()>,
 }
 impl RunningNode {
+    /// Re-read the credential paths from the resolved settings used at startup.
+    pub async fn reload_mtls(&self, settings: &NodeSettings) -> Result<(), NodeError> {
+        let parrot_config::RemoteSecurityResolved::MutualTls {
+            cert_path,
+            key_path,
+            ca_path,
+            require_crl,
+            ..
+        } = &settings.resolved.remote.security
+        else {
+            return Err("credential reload requires mTLS".into());
+        };
+        let paths = (cert_path.clone(), key_path.clone(), ca_path.clone());
+        let mut credentials = tokio::task::spawn_blocking(move || {
+            parrot_remote::tls::TlsConfig::from_paths(&paths.0, &paths.1, &paths.2)
+        })
+        .await??;
+        if *require_crl {
+            credentials = credentials.require_crls()?;
+        }
+        self.remote.reload_mtls(&credentials).await?;
+        Ok(())
+    }
     /// A process hosts exactly one node (the Props inventory uses NODE).
     /// Call shutdown explicitly to await actor hooks and scheduler teardown.
     pub async fn start(settings: &NodeSettings) -> Result<Self, NodeError> {

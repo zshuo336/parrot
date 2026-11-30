@@ -769,6 +769,7 @@ pub struct RemoteActorSystem {
     receptionist_routes: std::sync::Mutex<receptionist::routes::Routes>,
     metrics: Arc<crate::metrics::TransportMetrics>,
     transport: Arc<dyn OwnedTransport>,
+    credential_reload: tokio::sync::Mutex<()>,
     inbound_tx: mpsc::Sender<(Frame, FrameSender, String)>,
     inbound_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<(Frame, FrameSender, String)>>>,
     /// Established physical connections, in registration order.
@@ -800,6 +801,18 @@ pub struct RemoteActorSystem {
 }
 
 impl RemoteActorSystem {
+    /// Install both mTLS directions together and retire every connection that
+    /// authenticated with the previous snapshot. The listener and actors stay live.
+    pub async fn reload_mtls(
+        &self,
+        credentials: &crate::tls::TlsConfig,
+    ) -> Result<(), RemoteError> {
+        let _reload = self.credential_reload.lock().await;
+        if self.is_closing() {
+            return Err(crate::transport::ConnectionTasks::error());
+        }
+        self.transport.reload_mtls(credentials)
+    }
     /// Record actual local handlers descended from incoming causal trace parents.
     /// The recorder is process-local and never serialized or shared with a peer.
     pub fn set_trace_recorder(&self, recorder: Option<parrot_api::trace::TraceRecorder>) {
@@ -989,6 +1002,7 @@ impl RemoteActorSystem {
             receptionist_assemblies: Default::default(),
             receptionist_routes: Default::default(),
             transport: Arc::from(transport),
+            credential_reload: Default::default(),
             inbound_tx: in_tx,
             inbound_rx: Arc::new(tokio::sync::Mutex::new(in_rx)),
             links: std::sync::RwLock::new(Vec::new()),
@@ -1369,7 +1383,7 @@ impl RemoteActorSystem {
         seed: Option<&NodeAddr>,
     ) -> Result<(), RemoteError> {
         let _gate = self.link_gate.lock().unwrap();
-        if self.is_closing() {
+        if self.is_closing() || conn.sender.is_closed() {
             drop(_gate);
             conn.sender.close();
             return Err(crate::transport::ConnectionTasks::error());

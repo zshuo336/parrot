@@ -17,6 +17,64 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsConnector;
 
 use crate::error::RemoteError;
+use tokio_util::sync::CancellationToken;
+
+/// Both handshake directions always select the same credential generation.
+pub(crate) struct LiveCredentials<T>(std::sync::RwLock<Arc<CredentialGeneration<T>>>);
+
+pub(crate) struct CredentialGeneration<T> {
+    pub(crate) crypto: T,
+    pub(crate) retired: CancellationToken,
+    has_crls: bool,
+}
+
+impl<T> CredentialGeneration<T> {
+    pub(crate) async fn during_handshake<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> Result<F::Output, RemoteError> {
+        tokio::select! {
+            biased;
+            _ = self.retired.cancelled() => Err(RemoteError::Transport("TLS credentials retired during handshake".into())),
+            result = work => Ok(result),
+        }
+    }
+}
+
+impl<T> LiveCredentials<T> {
+    pub(crate) fn new(crypto: T, has_crls: bool) -> Self {
+        Self(std::sync::RwLock::new(Arc::new(CredentialGeneration {
+            crypto,
+            retired: CancellationToken::new(),
+            has_crls,
+        })))
+    }
+
+    pub(crate) fn current(&self) -> Arc<CredentialGeneration<T>> {
+        self.0.read().unwrap().clone()
+    }
+
+    pub(crate) fn replace(&self, crypto: T, has_crls: bool) -> Result<(), RemoteError> {
+        let old = {
+            let mut current = self.0.write().unwrap();
+            if current.has_crls && !has_crls {
+                return Err(RemoteError::Transport(
+                    "credential reload requires an X509 CRL".into(),
+                ));
+            }
+            std::mem::replace(
+                &mut *current,
+                Arc::new(CredentialGeneration {
+                    crypto,
+                    retired: CancellationToken::new(),
+                    has_crls,
+                }),
+            )
+        };
+        old.retired.cancel();
+        Ok(())
+    }
+}
 
 /// Maximum encoded bytes per certificate chain, private key or CA bundle.
 pub const MAX_TLS_PEM_BYTES: usize = 1024 * 1024;
@@ -32,9 +90,12 @@ pub struct TlsConfig {
 }
 
 impl TlsConfig {
+    pub(crate) fn has_crls(&self) -> Result<bool, RemoteError> {
+        Ok(!load_crls(&self.ca_pem)?.is_empty())
+    }
     /// Require a CRL in this credential snapshot before constructing a node.
     pub fn require_crls(self) -> Result<Self, RemoteError> {
-        if load_crls(&self.ca_pem)?.is_empty() {
+        if !self.has_crls()? {
             return Err(RemoteError::Transport(
                 "required X509 CRL missing from CA bundle".into(),
             ));

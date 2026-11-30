@@ -169,3 +169,119 @@ async fn tcp_checks_revocations_in_both_directions_and_accepts_reissued_peers() 
 async fn quic_checks_revocations_in_both_directions_and_accepts_reissued_peers() {
     check_revocation("quic").await;
 }
+
+async fn live_reload(scheme: &str) {
+    let ca = Pki::new();
+    let state = victim();
+    let server_tls = ca.issue("server.test", Some(14));
+    let server = system(
+        config(scheme, "server.test").with_mtls(server_tls.clone(), ["operator.test".into()]),
+        &state,
+    );
+    let client = system(
+        config(scheme, "operator.test").with_mtls(ca.issue("operator.test", Some(13)), []),
+        &state,
+    );
+    let executor = Arc::new(Executor(AtomicUsize::new(0)));
+    server.set_component_executor(Some(executor.clone()));
+    server.start().await.unwrap();
+    client.start().await.unwrap();
+    let endpoint = address(&server, scheme, "server.test");
+    client.connect(&endpoint).await.unwrap();
+    client.stop_component("server.test", "/user").await.unwrap();
+    let old_client_link = client.links_snapshot().await[0].1.clone();
+    let old_server_link = server.links_snapshot().await[0].1.clone();
+
+    let mut bad = server_tls.clone();
+    bad.key_pem = ca.node("server.test").key_pem;
+    assert!(server.reload_mtls(&bad).await.is_err());
+    assert!(!old_server_link.is_closed());
+    client.stop_component("server.test", "/user").await.unwrap();
+
+    let mut replacement = server_tls.clone();
+    replacement.ca_pem.extend(ca.crl(2020, 2099));
+    server.reload_mtls(&replacement).await.unwrap();
+    assert!(old_server_link.is_closed());
+    tokio::time::timeout(Duration::from_secs(5), old_client_link.closed())
+        .await
+        .unwrap();
+    assert!(client.connect(&endpoint).await.is_err());
+    assert_eq!(executor.0.load(Ordering::SeqCst), 2);
+    assert!(server.reload_mtls(&server_tls).await.is_err());
+    assert!(client.connect(&endpoint).await.is_err());
+
+    client
+        .reload_mtls(&ca.issue("operator.test", Some(15)))
+        .await
+        .unwrap();
+    client.connect(&endpoint).await.unwrap();
+    client.stop_component("server.test", "/user").await.unwrap();
+    assert_eq!(executor.0.load(Ordering::SeqCst), 3);
+    assert_eq!(server.local_addr().unwrap(), endpoint.addr);
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_live_reload_retires_old_links_and_recovers_on_the_same_listener() {
+    live_reload("tcp").await;
+}
+
+#[tokio::test]
+async fn quic_live_reload_retires_old_links_and_recovers_on_the_same_listener() {
+    live_reload("quic").await;
+}
+
+#[tokio::test]
+async fn reload_releases_authenticated_clients_still_waiting_to_open_a_parrot_link() {
+    use parrot_remote::transport::quic::ALPN_PARROT_1;
+    use tokio::io::AsyncReadExt;
+
+    let ca = Pki::new();
+    let server_tls = ca.node("server.test");
+    let client_tls = ca.node("operator.test");
+    let state = victim();
+    for scheme in ["tcp", "quic"] {
+        let server = system(
+            config(scheme, "server.test").with_mtls(server_tls.clone(), []),
+            &state,
+        );
+        server.start().await.unwrap();
+        let addr = server.local_addr().unwrap();
+        // Complete TLS, then leave the application connection unopened.
+        // Retirement must be observable before the five-second handshake timeout.
+        if scheme == "tcp" {
+            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut peer = parrot_remote::tls::client_connector(&client_tls)
+                .unwrap()
+                .connect("server.test".try_into().unwrap(), socket)
+                .await
+                .unwrap();
+            server.reload_mtls(&server_tls).await.unwrap();
+            let end = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0]))
+                .await
+                .unwrap();
+            assert!(!matches!(end, Ok(1..)));
+        } else {
+            let mut client = client_config(&client_tls).unwrap();
+            client.alpn_protocols = vec![ALPN_PARROT_1.to_vec()];
+            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client).unwrap();
+            let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let conn = endpoint
+                .connect_with(
+                    quinn::ClientConfig::new(Arc::new(crypto)),
+                    addr,
+                    "server.test",
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            server.reload_mtls(&server_tls).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), conn.closed())
+                .await
+                .unwrap();
+        }
+        assert!(server.links_snapshot().await.is_empty());
+        server.shutdown().await.unwrap();
+    }
+}

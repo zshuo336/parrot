@@ -693,8 +693,9 @@ async fn mtls_node_health_and_admin_probe_use_real_verified_connections() {
     let ca = ca_params.self_signed(&ca_key).unwrap().pem();
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
     std::fs::write(f.0.join("ca.pem"), &ca).unwrap();
-    let credentials = |name: &str| {
+    let credentials = |name: &str, serial: u64| {
         let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        params.serial_number = Some(serial.into());
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
@@ -710,9 +711,9 @@ async fn mtls_node_health_and_admin_probe_use_real_verified_connections() {
             ca_pem: ca.as_bytes().to_vec(),
         }
     };
-    let _server = credentials("server.test");
-    let operator = credentials("operator.test");
-    let _ordinary = credentials("ordinary.test");
+    let _server = credentials("server.test", 1);
+    let operator = credentials("operator.test", 2);
+    let _ordinary = credentials("ordinary.test", 3);
     let config_file = |name: &str, admins: &[&str]| {
         let path = f.0.join(format!("{name}.toml"));
         let text = format!("[remote.node]\nnode_id={name:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\nadmin_nodes={admins:?}\n",
@@ -796,6 +797,48 @@ async fn mtls_node_health_and_admin_probe_use_real_verified_connections() {
     })
     .await
     .unwrap();
+    #[cfg(unix)]
+    {
+        let old_link = client.links_snapshot().await[0].1.clone();
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2020, 1, 1),
+            next_update: rcgen::date_time_ymd(2099, 1, 1),
+            crl_number: 1u64.into(),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: 2u64.into(),
+                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap()
+        .pem()
+        .unwrap();
+        std::fs::write(f.0.join("ca.pem"), format!("{ca}{crl}")).unwrap();
+        let pid = child.id().unwrap();
+        assert!(Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success());
+        tokio::time::timeout(Duration::from_secs(5), old_link.closed())
+            .await
+            .unwrap();
+        let endpoint = NodeAddr::tcp("server.test", endpoint.parse().unwrap());
+        assert!(client.connect(&endpoint).await.is_err());
+        client
+            .reload_mtls(&credentials("operator.test", 4))
+            .await
+            .unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let after = client.measured_metrics("server.test").await.unwrap();
+        assert_eq!(after.epoch, sample.epoch);
+        assert_eq!(after.processes, sample.processes);
+    }
     client.shutdown().await.unwrap();
     child.kill().await.unwrap();
     finish(&mut child).await;

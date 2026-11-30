@@ -46,7 +46,7 @@ pub struct QuicTransport {
     address: SocketAddr,
     runtime_tasks: tokio_util::task::TaskTracker,
     clients: ClientEndpoints,
-    client_cfg: quinn::ClientConfig,
+    crypto: crate::tls::LiveCredentials<QuicCrypto>,
 }
 
 impl Drop for QuicTransport {
@@ -80,13 +80,12 @@ impl QuicTransport {
         crypto: QuicCrypto,
         knobs: Option<crate::transport::RuntimeKnobs>,
     ) -> Result<Self, RemoteError> {
-        let client = crypto.client; // ALPN 已在构造侧设置
         let runtime_tasks = tokio_util::task::TaskTracker::new();
         let socket = std::net::UdpSocket::bind(bind)
             .map_err(|e| RemoteError::Transport(format!("quic bind {bind}: {e}")))?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
-            Some(crypto.server),
+            Some(crypto.server.clone()),
             socket,
             Arc::new(OwnedRuntime(runtime_tasks.clone())),
         )
@@ -107,7 +106,7 @@ impl QuicTransport {
             address,
             runtime_tasks,
             clients: Arc::new(std::sync::Mutex::new(Some(Default::default()))),
-            client_cfg: client,
+            crypto: crate::tls::LiveCredentials::new(crypto, false),
         })
     }
 
@@ -137,12 +136,19 @@ impl QuicTransport {
             knobs,
         )?;
         transport.verified_mtls = verified;
+        if let Some(cfg) = security.credentials() {
+            transport.crypto = crate::tls::LiveCredentials::new(
+                transport.crypto.current().crypto.clone(),
+                cfg.has_crls()?,
+            );
+        }
         Ok(transport)
     }
 
     fn peer_trust(
         &self,
         conn: &quinn::Connection,
+        retired: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::security::PeerTrust, RemoteError> {
         if !self.verified_mtls {
             return Ok(crate::security::PeerTrust::Unauthenticated);
@@ -155,7 +161,10 @@ impl QuicTransport {
                     .ok()
             })
             .ok_or_else(|| RemoteError::Transport("QUIC peer certificate missing".into()))?;
-        Ok(crate::security::PeerTrust::Certificates(*certs))
+        Ok(crate::security::PeerTrust::Certificates(
+            *certs,
+            retired.clone(),
+        ))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -168,6 +177,15 @@ impl QuicTransport {
 }
 
 impl super::OwnedTransport for QuicTransport {
+    fn reload_mtls(&self, cfg: &crate::tls::TlsConfig) -> Result<(), RemoteError> {
+        if !self.verified_mtls {
+            return Err(RemoteError::Transport(
+                "credential reload requires mTLS".into(),
+            ));
+        }
+        crate::tls::validate_local_identity(cfg, &self.handshake.node_id)?;
+        self.crypto.replace(mtls_crypto(cfg)?, cfg.has_crls()?)
+    }
     fn close_admission(&self) {
         self.tasks.close_admission();
     }
@@ -213,10 +231,11 @@ impl Transport for QuicTransport {
                     local,
                     clients: self.clients.clone(),
                 };
-                let conn = client
+                let generation = self.crypto.current();
+                let connecting = client
                     .endpoint
                     .connect_with(
-                        self.client_cfg.clone(),
+                        generation.crypto.client.clone(),
                         addr.addr,
                         if self.verified_mtls {
                             &addr.node_id
@@ -226,20 +245,22 @@ impl Transport for QuicTransport {
                     )
                     .map_err(|e| {
                         RemoteError::Transport(format!("quic connect {}: {e}", addr.addr))
-                    })?
-                    .await
+                    })?;
+                let conn = generation
+                    .during_handshake(connecting)
+                    .await?
                     .map_err(|e| {
                         RemoteError::Transport(format!("quic handshake {}: {e}", addr.addr))
                     })?;
-                let trust = self.peer_trust(&conn)?;
+                let trust = self.peer_trust(&conn, &generation.retired)?;
                 let trust = if addr.identity_is_explicit {
                     trust.expecting(&addr.node_id)
                 } else {
                     trust
                 };
-                let (send, recv) = conn
-                    .open_bi()
-                    .await
+                let (send, recv) = generation
+                    .during_handshake(conn.open_bi())
+                    .await?
                     .map_err(|e| RemoteError::Transport(format!("quic open_bi: {e}")))?;
                 run_connection_captured(
                     super::AdmittedIo::new(
@@ -292,13 +313,20 @@ impl Transport for QuicTransport {
                 };
                 let (connection, _handshake) = self.tasks.admit()?;
                 crate::security::handshake_deadline(async {
-                    let conn = incoming
-                        .await
+                    let generation = self.crypto.current();
+                    // An Initial may have arrived before reload. Bind this
+                    // handshake to the same generation as its Parrot driver.
+                    let connecting = incoming
+                        .accept_with(Arc::new(generation.crypto.server.clone()))
                         .map_err(|e| RemoteError::Transport(format!("quic accept: {e}")))?;
-                    let trust = self.peer_trust(&conn)?;
-                    let (send, recv) = conn
-                        .accept_bi()
-                        .await
+                    let conn = generation
+                        .during_handshake(connecting)
+                        .await?
+                        .map_err(|e| RemoteError::Transport(format!("quic accept: {e}")))?;
+                    let trust = self.peer_trust(&conn, &generation.retired)?;
+                    let (send, recv) = generation
+                        .during_handshake(conn.accept_bi())
+                        .await?
                         .map_err(|e| RemoteError::Transport(format!("quic accept_bi: {e}")))?;
                     let peer = conn.remote_address();
                     run_connection_captured(
