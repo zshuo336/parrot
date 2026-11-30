@@ -200,6 +200,7 @@
 # election_ms = 2000
 # heartbeat_ms = 150
 # rpc_timeout_ms = 5000
+# automatic_snapshots = true
 
 # Application runner tracing. The same fields work under manifest.config_overlay.tracing.
 # Priority: manifest overlay > explicit code/CLI > this file > defaults.

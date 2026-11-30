@@ -1133,6 +1133,10 @@ impl ParrotConfig {
         );
         m.insert("remote.directory.group", "固定Raft组身份，1–1011字节");
         m.insert(
+            "remote.directory.automatic_snapshots",
+            "自动发布已应用日志的快照，默认 true",
+        );
+        m.insert(
             "remote.directory.peers",
             "显式投票成员，与发现seeds独立；[]为单节点组",
         );

@@ -30,6 +30,8 @@ use std::{
     },
     time::Duration,
 };
+#[path = "directory_cluster_process/automatic.rs"]
+mod automatic;
 
 fn automatic_port_ranges() -> Vec<RangeInclusive<u16>> {
     #[cfg(target_os = "linux")]

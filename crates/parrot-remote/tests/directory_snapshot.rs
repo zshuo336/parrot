@@ -38,6 +38,82 @@ fn applied(status: &OwnershipStatus) -> (u64, &OwnershipOutcome) {
 }
 
 #[test]
+fn repeated_updates_cross_the_log_budget_without_manual_compaction() {
+    let data = tempfile::tempdir().unwrap();
+    let (clock, mut node) = single(data.path());
+    let command = |i| DirCmd::Upsert {
+        node: "worker".into(),
+        endpoints: vec![format!("{i:04}{}", "x".repeat(4090)); 128],
+    };
+    let first = node
+        .submit_request("writer", "request-1", &command(1))
+        .unwrap();
+    let mut last_boundary = 0;
+    let mut snapshots = 0;
+    let mut bytes = 0;
+    for i in 2..=80 {
+        let update = command(i);
+        bytes += update.encode().unwrap().len();
+        node.submit_request("writer", &format!("request-{i}"), &update)
+            .unwrap_or_else(|e| panic!("update {i}, snapshot {}: {e}", node.snapshot_index()));
+        let boundary = node.snapshot_index();
+        if boundary > last_boundary {
+            snapshots += 1;
+            last_boundary = boundary;
+        }
+        if i % 20 == 0 {
+            let applied = node.applied_index();
+            drop(node);
+            node = open(data.path(), &clock);
+            assert_eq!(node.applied_index(), applied);
+            assert_eq!(node.state_local().unwrap().version, i);
+            assert_eq!(node.snapshot_index(), boundary);
+            clock.advance(1400);
+            node.tick().unwrap();
+            let mut read = node.begin_linear_read(&query("worker")).unwrap();
+            let view = node.poll_linear_read(&mut read).unwrap().unwrap();
+            assert_eq!(
+                view.entry.unwrap().endpoints,
+                vec![format!("{i:04}{}", "x".repeat(4090)); 128]
+            );
+            assert_eq!(
+                node.submit_request("writer", "request-1", &command(1))
+                    .unwrap(),
+                first
+            );
+        }
+    }
+    assert!(bytes > 2 * 16 * 1024 * 1024 && snapshots >= 2);
+    eprintln!("DIRECTORY_AUTO_BYTES bytes={bytes} boundaries={snapshots} last={last_boundary} revision=80");
+}
+
+#[test]
+fn tiny_updates_also_advance_the_snapshot_and_keep_live_receipts() {
+    let data = tempfile::tempdir().unwrap();
+    let (clock, mut node) = single(data.path());
+    let cmd = put("worker", "mem://worker");
+    let first = node.propose(&cmd).unwrap();
+    for _ in 1..2050 {
+        node.propose(&cmd).unwrap();
+    }
+    let boundary = node.snapshot_index();
+    assert!(boundary >= 1024);
+    assert_eq!(
+        node.proposal_status(&first).unwrap(),
+        DurableDirectoryStatus::Applied
+    );
+    drop(node);
+    let node = open(data.path(), &clock);
+    assert_eq!(node.snapshot_index(), boundary);
+    assert_eq!(node.applied_index(), 2050);
+    assert_eq!(
+        node.query_local(&query("worker")).unwrap().unwrap().version,
+        2050
+    );
+    eprintln!("DIRECTORY_AUTO_COUNT applied=2050 boundary={boundary}");
+}
+
+#[test]
 fn checkpoint_preserves_business_views_persistent_ids_and_live_receipts() {
     let data = tempfile::tempdir().unwrap();
     let (clock, mut node) = single(data.path());

@@ -167,7 +167,7 @@ impl RunningNode {
         let lookup = Arc::new(crate::inboxes::HostedLookup::new(&cfg.node_id, &inboxes)?);
         let directory = if let Some(directory) = &settings.resolved.remote.directory {
             Some(
-                NetworkDirectory::prepare_with_timing(
+                NetworkDirectory::prepare_with_automatic_snapshots(
                     &directory.storage_dir,
                     &directory.group,
                     cfg.clone(),
@@ -178,6 +178,7 @@ impl RunningNode {
                         heartbeat_ms: directory.heartbeat_ms,
                         rpc_timeout_ms: directory.rpc_timeout_ms,
                     },
+                    directory.automatic_snapshots,
                 )
                 .await?,
             )

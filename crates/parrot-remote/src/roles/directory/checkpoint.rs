@@ -8,7 +8,7 @@ use std::{
     io::Write,
 };
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 type RequestKey = (String, String);
 type RequestResult = ([u8; 32], DirectoryRequestStatus);
 pub(super) type Requests = HashMap<RequestKey, RequestResult>;

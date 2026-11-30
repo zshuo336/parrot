@@ -86,6 +86,9 @@ pub struct DurableDirectory {
     raft: DurableRaft,
     sm: DirectorySm,
     applied: LogIndex,
+    automatic_snapshots: bool,
+    last_snapshot_attempt: LogIndex,
+    applied_command_bytes: usize,
     failed: bool,
     peers: Vec<NodeId>,
     identity: Arc<()>,
@@ -100,6 +103,18 @@ impl DurableDirectory {
         id: impl Into<String>,
         peers: Vec<NodeId>,
         clock: Arc<dyn Clock>,
+    ) -> Result<Self, DurableDirectoryError> {
+        Self::open_with_automatic_snapshots(directory, cluster, id, peers, clock, true)
+    }
+    /// Disable automatic publication during rolling upgrades from voters that
+    /// cannot install application snapshots. Manual compaction remains available.
+    pub fn open_with_automatic_snapshots(
+        directory: impl AsRef<Path>,
+        cluster: impl Into<String>,
+        id: impl Into<String>,
+        peers: Vec<NodeId>,
+        clock: Arc<dyn Clock>,
+        automatic_snapshots: bool,
     ) -> Result<Self, DurableDirectoryError> {
         let cluster = cluster.into();
         if cluster.is_empty() || cluster.chars().any(char::is_control) {
@@ -129,6 +144,9 @@ impl DurableDirectory {
             raft,
             sm: DirectorySm::default(),
             applied: 0,
+            automatic_snapshots,
+            last_snapshot_attempt: 0,
+            applied_command_bytes: 0,
             failed: false,
             peers: members,
             identity: Arc::new(()),
@@ -214,6 +232,8 @@ impl DurableDirectory {
             &self.ownership,
         )?;
         self.raft.compact(self.applied, bytes)?;
+        self.applied_command_bytes = 0;
+        self.last_snapshot_attempt = self.applied;
         Ok(self.applied)
     }
     pub fn snapshot_index(&self) -> LogIndex {
@@ -476,6 +496,8 @@ impl DurableDirectory {
             self.requests = restored.requests;
             self.ownership = restored.ownership;
             self.applied = index;
+            self.applied_command_bytes = 0;
+            self.last_snapshot_attempt = index;
             self.receipts.retain(|position, proofs| {
                 if *position > index {
                     return true;
@@ -536,12 +558,38 @@ impl DurableDirectory {
         }
         if let Some(last) = entries.last() {
             self.applied = last.index;
+            if self.automatic_snapshots {
+                self.applied_command_bytes +=
+                    entries.iter().map(|entry| entry.cmd.len()).sum::<usize>();
+                self.maybe_compact()?;
+            }
         }
         self.receipts.retain(|_, proofs| {
             proofs.retain(|proof| proof.decision.strong_count() != 0);
             !proofs.is_empty()
         });
         Ok(())
+    }
+    fn maybe_compact(&mut self) -> Result<(), DurableDirectoryError> {
+        let image_bytes = self.raft.snapshot().map_or(0, |s| s.data.len());
+        let byte_threshold = (checkpoint::MAX_BYTES - image_bytes) / 4;
+        if self.applied - self.last_snapshot_attempt < 1024
+            && self.applied_command_bytes < byte_threshold
+        {
+            return Ok(());
+        }
+        self.last_snapshot_attempt = self.applied;
+        self.applied_command_bytes = 0;
+        match self.compact() {
+            Ok(_) => Ok(()),
+            // Preflight may reject an image plus its retained suffix. Today's
+            // commit is still valid. Retry after more applied work frees space.
+            Err(
+                DurableDirectoryError::Command(DirectoryApplyError::Capacity)
+                | DurableDirectoryError::Storage(RaftStorageError::Capacity),
+            ) if !self.is_closed() => Ok(()),
+            Err(error) => Err(error),
+        }
     }
     fn prepare_requests(&self) -> Result<Vec<StoredCommand>, DurableDirectoryError> {
         let commands: Vec<_> = self

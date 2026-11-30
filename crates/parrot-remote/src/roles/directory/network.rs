@@ -437,6 +437,20 @@ impl NetworkDirectory {
         fallback: Arc<dyn LocalLookup>,
         timing: DirectoryTiming,
     ) -> Result<Self> {
+        Self::prepare_with_automatic_snapshots(
+            directory, group, config, peers, fallback, timing, true,
+        )
+        .await
+    }
+    pub async fn prepare_with_automatic_snapshots(
+        directory: impl Into<PathBuf>,
+        group: impl Into<String>,
+        config: RemoteConfig,
+        peers: Vec<NodeAddr>,
+        fallback: Arc<dyn LocalLookup>,
+        timing: DirectoryTiming,
+        automatic_snapshots: bool,
+    ) -> Result<Self> {
         timing.validate().map_err(invalid)?;
         tokio::runtime::Handle::try_current().map_err(invalid)?;
         let directory = directory.into();
@@ -500,7 +514,7 @@ impl NetworkDirectory {
             .name("parrot-directory".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut owner = DurableDirectory::open(
+                    let mut owner = DurableDirectory::open_with_automatic_snapshots(
                         directory,
                         &group,
                         id,
@@ -509,6 +523,7 @@ impl NetworkDirectory {
                             election_ms: timing.election_ms,
                             heartbeat_ms: timing.heartbeat_ms,
                         }),
+                        automatic_snapshots,
                     )
                     .map_err(operation)?;
                     publish(&owner, &status);
