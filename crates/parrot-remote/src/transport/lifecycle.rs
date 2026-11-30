@@ -156,6 +156,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AdmittedIo<S> {
 
 #[derive(Default)]
 pub(crate) struct ConnectionTasks {
+    pub(super) actor_relays: std::collections::BTreeSet<String>,
     pub(crate) metrics: std::sync::Arc<crate::metrics::TransportMetrics>,
     closed: Mutex<bool>,
     tracker: TaskTracker,

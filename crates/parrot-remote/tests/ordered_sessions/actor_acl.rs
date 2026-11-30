@@ -114,6 +114,7 @@ mode = "mtls"
 cert_path = "{base}/cert"
 key_path = "{base}/key"
 ca_path = "{base}/ca"
+actor_relays = ["hub.test"]
 [remote.security.actor_acl]
 "/first" = ["first.test"]
 "/second" = ["second.test"]
@@ -155,8 +156,36 @@ ca_path = "{base}/ca"
             .await,
     );
     let wait = Duration::from_secs(3);
-    // Legacy forwarded application requests have no authenticated origin.
-    forbidden(via.deliver_with_ack(Box::new(Work(2)), wait).await);
+    via.deliver_with_ack(Box::new(Work(2)), wait).await.unwrap();
+    seen(&mut received_one, 2).await;
+    let reply = other_via
+        .send_with_timeout(Box::new(Echo(13)), Some(wait))
+        .await
+        .unwrap();
+    assert_eq!(reply.downcast_ref::<Echo>().unwrap().0, 13);
+    seen(&mut received_two, 13).await;
+    forbidden(other.deliver_with_ack(Box::new(Work(14)), wait).await);
+    forbidden(
+        other
+            .send_with_timeout(Box::new(Echo(15)), Some(wait))
+            .await,
+    );
+    let first_hop = first.links_snapshot().await;
+    assert_eq!(first_hop.len(), 1);
+    assert_eq!(first_hop[0].0, "hub.test");
+    for (actor, value) in [("second", 16), ("first", 17)] {
+        let data = parrot_api::message::serde_remote_serialize(&Work(value)).unwrap();
+        first_hop[0]
+            .1
+            .send(Frame::tell(
+                &format!("parrot://server.test/{actor}"),
+                Work::TYPE_KEY,
+                data.into(),
+            ))
+            .await
+            .unwrap();
+    }
+    seen(&mut received_one, 17).await;
     for node in [&first, &second] {
         node.connect(&addr("server.test", &target)).await.unwrap();
     }
@@ -209,6 +238,239 @@ ca_path = "{base}/ca"
 }
 
 struct Alias;
+
+struct ForwardTo(&'static str);
+
+/// Use an actual packaged node from before the origin extension during rolling-upgrade validation.
+#[tokio::test]
+#[ignore = "requires PARROT_LEGACY_NODE pointing to a pre-actor-origin parrot-node"]
+async fn pre_extension_hub_preserves_legacy_traffic_and_cannot_attest_a_source() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let executable = std::env::var_os("PARROT_LEGACY_NODE").expect("set PARROT_LEGACY_NODE");
+    let dir = tempfile::tempdir().unwrap();
+    let pki = Pki::new().with_hub("legacy.test");
+    let tls = pki.node("legacy.test");
+    for (file, bytes) in [
+        ("ca", tls.ca_pem),
+        ("key", tls.key_pem),
+        ("cert", tls.cert_pem),
+    ] {
+        std::fs::write(dir.path().join(file), bytes).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("node.toml"),
+        r#"[remote.node]
+node_id = "legacy.test"
+topology_role = "hub"
+bind = "127.0.0.1:0"
+[remote.security]
+mode = "mtls"
+ca_path = "ca"
+cert_path = "cert"
+key_path = "key"
+"#,
+    )
+    .unwrap();
+    let mut cmd = tokio::process::Command::new(executable);
+    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_")) {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .current_dir(dir.path())
+        .env("PARROT_CONFIG", "node.toml")
+        .env("PARROT_ACTORS", "")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let address = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("legacy hub exited before readiness");
+            if let Some(addr) = line.strip_prefix("PARROT_NODE_READY=") {
+                break addr.parse().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let config = |name| {
+        RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
+    };
+    let source = start(config("writer.test"), Arc::new(Empty)).await;
+    let endpoint = NodeAddr::tcp("legacy.test", address);
+    source.connect(&endpoint).await.unwrap();
+    for closed in [false, true] {
+        let name = if closed {
+            "restricted.test"
+        } else {
+            "open.test"
+        };
+        let mut cfg = config(name);
+        cfg.actor_relays.insert("legacy.test".into());
+        if closed {
+            cfg.actor_acl = Some(ActorAcl(
+                [("/first".into(), ["writer.test".into()].into())].into(),
+            ));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let target = start(
+            cfg,
+            Arc::new(Actors {
+                first: Recorder("/first", tx.clone()),
+                second: Recorder("/second", tx),
+            }),
+        )
+        .await;
+        target.connect(&endpoint).await.unwrap();
+        let reference = source
+            .remote_ref(&format!("parrot://{name}/first"))
+            .unwrap();
+        let wait = Duration::from_secs(3);
+        let res = reference.deliver_with_ack(Box::new(Work(24)), wait).await;
+        if closed {
+            forbidden(res);
+            source
+                .connect(&NodeAddr::tcp(name, target.local_addr().unwrap()))
+                .await
+                .unwrap();
+            reference
+                .deliver_with_ack(Box::new(Work(25)), wait)
+                .await
+                .unwrap();
+            seen(&mut rx, 25).await;
+        } else {
+            res.unwrap();
+            seen(&mut rx, 24).await;
+        }
+        target.shutdown().await.unwrap();
+    }
+    source.shutdown().await.unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+}
+#[async_trait::async_trait]
+impl LocalLookup for ForwardTo {
+    async fn lookup(&self, _: &str) -> Option<BoxedActorRef> {
+        None
+    }
+    fn forwarding_target(&self, path: &str) -> Option<String> {
+        (path == "/alias").then(|| self.0.into())
+    }
+}
+
+#[tokio::test]
+async fn ordinary_aliases_preserve_sources_only_over_a_continuous_trusted_chain() {
+    for (scheme, trust_middle, trust_target) in [
+        ("tcp", true, true),
+        ("quic", true, true),
+        ("tcp", false, true),
+        ("tcp", true, false),
+    ] {
+        let ca = Pki::new();
+        let bind = Some("127.0.0.1:0".parse().unwrap());
+        let config = |id| {
+            if scheme == "tcp" {
+                RemoteConfig::tcp(id, bind)
+            } else {
+                RemoteConfig::quic(id, bind)
+            }
+            .with_mtls(ca.node(id), [])
+        };
+        let endpoint = |id, node: &RemoteActorSystem| {
+            if scheme == "tcp" {
+                NodeAddr::tcp(id, node.local_addr().unwrap())
+            } else {
+                NodeAddr::quic(id, node.local_addr().unwrap())
+            }
+        };
+        let writer = start(config("writer.test"), Arc::new(Empty)).await;
+        let other = start(config("other.test"), Arc::new(Empty)).await;
+        let first = start(
+            config("first.test"),
+            Arc::new(ForwardTo("parrot://middle.test/alias")),
+        )
+        .await;
+        let mut mid = config("middle.test");
+        if trust_middle {
+            mid.actor_relays.insert("first.test".into());
+        }
+        let middle = start(mid, Arc::new(ForwardTo("parrot://target.test/first"))).await;
+        let mut policy = config("target.test");
+        if trust_target {
+            policy.actor_relays.insert("middle.test".into());
+        }
+        policy.actor_acl = Some(ActorAcl(
+            [("/first".into(), ["writer.test".into()].into())].into(),
+        ));
+        let (inbox, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let target = start(
+            policy,
+            Arc::new(Actors {
+                first: Recorder("/first", inbox.clone()),
+                second: Recorder("/second", inbox),
+            }),
+        )
+        .await;
+        // Both TCP/QUIC HELLO and ACK carry a directional opt-in.
+        for client in [&writer, &other] {
+            client
+                .connect(&endpoint("first.test", &first))
+                .await
+                .unwrap();
+        }
+        middle
+            .connect(&endpoint("first.test", &first))
+            .await
+            .unwrap();
+        middle
+            .connect(&endpoint("target.test", &target))
+            .await
+            .unwrap();
+        let wait = Duration::from_secs(3);
+        let path = "parrot://first.test/alias";
+        let reference = writer.remote_ref(path).unwrap();
+        forbidden(
+            other
+                .remote_ref(path)
+                .unwrap()
+                .deliver_with_ack(Box::new(Work(99)), wait)
+                .await,
+        );
+        let answer = reference
+            .send_with_timeout(Box::new(Echo(1)), Some(wait))
+            .await;
+        if trust_middle && trust_target {
+            assert_eq!(answer.unwrap().downcast_ref::<Echo>().unwrap().0, 1);
+            seen(&mut received, 1).await;
+            reference
+                .deliver_with_ack(Box::new(Work(2)), wait)
+                .await
+                .unwrap();
+            seen(&mut received, 2).await;
+            let links = writer.links_snapshot().await;
+            let bytes = parrot_api::message::serde_remote_serialize(&Work(3)).unwrap();
+            links[0]
+                .1
+                .send(Frame::tell_with_seq(path, Work::TYPE_KEY, bytes.into(), 1))
+                .await
+                .unwrap();
+            seen(&mut received, 3).await;
+        } else {
+            forbidden(answer);
+            forbidden(reference.deliver_with_ack(Box::new(Work(2)), wait).await);
+        }
+        for node in [&writer, &other, &first, &middle, &target] {
+            node.shutdown().await.unwrap();
+        }
+        assert!(received.try_recv().is_err());
+    }
+}
+
 #[async_trait::async_trait]
 impl LocalLookup for Alias {
     async fn lookup(&self, _: &str) -> Option<BoxedActorRef> {

@@ -8,6 +8,20 @@ use crate::{endpoint::validate_node_id, ConfigError};
 #[serde(transparent)]
 pub struct ActorAcl(pub BTreeMap<String, BTreeSet<String>>);
 
+pub fn validate_relays(nodes: &BTreeSet<String>) -> Result<(), ConfigError> {
+    let invalid = |reason| ConfigError::Invalid {
+        key: "remote.security.actor_relays".into(),
+        reason,
+    };
+    if nodes.len() > 4096 {
+        return Err(invalid("too many actor relay grants".into()));
+    }
+    for node in nodes {
+        validate_node_id(node).map_err(&invalid)?;
+    }
+    Ok(())
+}
+
 pub fn canonical_actor_path(path: &str) -> bool {
     path.len() <= 4096
         && path.starts_with('/')

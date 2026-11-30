@@ -24,6 +24,8 @@ pub mod tlv_tag {
     /// 缺省/空 = 不可直拨，hub 不注入 ROUTE_HINT）。
     pub const DIRECT_ADDR: u8 = 8;
     pub const CHOSEN_CODEC: u8 = 9;
+    /// Receiver requests source attestations from this authenticated peer.
+    pub const ACTOR_ORIGIN: u8 = 10;
 }
 
 pub mod caps {
@@ -234,12 +236,12 @@ struct TlvField<'a> {
     duplicate: bool,
 }
 
-// Only tags 1..=9 are defined. Storage is independent of untrusted TLV count;
+// Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::CHOSEN_CODEC as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::ACTOR_ORIGIN as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
-    let mut out = [TlvField::default(); tlv_tag::CHOSEN_CODEC as usize + 1];
+    let mut out = [TlvField::default(); tlv_tag::ACTOR_ORIGIN as usize + 1];
     let mut i = 0usize;
     while i < payload.len() {
         let tag = payload[i];
@@ -251,7 +253,7 @@ fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
         if start + len > payload.len() {
             return Err(HandshakeError::Truncated(tag, len, payload.len() - start));
         }
-        if (tlv_tag::NODE_ID..=tlv_tag::CHOSEN_CODEC).contains(&tag) {
+        if (tlv_tag::NODE_ID..=tlv_tag::ACTOR_ORIGIN).contains(&tag) {
             let field = &mut out[tag as usize];
             if field.value.is_some() {
                 field.duplicate = true;
@@ -278,6 +280,18 @@ fn decode_string(bytes: &[u8], tag: u8) -> Result<String, HandshakeError> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
         .map_err(|_| HandshakeError::Utf8(tag))
+}
+
+pub(crate) fn request_actor_origin(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::ACTOR_ORIGIN, 1, 0, 1]);
+}
+
+fn actor_origin(tlvs: &TlvFields<'_>) -> Result<bool, HandshakeError> {
+    match take_one(tlvs, tlv_tag::ACTOR_ORIGIN)? {
+        None => Ok(false),
+        Some([1]) => Ok(true),
+        _ => Err(HandshakeError::InvalidValue(tlv_tag::ACTOR_ORIGIN)),
+    }
 }
 
 fn decode_common(tlvs: &TlvFields<'_>) -> Result<HandshakeBody, HandshakeError> {
@@ -395,11 +409,14 @@ impl HandshakeBody {
     }
 
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
+        Self::decode_with_origin(payload).map(|(body, _)| body)
+    }
+    pub(crate) fn decode_with_origin(payload: &[u8]) -> Result<(Self, bool), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         if take_one(&tlvs, tlv_tag::CHOSEN_CODEC)?.is_some() {
             return Err(HandshakeError::InvalidValue(tlv_tag::CHOSEN_CODEC));
         }
-        decode_common(&tlvs)
+        Ok((decode_common(&tlvs)?, actor_origin(&tlvs)?))
     }
 }
 
@@ -433,6 +450,9 @@ impl HandshakeAckBody {
     }
 
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
+        Self::decode_with_origin(payload).map(|(body, _)| body)
+    }
+    pub(crate) fn decode_with_origin(payload: &[u8]) -> Result<(Self, bool), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         let common = decode_common(&tlvs)?;
         let chosen = match take_one(&tlvs, tlv_tag::CHOSEN_CODEC)? {
@@ -440,17 +460,20 @@ impl HandshakeAckBody {
             None => "bin".to_owned(),
         };
         validate_chosen(&chosen, common.capabilities)?;
-        Ok(Self {
-            node_id: common.node_id,
-            realm: common.realm,
-            cluster: common.cluster,
-            capabilities: common.capabilities,
-            max_frame_len: common.max_frame_len,
-            topology_role: common.topology_role,
-            hop_limit: common.hop_limit,
-            direct_addr: common.direct_addr,
-            chosen_codec: chosen,
-        })
+        Ok((
+            Self {
+                node_id: common.node_id,
+                realm: common.realm,
+                cluster: common.cluster,
+                capabilities: common.capabilities,
+                max_frame_len: common.max_frame_len,
+                topology_role: common.topology_role,
+                hop_limit: common.hop_limit,
+                direct_addr: common.direct_addr,
+                chosen_codec: chosen,
+            },
+            actor_origin(&tlvs)?,
+        ))
     }
 }
 
@@ -513,6 +536,26 @@ mod tests {
         put_tlv(&mut buf, 99, b"future").unwrap();
         let decoded = HandshakeBody::decode_tlv(&buf).unwrap();
         assert_eq!(decoded, b);
+    }
+
+    #[test]
+    fn actor_origin_tlv_is_optional_versioned_and_unique() {
+        let mut buf = BytesMut::new();
+        sample().encode_tlv(&mut buf).unwrap();
+        assert!(!HandshakeBody::decode_with_origin(&buf).unwrap().1);
+        request_actor_origin(&mut buf);
+        assert!(HandshakeBody::decode_with_origin(&buf).unwrap().1);
+        let mut invalid = buf.clone();
+        *invalid.last_mut().unwrap() = 0;
+        assert!(matches!(
+            HandshakeBody::decode_tlv(&invalid),
+            Err(HandshakeError::InvalidValue(tlv_tag::ACTOR_ORIGIN))
+        ));
+        request_actor_origin(&mut buf);
+        assert!(matches!(
+            HandshakeBody::decode_tlv(&buf),
+            Err(HandshakeError::DuplicateTag(tlv_tag::ACTOR_ORIGIN))
+        ));
     }
 
     #[test]

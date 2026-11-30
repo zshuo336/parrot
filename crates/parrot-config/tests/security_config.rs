@@ -43,7 +43,12 @@ fn actor_grants_validate_exact_addresses_and_require_mtls() {
     assert!(parse(&format!("{security}\nactor_acl={{'/actor'=['bad/node']}}")).is_err());
     for mode in ["local", "insecure-development"] {
         assert!(parse(&format!("[remote.security]\nmode='{mode}'\nactor_acl={{}}")).is_err());
+        assert!(parse(&format!(
+            "[remote.security]\nmode='{mode}'\nactor_relays=[]"
+        ))
+        .is_err());
     }
+    assert!(parse(&format!("{security}\nactor_relays=['bad/node']")).is_err());
     let cfg = parse(&format!(
         "{security}\nactor_acl={{'actix://Echo/instance'=['client']}}"
     ))
@@ -70,6 +75,7 @@ fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
         ca_path: Some("ca.pem".into()),
         require_crl: Some(true),
         admin_nodes: Some(vec!["operator".into()]),
+        actor_relays: Some(["hub".into()].into()),
         actor_acl: Some(parrot_config::actor_acl::ActorAcl(
             [("/user/echo".into(), ["operator".into()].into())].into(),
         )),
@@ -77,6 +83,7 @@ fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
     let mut higher = ParrotConfig::default();
     higher.remote.security.admin_nodes = Some(Vec::new());
     higher.remote.security.actor_acl = Some(Default::default());
+    higher.remote.security.actor_relays = Some(Default::default());
     let result = higher.with_fallback(lower.clone()).build().unwrap();
     let RemoteSecurityResolved::MutualTls {
         cert_path,
@@ -85,6 +92,7 @@ fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
         require_crl,
         admin_nodes,
         actor_acl,
+        actor_relays,
     } = result.remote.security
     else {
         panic!("lost security mode")
@@ -94,6 +102,7 @@ fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
         ("cert.pem", "key.pem", "ca.pem")
     );
     assert!(require_crl, "lost inherited CRL requirement");
+    assert!(actor_relays.is_empty());
     assert!(
         actor_acl.unwrap().0.is_empty(),
         "empty policy must revoke inherited actor grants"

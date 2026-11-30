@@ -550,6 +550,19 @@ impl Ingress {
                 && source.is_some_and(|node| acl.permits(local_path(path), node)))
     }
 
+    fn business_source<'a>(frame: &'a Frame, back: &'a FrameSender) -> Option<&'a str> {
+        if back.authentication() != crate::PeerAuthentication::MutualTls {
+            return None;
+        }
+        if frame.header.hop_count == 0 {
+            return Some(back.node_id());
+        }
+        if !back.receive_actor_origin {
+            return None;
+        }
+        frame.actor_origin().map(|(node, _)| node)
+    }
+
     pub fn with_control_policy(mut self, policy: crate::security::ControlPolicy) -> Self {
         self.control_policy = policy;
         self
@@ -832,6 +845,8 @@ impl Ingress {
             return;
         }
         if frame.validate_payload_flags().is_err()
+            || (frame.header.flags & crate::frame::flags::ACTOR_ORIGIN != 0
+                && !back.receive_actor_origin)
             || (frame.header.flags & crate::frame::flags::TRACE_CONTEXT != 0
                 && !back.supports_trace_for(&frame))
             || (frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0
@@ -1569,11 +1584,14 @@ impl Ingress {
         if frame.header.frame_type == frame_type::ASK {
             if let Ok(payload) = frame.borrowed_ask_payload() {
                 self.mirrors
-                    .offer(local_path(&frame.path), &frame.type_key, payload);
+                    .offer(local_path(&frame.path), frame.application_key(), payload);
             }
         } else {
-            self.mirrors
-                .offer(local_path(&frame.path), &frame.type_key, &frame.payload);
+            self.mirrors.offer(
+                local_path(&frame.path),
+                frame.application_key(),
+                &frame.payload,
+            );
         }
     }
 
@@ -1749,7 +1767,7 @@ impl Ingress {
             self.on_durable_request(frame, back).await;
             return;
         }
-        let source = (frame.header.hop_count == 0).then(|| back.node_id());
+        let source = Self::business_source(&frame, back);
         if !self.allows_actor(&frame.path, back, source) {
             back.send_reply(Frame::reply_err(
                 frame.header.correlation_id,
@@ -1795,6 +1813,7 @@ impl Ingress {
             return;
         }
         // 剥 reply_to 前缀（DEV_01 §3.1 约定）
+        frame.forward_actor_origin(None);
         let decoded_payload = if completion {
             Ok((None, frame.payload.clone()))
         } else {
@@ -2435,6 +2454,11 @@ impl Ingress {
         let mut fwd = frame.clone();
         fwd.header.correlation_id = forward_cid;
         fwd.header.hop_count = next_hop;
+        let source = sender
+            .send_actor_origin
+            .then(|| Self::business_source(frame, back))
+            .flatten();
+        fwd.forward_actor_origin(source);
         let traced = if fwd.type_key == crate::ordered::CONTROL_KEY {
             Ok(fwd)
         } else {
@@ -2629,7 +2653,7 @@ impl Ingress {
             self.on_ordered_tell(frame, back).await;
             return;
         }
-        let source = (frame.header.hop_count == 0).then(|| back.node_id());
+        let source = Self::business_source(&frame, back);
         if !self.allows_actor(&frame.path, back, source) {
             DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -2652,10 +2676,12 @@ impl Ingress {
         }
         // An idle worker may retire between sender acquisition and enqueue.
         // Retry through the registered worker, never bypass FIFO via direct delivery.
+        let authenticated = source == Some(from_node);
         let Some(mut pending) = self.charge_reorder(frame) else {
             self.reject_reorder(back, None);
             return;
         };
+        pending.direct_source = authenticated;
         loop {
             let Some(tx) = self.reorder_tx_of(from_node) else {
                 self.reject_reorder(back, None);
@@ -2678,7 +2704,11 @@ impl Ingress {
     fn charge_reorder(&self, frame: Frame) -> Option<ReorderPending> {
         let bytes = frame.validate_size(crate::frame::MAX_FRAME_LEN).ok()? as usize + 4;
         let permit = self.reorder_budget.frame(bytes)?;
-        Some(ReorderPending { frame, permit })
+        Some(ReorderPending {
+            frame,
+            permit,
+            direct_source: false,
+        })
     }
 
     fn reject_reorder(&self, back: &FrameSender, reply: Option<Frame>) {
@@ -2794,9 +2824,8 @@ impl Ingress {
                             expected = Self::next_sequence(expected);
                         }
                         if let Some(this) = weak_ing.upgrade() {
-                            let back = FrameSender::detached();
                             for fr in chain {
-                                this.deliver_reordered(fr, &back).await;
+                                this.deliver_reordered(fr, from).await;
                             }
                         } else {
                             REORDER_DROPPED_ON_SHUTDOWN
@@ -2829,15 +2858,13 @@ impl Ingress {
                 let seq = f.frame.header.seq;
                 if seq == expected {
                     if let Some(this) = weak_ing.upgrade() {
-                        let back = FrameSender::detached();
-                        this.deliver_reordered(f, &back).await;
+                        this.deliver_reordered(f, from).await;
                     }
                     expected = Self::next_sequence(expected);
                     // drain 连续后继
                     while let Some(fr) = buf.remove(&expected) {
                         if let Some(this) = weak_ing.upgrade() {
-                            let back = FrameSender::detached();
-                            this.deliver_reordered(fr, &back).await;
+                            this.deliver_reordered(fr, from).await;
                         }
                         expected = Self::next_sequence(expected);
                     }
@@ -2866,13 +2893,11 @@ impl Ingress {
                         );
                         expected = Self::next_sequence(min_seq);
                         if let Some(this) = weak_ing.upgrade() {
-                            let back = FrameSender::detached();
-                            this.deliver_reordered(f, &back).await;
+                            this.deliver_reordered(f, from).await;
                         }
                         while let Some(fr) = buf.remove(&expected) {
                             if let Some(this) = weak_ing.upgrade() {
-                                let back = FrameSender::detached();
-                                this.deliver_reordered(fr, &back).await;
+                                this.deliver_reordered(fr, from).await;
                             }
                             expected = Self::next_sequence(expected);
                         }
@@ -2892,31 +2917,53 @@ impl Ingress {
     }
 
     /// TELL 实际投递（本地命中 / hub 中转 / 死信）——原 on_tell 主体。
-    async fn deliver_reordered(&self, pending: ReorderPending, back: &FrameSender) {
-        let ReorderPending { frame, permit } = pending;
-        self.tell_deliver_or_relay(frame, back).await;
+    async fn deliver_reordered(&self, pending: ReorderPending, source: &str) {
+        let ReorderPending {
+            frame,
+            permit,
+            direct_source,
+        } = pending;
+        self.tell_from(
+            frame,
+            &FrameSender::detached(),
+            direct_source.then_some(source),
+        )
+        .await;
         drop(permit);
     }
 
     async fn tell_deliver_or_relay(&self, frame: Frame, back: &FrameSender) {
+        self.tell_from(frame, back, None).await;
+    }
+
+    async fn tell_from(&self, frame: Frame, back: &FrameSender, queued_source: Option<&str>) {
         tokio::select! {
             biased;
             _ = self.reorder_cancel.cancelled() => {},
             _ = async {
                 let cleanup = Cleanup::default();
-                if unwind::run(&cleanup, || Box::pin(self.tell_deliver_open(frame, back))).await.is_err() {
+                if unwind::run(&cleanup, || Box::pin(self.tell_deliver_open(frame, back, queued_source))).await.is_err() {
                     DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
                 }
             } => {},
         }
     }
 
-    async fn tell_deliver_open(&self, mut frame: Frame, back: &FrameSender) {
+    async fn tell_deliver_open(
+        &self,
+        mut frame: Frame,
+        back: &FrameSender,
+        queued_source: Option<&str>,
+    ) {
         let Ok(context) = self.request_context(&mut frame) else {
             back.close();
             return;
         };
-        parrot_api::trace::scope(context, self.tell_deliver_scoped(frame, back, true, None)).await;
+        parrot_api::trace::scope(
+            context,
+            self.tell_deliver_scoped(frame, back, true, None, queued_source),
+        )
+        .await;
     }
 
     async fn tell_deliver_scoped(
@@ -2925,18 +2972,20 @@ impl Ingress {
         back: &FrameSender,
         forward: bool,
         pinned: Option<ordered::PinnedActor>,
+        queued_source: Option<&str>,
     ) {
         self.mirror_application(&frame);
         if forward {
             self.resolve_application_path(&mut frame);
         }
         if self.is_remote_target(&frame.path) {
-            if !self.try_relay_tell(&frame, back) {
+            if !self.try_relay_tell(&frame, back, queued_source) {
                 DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             }
             return;
         }
         let cleanup = Cleanup::default();
+        frame.forward_actor_origin(None);
         let decoded = match cleanup
             .call(|| CodecRegistry::global().decode_incoming(&frame.type_key, &frame.payload))
         {
@@ -2995,7 +3044,9 @@ impl Ingress {
             }
             Ok(None) => {
                 decoded.retire();
-                failed = cleanup.failed() || !forward || !self.try_relay_tell(&frame, back);
+                failed = cleanup.failed()
+                    || !forward
+                    || !self.try_relay_tell(&frame, back, queued_source);
             }
             Err(()) => failed = true,
         }
@@ -3006,7 +3057,12 @@ impl Ingress {
     }
 
     /// hub 转发 TELL（无回程语义——转发成功即完事）。
-    fn try_relay_tell(&self, frame: &Frame, back: &FrameSender) -> bool {
+    fn try_relay_tell(
+        &self,
+        frame: &Frame,
+        back: &FrameSender,
+        queued_source: Option<&str>,
+    ) -> bool {
         let Ok(next_hop) = hop_forward(frame.header.hop_count, frame.header.hop_limit) else {
             return false;
         };
@@ -3035,6 +3091,11 @@ impl Ingress {
         };
         let mut fwd = frame.clone();
         fwd.header.hop_count = next_hop;
+        let source = sender
+            .send_actor_origin
+            .then(|| queued_source.or_else(|| Self::business_source(frame, back)))
+            .flatten();
+        fwd.forward_actor_origin(source);
         let Ok(fwd) = sender.trace_request(fwd) else {
             return false;
         };
@@ -3058,7 +3119,7 @@ impl Ingress {
             Box::pin(async {
                 self.resolve_application_path(&mut frame);
                 if self.is_remote_target(&frame.path) {
-                    self.try_relay_tell(&frame, &FrameSender::detached());
+                    self.try_relay_tell(&frame, &FrameSender::detached(), None);
                     return;
                 }
                 if let Ok(Some(target)) =

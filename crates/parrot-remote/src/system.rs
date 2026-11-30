@@ -56,6 +56,8 @@ pub struct RemoteConfig {
     /// Exact local actor address to allowed mTLS source nodes. An empty policy
     /// denies all incoming application messages. None preserves legacy access.
     pub actor_acl: Option<parrot_config::actor_acl::ActorAcl>,
+    /// Authenticated peers allowed to attest the source of ordinary relayed ASK and TELL.
+    pub actor_relays: std::collections::BTreeSet<String>,
     /// Additional relay/key grants for third-party service advertisements.
     /// These delegate provenance to the authenticated relay, not to a claimed path.
     pub receptionist_relay_acl: crate::acl::AclRules,
@@ -132,6 +134,7 @@ impl RemoteConfig {
             security: Default::default(),
             receptionist_acl: Default::default(),
             actor_acl: None,
+            actor_relays: Default::default(),
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -213,6 +216,7 @@ impl RemoteConfig {
             security: Default::default(),
             receptionist_acl: Default::default(),
             actor_acl: None,
+            actor_relays: Default::default(),
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -242,6 +246,7 @@ impl RemoteConfig {
             security: Default::default(),
             receptionist_acl: Default::default(),
             actor_acl: None,
+            actor_relays: Default::default(),
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -388,8 +393,10 @@ impl RemoteConfig {
                 require_crl,
                 admin_nodes,
                 actor_acl,
+                actor_relays,
             } => {
                 cfg.actor_acl = actor_acl.clone();
+                cfg.actor_relays = actor_relays.clone();
                 crate::RemoteSecurity::MutualTls {
                     credentials: crate::tls::TlsConfig::from_paths(cert_path, key_path, ca_path)
                         .and_then(|tls| {
@@ -561,6 +568,15 @@ impl RemoteConfig {
     }
 
     fn validate(&self) -> Result<(), RemoteError> {
+        if !self.actor_relays.is_empty()
+            && !matches!(self.security, crate::RemoteSecurity::MutualTls { .. })
+        {
+            return Err(RemoteError::Transport(
+                "remote.security.actor_relays requires mtls".into(),
+            ));
+        }
+        parrot_config::actor_acl::validate_relays(&self.actor_relays)
+            .map_err(|e| RemoteError::Transport(e.to_string()))?;
         if let Some(policy) = &self.actor_acl {
             if !matches!(self.security, crate::RemoteSecurity::MutualTls { .. }) {
                 return Err(RemoteError::Transport(
@@ -960,6 +976,7 @@ impl RemoteActorSystem {
                         config.knobs,
                     )?
                     .with_capture(config.capture.clone())
+                    .with_actor_relays(config.actor_relays.clone())
                     .with_admission(admission.clone())
                     .with_metrics(metrics.clone()),
                 )
@@ -973,6 +990,7 @@ impl RemoteActorSystem {
                     config.knobs,
                 )
                 .with_security(config.security.clone())?
+                .with_actor_relays(config.actor_relays.clone())
                 .with_capture(config.capture.clone())
                 .with_admission(admission.clone())
                 .with_metrics(metrics.clone()),

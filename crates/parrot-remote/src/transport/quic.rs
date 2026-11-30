@@ -58,6 +58,10 @@ impl Drop for QuicTransport {
 }
 
 impl QuicTransport {
+    pub(crate) fn with_actor_relays(mut self, relays: std::collections::BTreeSet<String>) -> Self {
+        self.tasks.actor_relays = relays;
+        self
+    }
     pub(crate) fn with_admission(mut self, admission: super::ConnectionAdmission) -> Self {
         self.tasks.admission = admission;
         self

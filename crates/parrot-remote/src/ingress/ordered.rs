@@ -1025,7 +1025,7 @@ impl Ingress {
             parrot_api::trace::scope(context, async {
                 if admission.is_some() {
                     self.try_relay_request(&frame, back, cid).await;
-                } else if !self.try_relay_tell(&frame, back) {
+                } else if !self.try_relay_tell(&frame, back, None) {
                     DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -1161,7 +1161,9 @@ impl Ingress {
     }
 
     async fn deliver_ordered(&self, pending: Pending) {
-        let ReorderPending { mut frame, permit } = pending.frame;
+        let ReorderPending {
+            mut frame, permit, ..
+        } = pending.frame;
         let cleanup = Cleanup::default();
         let result = unwind::run(&cleanup, || {
             Box::pin(async {
@@ -1176,7 +1178,13 @@ impl Ingress {
                 // must not silently strip origin/lease identity and forward elsewhere.
                 parrot_api::trace::scope(
                     context,
-                    self.tell_deliver_scoped(frame, &FrameSender::detached(), false, pending.actor),
+                    self.tell_deliver_scoped(
+                        frame,
+                        &FrameSender::detached(),
+                        false,
+                        pending.actor,
+                        None,
+                    ),
                 )
                 .await;
                 Ok::<_, ()>(())

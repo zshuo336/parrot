@@ -24,6 +24,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::str::Utf8Error;
 
 use crate::error::ErrCode;
+mod actor_origin;
 mod ordered_batch;
 
 pub const PROTOCOL_VERSION: u8 = 0x01;
@@ -74,6 +75,7 @@ pub mod flags {
     pub const APP_ENCRYPTED: u16 = 1 << 5; // 1.0 可选
     pub const TRACE_CONTEXT: u16 = 1 << 6;
     pub const MIRROR_SHADOW: u16 = 1 << 7;
+    pub const ACTOR_ORIGIN: u16 = 1 << 8;
 }
 
 /// 端到端序列号哨兵：0 = 本帧不参与重排（旧实现/异构网关发的帧——
@@ -720,7 +722,13 @@ impl Frame {
             | flags::TELL_ACK
             | flags::BATCH
             | flags::TRACE_CONTEXT
-            | flags::MIRROR_SHADOW;
+            | flags::MIRROR_SHADOW
+            | flags::ACTOR_ORIGIN;
+        if self.header.flags & flags::ACTOR_ORIGIN != 0 && self.actor_origin().is_none() {
+            return Err(FrameError::UnsupportedFlags {
+                flags: self.header.flags,
+            });
+        }
         if (self.type_key == crate::ordered::CONTROL_KEY
             && (self.header.frame_type != frame_type::ASK
                 || self.header.flags != 0

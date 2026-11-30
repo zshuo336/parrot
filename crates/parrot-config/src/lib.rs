@@ -115,6 +115,7 @@ pub struct RemoteSecuritySection {
     pub require_crl: Option<bool>,
     pub admin_nodes: Option<Vec<String>>,
     pub actor_acl: Option<actor_acl::ActorAcl>,
+    pub actor_relays: Option<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,6 +129,7 @@ pub enum RemoteSecurityResolved {
         require_crl: bool,
         admin_nodes: Vec<String>,
         actor_acl: Option<actor_acl::ActorAcl>,
+        actor_relays: std::collections::BTreeSet<String>,
     },
     InsecureDevelopment,
 }
@@ -147,6 +149,8 @@ impl RemoteSecuritySection {
                     .ok_or_else(|| invalid(name, "required and nonempty in mtls mode"))
             };
             let admin_nodes = self.admin_nodes.clone().unwrap_or_default();
+            let actor_relays = self.actor_relays.clone().unwrap_or_default();
+            actor_acl::validate_relays(&actor_relays)?;
             if let Some(policy) = &self.actor_acl {
                 policy.validate()?;
             }
@@ -160,6 +164,7 @@ impl RemoteSecuritySection {
                 require_crl: self.require_crl.unwrap_or(false),
                 admin_nodes,
                 actor_acl: self.actor_acl.clone(),
+                actor_relays,
             })
         } else {
             if self.cert_path.is_some()
@@ -168,10 +173,11 @@ impl RemoteSecuritySection {
                 || self.require_crl.is_some()
                 || self.admin_nodes.is_some()
                 || self.actor_acl.is_some()
+                || self.actor_relays.is_some()
             {
                 return Err(invalid(
                     "mode",
-                    "credentials, require_crl, admin_nodes and actor_acl require mtls mode",
+                    "credentials, require_crl, admin_nodes, actor_acl and actor_relays require mtls mode",
                 ));
             }
             match mode {
@@ -625,7 +631,7 @@ impl ParrotConfig {
         merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, inbound_ask_capacity, inbound_ask_bytes, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
         merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap, stream_capacity, frame_capacity, byte_capacity, ordered_relays, receiver_state, persist_sender_sessions);
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
-        merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl);
+        merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl, actor_relays);
         merge!(self.remote.receptionist, fallback.remote.receptionist; default_deny, roles, relays, max_subscriptions, max_subscription_bytes, max_registrations, max_registration_bytes);
         merge!(self.tracing, fallback.tracing; enabled, otlp_endpoint, allow_insecure_http, capacity, socket, interval_ms, request_timeout_ms, max_attempts);
         self.topology = self.topology.with_fallback(fallback.topology);
@@ -1125,6 +1131,10 @@ impl ParrotConfig {
             "mtls 节点 PEM 证书；CN 与 SAN 对应 node_id",
         );
         m.insert("remote.security.key_path", "mtls 节点 PEM 私钥路径");
+        m.insert(
+            "remote.security.actor_relays",
+            "允许在 mTLS 连接上证明普通业务消息来源的中继节点",
+        );
         m.insert(
             "remote.security.actor_acl",
             "本地 actor 精确地址到认证来源节点的授权表，显式空表拒绝所有远程业务消息",
@@ -1681,6 +1691,7 @@ ca_path = "ca.pem"
 require_crl = true
 admin_nodes = ["operator"]
 actor_acl = { "/user/echo" = ["operator"] }
+actor_relays = ["hub-1"]
 
 [remote.receptionist]
 default_deny = true

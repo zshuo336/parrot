@@ -102,6 +102,9 @@
 # Certificate identity must match node_id; mTLS seeds require node-id@host:port.
 # Authenticated administrators are separate from receptionist service grants.
 # admin_nodes = []
+# Authenticated immediate peers trusted to attest the origin of ordinary ASK/TELL.
+# Configure each receiving hop on a multi-hop route. Default: no relay grants.
+# actor_relays = ["hub.example"]
 # Optional exact local actor grants. An explicit empty table denies remote
 # application messages. Ordered and durable forwarding require trusted relays.
 # [remote.security.actor_acl]

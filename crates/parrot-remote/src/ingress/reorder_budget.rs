@@ -32,6 +32,8 @@ pub(super) struct Permit {
 pub(super) struct Pending {
     pub frame: Frame,
     pub permit: Permit,
+    /// The registered source matched the direct mTLS connection at admission.
+    pub direct_source: bool,
 }
 
 impl Budget {

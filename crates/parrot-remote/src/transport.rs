@@ -46,6 +46,8 @@ pub struct FrameSender {
     peer_role: crate::handshake::TopologyRole,
     peer_capabilities: u32,
     negotiated_capabilities: u32,
+    pub(crate) send_actor_origin: bool,
+    pub(crate) receive_actor_origin: bool,
     /// Immutable bound negotiated by this connection, shared by sender clones.
     max_frame_len: u32,
 }
@@ -97,6 +99,8 @@ impl FrameSender {
             peer_role: crate::handshake::TopologyRole::Normal,
             peer_capabilities: 0,
             negotiated_capabilities: 0,
+            send_actor_origin: false,
+            receive_actor_origin: false,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
     }
@@ -111,6 +115,8 @@ impl FrameSender {
             peer_role: crate::handshake::TopologyRole::Normal,
             peer_capabilities: 0,
             negotiated_capabilities: 0,
+            send_actor_origin: false,
+            receive_actor_origin: false,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
     }
@@ -244,6 +250,16 @@ impl FrameSender {
     }
 
     pub(crate) fn check_negotiated_features(&self, frame: &Frame) -> Result<(), RemoteError> {
+        self.check_features(frame, self.send_actor_origin)
+    }
+
+    fn check_features(&self, frame: &Frame, actor_origin: bool) -> Result<(), RemoteError> {
+        if frame.header.flags & crate::frame::flags::ACTOR_ORIGIN != 0 && !actor_origin {
+            return Err(FrameError::UnsupportedFlags {
+                flags: frame.header.flags,
+            }
+            .into());
+        }
         if frame.is_ordered_batch() {
             if !self.supports_ordered_batch() {
                 return Err(FrameError::UnsupportedFlags {
@@ -739,12 +755,19 @@ where
 
     // ---- 握手阶段 ----
     let handshake = async {
-        let peer_body: HandshakeBody = match side {
+        let mtls = peer.authentication() == crate::PeerAuthentication::MutualTls;
+        let requests_origin =
+            |name: &str| mtls && owner.is_some_and(|tasks| tasks.actor_relays.contains(name));
+        let (peer_body, send_origin, receive_origin) = match side {
             ConnSide::Connect => {
                 let mut body = BytesMut::new();
                 local_handshake
                     .encode_tlv(&mut body)
                     .map_err(|e| RemoteError::Handshake(format!("local encode: {e}")))?;
+                let receive_origin = peer.expected_node().is_some_and(requests_origin);
+                if receive_origin {
+                    crate::handshake::request_actor_origin(&mut body);
+                }
                 let frame = Frame::handshake(body.freeze());
                 if let Some(capture) = &capture {
                     capture.observe(crate::capture::CaptureDirection::Tx, &frame);
@@ -762,7 +785,7 @@ where
                     &metrics,
                 )
                 .await?;
-                let ack_body = HandshakeAckBody::decode_tlv(&ack.payload)
+                let (ack_body, send_origin) = HandshakeAckBody::decode_with_origin(&ack.payload)
                     .map_err(|e| RemoteError::Handshake(format!("ack decode: {e}")))?;
                 let common = negotiate_caps(local_handshake.capabilities, ack_body.capabilities)
                     .map_err(|_| RemoteError::Handshake("no common codec".into()))?;
@@ -776,16 +799,20 @@ where
                         "peer chose an unsupported codec".into(),
                     ));
                 }
-                HandshakeBody {
-                    node_id: ack_body.node_id,
-                    realm: ack_body.realm,
-                    cluster: ack_body.cluster,
-                    capabilities: ack_body.capabilities,
-                    max_frame_len: ack_body.max_frame_len,
-                    topology_role: ack_body.topology_role,
-                    hop_limit: ack_body.hop_limit,
-                    direct_addr: ack_body.direct_addr,
-                }
+                (
+                    HandshakeBody {
+                        node_id: ack_body.node_id,
+                        realm: ack_body.realm,
+                        cluster: ack_body.cluster,
+                        capabilities: ack_body.capabilities,
+                        max_frame_len: ack_body.max_frame_len,
+                        topology_role: ack_body.topology_role,
+                        hop_limit: ack_body.hop_limit,
+                        direct_addr: ack_body.direct_addr,
+                    },
+                    send_origin,
+                    receive_origin,
+                )
             }
             ConnSide::Accept => {
                 let hs = recv_expect(
@@ -795,9 +822,10 @@ where
                     &metrics,
                 )
                 .await?;
-                let theirs = HandshakeBody::decode_tlv(&hs.payload)
+                let (theirs, send_origin) = HandshakeBody::decode_with_origin(&hs.payload)
                     .map_err(|e| RemoteError::Handshake(format!("decode: {e}")))?;
                 peer.verify(&theirs.node_id, theirs.topology_role)?;
+                let receive_origin = requests_origin(&theirs.node_id);
                 let common = negotiate_caps(local_handshake.capabilities, theirs.capabilities)
                     .map_err(|e| RemoteError::Handshake(format!("{:?}", e as u8)))?;
                 let mine_ack = HandshakeAckBody {
@@ -822,6 +850,9 @@ where
                 mine_ack
                     .encode_tlv(&mut body)
                     .map_err(|e| RemoteError::Handshake(format!("ack encode: {e}")))?;
+                if receive_origin {
+                    crate::handshake::request_actor_origin(&mut body);
+                }
                 let frame = Frame::handshake_ack(body.freeze());
                 if let Some(capture) = &capture {
                     capture.observe(crate::capture::CaptureDirection::Tx, &frame);
@@ -832,16 +863,16 @@ where
                     .await
                     .map_err(|e| RemoteError::Handshake(format!("ack send: {e}")))?;
                 metrics.sent(measured);
-                theirs
+                (theirs, send_origin, receive_origin)
             }
         };
         if matches!(side, ConnSide::Connect) {
             peer.verify(&peer_body.node_id, peer_body.topology_role)?;
         }
-        Ok::<_, RemoteError>(peer_body)
+        Ok::<_, RemoteError>((peer_body, mtls && send_origin, receive_origin))
     };
     let connection_token = peer.connection_token();
-    let peer_body = tokio::select! {
+    let (peer_body, send_origin, receive_origin) = tokio::select! {
         biased;
         _ = connection_token.cancelled() => return Err(RemoteError::Transport("TLS credentials retired during handshake".into())),
         _ = wait_shutdown(&mut shutdown) => return Err(RemoteError::Transport("connection shut down during handshake".into())),
@@ -875,6 +906,8 @@ where
     let mut back_sender = FrameSender::new(tx.clone(), remote_node_id.as_str());
     back_sender.cancelled = connection_token;
     back_sender.authentication = peer.authentication();
+    back_sender.send_actor_origin = send_origin;
+    back_sender.receive_actor_origin = receive_origin;
     back_sender.peer_role = peer_role;
     back_sender.peer_capabilities = peer_body.capabilities;
     back_sender.negotiated_capabilities = local_handshake.capabilities & peer_body.capabilities;
@@ -949,7 +982,9 @@ where
                         return;
                     }
                     let violation = if frame.validate_payload_flags().is_err()
-                        || back_sender.check_negotiated_features(&frame).is_err()
+                        || back_sender
+                            .check_features(&frame, back_sender.receive_actor_origin)
+                            .is_err()
                     {
                         Some("unsupported payload flags")
                     } else {

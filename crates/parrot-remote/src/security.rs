@@ -126,6 +126,12 @@ pub(crate) enum PeerTrust {
     ),
 }
 impl PeerTrust {
+    pub(crate) fn expected_node(&self) -> Option<&str> {
+        match self {
+            Self::Expected(_, name) => Some(name),
+            _ => None,
+        }
+    }
     pub(crate) fn expecting(self, node: &str) -> Self {
         Self::Expected(Box::new(self), node.to_owned())
     }
