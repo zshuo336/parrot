@@ -6,10 +6,104 @@ pub(crate) enum Fencing {
     #[default]
     Graceful,
     #[cfg(feature = "postgres")]
-    Postgres { pool: sqlx::PgPool, group: String },
+    Postgres {
+        pool: sqlx::PgPool,
+        group: String,
+        family: String,
+        registered: Arc<AtomicBool>,
+    },
 }
 
 impl Fencing {
+    #[cfg(feature = "postgres")]
+    async fn publish_pulse(&self, node: &str, timeout: Duration) -> ActorResult<bool> {
+        let Self::Postgres {
+            pool,
+            group,
+            family,
+            registered,
+        } = self
+        else {
+            return Ok(false);
+        };
+        let query = sqlx::query("SELECT parrot_shard.heartbeat($1,$2,$3)")
+            .bind(group)
+            .bind(family)
+            .bind(node);
+        match tokio::time::timeout(timeout, query.execute(pool))
+            .await
+            .map_err(|_| ActorError::Timeout)?
+        {
+            Ok(_) => {
+                registered.store(true, Ordering::Release);
+                Ok(true)
+            }
+            // An installation running migration 001 retains its original
+            // takeover policy. Missing presence never certifies a lost holder.
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42883") => Ok(false),
+            Err(_) => Err(error("shard host heartbeat unavailable")),
+        }
+    }
+    pub(super) async fn before_claim(&self, node: &str, timeout: Duration) -> ActorResult<()> {
+        #[cfg(feature = "postgres")]
+        if let Self::Postgres { registered, .. } = self {
+            if !registered.load(Ordering::Acquire) {
+                self.publish_pulse(node, timeout).await?;
+            }
+        }
+        let _ = (node, timeout);
+        Ok(())
+    }
+    pub(super) async fn heartbeat(&self, node: &str, timeout: Duration) {
+        #[cfg(feature = "postgres")]
+        if let Self::Postgres { family, .. } = self {
+            let mut reporting_failure = false;
+            loop {
+                let healthy = matches!(self.publish_pulse(node, timeout).await, Ok(true));
+                if !healthy && !reporting_failure {
+                    tracing::warn!(%family, %node, "shard host heartbeat unavailable; check database, migration 002 and grants");
+                }
+                reporting_failure = !healthy;
+                tokio::time::sleep(if healthy {
+                    Duration::from_millis(400)
+                } else {
+                    Duration::from_secs(1)
+                })
+                .await;
+            }
+        }
+        let _ = (node, timeout);
+        std::future::pending::<()>().await
+    }
+
+    pub(super) async fn pulse(
+        &self,
+        holder: &str,
+        timeout: Duration,
+    ) -> ActorResult<Option<String>> {
+        #[cfg(feature = "postgres")]
+        if let Self::Postgres {
+            pool,
+            group,
+            family,
+            registered,
+        } = self
+        {
+            if !registered.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let query = sqlx::query_scalar("SELECT parrot_shard.host_pulse($1,$2,$3)::text")
+                .bind(group)
+                .bind(family)
+                .bind(holder);
+            return tokio::time::timeout(timeout, query.fetch_one(pool))
+                .await
+                .map_err(|_| ActorError::Timeout)?
+                .map_err(|_| error("shard host heartbeat unavailable"));
+        }
+        let _ = (holder, timeout);
+        Ok(None)
+    }
     pub(super) fn allows_takeover(&self) -> bool {
         !matches!(self, Self::Graceful)
     }
@@ -26,7 +120,7 @@ impl Fencing {
                 Ok(None)
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres { pool, group } => {
+            Self::Postgres { pool, group, .. } => {
                 let holder = record
                     .holder
                     .as_deref()

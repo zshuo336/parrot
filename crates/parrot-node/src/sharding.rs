@@ -35,7 +35,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
     },
     time::Duration,
 };
@@ -419,7 +419,7 @@ impl ShardRouter {
                     prefix: format!("/shards/{}/", config.name),
                     authority,
                     factory,
-                    fencing,
+                    fencing: fencing.clone(),
                     placement: shared_placement.clone(),
                     entities: HashMap::new(),
                     limit: config.max_entities,
@@ -457,7 +457,8 @@ impl ShardRouter {
                 tokio::select! {
                     biased;
                     _ = stopped.changed() => {}
-                    _ = reachability::monitor(shared) => {}
+                    _ = reachability::monitor(shared.clone()) => {}
+                    _ = fencing.heartbeat(&shared.remote.config.node_id, shared.timeout) => {}
                 }
             });
         }
@@ -660,8 +661,17 @@ enum Entity {
         request: String,
     },
 }
+#[derive(Clone)]
+struct Recovery {
+    retired: OwnershipRecord,
+    successor: OwnershipRecord,
+}
+
 struct EntityHost {
-    recycle: Arc<AtomicBool>,
+    recycle: Arc<OnceLock<Recovery>>,
+    recovery_guard: Option<OwnershipRecord>,
+    observed_pulse: Option<(u64, String, tokio::time::Instant)>,
+    placement: Arc<RwLock<Placement>>,
     fencing: fence::Fencing,
     node: String,
     prefix: String,
@@ -673,6 +683,13 @@ struct EntityHost {
     authority_slots: Arc<Semaphore>,
 }
 impl EntityHost {
+    fn discard_claim(&mut self, key: &str) {
+        self.entities.remove(key);
+        if let Some(record) = &self.recovery_guard {
+            self.entities
+                .insert(key.into(), Entity::Superseded(record.clone()));
+        }
+    }
     async fn claim(&mut self, key: &str) -> ActorResult<()> {
         let _authority = if matches!(self.entities.get(key), None | Some(Entity::Claim { .. })) {
             Some(
@@ -724,6 +741,7 @@ impl EntityHost {
             replace,
         }) = self.entities.get(key)
         {
+            self.fencing.before_claim(&self.node, self.timeout).await?;
             let result = if *replace {
                 self.authority
                     .replace_shard_holder(
@@ -746,21 +764,23 @@ impl EntityHost {
                     .await
             }
             .map_err(|e| error(e.to_string()))?;
+            drop(_authority);
             match result {
                 OwnershipStatus::Applied {
                     outcome: OwnershipOutcome::Changed(record),
                     ..
                 } if record.holder.as_deref() == Some(&self.node) => {
                     self.entities.insert(key.into(), Entity::Owned(record));
+                    self.recovery_guard = None;
                 }
                 OwnershipStatus::Retired => {
-                    self.entities.remove(key);
+                    self.discard_claim(key);
                     return Err(error(
                         "shard claim receipt retired; ownership must be observed again",
                     ));
                 }
                 OwnershipStatus::Applied { .. } | OwnershipStatus::Conflict => {
-                    self.entities.remove(key);
+                    self.discard_claim(key);
                     return Err(error("shard claim rejected"));
                 }
                 _ => return Err(error("shard claim is unresolved")),
@@ -774,7 +794,7 @@ impl EntityHost {
         message: &mut Owned<BoxedMessage>,
         ctx: &dyn ActorContext,
     ) -> ActorResult<BoxedMessage> {
-        if self.recycle.load(Ordering::Acquire) {
+        if self.recycle.get().is_some() {
             return Err(error("shard generation superseded"));
         }
         self.claim(key).await?;
@@ -886,12 +906,42 @@ impl EntityHost {
             self.entities
                 .insert(key.into(), Entity::Superseded(record.clone()));
         }
-        if successor.holder.is_none() {
+        if self.successor_unavailable(successor).await? {
             self.entities.remove(key);
-            // Force a new worker/parent scope before any fresh activation.
-            self.recycle.store(true, Ordering::Release);
+            // The next worker may consume only this exact observed generation.
+            let _ = self.recycle.set(Recovery {
+                retired: record.clone(),
+                successor: successor.clone(),
+            });
         }
         Err(error("shard generation superseded"))
+    }
+    async fn successor_unavailable(&mut self, successor: &OwnershipRecord) -> ActorResult<bool> {
+        let Some(holder) = &successor.holder else {
+            return Ok(true);
+        };
+        if self
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ring
+            .contains(holder)
+        {
+            self.observed_pulse = None;
+            return Ok(false);
+        }
+        let pulse = self.fencing.pulse(holder, self.timeout).await?;
+        let Some(pulse) = pulse else {
+            self.observed_pulse = None;
+            return Ok(false);
+        };
+        if let Some((generation, previous, since)) = &self.observed_pulse {
+            if *generation == successor.generation && previous == &pulse {
+                return Ok(since.elapsed() >= Duration::from_secs(2));
+            }
+        }
+        self.observed_pulse = Some((successor.generation, pulse, tokio::time::Instant::now()));
+        Ok(false)
     }
     async fn retire(&mut self, key: &str) -> ActorResult<()> {
         if matches!(self.entities.get(key), Some(Entity::Superseded(_))) {

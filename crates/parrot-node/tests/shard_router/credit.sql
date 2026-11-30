@@ -5,6 +5,7 @@ CREATE ROLE shard_business_user LOGIN;
 CREATE ROLE shard_logic;
 GRANT USAGE ON SCHEMA parrot_shard TO shard_host,shard_logic;
 GRANT EXECUTE ON FUNCTION parrot_shard.install(text,text,numeric,text,uuid) TO shard_host;
+GRANT EXECUTE ON FUNCTION parrot_shard.heartbeat(text,text,text), parrot_shard.host_pulse(text,text,text) TO shard_host;
 GRANT EXECUTE ON FUNCTION parrot_shard.require_current(text,text,uuid) TO shard_logic;
 CREATE SCHEMA shard_business AUTHORIZATION shard_logic;
 SET LOCAL ROLE shard_logic;

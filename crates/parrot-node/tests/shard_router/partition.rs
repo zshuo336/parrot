@@ -15,6 +15,12 @@ async fn split_and_heal_with_the_old_actor_still_running() {
     process_contract(Scenario::Partition).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL with shard fence and credit fixture"]
+async fn recover_after_partition_successor_dies_before_release() {
+    process_contract(Scenario::SuccessorLoss).await;
+}
+
 // Each relay forwards encrypted bytes to exactly one fixture listener. Changing
 // the switch closes existing streams and gates new connections on both sides.
 async fn relay(member: &NodeAddr, mut split: watch::Receiver<bool>) -> NodeAddr {
@@ -52,6 +58,7 @@ pub(super) async fn exercise(
     members: &[NodeAddr],
     peer: &NodeAddr,
     configs: &[PathBuf],
+    kill_successor: bool,
 ) {
     let (split, switch) = watch::channel(false);
     let mut side_a = members.to_vec();
@@ -69,8 +76,9 @@ pub(super) async fn exercise(
     let names: Vec<_> = members.iter().map(|m| m.node_id.clone()).collect();
     let full = HashRing::new(&names, 256);
     let bc = HashRing::new(&names[1..], 256);
+    let prefix = if kill_successor { "cascade" } else { "split" };
     let key = (0..1000)
-        .map(|i| format!("split{i}"))
+        .map(|i| format!("{prefix}{i}"))
         .find(|k| full.node(k) == Some(&names[0]) && bc.node(k) == Some(&names[1]))
         .unwrap();
     let resource = format!("/shards/process/{key}");
@@ -128,6 +136,34 @@ pub(super) async fn exercise(
             .to_string()
             .contains("superseded"));
     }
+    if kill_successor {
+        let pulse = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT parrot_shard.host_pulse('router-process','process',$1)::text",
+            )
+            .bind(&names[1])
+            .fetch_one(&admin)
+        };
+        let before = pulse().await.unwrap();
+        let until = Instant::now() + Duration::from_millis(2600);
+        while Instant::now() < until {
+            assert!(postgres::effect(via(0), 10000, "now")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("superseded"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            owner(authority, &resource).await.unwrap().generation,
+            second
+        );
+        assert_ne!(
+            pulse().await.unwrap(),
+            before,
+            "isolated successor stopped publishing heartbeats"
+        );
+    }
     let split_ms = started.elapsed().as_millis();
     let stats = remote
         .remote_ref(&format!("parrot://{}/test/control", names[0]))
@@ -141,8 +177,23 @@ pub(super) async fn exercise(
         "partition B serving generation {second}, delayed transaction rejected, healing links"
     );
     let start_heal = Instant::now();
+    let b = if kill_successor {
+        finish(b, true).await;
+        let held = owner(authority, &resource).await.unwrap();
+        assert_eq!(held.holder.as_ref(), Some(&names[1]));
+        assert_eq!(held.generation, second);
+        eprintln!("successor killed with committed generation {second} still held");
+        None
+    } else {
+        Some(b)
+    };
     split.send(false).unwrap();
-    let back = postgres::restored(via(2).as_ref(), second, start_heal + WAIT).await;
+    let deadline = if kill_successor {
+        Duration::from_secs(5)
+    } else {
+        WAIT
+    };
+    let back = postgres::restored(via(2).as_ref(), second, start_heal + deadline).await;
     assert_eq!(
         owner(authority, &resource).await.unwrap().holder.as_ref(),
         Some(&names[0])
@@ -153,6 +204,8 @@ pub(super) async fn exercise(
     );
     eprintln!("partition split_ms={split_ms} heal_ms={} generations={},{second},{back} stale_tx=55000 refused=3 balance=12", start_heal.elapsed().as_millis(), old.0);
     finish(a, false).await;
-    finish(b, false).await;
+    if let Some(b) = b {
+        finish(b, false).await;
+    }
     finish(c, false).await;
 }

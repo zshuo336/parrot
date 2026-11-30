@@ -39,7 +39,7 @@ struct Cell {
     sender: mpsc::Sender<Queued>,
     idle: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
-    recycle: Arc<AtomicBool>,
+    recycle: Arc<OnceLock<Recovery>>,
     active: Arc<AtomicUsize>,
 }
 impl Cell {
@@ -108,15 +108,20 @@ pub(super) struct Host {
 }
 impl Host {
     async fn cell(&mut self, key: &str, ctx: &dyn ActorContext) -> ActorResult<&mut Entry> {
-        if self.entities.get(key).is_some_and(|entry| {
-            entry.cell.exited.load(Ordering::Acquire) || entry.cell.recycle.load(Ordering::Acquire)
-        }) {
+        let recovery = self
+            .entities
+            .get(key)
+            .and_then(|entry| entry.cell.recycle.get())
+            .cloned();
+        let replacing = self
+            .entities
+            .get(key)
+            .is_some_and(|entry| entry.cell.exited.load(Ordering::Acquire) || recovery.is_some());
+        if replacing {
             self.entities[key].cell.control(false, true).await?;
-            let removed = self.entities.remove(key).unwrap();
-            self.bucket_loads[removed.bucket] -= 1;
         }
-        if !self.entities.contains_key(key) {
-            if self.entities.len() >= self.limit {
+        if replacing || !self.entities.contains_key(key) {
+            if !replacing && self.entities.len() >= self.limit {
                 let idle = self.entities.iter().find_map(|(key, entry)| {
                     (entry.cell.idle.load(Ordering::Acquire)
                         && entry.cell.active.load(Ordering::Acquire) == 0)
@@ -130,17 +135,31 @@ impl Host {
             let (sender, receiver) = mpsc::channel(self.queue_capacity);
             let idle = Arc::new(AtomicBool::new(false));
             let exited = Arc::new(AtomicBool::new(false));
-            let recycle = Arc::new(AtomicBool::new(false));
+            let recycle = Arc::new(OnceLock::new());
+            let mut entities = HashMap::new();
+            if let Some(proof) = &recovery {
+                entities.insert(
+                    key.to_owned(),
+                    Entity::Claim {
+                        request: id(),
+                        expected: Some(proof.successor.generation),
+                        replace: proof.successor.holder.is_some(),
+                    },
+                );
+            }
             let actor = EntityWorker {
                 key: key.into(),
                 core: EntityHost {
                     recycle: recycle.clone(),
+                    recovery_guard: recovery.map(|proof| proof.retired),
+                    observed_pulse: None,
+                    placement: self.placement.clone(),
                     fencing: self.fencing.clone(),
                     node: self.node.clone(),
                     prefix: self.prefix.clone(),
                     authority: self.authority.clone(),
                     factory: Owned::new(self.factory.get().clone()),
-                    entities: HashMap::new(),
+                    entities,
                     limit: 1,
                     timeout: self.timeout,
                     authority_slots: self.authority_slots.clone(),
@@ -151,7 +170,12 @@ impl Host {
             };
             // Leave room for termination notifications in each real parent.
             // At most eight buckets cover the public 4096-entity upper bound.
-            let bucket = match self.bucket_loads.iter().position(|load| *load < 512) {
+            let available = self
+                .entities
+                .get(key)
+                .map(|entry| entry.bucket)
+                .or_else(|| self.bucket_loads.iter().position(|load| *load < 512));
+            let bucket = match available {
                 Some(bucket) => bucket,
                 None => {
                     let spawner = ctx
@@ -193,7 +217,9 @@ impl Host {
                     bucket,
                 },
             );
-            self.bucket_loads[bucket] += 1;
+            if !replacing {
+                self.bucket_loads[bucket] += 1;
+            }
             // The queue loop outlives this request; each item restores its own context.
             trace::scope(None, async {
                 resolve(call(|| cell.actor.get().deliver(Box::new(())))?).await
@@ -421,8 +447,15 @@ impl Actor for EntityWorker {
                     match queued.command {
                         EntityCommand::Work(mut work) => {
                             let result = self.core.work(&self.key, &mut work.message, ctx).await;
-                            self.idle
-                                .store(self.core.entities.is_empty(), Ordering::Release);
+                            self.idle.store(
+                                self.core.entities.is_empty()
+                                    && self
+                                        .core
+                                        .recycle
+                                        .get()
+                                        .is_none_or(|r| r.successor.holder.is_none()),
+                                Ordering::Release,
+                            );
                             work.complete(result);
                             false
                         }

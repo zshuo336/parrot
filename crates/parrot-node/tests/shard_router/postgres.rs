@@ -260,6 +260,7 @@ pub(super) async fn exercise(
     for stmt in [
         "UPDATE shard_business.account SET balance=0",
         "SELECT parrot_shard.install('x','y',1,'a',gen_random_uuid())",
+        "SELECT parrot_shard.heartbeat('router-process','process','router-b.test')",
     ] {
         let err = sqlx::query(stmt).execute(&business).await.unwrap_err();
         assert_eq!(

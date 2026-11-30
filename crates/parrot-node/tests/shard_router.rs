@@ -305,6 +305,8 @@ enum Scenario {
     CrashRejoin,
     #[cfg(feature = "postgres")]
     Partition,
+    #[cfg(feature = "postgres")]
+    SuccessorLoss,
 }
 async fn process_contract(scenario: Scenario) {
     use parrot_remote::sharding::HashRing;
@@ -318,7 +320,10 @@ async fn process_contract(scenario: Scenario) {
     ];
     let postgres = !matches!(scenario, Scenario::Graceful);
     #[cfg(feature = "postgres")]
-    let third = matches!(scenario, Scenario::CrashRejoin | Scenario::Partition);
+    let third = matches!(
+        scenario,
+        Scenario::CrashRejoin | Scenario::Partition | Scenario::SuccessorLoss
+    );
     #[cfg(not(feature = "postgres"))]
     let third = false;
     let c_name = "router-c.test";
@@ -387,9 +392,17 @@ async fn process_contract(scenario: Scenario) {
     let authority =
         OwnershipClusterClient::new(remote.clone(), "router-process", vec![peer.clone()]).unwrap();
     #[cfg(feature = "postgres")]
-    if matches!(scenario, Scenario::Partition) {
+    if matches!(scenario, Scenario::Partition | Scenario::SuccessorLoss) {
         drop(sockets);
-        partition::exercise(&remote, &authority, &members, &peer, &configs).await;
+        partition::exercise(
+            &remote,
+            &authority,
+            &members,
+            &peer,
+            &configs,
+            matches!(scenario, Scenario::SuccessorLoss),
+        )
+        .await;
         remote.shutdown().await.unwrap();
         directory.close().await.unwrap();
         return;

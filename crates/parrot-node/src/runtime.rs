@@ -280,6 +280,8 @@ impl RunningNode {
         let fencing = crate::sharding::fence::Fencing::Postgres {
             pool,
             group: config.directory_group.clone(),
+            family: config.name.clone(),
+            registered: Arc::default(),
         };
         self.install_shard_host(config, factory, fencing)
     }
