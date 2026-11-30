@@ -1162,6 +1162,18 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
         "aborted drain released its generation"
     );
     audit_remote.shutdown().await.unwrap();
+    // The public timeout can precede background retirement. The Stopped
+    // observation includes scheduler joins and disposal of actor instances.
+    tokio::time::timeout(WAIT, async {
+        while ActorSystem::status(node.thread.as_ref()).state
+            != parrot_api::system::SystemState::Stopped
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed-out node did not finish actor retirement");
+    assert_eq!(ActorSystem::status(node.thread.as_ref()).active_actors, 0);
     assert_eq!(
         stalled_events.created.lock().unwrap().len(),
         stalled_events.dropped.load(Ordering::SeqCst)
