@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 #[path = "directory_snapshot/history.rs"]
 mod history;
+#[path = "directory_snapshot/maintenance_capacity.rs"]
+mod maintenance_capacity;
 
 fn put(node: &str, endpoint: &str) -> DirCmd {
     DirCmd::Upsert {

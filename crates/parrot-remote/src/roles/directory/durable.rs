@@ -5,7 +5,10 @@ use super::{
     DirectoryRequestStatus,
 };
 use super::{DirCmd, DirEntry, DirQuery, DirectoryApplyError, DirectorySm};
-use crate::raft::{Clock, DurableRaft, LogIndex, NodeId, RaftRpc, RaftStorageError, Role, Term};
+use crate::raft::{
+    Clock, DurableRaft, LogIndex, LogReserve, NodeId, RaftRpc, RaftStorageError, Role, Term,
+};
+
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -14,6 +17,21 @@ use std::{
         atomic::{AtomicU8, Ordering},
         Arc, Weak,
     },
+};
+
+// The largest encoded retirement contains a 1024-byte client and a 128-byte
+// ID. The remaining allowance covers entry headers and a new-term barrier.
+const RETIREMENT_ROOM: LogReserve = LogReserve {
+    bytes: 2048,
+    entries: 1,
+};
+const MAINTENANCE_ROOM: LogReserve = LogReserve {
+    bytes: 4096,
+    entries: 2,
+};
+const ROOM_FOR_NEXT_WRITE: LogReserve = LogReserve {
+    bytes: MAINTENANCE_ROOM.bytes + super::command::MAX_COMMAND_BYTES + 32,
+    entries: MAINTENANCE_ROOM.entries + 1,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -199,7 +217,7 @@ impl DurableDirectory {
         self.check()?;
         let bytes = cmd.encode()?;
         let digest = Sha256::digest(&bytes).into();
-        let index = self.raft.propose(bytes)?;
+        let index = self.raft.propose_with_reserve(bytes, MAINTENANCE_ROOM)?;
         self.apply_pending()?;
         let decision = Arc::new(AtomicU8::new(u8::from(index <= self.applied)));
         if index > self.applied {
@@ -235,7 +253,8 @@ impl DurableDirectory {
             &self.ownership,
             &self.floors,
         )?;
-        self.raft.compact(self.applied, bytes)?;
+        self.raft
+            .compact_with_reserve(self.applied, bytes, MAINTENANCE_ROOM)?;
         self.applied_command_bytes = 0;
         self.last_snapshot_attempt = self.applied;
         Ok(self.applied)
@@ -305,6 +324,11 @@ impl DurableDirectory {
             through: through.into(),
         }
         .encode()?;
+        // An old leader may have supplied a full suffix before this voter was
+        // elected. Reclaim an applied prefix if the local policy permits it.
+        if self.automatic_snapshots && !self.raft.has_room(RETIREMENT_ROOM) {
+            self.try_automatic_compaction()?;
+        }
         let index = self.raft.propose(bytes)?;
         self.apply_pending()?;
         Ok((!self.floors.retired(domain, client, through)).then_some((index, term)))
@@ -344,7 +368,7 @@ impl DurableDirectory {
             }
             DirectoryRequestStatus::Unknown => {}
         }
-        let index = self.raft.propose(bytes)?;
+        let index = self.raft.propose_with_reserve(bytes, MAINTENANCE_ROOM)?;
         self.apply_pending()?;
         let status = self.request_status(client, id, digest)?;
         debug_assert_ne!(
@@ -420,7 +444,7 @@ impl DurableDirectory {
             }
             OwnershipStatus::Unknown => {}
         }
-        self.raft.propose(bytes)?;
+        self.raft.propose_with_reserve(bytes, MAINTENANCE_ROOM)?;
         self.apply_pending()?;
         self.ownership_status(client, id, digest)
     }
@@ -471,7 +495,8 @@ impl DurableDirectory {
         super::validate_query(query)?;
         let read = self.raft.begin_read()?;
         if self.raft.last_log_term() != self.current_term() {
-            self.raft.propose(request::READ_BARRIER.to_vec())?;
+            self.raft
+                .propose_with_reserve(request::READ_BARRIER.to_vec(), RETIREMENT_ROOM)?;
             self.apply_pending()?;
         }
         Ok(DirectoryReadTicket {
@@ -598,6 +623,7 @@ impl DurableDirectory {
             }
         };
         let entries = self.raft.committed()?;
+        let mut retired = false;
         for (entry, cmd) in entries.iter().zip(commands) {
             if let Some(proofs) = self.receipts.remove(&entry.index) {
                 for proof in proofs {
@@ -612,6 +638,7 @@ impl DurableDirectory {
                 StoredCommand::Retire(retirement) => {
                     let domain = retirement.domain;
                     if self.floors.advance(retirement) {
+                        retired = true;
                         match domain {
                             Domain::Directory => self
                                 .requests
@@ -662,7 +689,7 @@ impl DurableDirectory {
             if self.automatic_snapshots {
                 self.applied_command_bytes +=
                     entries.iter().map(|entry| entry.cmd.len()).sum::<usize>();
-                self.maybe_compact()?;
+                self.maybe_compact(retired)?;
             }
         }
         self.receipts.retain(|_, proofs| {
@@ -671,14 +698,18 @@ impl DurableDirectory {
         });
         Ok(())
     }
-    fn maybe_compact(&mut self) -> Result<(), DurableDirectoryError> {
+    fn maybe_compact(&mut self, retired: bool) -> Result<(), DurableDirectoryError> {
         let image_bytes = self.raft.snapshot().map_or(0, |s| s.data.len());
         let byte_threshold = (checkpoint::MAX_BYTES - image_bytes) / 4;
-        if self.applied - self.last_snapshot_attempt < 1024
-            && self.applied_command_bytes < byte_threshold
+        if self.applied - self.last_snapshot_attempt >= 1024
+            || self.applied_command_bytes >= byte_threshold
+            || (retired && !self.raft.has_room(ROOM_FOR_NEXT_WRITE))
         {
-            return Ok(());
+            self.try_automatic_compaction()?;
         }
+        Ok(())
+    }
+    fn try_automatic_compaction(&mut self) -> Result<(), DurableDirectoryError> {
         self.last_snapshot_attempt = self.applied;
         self.applied_command_bytes = 0;
         match self.compact() {

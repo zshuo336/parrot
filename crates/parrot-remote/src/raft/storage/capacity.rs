@@ -52,9 +52,21 @@ impl Capacity {
         Ok(sizes)
     }
 
-    pub(super) fn check(&self, keep: usize, suffix: &[LogEntry]) -> Result<(), RaftStorageError> {
+    pub(super) fn check(
+        &self,
+        keep: usize,
+        suffix: &[LogEntry],
+        reserve: LogReserve,
+    ) -> Result<(), RaftStorageError> {
+        if keep
+            .saturating_add(suffix.len())
+            .saturating_add(reserve.entries)
+            > MAX_ENTRIES
+        {
+            return Err(RaftStorageError::Capacity);
+        }
         let sizes = self.project(keep, suffix)?;
-        self.check_size(self.reserved, keep, &sizes)
+        self.check_size(self.reserved.saturating_add(reserve.bytes), keep, &sizes)
     }
 
     pub(super) fn check_actual(

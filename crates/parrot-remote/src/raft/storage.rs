@@ -19,6 +19,11 @@ use capacity::Capacity;
 
 const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 65_536;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LogReserve {
+    pub bytes: usize,
+    pub entries: usize,
+}
 const MAX_COMMAND: usize = 1024 * 1024;
 const MAGIC: &[u8; 8] = b"PRAFT01\0";
 
@@ -256,7 +261,7 @@ impl DurableRaft {
                 let candidate = installed(saved, snapshot, term);
                 let checked = validate_snapshot(snapshot)
                     .map_err(|error| invalid(&error))
-                    .and_then(|()| preflight(&candidate));
+                    .and_then(|()| preflight(&candidate, LogReserve::default()));
                 if let Err(error) = checked {
                     rejected = Some(error);
                     return Err(SnapshotError::Invalid);
@@ -297,7 +302,8 @@ impl DurableRaft {
                         .append_plan(*prev_log_index, *prev_log_term, entries)
                 {
                     if skip < entries.len() {
-                        self.capacity.check(keep, &entries[skip..])?;
+                        self.capacity
+                            .check(keep, &entries[skip..], LogReserve::default())?;
                         log_change = Some(keep);
                     }
                 }
@@ -307,6 +313,18 @@ impl DurableRaft {
         self.finish(log_change)
     }
     pub fn propose(&mut self, cmd: Vec<u8>) -> Result<LogIndex, RaftStorageError> {
+        self.propose_with_reserve(cmd, LogReserve::default())
+    }
+    pub(crate) fn has_room(&self, reserve: LogReserve) -> bool {
+        self.capacity
+            .check(self.node.log.len(), &[], reserve)
+            .is_ok()
+    }
+    pub(crate) fn propose_with_reserve(
+        &mut self,
+        cmd: Vec<u8>,
+        reserve: LogReserve,
+    ) -> Result<LogIndex, RaftStorageError> {
         self.check()?;
         if cmd.len() > MAX_COMMAND || self.node.log.len() >= MAX_ENTRIES {
             return Err(RaftStorageError::Capacity);
@@ -324,7 +342,7 @@ impl DurableRaft {
             cmd,
         };
         self.capacity
-            .check(self.node.log.len(), std::slice::from_ref(&entry))?;
+            .check(self.node.log.len(), std::slice::from_ref(&entry), reserve)?;
         let keep = self.node.log.len();
         let index = self
             .node
@@ -364,6 +382,14 @@ impl DurableRaft {
     /// Durably replace an applied committed prefix. Data must encode the exact
     /// application state at `index`, including any persistent deduplication.
     pub fn compact(&mut self, index: LogIndex, data: Vec<u8>) -> Result<(), RaftStorageError> {
+        self.compact_with_reserve(index, data, LogReserve::default())
+    }
+    pub(crate) fn compact_with_reserve(
+        &mut self,
+        index: LogIndex,
+        data: Vec<u8>,
+        reserve: LogReserve,
+    ) -> Result<(), RaftStorageError> {
         self.check()?;
         if index <= self.saved.base()
             || index > self.saved.commit
@@ -375,7 +401,7 @@ impl DurableRaft {
         let term = self.node.term_at(index).ok_or(SnapshotError::Invalid)?;
         let snapshot = RaftSnapshot { index, term, data };
         let candidate = installed(&self.saved, &snapshot, self.saved.term);
-        preflight(&candidate)?;
+        preflight(&candidate, reserve)?;
         self.node.compact(index, snapshot.data)?;
         self.finish(None)
     }
@@ -600,10 +626,10 @@ fn installed(saved: &Saved, snapshot: &RaftSnapshot, term: Term) -> Saved {
     next.snapshot = Some(Arc::new(snapshot.clone()));
     next
 }
-fn preflight(saved: &Saved) -> Result<(), RaftStorageError> {
+fn preflight(saved: &Saved, reserve: LogReserve) -> Result<(), RaftStorageError> {
     validate(saved)?;
     let capacity = Capacity::new(saved)?;
-    capacity.check(saved.log.len(), &[])
+    capacity.check(saved.log.len(), &[], reserve)
 }
 fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
