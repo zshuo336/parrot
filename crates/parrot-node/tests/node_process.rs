@@ -13,6 +13,9 @@ use tokio::{
 struct Fixture(PathBuf);
 #[path = "node_process/credential_feed.rs"]
 mod credential_feed;
+#[cfg(unix)]
+#[path = "node_process/tenant_resources.rs"]
+mod tenant_resources;
 impl Fixture {
     fn new() -> Self {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
