@@ -2867,7 +2867,7 @@ impl Ingress {
         map.insert(from.to_owned(), tx.clone());
         self.reorder_tasks.spawn(async move {
             let _registration = registration;
-            Ingress::reorder_loop(this, &_registration, rx, cancel, 1).await;
+            Ingress::reorder_loop(this, &_registration, rx, cancel, None).await;
         });
         Some(tx)
     }
@@ -2898,10 +2898,13 @@ impl Ingress {
         registration: &ReorderRegistration,
         mut rx: tokio::sync::mpsc::Receiver<ReorderPending>,
         cancel: tokio_util::sync::CancellationToken,
-        mut expected: u32,
+        initial_expected: Option<u32>,
     ) {
         let from = &registration.source;
         let mut buf: std::collections::BTreeMap<u32, ReorderPending> = Default::default();
+        let mut established = initial_expected.is_some();
+        let mut expected = initial_expected.unwrap_or(1);
+        let mut newest = expected;
         // 旋钮启动时快照（任务生命周期内固定——避免运行中改配置引发
         // expected 语义漂移；下个任务自然用新值）
         let (idle_gap, buffer_cap) = weak_ing
@@ -2929,6 +2932,7 @@ impl Ingress {
                         // Numeric key order does not represent serial order across wrap.
                         let min_seq = *buf.keys().min_by_key(|seq| Self::sequence_distance(expected, **seq)).unwrap();
                         let f = buf.remove(&min_seq).unwrap();
+                        established = true;
                         REORDER_GAP_FLUSHED.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
                             from = %from, expected, got = min_seq,
@@ -2974,7 +2978,25 @@ impl Ingress {
                 let previous_expected = expected;
                 let had_gap = !buf.is_empty();
                 let seq = f.frame.header.seq;
-                if seq == expected {
+                if !established {
+                    // An idle worker forgets its cursor. Until the first delivery,
+                    // keep the observed serial interval within one half-range.
+                    if !had_gap {
+                        expected = seq;
+                        newest = seq;
+                    } else {
+                        let distance = Self::sequence_distance(expected, seq);
+                        if distance > u32::MAX / 2 {
+                            if Self::sequence_distance(seq, newest) <= u32::MAX / 2 {
+                                expected = seq;
+                            }
+                        } else if distance > Self::sequence_distance(expected, newest) {
+                            newest = seq;
+                        }
+                    }
+                }
+                if seq == expected && (established || seq == 1) {
+                    established = true;
                     if let Some(this) = weak_ing.upgrade() {
                         this.deliver_reordered(f, from).await;
                     }
@@ -3004,6 +3026,7 @@ impl Ingress {
                             .min_by_key(|seq| Self::sequence_distance(expected, **seq))
                             .unwrap();
                         let f = buf.remove(&min_seq).unwrap();
+                        established = true;
                         REORDER_GAP_FLUSHED.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
                             from = %from, expected, got = min_seq, buffered = buf.len(),
@@ -3021,7 +3044,7 @@ impl Ingress {
                         }
                     }
                 }
-                if !buf.is_empty() && (!had_gap || expected != previous_expected) {
+                if !buf.is_empty() && (!had_gap || (established && expected != previous_expected)) {
                     gap_deadline = tokio::time::Instant::now() + idle_gap;
                 }
             }
@@ -3431,7 +3454,7 @@ mod tests {
         let cancel = ingress.reorder_cancel.clone();
         ingress.reorder_tasks.spawn(async move {
             let _registration = registration;
-            Ingress::reorder_loop(weak, &_registration, receiver, cancel, expected).await;
+            Ingress::reorder_loop(weak, &_registration, receiver, cancel, Some(expected)).await;
         });
         sender
     }
@@ -3445,6 +3468,67 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("reorder worker did not consume admitted frames");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_direct_stream_recovers_upper_half_after_idle_retirement() {
+        let (ingress, sink) = recording_ingress();
+        let back = FrameSender::anon(tokio::sync::mpsc::channel(4).0);
+        let seq = 0x8000_0001;
+        for (first, base) in [(seq, 10), (seq + 3, 20)] {
+            ingress
+                .dispatch(seq_tell(base + 1, first + 1), &back, "peer")
+                .await;
+            ingress
+                .dispatch(seq_tell(base + 2, first + 1), &back, "peer")
+                .await;
+            ingress.dispatch(seq_tell(base, first), &back, "peer").await;
+            tokio::time::sleep(Duration::from_millis(251)).await;
+            ingress.dispatch(seq_tell(99, first), &back, "peer").await;
+            ingress
+                .dispatch(seq_tell(base + 2, first + 2), &back, "peer")
+                .await;
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            assert!(!ingress.reorder_tx.lock().unwrap().contains_key("peer"));
+            assert_eq!(sink.lock().unwrap().last(), Some(&((base + 2) as u8)));
+        }
+        assert_eq!(*sink.lock().unwrap(), [10, 11, 12, 20, 21, 22]);
+        ingress.close();
+        ingress.wait_closed().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_direct_wrap_uses_original_gap_deadline_and_preserves_first_payload() {
+        let (ingress, sink) = recording_ingress();
+        let back = FrameSender::anon(tokio::sync::mpsc::channel(4).0);
+        for (value, seq, delay) in [
+            (11, u32::MAX, 100),
+            (12, 1, 100),
+            (10, u32::MAX - 1, 20),
+            (99, u32::MAX, 20),
+        ] {
+            ingress.dispatch(seq_tell(value, seq), &back, "peer").await;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            assert!(sink.lock().unwrap().is_empty());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*sink.lock().unwrap(), [10, 11, 12]);
+        ingress.close();
+        ingress.wait_closed().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_direct_capacity_flush_establishes_live_cursor_across_wrap() {
+        let (ingress, sink) = recording_ingress();
+        ingress.set_reorder_knobs(Duration::from_secs(10), 1);
+        let back = FrameSender::anon(tokio::sync::mpsc::channel(4).0);
+        for (value, seq) in [(11, u32::MAX), (12, 1), (99, u32::MAX), (13, 2)] {
+            ingress.dispatch(seq_tell(value, seq), &back, "peer").await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(*sink.lock().unwrap(), [11, 12, 13]);
+        ingress.close();
+        ingress.wait_closed().await;
     }
 
     #[tokio::test(start_paused = true)]

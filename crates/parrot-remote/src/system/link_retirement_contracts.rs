@@ -114,6 +114,62 @@ async fn retired(system: &RemoteActorSystem, sender: &FrameSender) {
 }
 
 #[tokio::test]
+async fn cold_direct_tcp_receiver_delivers_the_senders_wrapping_stream() {
+    let target_id = "cold-wrap-target";
+    let source = RemoteActorSystem::new(
+        config("cold-wrap-source".into(), TopologyRole::Normal, None),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    let echo = Echo::default();
+    let target = RemoteActorSystem::new(
+        RemoteConfig::tcp(target_id, Some("127.0.0.1:0".parse().unwrap())),
+        Arc::new(echo.clone()),
+    )
+    .unwrap();
+    target
+        .ingress
+        .set_reorder_knobs(Duration::from_millis(100), 32);
+    source.start().await.unwrap();
+    target.start().await.unwrap();
+    let result = AssertUnwindSafe(async {
+        connect(&source, &target).await;
+        assert!(!source
+            .direct_sender_of(target_id)
+            .unwrap()
+            .supports_ordered_tell());
+        let actor = source.remote_ref("parrot://cold-wrap-target/echo").unwrap();
+        // Stand in for a sender that has already issued MAX-2 messages.
+        source
+            .seq_counters
+            .lock()
+            .unwrap()
+            .insert(target_id.into(), u32::MAX - 2);
+        for value in 1..=4 {
+            actor
+                .deliver(Box::new(crate::ingress::TestAsk(value)))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while echo.0.lock().unwrap().len() < 4 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("cold peer lost a pre-wrap TELL");
+        assert_eq!(*echo.0.lock().unwrap(), [1, 2, 3, 4]);
+    })
+    .catch_unwind()
+    .await;
+    source.shutdown().await.unwrap();
+    target.shutdown().await.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
 async fn legacy_direct_relay_and_reconnect_keep_the_direct_stream_contiguous() {
     let mut cfg = config("legacy-source".into(), TopologyRole::Normal, None);
     cfg.topology.mode = TopologyMode::Hybrid;
