@@ -4,8 +4,8 @@ use super::{crc32, open_regular, sync_dir, DurableEnvelope, OpenKind, WalOwner};
 use bytes::Bytes;
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
-    path::PathBuf,
+    io::{Read, Seek, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
@@ -354,8 +354,45 @@ struct Store {
     saved: Saved,
     limits: InboxLimits,
     failed: bool,
-    _owner: WalOwner,
+    owner: WalOwner,
 }
+const INITIALIZING: &[u8] = b"PINBOX-INIT1";
+
+fn inbox_owner(directory: &Path, main: &Path) -> Result<WalOwner, InboxError> {
+    let lock = directory.join(".parrot-inbox.lock");
+    let file = match std::fs::symlink_metadata(&lock) {
+        Ok(_) => open_regular(&lock, OpenKind::Lock).map_err(InboxError::Storage)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Publish the complete marker atomically. An empty lock denotes a
+            // committed inbox, including directories written by older versions.
+            let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(storage)?;
+            match std::fs::symlink_metadata(main) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    temp.write_all(INITIALIZING).map_err(storage)?;
+                    temp.rewind().map_err(storage)?;
+                }
+                Err(e) => return Err(storage(e)),
+            }
+            temp.as_file().sync_all().map_err(storage)?;
+            match temp.persist_noclobber(&lock) {
+                Ok(file) => file,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open_regular(&lock, OpenKind::Lock).map_err(InboxError::Storage)?
+                }
+                Err(e) => return Err(storage(e.error)),
+            }
+        }
+        Err(e) => return Err(storage(e)),
+    };
+    file.try_lock()
+        .map_err(|e| InboxError::Storage(format!("inbox owner lock: {e}")))?;
+    Ok(WalOwner {
+        file,
+        pid: std::process::id(),
+    })
+}
+
 impl Store {
     fn open(
         directory: PathBuf,
@@ -372,17 +409,20 @@ impl Store {
             builder.mode(0o700);
         }
         builder.create(&directory).map_err(storage)?;
-        let file = open_regular(&directory.join(".parrot-inbox.lock"), OpenKind::Lock)
-            .map_err(InboxError::Storage)?;
-        file.try_lock()
-            .map_err(|e| InboxError::Storage(format!("inbox owner lock: {e}")))?;
-        let owner = WalOwner {
-            file,
-            pid: std::process::id(),
-        };
         let main = directory.join("inbox.state");
+        let owner = inbox_owner(&directory, &main)?;
+        let mut marker = Vec::new();
+        (&owner.file)
+            .take(INITIALIZING.len() as u64 + 1)
+            .read_to_end(&mut marker)
+            .map_err(storage)?;
+        if !marker.is_empty() && marker != INITIALIZING {
+            return Err(InboxError::Storage(
+                "invalid inbox initialization marker".into(),
+            ));
+        }
         let next = directory.join("inbox.next");
-        let saved = match std::fs::symlink_metadata(&main) {
+        let (saved, recovered) = match std::fs::symlink_metadata(&main) {
             Ok(_) => {
                 let file = open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?;
                 let mut bytes = Vec::new();
@@ -415,22 +455,34 @@ impl Store {
                         "saved receiver binding mismatch".into(),
                     ));
                 }
-                saved
+                (saved, true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if std::fs::symlink_metadata(&next).is_ok() {
+                if marker != INITIALIZING {
                     return Err(InboxError::Storage(
-                        "incomplete initial snapshot; refusing reset".into(),
+                        "missing committed snapshot; restore inbox.state".into(),
                     ));
                 }
-                Saved {
-                    version: 1,
-                    node,
-                    path,
-                    revision: 0,
-                    state: initial,
-                    streams: BTreeMap::new(),
+                match std::fs::symlink_metadata(&next) {
+                    Ok(_) => {
+                        return Err(InboxError::Storage(
+                            "incomplete initial snapshot; refusing reset".into(),
+                        ))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(storage(e)),
                 }
+                (
+                    Saved {
+                        version: 1,
+                        node,
+                        path,
+                        revision: 0,
+                        state: initial,
+                        streams: BTreeMap::new(),
+                    },
+                    false,
+                )
             }
             Err(e) => return Err(storage(e)),
         };
@@ -439,10 +491,10 @@ impl Store {
             saved,
             limits,
             failed: false,
-            _owner: owner,
+            owner,
         };
         store.validate(&store.saved)?;
-        if std::fs::symlink_metadata(&main).is_ok() {
+        if recovered {
             // Only a validated committed snapshot permits dropping an abandoned
             // pre-rename temporary. Never follow a substituted special file.
             match std::fs::symlink_metadata(&next) {
@@ -465,6 +517,12 @@ impl Store {
         } else {
             store.write(&store.saved.clone())?;
         }
+        // Publish the committed lock format only after the snapshot and its
+        // directory entry are durable. Re-sync on recovery after any sync error.
+        if !recovered || !marker.is_empty() {
+            store.owner.file.set_len(0).map_err(storage)?;
+        }
+        store.owner.file.sync_all().map_err(storage)?;
         Ok(store)
     }
     fn validate(&self, saved: &Saved) -> Result<(), InboxError> {

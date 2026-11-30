@@ -379,6 +379,120 @@ async fn corrupt_snapshot_is_preserved_and_abandoned_temporary_is_safe_only_with
     .await
     .is_err());
 }
+#[tokio::test]
+async fn missing_committed_snapshot_refuses_reset_and_restored_replay_is_idempotent() {
+    for legacy_lock in [false, true] {
+        let dir = Scratch::new();
+        let mut original = inbox(&dir, "receiver").await;
+        original.handle().apply(message(1)).await.unwrap();
+        original.close().await.unwrap();
+        if legacy_lock {
+            // Earlier inbox owners kept an empty lock file.
+            std::fs::write(dir.0.join(".parrot-inbox.lock"), []).unwrap();
+        }
+        let snapshot = dir.0.join("inbox.state");
+        let backup = dir.0.join("saved.snapshot");
+        std::fs::rename(&snapshot, &backup).unwrap();
+        let result = TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::copy_from_slice(&0u64.to_le_bytes()),
+            InboxLimits::default(),
+            add,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(InboxError::Storage(ref e)) if e.contains("missing committed snapshot")),
+            "an existing inbox must refuse a missing committed snapshot"
+        );
+        assert!(!snapshot.exists());
+        std::fs::rename(backup, snapshot).unwrap();
+        let mut recovered = inbox(&dir, "receiver").await;
+        recovered.handle().apply(message(1)).await.unwrap();
+        assert_eq!(recovered.handle().snapshot().revision, 1);
+        assert_eq!(value(&recovered.handle().snapshot().state), 7);
+        recovered.handle().apply(message(2)).await.unwrap();
+        assert_eq!(value(&recovered.handle().snapshot().state), 14);
+        recovered.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn first_snapshot_capacity_failure_can_retry_but_unknown_lock_cannot_bootstrap() {
+    let dir = Scratch::new();
+    let limits = InboxLimits {
+        max_state_bytes: 8,
+        max_snapshot_bytes: 12,
+        ..Default::default()
+    };
+    assert!(matches!(
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::copy_from_slice(&0u64.to_le_bytes()),
+            limits,
+            add
+        )
+        .await,
+        Err(InboxError::Capacity)
+    ));
+    assert!(!dir.0.join("inbox.state").exists());
+    let mut owner = inbox(&dir, "receiver").await;
+    owner.handle().apply(message(1)).await.unwrap();
+    owner.close().await.unwrap();
+    let lock = dir.0.join(".parrot-inbox.lock");
+    assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0);
+    std::fs::remove_file(dir.0.join("inbox.state")).unwrap();
+    std::fs::write(&lock, b"unknown").unwrap();
+    assert!(matches!(
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::new(),
+            InboxLimits::default(),
+            add
+        )
+        .await,
+        Err(InboxError::Storage(_))
+    ));
+    assert_eq!(std::fs::read(lock).unwrap(), b"unknown");
+    assert!(!dir.0.join("inbox.state").exists());
+}
+
+#[tokio::test]
+async fn simultaneous_first_open_has_one_owner_and_preserves_its_commit() {
+    let dir = Scratch::new();
+    let opens = (0..8).map(|_| {
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::copy_from_slice(&0u64.to_le_bytes()),
+            InboxLimits::default(),
+            add,
+        )
+    });
+    let mut owners = Vec::new();
+    for result in futures::future::join_all(opens).await {
+        match result {
+            Ok(owner) => owners.push(owner),
+            Err(InboxError::Storage(e)) if e.contains("inbox owner lock") => {}
+            Err(e) => panic!("unexpected open failure: {e}"),
+        }
+    }
+    assert_eq!(owners.len(), 1);
+    owners[0].handle().apply(message(1)).await.unwrap();
+    owners[0].close().await.unwrap();
+    let mut next = inbox(&dir, "receiver").await;
+    next.handle().apply(message(1)).await.unwrap();
+    assert_eq!(next.handle().snapshot().revision, 1);
+    assert_eq!(value(&next.handle().snapshot().state), 7);
+    next.close().await.unwrap();
+}
+
 struct LostReceipt {
     handle: InboxHandle,
     lose: AtomicBool,
