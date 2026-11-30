@@ -5,6 +5,9 @@ use parrot_app::host::{ApplicationLookup, GatewayRoutes};
 #[path = "../../../parrot-remote/tests/ordered_sessions/pki.rs"]
 #[allow(dead_code)]
 mod pki;
+#[cfg(feature = "postgres")]
+#[path = "postgres_inbox.rs"]
+mod postgres;
 
 fn inbox_manifest(s: &Scratch, handler: &str) -> AppManifest {
     let mut m: AppManifest =

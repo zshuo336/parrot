@@ -435,7 +435,7 @@ impl ThreadPropsSpawner {
         if reply.is_closed() {
             return Err(DeployError::Engine("props caller cancelled".into()));
         }
-        if factory == crate::durable::inbox::FACTORY {
+        if let Some(config) = crate::durable::inbox::BackendConfig::parse(factory, config) {
             let [path] = paths.as_slice() else {
                 return Err(DeployError::Config(
                     "one transactional inbox requires one instance".into(),
@@ -446,8 +446,7 @@ impl ThreadPropsSpawner {
                     "transactional inbox requires application host routes".into(),
                 ));
             };
-            let config = crate::durable::inbox::InboxConfig::from_table(config)
-                .map_err(DeployError::Config)?;
+            let config = config.map_err(DeployError::Config)?;
             let actor =
                 inbox::spawn(&self.engine, &remote.config.node_id, routes, path, config).await?;
             let mut owned = OwnedReferences::with_capacity(1);

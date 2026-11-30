@@ -7,6 +7,60 @@ use parrot_remote::durable::{
 use std::path::{Path, PathBuf};
 
 pub const FACTORY: &str = "parrot.transactional-inbox";
+pub const POSTGRES_FACTORY: &str = "parrot.postgres-inbox";
+
+#[cfg_attr(
+    not(feature = "host"),
+    expect(
+        dead_code,
+        reason = "manifest-only builds parse both backends; the runner consumes their settings"
+    )
+)]
+pub(crate) enum BackendConfig {
+    File(InboxConfig),
+    Postgres(PostgresConfig),
+}
+
+impl BackendConfig {
+    pub(crate) fn parse(
+        factory: &str,
+        table: Option<&toml::Table>,
+    ) -> Option<Result<Self, String>> {
+        match factory {
+            FACTORY => Some(InboxConfig::from_table(table).map(Self::File)),
+            POSTGRES_FACTORY => Some(PostgresConfig::from_table(table).map(Self::Postgres)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PostgresConfig {
+    pub(crate) database_url_env: String,
+    pub(crate) mailbox: i64,
+    pub(crate) epoch: i64,
+}
+
+impl PostgresConfig {
+    fn from_table(table: Option<&toml::Table>) -> Result<Self, String> {
+        let settings: Self =
+            toml::Value::Table(table.cloned().ok_or("PostgreSQL inbox config required")?)
+                .try_into()
+                .map_err(|_| "expected database_url_env, mailbox and epoch".to_owned())?;
+        if settings.mailbox <= 0
+            || settings.epoch <= 0
+            || settings.database_url_env.is_empty()
+            || settings.database_url_env.len() > 256
+            || settings.database_url_env.contains(['=', '\0'])
+        {
+            return Err(
+                "invalid PostgreSQL inbox mailbox, epoch or environment variable name".into(),
+            );
+        }
+        Ok(settings)
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name = "warehouse"
+version = "1.0.0"
+
+[[components]]
+name = "orders"
+engine = "parrot"
+
+[components.artifact.Props]
+factory = "parrot.postgres-inbox"
+
+[components.config]
+database_url_env = "WAREHOUSE_DATABASE_URL"
+mailbox = 1
+epoch = 1
+
+[components.hooks]
+on_drain = "."
+
+[config_overlay.remote.node]
+node_id = "warehouse"
+bind = "127.0.0.1:19881"

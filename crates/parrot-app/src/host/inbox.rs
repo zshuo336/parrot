@@ -2,7 +2,7 @@
 use super::GatewayRoutes;
 use crate::{
     assemble::DeployError,
-    durable::inbox::{InboxConfig, InboxHandler},
+    durable::inbox::{BackendConfig, InboxHandler},
     hook_phase, ParrotAppHook,
 };
 use parrot::thread::{SupervisorStrategy, ThreadActorConfig, ThreadActorSystem, ThreadContext};
@@ -11,13 +11,16 @@ use parrot_api::{
     errors::ActorError,
     types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
 };
-use parrot_remote::durable::{DurableReceiver, InboxHandle, TransactionalInbox};
+use parrot_remote::durable::{DurableReceiver, TransactionalInbox};
 use std::{
     collections::{hash_map::Entry, HashMap},
     sync::{Arc, Mutex, OnceLock},
 };
 
-type Slot = Arc<OnceLock<Arc<InboxHandle>>>;
+#[cfg(feature = "postgres")]
+mod postgres;
+
+type Slot = Arc<OnceLock<Arc<dyn DurableReceiver>>>;
 #[derive(Default)]
 pub(super) struct Routes(Mutex<HashMap<String, Slot>>);
 impl Routes {
@@ -43,14 +46,13 @@ pub(super) async fn spawn(
     node: &str,
     routes: &Arc<GatewayRoutes>,
     path: &str,
-    config: InboxConfig,
+    config: BackendConfig,
 ) -> Result<BoxedActorRef, DeployError> {
     if !parrot_config::actor_acl::canonical_actor_path(path) {
         return Err(DeployError::Config(
             "invalid transactional inbox path".into(),
         ));
     }
-    let handler = InboxHandler::named(&config.handler).map_err(DeployError::Config)?;
     let slot = Slot::default();
     match routes.inboxes.0.lock().unwrap().entry(path.to_owned()) {
         Entry::Occupied(_) => {
@@ -66,17 +68,34 @@ pub(super) async fn spawn(
         routes: routes.clone(),
         path: path.to_owned(),
     };
-    let inbox = handler
-        .open(&config.directory, node, path)
-        .await
-        .map_err(|e| DeployError::Engine(e.to_string()))?;
-    let handle = Arc::new(inbox.handle());
-    if !config.retire_streams.is_empty() {
-        handle
-            .retire_streams(&config.retire_streams)
-            .await
-            .map_err(|e| DeployError::Engine(e.to_string()))?;
-    }
+    let (inbox, handle): (_, Arc<dyn DurableReceiver>) = match config {
+        BackendConfig::File(config) => {
+            let handler = InboxHandler::named(&config.handler).map_err(DeployError::Config)?;
+            let inbox = handler
+                .open(&config.directory, node, path)
+                .await
+                .map_err(|e| DeployError::Engine(e.to_string()))?;
+            let handle = Arc::new(inbox.handle());
+            if !config.retire_streams.is_empty() {
+                handle
+                    .retire_streams(&config.retire_streams)
+                    .await
+                    .map_err(|e| DeployError::Engine(e.to_string()))?;
+            }
+            (Owner::File(inbox), handle)
+        }
+        #[cfg(feature = "postgres")]
+        BackendConfig::Postgres(config) => {
+            let db = Arc::new(postgres::Receiver::open(config, node, path).await?);
+            (Owner::Postgres(db.clone()), db)
+        }
+        #[cfg(not(feature = "postgres"))]
+        BackendConfig::Postgres(_settings) => {
+            return Err(DeployError::Config(
+                "PostgreSQL inbox requires parrot-app feature postgres".into(),
+            ))
+        }
+    };
     let actor = engine
         .spawn_at(
             InboxActor {
@@ -98,15 +117,36 @@ pub(super) async fn spawn(
 
 struct InboxActor {
     route: Option<Route>,
-    inbox: TransactionalInbox,
+    inbox: Owner,
+}
+enum Owner {
+    File(TransactionalInbox),
+    #[cfg(feature = "postgres")]
+    Postgres(Arc<postgres::Receiver>),
+}
+#[cfg(feature = "postgres")]
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Self::Postgres(inbox) = self {
+            // close() immediately bars new acquisitions, also on assembly cancellation.
+            drop(inbox.close());
+        }
+    }
 }
 impl InboxActor {
     async fn close(&mut self) -> ActorResult<()> {
         self.route.take();
-        self.inbox
-            .close()
-            .await
-            .map_err(|e| ActorError::MessageHandlingError(e.to_string()))
+        match &mut self.inbox {
+            Owner::File(inbox) => inbox
+                .close()
+                .await
+                .map_err(|e| ActorError::MessageHandlingError(e.to_string())),
+            #[cfg(feature = "postgres")]
+            Owner::Postgres(inbox) => {
+                inbox.close().await;
+                Ok(())
+            }
+        }
     }
 }
 impl Actor for InboxActor {

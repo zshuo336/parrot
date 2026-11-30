@@ -22,4 +22,18 @@ RETURNING id, epoch;
 python3 scripts/tests/postgres_inbox.py
 ```
 
-测试使用独立的无网络容器和临时数据卷。它观察并发重复和接收者换代期间的实际锁等待，在服务强杀重启后重新查询已提交数据，退出时删除该容器和数据卷。当前验收覆盖数据库事务和代次围栏。Parrot 宿主通过网络实际投递、发送端接收回执和恢复重连仍由 T14-02 跟踪。
+测试使用独立的无网络容器和临时数据卷。它观察并发重复和接收者换代期间的实际锁等待，在服务强杀重启后重新查询已提交数据，退出时删除该容器和数据卷。
+
+## 应用宿主
+
+使用 `cargo build --locked -p parrot-app --features postgres --bin parrot-app` 构建运行器。组件工厂为 `parrot.postgres-inbox`。manifest 指定连接 URL 的环境变量名、已配置的邮箱 ID 和代次。示例从 `WAREHOUSE_DATABASE_URL` 读取业务账号连接信息。支持 PostgreSQL Unix 套接字和校验证书及主机名的 TLS TCP 连接。每个邮箱最多并发四个数据库事务，连接池在组件排空时关闭。[组件 manifest](../../crates/parrot-app/examples/postgres-inbox.app.toml)
+
+业务数据库须提供 `parrot_business.apply_envelope(bigint,bigint,text,text,text,text,numeric,text,bytea) RETURNS boolean`。参数依次为邮箱、代次、接收节点、actor 路径、认证来源、会话、序号、消息类型键和原始载荷。业务函数在同一事务中执行去重和业务写入。返回 true 表示首次处理，false 表示已提交的重复。提交出错、超时或结果未知时，宿主向调用端返回错误，发送端保留 WAL 并可重投。
+
+计入余额的示例需要单独的应用数据库、预建的 `parrot_credit_logic` NOLOGIN 角色及 `parrot_credit_worker` 登录角色。由数据库管理员依次安装迁移及示例函数，按 manifest 配置绑定目标邮箱。消息类型 `example.credit.v1` 的载荷为 1 至 20 位十进制 ASCII 数字。用独立数据库检查 `parrot_business.balance` 可核对余额和业务提交次数。[业务函数与授权](credit-example.sql)
+
+端到端回归需要一份空的测试数据库和上述两个角色。将管理员连接配置到 `PARROT_TEST_PG_ADMIN`，将同一数据库的业务账号连接配置到 `WAREHOUSE_DATABASE_URL`。测试会自行安装两个 SQL 文件，注册测试邮箱，通过真实应用进程发送消息并执行接收者换代。
+
+```sh
+cargo test --locked -p parrot-app --features postgres --test cloud_proxy -- --ignored --exact application_inbox::postgres::stock_host_commits_before_receipt_and_replays_lost_ack_without_double_credit
+```
