@@ -13,7 +13,7 @@ CREATE FUNCTION shard_business.credit(g text,r text,t uuid,delta bigint) RETURNS
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE total bigint;
 BEGIN
-    IF g IS DISTINCT FROM 'fence-test' THEN RAISE EXCEPTION 'wrong authority'; END IF;
+    IF g IS DISTINCT FROM 'router-process' THEN RAISE EXCEPTION 'wrong authority'; END IF;
     PERFORM parrot_shard.require_current(g,r,t);
     INSERT INTO shard_business.account AS a VALUES(r,delta)
         ON CONFLICT(resource) DO UPDATE SET balance=a.balance+delta RETURNING balance INTO total;

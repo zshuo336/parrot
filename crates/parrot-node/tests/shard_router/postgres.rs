@@ -2,30 +2,40 @@
 use super::*;
 use sqlx::PgPool;
 
-struct Hold {
-    entered: Notify,
-    go: Semaphore,
+async fn pool(key: &str) -> PgPool {
+    PgPool::connect(&std::env::var(key).unwrap()).await.unwrap()
 }
-impl Hold {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: Notify::new(),
-            go: Semaphore::new(0),
-        })
-    }
-    async fn wait(&self) {
-        self.entered.notify_one();
-        self.go.acquire().await.unwrap().forget();
-    }
-}
-struct Credit {
-    amount: i64,
-    before: Option<Arc<Hold>>,
-    after: Option<Arc<Hold>>,
+pub(super) async fn install(node: &RunningNode, config: ShardConfig) -> ShardRouter {
+    let host = pool("PARROT_TEST_PG_HOST").await;
+    let business = pool("PARROT_TEST_PG_BUSINESS").await;
+    node.install_postgres_shards(
+        config,
+        host,
+        Arc::new(move |entity| {
+            Ok(Box::new(Account {
+                pool: business.clone(),
+                entity,
+            }))
+        }),
+    )
+    .await
+    .unwrap()
 }
 struct Account {
     pool: PgPool,
     entity: ShardEntity,
+}
+async fn gate(tx: &mut sqlx::PgTransaction<'_>, phase: &str, key: i64) {
+    sqlx::query("SELECT set_config('application_name',$1,true)")
+        .bind(phase)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&mut **tx)
+        .await
+        .unwrap();
 }
 impl Actor for Account {
     type Config = Box<dyn Any + Send>;
@@ -39,17 +49,17 @@ impl Actor for Account {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
-            let credit = msg.downcast::<Credit>().unwrap();
+            let NPut(phase, amount) = *msg.downcast::<NPut>().unwrap();
             let mut tx = self.pool.begin().await.unwrap();
-            if let Some(gate) = &credit.before {
-                gate.wait().await;
+            if phase == "before" {
+                gate(&mut tx, "shard-before", 41).await;
             }
             let result: Result<i64, _> =
                 sqlx::query_scalar("SELECT shard_business.credit($1,$2,$3::text::uuid,$4)")
-                    .bind("fence-test")
+                    .bind("router-process")
                     .bind(&self.entity.resource)
                     .bind(self.entity.postgres_effect_ticket().unwrap().to_string())
-                    .bind(credit.amount)
+                    .bind(amount.parse::<i64>().unwrap())
                     .fetch_one(&mut *tx)
                     .await;
             let balance = result.map_err(|e| {
@@ -61,201 +71,124 @@ impl Actor for Account {
                         .unwrap_or("unknown")
                 ))
             })?;
-            if let Some(gate) = &credit.after {
-                gate.wait().await;
+            if phase == "after" {
+                gate(&mut tx, "shard-after", 42).await;
             }
             tx.commit().await.unwrap();
-            Ok(Box::new((self.entity.generation, balance)) as BoxedMessage)
+            Ok(
+                Box::new(NGot(Some(format!("{}:{balance}", self.entity.generation))))
+                    as BoxedMessage,
+            )
         })
     }
 }
-
-async fn effect(
-    actor: BoxedActorRef,
-    amount: i64,
-    before: Option<Arc<Hold>>,
-    after: Option<Arc<Hold>>,
-) -> ActorResult<(u64, i64)> {
-    Ok(*actor
-        .send_with_timeout(
-            Box::new(Credit {
-                amount,
-                before,
-                after,
-            }),
-            Some(WAIT),
-        )
+async fn effect(actor: BoxedActorRef, amount: i64, phase: &'static str) -> ActorResult<(u64, i64)> {
+    let reply = actor
+        .send_with_timeout(Box::new(NPut(phase.into(), amount.to_string())), Some(WAIT))
         .await?
-        .downcast()
-        .unwrap())
+        .downcast::<NGot>()
+        .unwrap();
+    let (epoch, balance) = reply.0.as_ref().unwrap().split_once(':').unwrap();
+    Ok((epoch.parse().unwrap(), balance.parse().unwrap()))
+}
+async fn blocked(admin: &PgPool, role: &str, app: Option<&str>) {
+    tokio::time::timeout(WAIT,async {
+        loop {
+            let waiting:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename=$1 AND ($2::text IS NULL OR application_name=$2) AND cardinality(pg_blocking_pids(pid)) > 0)")
+                .bind(role).bind(app).fetch_one(admin).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("expected a blocked database transaction for {role} {app:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires an isolated PostgreSQL database with the shard fence and credit fixture installed"]
+#[ignore = "requires an isolated PostgreSQL database with shard fence and credit fixture"]
 async fn receiver_orders_inflight_effects_and_rejects_a_surviving_actor_after_takeover() {
-    let admin = PgPool::connect(&std::env::var("PARROT_TEST_PG_ADMIN").unwrap())
-        .await
-        .unwrap();
-    let host = PgPool::connect(&std::env::var("PARROT_TEST_PG_HOST").unwrap())
-        .await
-        .unwrap();
-    let business = PgPool::connect(&std::env::var("PARROT_TEST_PG_BUSINESS").unwrap())
-        .await
-        .unwrap();
-    let no_direct_write = sqlx::query("UPDATE shard_business.account SET balance=0")
-        .execute(&business)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        no_direct_write
-            .as_database_error()
-            .unwrap()
-            .code()
-            .as_deref(),
-        Some("42501")
-    );
-    let no_grant = sqlx::query("SELECT parrot_shard.install('x','y',1,'a',gen_random_uuid())")
-        .execute(&business)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        no_grant.as_database_error().unwrap().code().as_deref(),
-        Some("42501")
-    );
+    process_contract(true).await;
+}
 
-    let data = tempfile::tempdir().unwrap();
-    let mut directory = NetworkDirectory::start_with_timing(
-        data.path(),
-        "fence-test",
-        RemoteConfig::mem("fence-dir"),
-        vec![],
-        Arc::new(Empty),
-        DirectoryTiming {
-            election_ms: 100,
-            heartbeat_ms: 20,
-            rpc_timeout_ms: 500,
-        },
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(WAIT, async {
-        while directory.handle().observation().role != Role::Leader {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let mut nodes = Vec::new();
-    let mut routers = Vec::new();
-    for name in ["effect-a", "effect-b"] {
-        let settings = NodeSettings::from_environment(|key| match key {
-            "PARROT_NODE_ID" => Some(name.into()),
-            "PARROT_SCHEME" => Some("mem".into()),
-            "PARROT_ACTORS" => Some("".into()),
-            _ => None,
-        })
-        .unwrap();
-        let node = RunningNode::start(&settings).await.unwrap();
-        let config = ShardConfig::new(
-            "accounts",
-            vec![NodeAddr::mem("effect-a")],
-            "fence-test",
-            vec![NodeAddr::mem("fence-dir")],
+pub(super) async fn exercise(
+    remote: &Arc<RemoteActorSystem>,
+    authority: &OwnershipClusterClient,
+    names: &[&str; 4],
+    a: Process,
+    b: Process,
+) {
+    let admin = pool("PARROT_TEST_PG_ADMIN").await;
+    let business = pool("PARROT_TEST_PG_BUSINESS").await;
+    for stmt in [
+        "UPDATE shard_business.account SET balance=0",
+        "SELECT parrot_shard.install('x','y',1,'a',gen_random_uuid())",
+    ] {
+        let err = sqlx::query(stmt).execute(&business).await.unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().code().as_deref(),
+            Some("42501")
         );
-        let pool = business.clone();
-        let router = node
-            .install_postgres_shards(
-                config,
-                host.clone(),
-                Arc::new(move |entity| {
-                    Ok(Box::new(Account {
-                        pool: pool.clone(),
-                        entity,
-                    }))
-                }),
-            )
-            .await
-            .unwrap();
-        nodes.push(node);
-        routers.push(router);
     }
-    let authority = OwnershipClusterClient::new(
-        nodes[0].remote.clone(),
-        "fence-test",
-        vec![NodeAddr::mem("fence-dir")],
-    )
-    .unwrap();
-    let before = Hold::new();
-    let after = Hold::new();
-    let first = |key: &'static str| reference(&nodes[0], &routers[0], key);
-    let old_late = effect(first("late").await, 10, None, None).await.unwrap();
-    let old_locked = effect(first("locked").await, 20, None, None).await.unwrap();
-    let delayed = tokio::spawn(effect(
-        first("late").await,
-        1000,
-        Some(before.clone()),
-        None,
-    ));
-    let locked = tokio::spawn(effect(first("locked").await, 5, None, Some(after.clone())));
-    tokio::time::timeout(WAIT, async {
-        tokio::join!(before.entered.notified(), after.entered.notified());
-    })
-    .await
-    .unwrap();
-    routers[1]
-        .update_members(vec![NodeAddr::mem("effect-b")])
-        .await
-        .unwrap();
-    let next = |key: &'static str| reference(&nodes[1], &routers[1], key);
-    let new_late = effect(next("late").await, 2, None, None).await.unwrap();
+    control(remote, names[0], "members", names[0]).await;
+    control(remote, names[1], "members", names[0]).await;
+    let actor = |node: usize, key: &str| -> BoxedActorRef {
+        Box::new(
+            remote
+                .remote_ref(&format!("parrot://{}/shards/process/{key}", names[node]))
+                .unwrap(),
+        )
+    };
+    let old_late = effect(actor(0, "late"), 10, "now").await.unwrap();
+    let old_locked = effect(actor(0, "locked"), 20, "now").await.unwrap();
+    let mut before = admin.begin().await.unwrap();
+    let mut after = admin.begin().await.unwrap();
+    gate(&mut before, "coordinator", 41).await;
+    gate(&mut after, "coordinator", 42).await;
+    let delayed = tokio::spawn(effect(actor(0, "late"), 1000, "before"));
+    let locked = tokio::spawn(effect(actor(0, "locked"), 5, "after"));
+    blocked(&admin, "shard_business_user", Some("shard-before")).await;
+    blocked(&admin, "shard_business_user", Some("shard-after")).await;
+    control(remote, names[1], "members", names[1]).await;
+    let new_late = effect(actor(1, "late"), 2, "now").await.unwrap();
     assert!(new_late.0 > old_late.0);
     assert_eq!(new_late.1, 12);
-    before.go.add_permits(1);
+    before.commit().await.unwrap();
     assert!(delayed
         .await
         .unwrap()
         .unwrap_err()
         .to_string()
         .contains("SQLSTATE 55000"));
-    let replacement = tokio::spawn(effect(next("locked").await, 3, None, None));
-    tokio::time::timeout(WAIT,async {
-        loop {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename='shard_host' AND cardinality(pg_blocking_pids(pid)) > 0)").fetch_one(&admin).await.unwrap();
-            if waiting { break; }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("new generation must wait for the old admitted business transaction");
+    let replacement = tokio::spawn(effect(actor(1, "locked"), 3, "now"));
+    blocked(&admin, "shard_host", None).await;
     assert_eq!(
-        owner(&authority, "/shards/accounts/locked")
+        owner(authority, "/shards/process/locked")
             .await
             .unwrap()
             .holder
             .as_deref(),
-        Some("effect-b")
+        Some(names[1])
     );
     assert!(!replacement.is_finished());
-    after.go.add_permits(1);
+    after.commit().await.unwrap();
     assert_eq!(locked.await.unwrap().unwrap(), (old_locked.0, 25));
     let new_locked = replacement.await.unwrap().unwrap();
     assert!(new_locked.0 > old_locked.0);
     assert_eq!(new_locked.1, 28);
-    assert!(effect(first("late").await, 10000, None, None)
+    assert!(effect(actor(0, "late"), 10000, "now")
         .await
         .unwrap_err()
         .to_string()
         .contains("superseded"));
-    nodes[0].shutdown().await.unwrap();
+    finish(a, false).await;
     assert_eq!(
-        effect(next("late").await, 1, None, None).await.unwrap(),
+        effect(actor(1, "late"), 1, "now").await.unwrap(),
         (new_late.0, 13)
     );
-    nodes[1].shutdown().await.unwrap();
+    finish(b, false).await;
     let active: i64 =
         sqlx::query_scalar("SELECT count(*) FROM parrot_shard.authority WHERE ticket IS NOT NULL")
             .fetch_one(&admin)
             .await
             .unwrap();
     assert_eq!(active, 0);
-    directory.close().await.unwrap();
-    eprintln!("live hosts=2 old_delayed=55000 serialized_balance=28 surviving_balance=13 active_after_shutdown={active}");
+    eprintln!("live host processes=2 old_delayed=55000 serialized_balance=28 surviving_balance=13 active_after_shutdown={active}");
 }

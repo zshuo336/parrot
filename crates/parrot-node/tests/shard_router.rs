@@ -119,18 +119,20 @@ async fn shard_worker() {
         .unwrap();
     let node = RunningNode::start(&settings).await.unwrap();
     let events = new_events();
-    let router = node
-        .install_shards(
-            ShardConfig::new(
-                "process",
-                members.clone(),
-                "router-process",
-                vec![authority],
-            ),
-            factory(&events),
-        )
-        .await
-        .unwrap();
+    let config = ShardConfig::new(
+        "process",
+        members.clone(),
+        "router-process",
+        vec![authority],
+    );
+    #[cfg(feature = "postgres")]
+    let router = if std::env::var_os("SHARD_TEST_FENCE").is_some() {
+        postgres::install(&node, config).await
+    } else {
+        node.install_shards(config, factory(&events)).await.unwrap()
+    };
+    #[cfg(not(feature = "postgres"))]
+    let router = node.install_shards(config, factory(&events)).await.unwrap();
     node.thread
         .spawn(
             Box::new(Control {
@@ -186,13 +188,24 @@ struct Process {
     child: tokio::process::Child,
     output: tokio::task::JoinHandle<String>,
 }
-async fn process(config: &std::path::Path, members: &[NodeAddr], authority: &NodeAddr) -> Process {
+async fn process(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authority: &NodeAddr,
+    postgres: bool,
+) -> Process {
     let addresses = members
         .iter()
         .map(|m| format!("tcp://{}@{}", m.node_id, m.addr))
         .collect::<Vec<_>>()
         .join(",");
-    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+    let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+    cmd.env_remove("SHARD_TEST_FENCE")
+        .env_remove("PARROT_TEST_PG_ADMIN");
+    if postgres {
+        cmd.env("SHARD_TEST_FENCE", "1");
+    }
+    let child = cmd
         .args(["--ignored", "--exact", "shard_worker", "--nocapture"])
         .env("SHARD_WORKER_CONFIG", config)
         .env("SHARD_WORKER_MEMBERS", addresses)
@@ -278,6 +291,9 @@ async fn control(remote: &Arc<RemoteActorSystem>, node: &str, command: &str, val
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover() {
+    process_contract(false).await;
+}
+async fn process_contract(postgres: bool) {
     use parrot_remote::sharding::HashRing;
     use std::net::TcpListener;
     let root = tempfile::tempdir().unwrap();
@@ -342,11 +358,18 @@ async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover(
     let authority =
         OwnershipClusterClient::new(remote.clone(), "router-process", vec![peer.clone()]).unwrap();
     drop(sockets[0].take());
-    let a = process(&configs[0], &members, &peer).await;
+    let a = process(&configs[0], &members, &peer, postgres).await;
     drop(sockets[1].take());
-    let b = process(&configs[1], &members, &peer).await;
+    let b = process(&configs[1], &members, &peer, postgres).await;
     for member in &members {
         remote.connect(member).await.unwrap();
+    }
+    #[cfg(feature = "postgres")]
+    if postgres {
+        postgres::exercise(&remote, &authority, &names, a, b).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
     }
     let ring = HashRing::new(
         &names[..2].iter().map(|n| n.to_string()).collect::<Vec<_>>(),
@@ -471,7 +494,7 @@ async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover(
             .as_deref(),
         Some(names[0])
     );
-    let restarted = process(&configs[0], &members, &peer).await;
+    let restarted = process(&configs[0], &members, &peer, false).await;
     remote.connect(&members[0]).await.unwrap();
     // Same node identity is not proof that its previous generation retired.
     control(&remote, names[0], "members", names[0]).await;
