@@ -5,6 +5,48 @@ use sqlx::PgPool;
 use std::{net::SocketAddr, sync::atomic::AtomicBool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "postgres_crash.rs"]
+mod crash;
+
+// Each invocation starts with an empty database. The two scenarios can run in
+// either order; their temporary DDL must not block each other's transactions.
+static DATABASE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SCHEMA: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+async fn database() -> PgPool {
+    let db = PgPool::connect(&std::env::var("PARROT_TEST_PG_ADMIN").unwrap())
+        .await
+        .unwrap();
+    SCHEMA
+        .get_or_init(|| async {
+            sqlx::raw_sql(include_str!(
+                "../../../../deploy/postgres-inbox/001_inbox.sql"
+            ))
+            .execute(&db)
+            .await
+            .unwrap();
+            sqlx::raw_sql(include_str!(
+                "../../../../deploy/postgres-inbox/credit-example.sql"
+            ))
+            .execute(&db)
+            .await
+            .unwrap();
+        })
+        .await;
+    db
+}
+
+async fn register(db: &PgPool, node: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO parrot_inbox.mailbox (receiver,path) VALUES
+        (convert_to($1,'UTF8'),convert_to('/user/orders','UTF8')) RETURNING id",
+    )
+    .bind(node)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
 // PostgreSQL is the independent observer. TLS messages remain opaque to this relay.
 async fn forward(
     listener: tokio::net::TcpListener,
@@ -49,26 +91,10 @@ async fn state(db: &PgPool) -> (String, i64, String) {
 #[tokio::test]
 #[ignore = "requires an empty PostgreSQL 17 database; see deploy/postgres-inbox/README.md"]
 async fn stock_host_commits_before_receipt_and_replays_lost_ack_without_double_credit() {
-    let db = PgPool::connect(&std::env::var("PARROT_TEST_PG_ADMIN").unwrap())
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../deploy/postgres-inbox/001_inbox.sql"
-    ))
-    .execute(&db)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../deploy/postgres-inbox/credit-example.sql"
-    ))
-    .execute(&db)
-    .await
-    .unwrap();
-    sqlx::raw_sql(
-        "INSERT INTO parrot_inbox.mailbox (receiver,path) VALUES
-        (convert_to('warehouse.test','UTF8'),convert_to('/user/orders','UTF8'));
-        ALTER TABLE parrot_business.balance ADD CONSTRAINT initial_cap CHECK (total <= 7)",
-    )
+    let _fixture = DATABASE_TEST.lock().await;
+    let db = database().await;
+    let mailbox = register(&db, "warehouse.test").await;
+    sqlx::query(&format!("ALTER TABLE parrot_business.balance ADD CONSTRAINT initial_cap CHECK (mailbox <> {mailbox} OR total <= 7)"))
     .execute(&db)
     .await
     .unwrap();
@@ -77,6 +103,11 @@ async fn stock_host_commits_before_receipt_and_replays_lost_ack_without_double_c
     let ca = pki::Pki::new();
     let mut m: AppManifest =
         toml::from_str(include_str!("../../examples/postgres-inbox.app.toml")).unwrap();
+    m.components[0]
+        .config
+        .as_mut()
+        .unwrap()
+        .insert("mailbox".into(), mailbox.into());
     provision(
         &scratch,
         &mut m,
@@ -160,7 +191,8 @@ async fn stock_host_commits_before_receipt_and_replays_lost_ack_without_double_c
         .unwrap();
     assert_eq!(state(&db).await, ("22".into(), 3, "3".into()));
     assert_eq!((h.status().last_acked, h.status().pending), (3, 0));
-    let epoch: i64 = sqlx::query_scalar("SELECT parrot_inbox.promote(1,1)")
+    let epoch: i64 = sqlx::query_scalar("SELECT parrot_inbox.promote($1,1)")
+        .bind(mailbox)
         .fetch_one(&db)
         .await
         .unwrap();

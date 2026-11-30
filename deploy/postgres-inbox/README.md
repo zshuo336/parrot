@@ -35,5 +35,7 @@ python3 scripts/tests/postgres_inbox.py
 端到端回归需要一份空的测试数据库和上述两个角色。将管理员连接配置到 `PARROT_TEST_PG_ADMIN`，将同一数据库的业务账号连接配置到 `WAREHOUSE_DATABASE_URL`。测试会自行安装两个 SQL 文件，注册测试邮箱，通过真实应用进程发送消息并执行接收者换代。
 
 ```sh
-cargo test --locked -p parrot-app --features postgres --test cloud_proxy -- --ignored --exact application_inbox::postgres::stock_host_commits_before_receipt_and_replays_lost_ack_without_double_credit
+cargo test --locked -p parrot-app --features postgres --test cloud_proxy -- --ignored application_inbox::postgres::
 ```
+
+这组用例还会在业务 SQL、数据库 COMMIT 和回执前后强杀接收进程。数据库锁用于确认被中断事务的实际位置。容量场景用五个独立 mTLS 来源占用四个事务槽，取消一名调用者的确认等待，再核对每个来源的 WAL 确认与数据库水位。重新运行整组用例时使用新的空测试库。
