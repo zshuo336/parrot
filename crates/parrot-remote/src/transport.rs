@@ -636,6 +636,10 @@ pub struct RuntimeKnobs {
     pub inbound_ask_capacity: usize,
     /// Sum of encoded ASK path, key and payload lengths retained by those futures.
     pub inbound_ask_bytes: usize,
+    /// Concurrent requests sharing one verified source identity.
+    pub inbound_ask_per_source: usize,
+    /// Encoded bytes held by those requests, across connections.
+    pub inbound_ask_bytes_per_source: usize,
     /// System-wide slow dispatch operations, including queued and active work.
     pub inbound_dispatch_capacity: usize,
     /// Slow dispatch operations retained per physical connection.
@@ -667,6 +671,8 @@ impl Default for RuntimeKnobs {
             outbound_queue: OUTBOUND_QUEUE,
             inbound_ask_capacity: parrot_config::Defaults::inbound_ask_capacity(),
             inbound_ask_bytes: parrot_config::Defaults::inbound_ask_bytes(),
+            inbound_ask_per_source: parrot_config::Defaults::inbound_ask_per_source(),
+            inbound_ask_bytes_per_source: parrot_config::Defaults::inbound_ask_bytes_per_source(),
             inbound_dispatch_capacity: parrot_config::Defaults::inbound_dispatch_capacity(),
             inbound_dispatch_per_connection:
                 parrot_config::Defaults::inbound_dispatch_per_connection(),

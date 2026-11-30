@@ -456,6 +456,8 @@ impl RemoteConfig {
             outbound_queue: r.remote.transport.outbound_queue,
             inbound_ask_capacity: r.remote.transport.inbound_ask_capacity,
             inbound_ask_bytes: r.remote.transport.inbound_ask_bytes,
+            inbound_ask_per_source: r.remote.transport.inbound_ask_per_source,
+            inbound_ask_bytes_per_source: r.remote.transport.inbound_ask_bytes_per_source,
             inbound_dispatch_capacity: r.remote.transport.inbound_dispatch_capacity,
             inbound_dispatch_per_connection: r.remote.transport.inbound_dispatch_per_connection,
             inbound_dispatch_bytes: r.remote.transport.inbound_dispatch_bytes,
@@ -706,6 +708,11 @@ impl RemoteConfig {
         for (name, limit) in [
             ("connection_capacity", k.connection_capacity),
             ("handshake_capacity", k.handshake_capacity),
+            ("inbound_ask_per_source", k.inbound_ask_per_source),
+            (
+                "inbound_ask_bytes_per_source",
+                k.inbound_ask_bytes_per_source,
+            ),
             ("inbound_dispatch_capacity", k.inbound_dispatch_capacity),
             (
                 "inbound_dispatch_per_connection",
@@ -930,11 +937,13 @@ impl RemoteActorSystem {
             .map_err(RemoteError::Transport)?
             .flatten();
         let ingress = Arc::new(
-            Ingress::with_ask_limits(
+            Ingress::with_ask_source_limits(
                 local,
                 callbacks.clone(),
                 knobs.inbound_ask_capacity,
                 knobs.inbound_ask_bytes,
+                knobs.inbound_ask_per_source,
+                knobs.inbound_ask_bytes_per_source,
             )?
             .with_control_policy(config.security.control_policy())
             .with_actor_acl(config.actor_acl.clone())

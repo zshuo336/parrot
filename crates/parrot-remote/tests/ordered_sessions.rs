@@ -13,6 +13,8 @@ mod multihost;
 mod outbound_batch;
 #[path = "ordered_sessions/relay_shutdown.rs"]
 mod relay_shutdown;
+#[path = "ordered_sessions/request_budget.rs"]
+mod request_budget;
 use parrot_api::{
     address::ActorRef,
     message::{MessageOptions, RemoteMessage},

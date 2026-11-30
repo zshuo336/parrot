@@ -16,7 +16,10 @@ fn forbidden<T>(result: ActorResult<T>) {
 }
 
 #[derive(Clone, Debug)]
-struct Recorder(&'static str, tokio::sync::mpsc::UnboundedSender<u64>);
+pub(super) struct Recorder(
+    pub(super) &'static str,
+    pub(super) tokio::sync::mpsc::UnboundedSender<u64>,
+);
 
 impl ActorRef for Recorder {
     fn deliver<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {

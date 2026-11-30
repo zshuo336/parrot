@@ -215,6 +215,8 @@ pub struct TransportSection {
     pub outbound_queue: Option<usize>,
     pub inbound_ask_capacity: Option<usize>,
     pub inbound_ask_bytes: Option<usize>,
+    pub inbound_ask_per_source: Option<usize>,
+    pub inbound_ask_bytes_per_source: Option<usize>,
     pub inbound_dispatch_capacity: Option<usize>,
     pub inbound_dispatch_per_connection: Option<usize>,
     pub inbound_dispatch_bytes: Option<usize>,
@@ -288,6 +290,12 @@ impl Defaults {
     }
     pub fn inbound_ask_bytes() -> usize {
         64 * 1024 * 1024
+    }
+    pub fn inbound_ask_per_source() -> usize {
+        256
+    }
+    pub fn inbound_ask_bytes_per_source() -> usize {
+        16 * 1024 * 1024
     }
     pub fn inbound_dispatch_capacity() -> usize {
         1024
@@ -538,6 +546,8 @@ pub struct TransportResolved {
     pub outbound_queue: usize,
     pub inbound_ask_capacity: usize,
     pub inbound_ask_bytes: usize,
+    pub inbound_ask_per_source: usize,
+    pub inbound_ask_bytes_per_source: usize,
     pub inbound_dispatch_capacity: usize,
     pub inbound_dispatch_per_connection: usize,
     pub inbound_dispatch_bytes: usize,
@@ -628,7 +638,7 @@ impl ParrotConfig {
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
             max_context_tasks, default_ask_timeout_ms, shutdown_timeout_ms);
         merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme);
-        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, inbound_ask_capacity, inbound_ask_bytes, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
+        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
         merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap, stream_capacity, frame_capacity, byte_capacity, ordered_relays, receiver_state, persist_sender_sessions);
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
         merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl, actor_relays);
@@ -706,6 +716,11 @@ impl ParrotConfig {
             ("handshake_capacity", tr.handshake_capacity),
             ("inbound_ask_capacity", tr.inbound_ask_capacity),
             ("inbound_ask_bytes", tr.inbound_ask_bytes),
+            ("inbound_ask_per_source", tr.inbound_ask_per_source),
+            (
+                "inbound_ask_bytes_per_source",
+                tr.inbound_ask_bytes_per_source,
+            ),
             ("inbound_dispatch_capacity", tr.inbound_dispatch_capacity),
             (
                 "inbound_dispatch_per_connection",
@@ -939,6 +954,12 @@ impl ParrotConfig {
                     inbound_ask_bytes: tr
                         .inbound_ask_bytes
                         .unwrap_or_else(Defaults::inbound_ask_bytes),
+                    inbound_ask_per_source: tr
+                        .inbound_ask_per_source
+                        .unwrap_or_else(Defaults::inbound_ask_per_source),
+                    inbound_ask_bytes_per_source: tr
+                        .inbound_ask_bytes_per_source
+                        .unwrap_or_else(Defaults::inbound_ask_bytes_per_source),
                     inbound_dispatch_capacity: tr
                         .inbound_dispatch_capacity
                         .unwrap_or_else(Defaults::inbound_dispatch_capacity),
@@ -1179,6 +1200,14 @@ impl ParrotConfig {
         m.insert(
             "remote.transport.inbound_dispatch_capacity",
             "慢入站分发总数量上限（含排队与执行，默认 1024）",
+        );
+        m.insert(
+            "remote.transport.inbound_ask_per_source",
+            "每来源在途 ASK 与确认 TELL 数量上限（默认 256）",
+        );
+        m.insert(
+            "remote.transport.inbound_ask_bytes_per_source",
+            "每来源在途请求编码字节上限（默认 16777216）",
         );
         m.insert(
             "remote.transport.inbound_dispatch_per_connection",

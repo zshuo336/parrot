@@ -130,6 +130,9 @@
 #inbound_ask_capacity = 1024
 # 上述 ASK 的 path + type_key + payload 编码长度总预算；不是节点 RSS 上限
 #inbound_ask_bytes = 67108864
+# 同一认证来源跨连接共享的 ASK / 确认 TELL 在途数量与编码字节预算
+#inbound_ask_per_source = 256
+#inbound_ask_bytes_per_source = 16777216
 # 系统级慢入站操作上限（TELL / STOP / 管理等，含排队与在途）
 #inbound_dispatch_capacity = 1024
 # 每条实际连接的慢操作上限；超额关闭该连接而非全局等待

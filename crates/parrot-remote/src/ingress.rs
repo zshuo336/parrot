@@ -26,6 +26,7 @@ mod admin_trace_tests;
 mod notification_contracts;
 mod ordered;
 mod reorder_budget;
+mod request_budget;
 pub(crate) mod unwind;
 use reorder_budget::Pending as ReorderPending;
 use unwind::Cleanup;
@@ -316,8 +317,7 @@ pub struct Ingress {
     // Admission and tracker registration share a fence with close: no task can
     // appear after close has observed an empty tracker.
     ask_open: std::sync::Mutex<bool>,
-    ask_slots: Arc<tokio::sync::Semaphore>,
-    ask_bytes: Arc<tokio::sync::Semaphore>,
+    ask_budget: Arc<request_budget::Budget>,
     ask_tasks: tokio_util::task::TaskTracker,
     ask_cancel: tokio_util::sync::CancellationToken,
     pub local: Arc<dyn LocalLookup>,
@@ -486,8 +486,23 @@ impl Ingress {
         capacity: usize,
         bytes: usize,
     ) -> Result<Self, crate::error::RemoteError> {
+        Self::with_ask_source_limits(local, callbacks, capacity, bytes, capacity, bytes)
+    }
+
+    /// Reserve node and authenticated-source budgets together for ASK and completion TELL.
+    pub fn with_ask_source_limits(
+        local: Arc<dyn LocalLookup>,
+        callbacks: Arc<CallbackRegistry>,
+        capacity: usize,
+        bytes: usize,
+        source_capacity: usize,
+        source_bytes: usize,
+    ) -> Result<Self, crate::error::RemoteError> {
         let max = tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize);
-        if capacity == 0 || capacity > max || bytes == 0 || bytes > max {
+        if [capacity, bytes, source_capacity, source_bytes]
+            .into_iter()
+            .any(|limit| !(1..=max).contains(&limit))
+        {
             return Err(crate::error::RemoteError::Transport(
                 "invalid inbound ASK limits".into(),
             ));
@@ -498,8 +513,7 @@ impl Ingress {
             route_acl: std::sync::RwLock::new(None),
             durable_relays: Default::default(),
             ask_open: std::sync::Mutex::new(true),
-            ask_slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
-            ask_bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
+            ask_budget: request_budget::Budget::new(capacity, bytes, source_capacity, source_bytes),
             ask_tasks: tokio_util::task::TaskTracker::new(),
             ask_cancel: tokio_util::sync::CancellationToken::new(),
             mirrors: crate::mirror::WireMirrorRegistry::new(&local),
@@ -1616,17 +1630,17 @@ impl Ingress {
             .payload
             .len()
             .checked_add(frame.path.len())
-            .and_then(|n| n.checked_add(frame.type_key.len()))
-            .and_then(|n| u32::try_from(n).ok());
+            .and_then(|n| n.checked_add(frame.type_key.len()));
         let permits = if *open {
-            self.ask_slots
-                .clone()
-                .try_acquire_owned()
-                .ok()
-                .and_then(|slot| {
-                    let bytes = self.ask_bytes.clone().try_acquire_many_owned(bytes?).ok()?;
-                    Some((slot, bytes))
-                })
+            let source = match back.authentication() {
+                crate::PeerAuthentication::MutualTls => {
+                    Self::business_source(&frame, back).unwrap_or(back.node_id())
+                }
+                crate::PeerAuthentication::InProcess => back.node_id(),
+                // Unverified HELLO names do not create independent allowances.
+                crate::PeerAuthentication::Unauthenticated => "",
+            };
+            bytes.and_then(|bytes| self.ask_budget.acquire(source, bytes))
         } else {
             None
         };
