@@ -1940,6 +1940,20 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
     .await
     .unwrap();
     let query = query("worker");
+    let stopped = handle
+        .last_interrupted_read()
+        .expect("minority quorum diagnostic");
+    assert!(stopped.context > 0);
+    assert_eq!(stopped.read_term, present.term);
+    assert_eq!(stopped.current_term, present.term);
+    assert_eq!(stopped.leader.as_deref(), Some(names[selected]));
+    assert_eq!(stopped.confirmations, 1);
+    assert!(!stopped.quorum_confirmed);
+    assert!(
+        stopped.applied_index >= stopped.barrier_index
+            && stopped.barrier_index >= present.barrier_index
+    );
+    eprintln!("isolated read {stopped:?}");
     let pending_owner = tokio::spawn({
         let route = route.clone();
         let ownership = ownership.clone();

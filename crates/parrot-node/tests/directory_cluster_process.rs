@@ -393,10 +393,30 @@ async fn three_standard_assemblies_replicate_through_real_actors_and_recover_a_k
             );
         }
         let started = std::time::Instant::now();
-        let read = client
+        let read_result = client
             .query_linearizable(&leader_route, &query, Duration::from_secs(5))
-            .await
-            .unwrap_or_else(|error| panic!("linear read failed: {error:?}, revision={revision}, receipt={receipt:?}, observation={:?}, pending_reads={}, deadline=5s, elapsed={:?}", handle.observation(), handle.pending_linear_reads(), started.elapsed()));
+            .await;
+        let read = match read_result {
+            Ok(read) => read,
+            Err(error) => {
+                let elapsed = started.elapsed();
+                // The client deadline can fire just before the owner's next tick.
+                let sample = tokio::time::timeout(Duration::from_millis(500), async {
+                    loop {
+                        if let Some(read) = handle
+                            .last_interrupted_read()
+                            .filter(|r| r.observed_at >= started)
+                        {
+                            break read;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .ok();
+                panic!("linear read failed: {error:?}, revision={revision}, receipt={receipt:?}, observation={:?}, worker_sample={sample:?}, deadline=5s, elapsed={elapsed:?}", handle.observation());
+            }
+        };
         assert_eq!(read.entry, Some(expected.clone()));
         assert!(read.applied_index >= read.barrier_index);
         assert!(
@@ -773,6 +793,54 @@ async fn exercise_failover(failure: LeaderFailure) {
     .unwrap();
     assert!(leader_term >= old_term);
     #[cfg(target_os = "linux")]
+    let lost_reply = if matches!(failure, LeaderFailure::Kill) {
+        None
+    } else {
+        let command = OwnershipCommand::Claim {
+            resource: "unobserved-commit".into(),
+            expected: None,
+        };
+        // The submitting client stops at Pending. Independently confirm on a
+        // follower that the operation actually committed before the disk fault.
+        let pending = direct
+            .submit(&routes[leader], "unobserved", &command, timeout)
+            .await
+            .unwrap();
+        let OwnershipStatus::Pending { term, index } = pending else {
+            panic!("{pending:?}")
+        };
+        let follower = &routes[(leader + 1) % routes.len()];
+        let digest = command.digest().unwrap();
+        let proof = tokio::time::timeout(timeout, async {
+            loop {
+                let status = direct
+                    .status(follower, "unobserved", digest, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                if let OwnershipStatus::Applied {
+                    term: t,
+                    index: i,
+                    outcome: OwnershipOutcome::Changed(_),
+                } = &status
+                {
+                    assert_eq!((*t, *i), (term, index));
+                    break status;
+                }
+                assert!(
+                    matches!(
+                        status,
+                        OwnershipStatus::Unknown | OwnershipStatus::Pending { .. }
+                    ),
+                    "{status:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("follower must witness the unobserved commit");
+        Some((command, proof))
+    };
+    #[cfg(target_os = "linux")]
     let uncertain = DirCmd::Upsert {
         node: "disk-retry".into(),
         endpoints: vec!["x".repeat(2048); 8],
@@ -825,6 +893,16 @@ async fn exercise_failover(failure: LeaderFailure) {
     assert!(
         matches!(recovered, OwnershipStatus::Applied { term, outcome: OwnershipOutcome::ValueObserved { ownership: Some(record), value: Some(current) }, .. } if term > leader_term && record == old_owner && current == value)
     );
+    #[cfg(target_os = "linux")]
+    if let Some((command, proof)) = lost_reply {
+        assert_eq!(
+            client
+                .submit_and_wait("unobserved", &command, timeout)
+                .await
+                .unwrap(),
+            proof
+        );
+    }
     assert_eq!(
         client
             .submit_and_wait("state", &first, timeout)

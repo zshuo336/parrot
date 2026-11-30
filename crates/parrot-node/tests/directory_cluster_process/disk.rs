@@ -87,6 +87,10 @@ pub(super) async fn retry(
     })
     .await
     .expect("recovered cluster needs a leader");
+    assert!(
+        before.entry.is_none(),
+        "the failed local write escaped before a majority commit"
+    );
     let proof = client
         .submit_and_wait(leader, "uncertain", command, timeout)
         .await
@@ -95,9 +99,6 @@ pub(super) async fn retry(
         matches!(proof, DirectoryRequestStatus::Applied { revision: 1, .. }),
         "{proof:?}"
     );
-    if let Some(entry) = before.entry {
-        assert_eq!(entry.version, 1);
-    }
     let digest = directory_command_digest(command).unwrap();
     for route in routes {
         tokio::time::timeout(timeout, async {

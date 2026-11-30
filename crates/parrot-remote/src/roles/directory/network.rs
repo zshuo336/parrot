@@ -142,6 +142,23 @@ pub struct DirectoryObservation {
     pub closed: bool,
     pub terminal_error: Option<NetworkDirectoryError>,
 }
+/// Last admitted read abandoned by its caller or expired while waiting for Raft.
+/// This diagnostic is local to this process and is never a leadership proof.
+#[derive(Debug, Clone)]
+pub struct InterruptedRead {
+    pub observed_at: Instant,
+    pub deadline: Instant,
+    pub context: u64,
+    pub read_term: u64,
+    /// Zero while waiting for a current-term commit.
+    pub barrier_index: u64,
+    /// Distinct confirmations for this context, including the originating leader.
+    pub confirmations: usize,
+    pub quorum_confirmed: bool,
+    pub current_term: u64,
+    pub leader: Option<String>,
+    pub applied_index: u64,
+}
 impl Default for DirectoryObservation {
     fn default() -> Self {
         Self {
@@ -309,6 +326,7 @@ impl Reads {
 /// it committed; use its receipt if available, not a blind non-idempotent retry.
 #[derive(Clone)]
 pub struct DirectoryHandle {
+    interrupted_read: watch::Receiver<Option<InterruptedRead>>,
     group: Arc<str>,
     reads: Arc<Semaphore>,
     tx: sync::SyncSender<Command>,
@@ -338,6 +356,10 @@ impl DirectoryHandle {
     /// Released after completion, cancellation cleanup or owner shutdown.
     pub fn pending_linear_reads(&self) -> usize {
         READ_SLOTS - self.reads.available_permits()
+    }
+    /// A client transport timeout can precede admission or this worker's sample.
+    pub fn last_interrupted_read(&self) -> Option<InterruptedRead> {
+        self.interrupted_read.borrow().clone()
     }
     pub(crate) fn group(&self) -> &str {
         &self.group
@@ -714,7 +736,9 @@ impl NetworkDirectory {
         let (tx, rx) = sync::sync_channel(64);
         let (status, observation) = watch::channel(DirectoryObservation::default());
         let stop = CancellationToken::new();
+        let (interruptions, interrupted_read) = watch::channel(None);
         let handle = DirectoryHandle {
+            interrupted_read,
             group: Arc::from(group.as_str()),
             reads: Arc::new(Semaphore::new(READ_SLOTS)),
             tx,
@@ -780,7 +804,7 @@ impl NetworkDirectory {
                                 owner.failure_reason().unwrap_or("durable owner closed"),
                             ));
                         }
-                        finish_reads(&mut owner, &mut reads.pending);
+                        finish_reads(&mut owner, &mut reads.pending, &interruptions);
                         publish(&owner, &status);
                         for (peer, rpc) in owner.outbox().map_err(operation)? {
                             if let Some(output) = outputs.get(&peer) {
@@ -1114,21 +1138,40 @@ fn apply(
         }
     }
 }
-fn finish_reads(owner: &mut DurableDirectory, reads: &mut Vec<PendingRead>) {
+fn finish_reads(
+    owner: &mut DurableDirectory,
+    reads: &mut Vec<PendingRead>,
+    interruptions: &watch::Sender<Option<InterruptedRead>>,
+) {
     let mut i = 0;
     while i < reads.len() {
         let pending = &mut reads[i];
-        if pending.reply.closed() {
-            reads.swap_remove(i);
+        let observed_at = Instant::now();
+        if pending.reply.closed() || observed_at >= pending.deadline {
+            let pending = reads.swap_remove(i);
+            let (barrier_index, confirmations, quorum_confirmed) = pending.ticket.progress();
+            interruptions.send_replace(Some(InterruptedRead {
+                observed_at,
+                deadline: pending.deadline,
+                context: pending.ticket.context,
+                read_term: pending.ticket.term(),
+                barrier_index,
+                confirmations,
+                quorum_confirmed,
+                current_term: owner.current_term(),
+                leader: owner.leader_hint().map(str::to_owned),
+                applied_index: owner.applied_index(),
+            }));
+            if !pending.reply.closed() {
+                pending
+                    .reply
+                    .finish(owner, Err(NetworkDirectoryError::Timeout));
+            }
             continue;
         }
-        let result = if Instant::now() >= pending.deadline {
-            Err(NetworkDirectoryError::Timeout)
-        } else {
-            owner
-                .poll_quorum_read(&mut pending.ticket)
-                .map_err(durable_error)
-        };
+        let result = owner
+            .poll_quorum_read(&mut pending.ticket)
+            .map_err(durable_error);
         match result {
             Ok(None) => i += 1,
             result => {

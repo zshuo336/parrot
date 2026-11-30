@@ -2,7 +2,7 @@ use super::{LogIndex, NodeId, RaftNode, RaftRpc, Role, Term};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -30,8 +30,10 @@ struct State {
     // Zero means waiting for a current-term commit before sending any probe.
     index: AtomicU64,
     quorum: AtomicBool,
+    confirmations: AtomicUsize,
 }
 pub(crate) struct ReadTicket {
+    pub(crate) context: u64,
     identity: Arc<()>,
     state: Arc<State>,
     term: Term,
@@ -46,6 +48,13 @@ impl std::fmt::Debug for ReadTicket {
     }
 }
 impl ReadTicket {
+    pub(crate) fn progress(&self) -> (u64, usize, bool) {
+        (
+            self.state.index.load(Ordering::Acquire),
+            self.state.confirmations.load(Ordering::Acquire),
+            self.state.quorum.load(Ordering::Acquire),
+        )
+    }
     pub(crate) fn term(&self) -> Term {
         self.term
     }
@@ -77,6 +86,7 @@ impl RaftNode {
         let state = Arc::new(State {
             index: AtomicU64::new(0),
             quorum: AtomicBool::new(false),
+            confirmations: AtomicUsize::new(1),
         });
         self.reads.pending.insert(
             context,
@@ -87,6 +97,7 @@ impl RaftNode {
         );
         self.send_read_probes(false);
         Ok(ReadTicket {
+            context,
             identity: self.reads.identity.clone(),
             state,
             term: self.current_term,
@@ -216,7 +227,11 @@ impl RaftNode {
         if state.index.load(Ordering::Acquire) == 0 {
             return;
         }
-        pending.voters.insert(from);
+        if pending.voters.insert(from) {
+            state
+                .confirmations
+                .store(pending.voters.len(), Ordering::Release);
+        }
         if config.map_or_else(
             || pending.voters.len() >= quorum,
             |c| c.quorum(|id| pending.voters.contains(id)),
