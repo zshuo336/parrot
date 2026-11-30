@@ -68,7 +68,8 @@ async fn topology_grants(scheme: &str) {
             .1;
         server.ingress.learned.lock().unwrap().clear();
         let hint =
-            parrot_remote::frame::Frame::route_hint("operator.test", &reverse.addr.to_string());
+            parrot_remote::frame::Frame::try_route_hint("operator.test", &reverse.addr.to_string())
+                .unwrap();
         server.ingress.dispatch(hint, &peer, peer.node_id()).await;
         assert_eq!(
             server
@@ -80,7 +81,8 @@ async fn topology_grants(scheme: &str) {
             matches!(role, TopologyRole::Hub | TopologyRole::Border)
         );
         let hint =
-            parrot_remote::frame::Frame::route_hint("server.test", &endpoint.addr.to_string());
+            parrot_remote::frame::Frame::try_route_hint("server.test", &endpoint.addr.to_string())
+                .unwrap();
         client.ingress.dispatch(hint, &link, link.node_id()).await;
         assert!(client.ingress.learned.lock().unwrap().is_empty());
         assert!(!link.is_closed());
