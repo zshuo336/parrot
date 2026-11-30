@@ -98,7 +98,7 @@ pub struct DurableRaft {
     application: Application,
     journal: journal::Journal,
     directory: PathBuf,
-    failed: bool,
+    failure: Option<String>,
     pid: u32,
     _owner: OwnerLock,
 }
@@ -249,7 +249,7 @@ impl DurableRaft {
             application,
             journal,
             directory,
-            failed: false,
+            failure: None,
             pid: owner.pid,
             _owner: owner,
         };
@@ -639,7 +639,11 @@ impl DurableRaft {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.failed || self.pid != std::process::id()
+        self.failure.is_some() || self.pid != std::process::id()
+    }
+
+    pub(crate) fn failure_reason(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     fn check(&self) -> Result<(), RaftStorageError> {
@@ -706,7 +710,7 @@ impl DurableRaft {
         }
     }
     fn fence(&mut self, error: RaftStorageError) -> Result<(), RaftStorageError> {
-        self.failed = true;
+        self.failure = Some(error.to_string());
         self.node.outbox.clear();
         self.node.pending_apply.clear();
         Err(error)

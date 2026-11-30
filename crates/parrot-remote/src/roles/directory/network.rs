@@ -776,7 +776,9 @@ impl NetworkDirectory {
                             Err(sync::RecvTimeoutError::Disconnected) => break,
                         }
                         if owner.is_closed() {
-                            return Err(operation("durable owner fenced after failure"));
+                            return Err(operation(
+                                owner.failure_reason().unwrap_or("durable owner closed"),
+                            ));
                         }
                         finish_reads(&mut owner, &mut reads.pending);
                         publish(&owner, &status);

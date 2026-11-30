@@ -155,7 +155,7 @@ fn certificates_for_clients(root: &Path, voters: &[&str], clients: &[&str]) {
         std::fs::write(root.join(format!("{name}.key")), key.serialize_pem()).unwrap();
     }
 }
-fn start(config: &Path) -> Child {
+fn launch_command(config: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parrot-node"));
     for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_"))
     {
@@ -165,9 +165,11 @@ fn start(config: &Path) -> Child {
         .env("PARROT_ACTORS", "echo")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
+        .kill_on_drop(true);
+    cmd
+}
+fn start(config: &Path) -> Child {
+    launch_command(config).spawn().unwrap()
 }
 async fn ready(child: &mut Child) {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
@@ -390,10 +392,11 @@ async fn three_standard_assemblies_replicate_through_real_actors_and_recover_a_k
                 "the killed standard node must install its missing prefix as a persisted application snapshot"
             );
         }
+        let started = std::time::Instant::now();
         let read = client
             .query_linearizable(&leader_route, &query, Duration::from_secs(5))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("linear read failed: {error:?}, revision={revision}, receipt={receipt:?}, observation={:?}, pending_reads={}, deadline=5s, elapsed={:?}", handle.observation(), handle.pending_linear_reads(), started.elapsed()));
         assert_eq!(read.entry, Some(expected.clone()));
         assert!(read.applied_index >= read.barrier_index);
         assert!(
@@ -603,6 +606,27 @@ async fn three_standard_assemblies_replicate_through_real_actors_and_recover_a_k
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_state() {
+    exercise_failover(LeaderFailure::Kill).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LeaderFailure {
+    Kill,
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    ))]
+    Sync,
+    #[cfg(target_os = "linux")]
+    Full,
+}
+
+#[cfg(target_os = "linux")]
+#[path = "directory_cluster_process/disk.rs"]
+mod disk;
+
+async fn exercise_failover(failure: LeaderFailure) {
     use std::os::unix::process::ExitStatusExt;
     let root = tempfile::tempdir().unwrap();
     let names = ["failover-a.test", "failover-b.test", "failover-c.test"];
@@ -617,9 +641,15 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
         .map(|i| NodeAddr::tcp(names[i], addresses[i]))
         .collect();
     let mut configs = Vec::new();
+    let mut disks = Vec::new();
     for i in 0..3 {
-        let data = root.path().join(names[i]);
-        std::fs::create_dir(&data).unwrap();
+        let base = match failure {
+            #[cfg(target_os = "linux")]
+            LeaderFailure::Full => disk::small_mount(i),
+            _ => root.path().to_owned(),
+        };
+        let disk = tempfile::tempdir_in(base).unwrap();
+        let data = disk.path();
         let peers: Vec<_> = (0..3)
             .filter(|j| *j != i)
             .map(|j| format!("tcp://{}@{}", names[j], addresses[j]))
@@ -627,9 +657,38 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
         let path = root.path().join(format!("{i}.toml"));
         std::fs::write(&path, format!("[remote.node]\nnode_id={:?}\nbind={:?}\ntopology_role='directory'\n[remote.security]\nmode='mtls'\nadmin_nodes=[{writer:?}]\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n[remote.directory]\nstorage_dir={:?}\ngroup='failover-cluster'\npeers={peers:?}\nelection_ms={}\nheartbeat_ms=40\nrpc_timeout_ms=300\n", names[i], addresses[i].to_string(), root.path().join(format!("{}.pem", names[i])), root.path().join(format!("{}.key", names[i])), root.path().join("ca.pem"), data, if i == 0 { 200 } else { 800 })).unwrap();
         configs.push(path);
+        disks.push(disk);
     }
     drop(reserved);
-    let mut children: Vec<_> = configs.iter().map(|path| start(path)).collect();
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    ))]
+    let preload =
+        matches!(failure, LeaderFailure::Sync).then(|| disk::build_sync_fault(root.path()));
+    let mut children: Vec<_> = configs
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let mut command = launch_command(path);
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                not(target_feature = "crt-static")
+            ))]
+            if let Some(library) = &preload {
+                command.env("LD_PRELOAD", library).env(
+                    "PARROT_TEST_FSYNC_MARKER",
+                    root.path().join(format!("arm-{i}")),
+                );
+            }
+            command
+                .stderr(std::fs::File::create(root.path().join(format!("node-{i}.log"))).unwrap())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
     for child in &mut children {
         ready(child).await;
     }
@@ -713,9 +772,55 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
     .await
     .unwrap();
     assert!(leader_term >= old_term);
-    children[leader].start_kill().unwrap();
-    let killed = children[leader].wait().await.unwrap();
-    assert_eq!(killed.signal(), Some(9), "must kill the observed leader");
+    #[cfg(target_os = "linux")]
+    let uncertain = DirCmd::Upsert {
+        node: "disk-retry".into(),
+        endpoints: vec!["x".repeat(2048); 8],
+    };
+    match failure {
+        LeaderFailure::Kill => {
+            children[leader].start_kill().unwrap();
+            let killed = children[leader].wait().await.unwrap();
+            assert_eq!(killed.signal(), Some(9), "must kill the observed leader");
+        }
+        #[cfg(target_os = "linux")]
+        fault => {
+            let expected_errno = match fault {
+                LeaderFailure::Full => {
+                    disk::fill(disks[leader].path());
+                    libc::ENOSPC
+                }
+                #[cfg(all(target_env = "gnu", not(target_feature = "crt-static")))]
+                LeaderFailure::Sync => {
+                    std::fs::File::create_new(root.path().join(format!("arm-{leader}"))).unwrap();
+                    libc::EIO
+                }
+                LeaderFailure::Kill => unreachable!(),
+            };
+            let failed = directory
+                .submit(&routes[leader], "uncertain", &uncertain, timeout)
+                .await;
+            assert!(
+                failed.is_err(),
+                "failed disk acknowledged submission: {failed:?}"
+            );
+            let exit = tokio::time::timeout(timeout, children[leader].wait())
+                .await
+                .expect("failed owner still serving")
+                .unwrap();
+            let log =
+                std::fs::read_to_string(root.path().join(format!("node-{leader}.log"))).unwrap();
+            assert_eq!(exit.code(), Some(1), "{log}");
+            assert!(
+                log.contains("Directory owner terminated")
+                    && log.contains(&format!("os error {expected_errno})")),
+                "{log}"
+            );
+            eprintln!(
+                "disk={failure:?} leader={leader} term={leader_term} reply={failed:?} exit={log}"
+            );
+        }
+    }
     let recovered = client.read_value("entity", timeout).await.unwrap();
     assert!(
         matches!(recovered, OwnershipStatus::Applied { term, outcome: OwnershipOutcome::ValueObserved { ownership: Some(record), value: Some(current) }, .. } if term > leader_term && record == old_owner && current == value)
@@ -807,6 +912,10 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
     assert!(
         matches!(client.read_value("entity", timeout).await.unwrap(), OwnershipStatus::Applied { outcome: OwnershipOutcome::ValueObserved { ownership: Some(record), value: Some(current) }, .. } if record == next_owner && current == final_value)
     );
+    #[cfg(target_os = "linux")]
+    if matches!(failure, LeaderFailure::Full) {
+        std::fs::remove_file(disks[leader].path().join("filler")).unwrap();
+    }
     children[leader] = start(&configs[leader]);
     ready(&mut children[leader]).await;
     let update_command = OwnershipCommand::WriteValue {
@@ -831,6 +940,12 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
     })
     .await
     .expect("restarted former leader must apply the exact new committed result");
+    #[cfg(target_os = "linux")]
+    if !matches!(failure, LeaderFailure::Kill) {
+        // Resolve the interrupted submission under its original identity. Check
+        // the exact proof on every original disk, then perform another mutation.
+        disk::retry(&directory, &routes, &uncertain, timeout).await;
+    }
     transport.shutdown().await.unwrap();
     assert_eq!(transport.callbacks.len(), 0);
     for child in &mut children {

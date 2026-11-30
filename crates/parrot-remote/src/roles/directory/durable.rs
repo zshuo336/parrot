@@ -112,7 +112,7 @@ pub struct DurableDirectory {
     automatic_snapshots: bool,
     last_snapshot_attempt: LogIndex,
     applied_command_bytes: usize,
-    failed: bool,
+    failure: Option<String>,
     peers: Vec<NodeId>,
     identity: Arc<()>,
     requests: Requests,
@@ -231,7 +231,7 @@ impl DurableDirectory {
             automatic_snapshots,
             last_snapshot_attempt: 0,
             applied_command_bytes: 0,
-            failed: false,
+            failure: None,
             peers: members,
             identity: Arc::new(()),
             requests: HashMap::new(),
@@ -836,7 +836,12 @@ impl DurableDirectory {
         self.applied
     }
     pub fn is_closed(&self) -> bool {
-        self.failed || self.raft.is_closed()
+        self.failure.is_some() || self.raft.is_closed()
+    }
+    pub(super) fn failure_reason(&self) -> Option<&str> {
+        self.failure
+            .as_deref()
+            .or_else(|| self.raft.failure_reason())
     }
     fn check(&self) -> Result<(), DurableDirectoryError> {
         if self.is_closed() {
@@ -855,7 +860,7 @@ impl DurableDirectory {
             let restored = match checkpoint::decode(snapshot) {
                 Ok(restored) => restored,
                 Err(error) => {
-                    self.failed = true;
+                    self.failure = Some(error.to_string());
                     return Err(error.into());
                 }
             };
@@ -883,7 +888,7 @@ impl DurableDirectory {
         let commands = match self.prepare_requests() {
             Ok(commands) => commands,
             Err(e) => {
-                self.failed = true;
+                self.failure = Some(e.to_string());
                 return Err(e);
             }
         };
