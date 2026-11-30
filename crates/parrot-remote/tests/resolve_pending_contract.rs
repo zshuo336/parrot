@@ -145,9 +145,11 @@ async fn absence_fences_overlapping_positive_and_fresh_query_can_revalidate() {
     let lookup = || ingress.resolve_remote(&source, "k", 0, Duration::from_secs(3));
     let mut old = Box::pin(lookup());
     let mut current = Box::pin(lookup());
+    let mut same_absence = Box::pin(lookup());
     assert!(futures::poll!(&mut old).is_pending());
     assert!(futures::poll!(&mut current).is_pending());
     let old_query = rx.recv().await.unwrap();
+    assert!(futures::poll!(&mut same_absence).is_pending());
     let mut missing = reply(&rx.recv().await.unwrap(), 1, 60);
     missing.payload = resolve::encode_response(&Response {
         key: "k".into(),
@@ -155,8 +157,12 @@ async fn absence_fences_overlapping_positive_and_fresh_query_can_revalidate() {
     })
     .unwrap()
     .into();
+    let mut other_missing = missing.clone();
+    other_missing.header.correlation_id = rx.recv().await.unwrap().header.correlation_id;
     ingress.dispatch(missing, &source, "dir").await;
     assert!(current.await.unwrap().is_none());
+    ingress.dispatch(other_missing, &source, "dir").await;
+    assert!(same_absence.await.unwrap().is_none());
     ingress
         .dispatch(reply(&old_query, 1, 60), &source, "dir")
         .await;

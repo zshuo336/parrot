@@ -422,10 +422,16 @@ struct ResolvePending {
     key: String,
     cache_key: String,
     min_version: u64,
-    invalidated: bool,
-    // Absence carries no version and cannot supersede an overlapping result.
-    saw_positive: bool,
+    fence: ResolveFence,
     identity: Arc<()>,
+}
+
+#[derive(PartialEq)]
+enum ResolveFence {
+    Open,
+    Present,
+    Absent,
+    Invalidated,
 }
 
 impl ResolvePending {
@@ -1335,14 +1341,13 @@ impl Ingress {
             return;
         }
         let response = response.unwrap();
-        if pending.invalidated
-            || response
-                .entry
-                .as_ref()
-                .map_or(pending.saw_positive, |entry| {
-                    entry.version < pending.min_version
-                })
-        {
+        let stale = match &response.entry {
+            Some(entry) => {
+                pending.fence == ResolveFence::Absent || entry.version < pending.min_version
+            }
+            None => pending.fence == ResolveFence::Present,
+        };
+        if pending.fence == ResolveFence::Invalidated || stale {
             drop(pending_map);
             pending.notify(Some(ReplyPayload::Err(
                 ErrCode::DirectoryStale,
@@ -1351,17 +1356,16 @@ impl Ingress {
             return;
         }
         let mut cache = self.resolve_cache.lock().unwrap();
-        for slot in pending_map
-            .values_mut()
-            .filter(|slot| slot.cache_key == pending.cache_key)
-        {
+        for slot in pending_map.values_mut().filter(|slot| {
+            slot.cache_key == pending.cache_key && slot.fence != ResolveFence::Invalidated
+        }) {
             if let Some(entry) = &response.entry {
                 slot.min_version = slot.min_version.max(entry.version);
-                slot.saw_positive = true;
+                slot.fence = ResolveFence::Present;
             } else {
                 // The authority did not supply a deletion version. A concurrent
                 // lookup must retry before publishing another route.
-                slot.invalidated = true;
+                slot.fence = ResolveFence::Absent;
             }
         }
         if let Some(entry) = &response.entry {
@@ -1423,7 +1427,7 @@ impl Ingress {
                     .values_mut()
                     .filter(|slot| slot.cache_key == cache_key)
                 {
-                    slot.invalidated = true;
+                    slot.fence = ResolveFence::Invalidated;
                 }
                 self.resolve_cache
                     .lock()
@@ -1505,8 +1509,7 @@ impl Ingress {
                     key: key.to_owned(),
                     cache_key,
                     min_version,
-                    invalidated: false,
-                    saw_positive: false,
+                    fence: ResolveFence::Open,
                     identity: identity.clone(),
                 },
             );
