@@ -1692,6 +1692,8 @@ heartbeat_max_loss = 3
 outbound_queue = 512
 inbound_ask_capacity = 19
 inbound_ask_bytes = 98304
+inbound_ask_per_source = 7
+inbound_ask_bytes_per_source = 24576
 inbound_dispatch_capacity = 23
 inbound_dispatch_per_connection = 5
 inbound_dispatch_bytes = 131072
@@ -1830,6 +1832,8 @@ rpc_timeout_ms = 2400
         assert_eq!(r.remote.transport.outbound_queue, 512);
         assert_eq!(r.remote.transport.inbound_ask_capacity, 19);
         assert_eq!(r.remote.transport.inbound_ask_bytes, 98304);
+        assert_eq!(r.remote.transport.inbound_ask_per_source, 7);
+        assert_eq!(r.remote.transport.inbound_ask_bytes_per_source, 24576);
         assert_eq!(r.remote.transport.inbound_dispatch_capacity, 23);
         assert_eq!(r.remote.transport.inbound_dispatch_per_connection, 5);
         assert_eq!(r.remote.transport.inbound_dispatch_bytes, 131072);
