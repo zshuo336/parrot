@@ -46,9 +46,13 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
     let mut retry_drain = false;
     loop {
         tokio::time::sleep(INTERVAL).await;
-        let (routes, active) = {
+        let (routes, configured, active) = {
             let placement = shared.placement.read().unwrap_or_else(|e| e.into_inner());
-            (placement.routes.clone(), placement.ring.nodes())
+            (
+                placement.routes.clone(),
+                placement.configured.clone(),
+                placement.ring.nodes(),
+            )
         };
         if !observed
             .as_ref()
@@ -91,7 +95,11 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
         let Ok(ring) = HashRing::try_new(&available, 256) else {
             continue;
         };
-        let placement = Placement { routes, ring };
+        let placement = Placement {
+            routes,
+            configured,
+            ring: Arc::new(ring),
+        };
         let result = shared
             .control(|reply| Command::Refresh(placement, reply), false)
             .await;

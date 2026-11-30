@@ -195,7 +195,8 @@ impl ShardEntity {
 pub type ShardFactory = Arc<dyn Fn(ShardEntity) -> ActorResult<RuntimeActor> + Send + Sync>;
 
 struct Placement {
-    ring: HashRing,
+    configured: Arc<HashRing>,
+    ring: Arc<HashRing>,
     routes: Arc<BTreeMap<String, NodeAddr>>,
 }
 impl Placement {
@@ -215,8 +216,10 @@ impl Placement {
         }
         let ring = HashRing::try_new(&routes.keys().cloned().collect::<Vec<_>>(), 256)
             .map_err(|e| error(e.to_string()))?;
+        let configured = Arc::new(ring);
         Ok(Self {
-            ring,
+            ring: configured.clone(),
+            configured,
             routes: Arc::new(routes),
         })
     }
@@ -648,9 +651,9 @@ enum Entity {
         replace: bool,
     },
     Owned(OwnershipRecord),
-    // Retired locally after observing a newer generation. Preserve that fact
-    // across requests while the successor still holds the key.
-    Superseded(OwnershipRecord),
+    // The source generation was consumed elsewhere. This worker owns no
+    // child or ticket, including when its first CAS lost to another host.
+    WaitingForSuccessor(u64),
     Active {
         record: OwnershipRecord,
         actor: Owned<BoxedActorRef>,
@@ -661,15 +664,8 @@ enum Entity {
         request: String,
     },
 }
-#[derive(Clone)]
-struct Recovery {
-    retired: OwnershipRecord,
-    successor: OwnershipRecord,
-}
-
 struct EntityHost {
-    recycle: Arc<OnceLock<Recovery>>,
-    recovery_guard: Option<OwnershipRecord>,
+    recycle: Arc<OnceLock<OwnershipRecord>>,
     observed_pulse: Option<(u64, String, tokio::time::Instant)>,
     placement: Arc<RwLock<Placement>>,
     fencing: fence::Fencing,
@@ -683,18 +679,22 @@ struct EntityHost {
     authority_slots: Arc<Semaphore>,
 }
 impl EntityHost {
-    fn discard_claim(&mut self, key: &str) {
-        self.entities.remove(key);
-        if let Some(record) = &self.recovery_guard {
-            self.entities
-                .insert(key.into(), Entity::Superseded(record.clone()));
+    fn discard_claim(&mut self, key: &str, expected: Option<u64>) {
+        if self.fencing.allows_takeover() {
+            self.entities.insert(
+                key.into(),
+                Entity::WaitingForSuccessor(expected.unwrap_or(0)),
+            );
+        } else {
+            self.entities.remove(key);
         }
     }
     async fn claim(&mut self, key: &str) -> ActorResult<()> {
         let _authority = if matches!(self.entities.get(key), None | Some(Entity::Claim { .. })) {
             Some(
                 self.authority_slots
-                    .acquire()
+                    .clone()
+                    .acquire_owned()
                     .await
                     .map_err(|_| ActorError::Stopped)?,
             )
@@ -718,6 +718,21 @@ impl EntityHost {
                 } => match ownership {
                     None => (None, false),
                     Some(record) if record.holder.is_none() || self.fencing.allows_takeover() => {
+                        // The first failover may fence the configured primary. A
+                        // cold worker must also respect a live fallback owner.
+                        let fallback = record.holder.as_ref().is_some_and(|holder| {
+                            let placement =
+                                self.placement.read().unwrap_or_else(|e| e.into_inner());
+                            holder != &self.node
+                                && placement.configured.contains(holder)
+                                && placement.configured.node(key) != Some(holder)
+                        });
+                        if fallback
+                            && self.fencing.before_claim(&self.node, self.timeout).await?
+                            && !self.successor_unavailable(&record).await?
+                        {
+                            return Err(error("shard generation superseded"));
+                        }
                         (Some(record.generation), record.holder.is_some())
                     }
                     Some(_) => {
@@ -771,16 +786,15 @@ impl EntityHost {
                     ..
                 } if record.holder.as_deref() == Some(&self.node) => {
                     self.entities.insert(key.into(), Entity::Owned(record));
-                    self.recovery_guard = None;
                 }
                 OwnershipStatus::Retired => {
-                    self.discard_claim(key);
+                    self.discard_claim(key, *expected);
                     return Err(error(
                         "shard claim receipt retired; ownership must be observed again",
                     ));
                 }
                 OwnershipStatus::Applied { .. } | OwnershipStatus::Conflict => {
-                    self.discard_claim(key);
+                    self.discard_claim(key, *expected);
                     return Err(error("shard claim rejected"));
                 }
                 _ => return Err(error("shard claim is unresolved")),
@@ -798,30 +812,19 @@ impl EntityHost {
             return Err(error("shard generation superseded"));
         }
         self.claim(key).await?;
-        if let Some(Entity::Active { record, .. } | Entity::Superseded(record)) =
-            self.entities.get(key)
-        {
-            if self.fencing.allows_takeover() {
-                let record = record.clone();
-                let current = {
-                    let _authority = self
-                        .authority_slots
-                        .acquire()
-                        .await
-                        .map_err(|_| ActorError::Stopped)?;
-                    self.authority
-                        .observe(&record.resource, self.timeout)
-                        .await
-                        .map_err(|e| error(e.to_string()))?
-                };
-                let OwnershipStatus::Applied {
-                    outcome: OwnershipOutcome::Observed(Some(current)),
-                    ..
-                } = current
-                else {
-                    return Err(error("invalid shard ownership observation"));
-                };
-                self.check_generation(key, &record, &current).await?;
+        if self.fencing.allows_takeover() {
+            match self.entities.get(key) {
+                Some(Entity::WaitingForSuccessor(source)) => {
+                    let source = *source;
+                    let current = self.observe_generation(key).await?;
+                    self.wait_for_successor(key, source, &current).await?;
+                }
+                Some(Entity::Active { record, .. }) => {
+                    let record = record.clone();
+                    let current = self.observe_generation(key).await?;
+                    self.check_generation(key, &record, &current).await?;
+                }
+                _ => {}
             }
         }
         if let Some(Entity::Owned(record)) = self.entities.get(key) {
@@ -882,6 +885,26 @@ impl EntityHost {
             _ => Err(error("shard generation is retiring")),
         }
     }
+    async fn observe_generation(&self, key: &str) -> ActorResult<OwnershipRecord> {
+        let resource = format!("{}{key}", self.prefix);
+        let _authority = self
+            .authority_slots
+            .acquire()
+            .await
+            .map_err(|_| ActorError::Stopped)?;
+        match self
+            .authority
+            .observe(&resource, self.timeout)
+            .await
+            .map_err(|e| error(e.to_string()))?
+        {
+            OwnershipStatus::Applied {
+                outcome: OwnershipOutcome::Observed(Some(current)),
+                ..
+            } if current.resource == resource => Ok(current),
+            _ => Err(error("invalid shard ownership observation")),
+        }
+    }
     async fn check_generation(
         &mut self,
         key: &str,
@@ -897,22 +920,29 @@ impl EntityHost {
         if successor.resource != record.resource || successor.generation <= record.generation {
             return Err(error("superseding shard generation not confirmed"));
         }
-        if !matches!(self.entities.get(key), Some(Entity::Superseded(_))) {
-            if let Some(Entity::Active { actor, .. }) = self.entities.get(key) {
-                stop_for_owned_cleanup(actor.get().as_ref()).await?;
-            }
-            // Installing NULL for the old epoch cannot revoke its successor.
-            self.fencing.install(record, false, self.timeout).await?;
-            self.entities
-                .insert(key.into(), Entity::Superseded(record.clone()));
+        if let Some(Entity::Active { actor, .. }) = self.entities.get(key) {
+            stop_for_owned_cleanup(actor.get().as_ref()).await?;
+        }
+        // Only a worker which held this generation may retire its ticket.
+        self.fencing.install(record, false, self.timeout).await?;
+        self.entities
+            .insert(key.into(), Entity::WaitingForSuccessor(record.generation));
+        self.wait_for_successor(key, record.generation, successor)
+            .await
+    }
+    async fn wait_for_successor(
+        &mut self,
+        key: &str,
+        source: u64,
+        successor: &OwnershipRecord,
+    ) -> ActorResult<()> {
+        if successor.generation <= source {
+            return Err(error("superseding shard generation not confirmed"));
         }
         if self.successor_unavailable(successor).await? {
             self.entities.remove(key);
             // The next worker may consume only this exact observed generation.
-            let _ = self.recycle.set(Recovery {
-                retired: record.clone(),
-                successor: successor.clone(),
-            });
+            let _ = self.recycle.set(successor.clone());
         }
         Err(error("shard generation superseded"))
     }
@@ -944,7 +974,7 @@ impl EntityHost {
         Ok(false)
     }
     async fn retire(&mut self, key: &str) -> ActorResult<()> {
-        if matches!(self.entities.get(key), Some(Entity::Superseded(_))) {
+        if matches!(self.entities.get(key), Some(Entity::WaitingForSuccessor(_))) {
             self.entities.remove(key);
             return Ok(());
         }

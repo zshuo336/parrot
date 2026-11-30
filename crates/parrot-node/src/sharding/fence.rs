@@ -44,15 +44,17 @@ impl Fencing {
             Err(_) => Err(error("shard host heartbeat unavailable")),
         }
     }
-    pub(super) async fn before_claim(&self, node: &str, timeout: Duration) -> ActorResult<()> {
+    // Returns whether the presence migration is available on this host.
+    pub(super) async fn before_claim(&self, node: &str, timeout: Duration) -> ActorResult<bool> {
         #[cfg(feature = "postgres")]
         if let Self::Postgres { registered, .. } = self {
             if !registered.load(Ordering::Acquire) {
-                self.publish_pulse(node, timeout).await?;
+                return self.publish_pulse(node, timeout).await;
             }
+            return Ok(true);
         }
         let _ = (node, timeout);
-        Ok(())
+        Ok(false)
     }
     pub(super) async fn heartbeat(&self, node: &str, timeout: Duration) {
         #[cfg(feature = "postgres")]

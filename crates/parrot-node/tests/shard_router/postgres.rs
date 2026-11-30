@@ -10,7 +10,13 @@ pub(super) async fn install(
     config: ShardConfig,
     events: Arc<Events>,
 ) -> ShardRouter {
-    let host = pool("PARROT_TEST_PG_HOST").await;
+    let options = std::env::var("PARROT_TEST_PG_HOST")
+        .unwrap()
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap();
+    let host = PgPool::connect_with(options.application_name(&node.remote.config.node_id))
+        .await
+        .unwrap();
     let business = pool("PARROT_TEST_PG_BUSINESS").await;
     node.install_postgres_shards(
         config,

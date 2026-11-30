@@ -23,7 +23,7 @@ async fn recover_after_partition_successor_dies_before_release() {
 
 // Each relay forwards encrypted bytes to exactly one fixture listener. Changing
 // the switch closes existing streams and gates new connections on both sides.
-async fn relay(member: &NodeAddr, mut split: watch::Receiver<bool>) -> NodeAddr {
+pub(super) async fn relay(member: &NodeAddr, mut split: watch::Receiver<bool>) -> NodeAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let route = NodeAddr::tcp(&member.node_id, listener.local_addr().unwrap());
     let endpoint = member.addr;

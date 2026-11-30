@@ -35,6 +35,9 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 const WAIT: Duration = Duration::from_secs(10);
+#[cfg(feature = "postgres")]
+#[path = "shard_router/competition.rs"]
+mod competition;
 #[path = "shard_router/concurrency.rs"]
 mod concurrency;
 #[cfg(unix)]
@@ -71,6 +74,17 @@ impl Actor for Control {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if let Some(NGet(key)) = message.downcast_ref::<NGet>() {
+                let created = self
+                    .events
+                    .created
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(entity, _, _)| entity == key)
+                    .count();
+                return Ok(Box::new(NTotal(created as u64)) as BoxedMessage);
+            }
             if message.is::<NGetTotal>() {
                 return Ok(
                     Box::new(NTotal(self.events.dropped.load(Ordering::SeqCst) as u64))
@@ -307,6 +321,10 @@ enum Scenario {
     Partition,
     #[cfg(feature = "postgres")]
     SuccessorLoss,
+    #[cfg(feature = "postgres")]
+    Competition {
+        seed_owner: bool,
+    },
 }
 async fn process_contract(scenario: Scenario) {
     use parrot_remote::sharding::HashRing;
@@ -322,7 +340,10 @@ async fn process_contract(scenario: Scenario) {
     #[cfg(feature = "postgres")]
     let third = matches!(
         scenario,
-        Scenario::CrashRejoin | Scenario::Partition | Scenario::SuccessorLoss
+        Scenario::CrashRejoin
+            | Scenario::Partition
+            | Scenario::SuccessorLoss
+            | Scenario::Competition { .. }
     );
     #[cfg(not(feature = "postgres"))]
     let third = false;
@@ -391,6 +412,14 @@ async fn process_contract(scenario: Scenario) {
     remote.start().await.unwrap();
     let authority =
         OwnershipClusterClient::new(remote.clone(), "router-process", vec![peer.clone()]).unwrap();
+    #[cfg(feature = "postgres")]
+    if let Scenario::Competition { seed_owner } = scenario {
+        drop(sockets);
+        competition::exercise(&remote, &authority, &members, &peer, &configs, seed_owner).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
     #[cfg(feature = "postgres")]
     if matches!(scenario, Scenario::Partition | Scenario::SuccessorLoss) {
         drop(sockets);

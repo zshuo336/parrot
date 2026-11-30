@@ -39,7 +39,7 @@ struct Cell {
     sender: mpsc::Sender<Queued>,
     idle: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
-    recycle: Arc<OnceLock<Recovery>>,
+    recycle: Arc<OnceLock<OwnershipRecord>>,
     active: Arc<AtomicUsize>,
 }
 impl Cell {
@@ -142,8 +142,8 @@ impl Host {
                     key.to_owned(),
                     Entity::Claim {
                         request: id(),
-                        expected: Some(proof.successor.generation),
-                        replace: proof.successor.holder.is_some(),
+                        expected: Some(proof.generation),
+                        replace: proof.holder.is_some(),
                     },
                 );
             }
@@ -151,7 +151,6 @@ impl Host {
                 key: key.into(),
                 core: EntityHost {
                     recycle: recycle.clone(),
-                    recovery_guard: recovery.map(|proof| proof.retired),
                     observed_pulse: None,
                     placement: self.placement.clone(),
                     fencing: self.fencing.clone(),
@@ -449,11 +448,7 @@ impl Actor for EntityWorker {
                             let result = self.core.work(&self.key, &mut work.message, ctx).await;
                             self.idle.store(
                                 self.core.entities.is_empty()
-                                    && self
-                                        .core
-                                        .recycle
-                                        .get()
-                                        .is_none_or(|r| r.successor.holder.is_none()),
+                                    && self.core.recycle.get().is_none_or(|r| r.holder.is_none()),
                                 Ordering::Release,
                             );
                             work.complete(result);
