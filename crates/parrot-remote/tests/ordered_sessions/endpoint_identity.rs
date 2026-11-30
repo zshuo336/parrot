@@ -28,7 +28,7 @@ impl LocalLookup for AliasLookup {
 
 #[tokio::test]
 async fn endpoint_lookup_follows_authorized_aliases_and_observes_remapping() {
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("resolve-hub");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };
@@ -124,7 +124,7 @@ struct Replaceable(RwLock<Target>);
 
 #[tokio::test]
 async fn mtls_hub_alias_close_cannot_cancel_a_reopened_direct_session() {
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("shared-tls-hub");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };
@@ -576,7 +576,7 @@ async fn alias_delivery_when_only_the_alias_owner_has_the_final_route() {
 
 #[tokio::test]
 async fn two_alias_edges_admit_and_retire_over_mtls_tcp() {
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("chain-hub");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };
@@ -652,7 +652,7 @@ struct TwoActors(Target, Target);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restarted_alias_can_retire_only_the_original_receiver_and_actor_path() {
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("restart-hub");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };
@@ -851,7 +851,7 @@ async fn retiring_active_sibling_preserves_admitted_actor_work() {
 
 #[tokio::test]
 async fn closing_a_routed_alias_retires_only_its_final_actor_over_mtls() {
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("scope-hub");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };
@@ -920,7 +920,7 @@ impl LocalLookup for HeldLookup {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retiring_one_sender_over_a_tls_alias_preserves_the_other_senders_queue() {
     use parrot_api::sender::ActorSender;
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("sender-alias");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };

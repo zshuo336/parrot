@@ -183,7 +183,11 @@ impl super::OwnedTransport for QuicTransport {
                 "credential reload requires mTLS".into(),
             ));
         }
-        crate::tls::validate_local_identity(cfg, &self.handshake.node_id)?;
+        crate::tls::validate_local_role(
+            cfg,
+            &self.handshake.node_id,
+            self.handshake.topology_role,
+        )?;
         self.crypto.replace(mtls_crypto(cfg)?, cfg.has_crls()?)
     }
     fn close_admission(&self) {

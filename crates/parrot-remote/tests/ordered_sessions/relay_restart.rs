@@ -86,7 +86,7 @@ fn close(reference: &RemoteActorRef) -> tokio::task::JoinHandle<ActorResult<()>>
 }
 
 async fn restart(cancel_before_exit: bool) {
-    let pki = pki::Pki::new();
+    let pki = pki::Pki::new().with_hub(HUB);
     let credentials = pki.node(HUB);
     let original = tempfile::tempdir().unwrap();
     let replacement = tempfile::tempdir().unwrap();

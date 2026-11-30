@@ -3,7 +3,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_hub_requests_retires_forwarded_close_without_certifying_delivery_cleanup() {
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("drain-hub");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };

@@ -44,7 +44,7 @@ async fn trial(
 }
 
 async fn measure(routed: bool) {
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("bench-hub");
     let config = |name: &str| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };

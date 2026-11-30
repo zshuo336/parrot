@@ -276,7 +276,7 @@ async fn destination_actor_shared_ticket_fences_sender_upgrade() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_direct_link_keeps_actor_fifo_and_sibling_progress_through_tls_hub() {
     use parrot_remote::topology::{TopologyConfig, TopologyMode};
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("fifo-hub");
     let config = |name| {
         RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(name), [])
     };

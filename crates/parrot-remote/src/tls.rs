@@ -315,11 +315,19 @@ pub fn client_connector(cfg: &TlsConfig) -> Result<TlsConnector, RemoteError> {
 }
 /// Node IDs in mTLS mode must also be usable as the TLS server name/SAN.
 pub(crate) fn validate_local_identity(cfg: &TlsConfig, node: &str) -> Result<(), RemoteError> {
+    validate_local_role(cfg, node, crate::handshake::TopologyRole::Normal)
+}
+
+pub(crate) fn validate_local_role(
+    cfg: &TlsConfig,
+    node: &str,
+    role: crate::handshake::TopologyRole,
+) -> Result<(), RemoteError> {
     cfg.validate_size()?;
     ServerName::try_from(node.to_string()).map_err(|e| {
         RemoteError::Transport(format!("mTLS node ID must be a valid TLS server name: {e}"))
     })?;
-    verify_node_identity(&load_certs(&cfg.cert_pem)?, node)
+    verify_node_role(&load_certs(&cfg.cert_pem)?, node, role)
 }
 
 /// TCP 流 → TLS 流（connect 侧）。
@@ -361,6 +369,21 @@ pub fn verify_node_identity(
     peer_certs: &[CertificateDer<'_>],
     claimed_node_id: &str,
 ) -> Result<(), RemoteError> {
+    verify_node_role(
+        peer_certs,
+        claimed_node_id,
+        crate::handshake::TopologyRole::Normal,
+    )
+}
+
+/// Check the HELLO identity and topology role against the authenticated leaf.
+/// Only the issuing CA can grant a privileged topology role.
+pub fn verify_node_role(
+    peer_certs: &[CertificateDer<'_>],
+    claimed_node_id: &str,
+    role: crate::handshake::TopologyRole,
+) -> Result<(), RemoteError> {
+    use crate::handshake::TopologyRole;
     let Some(cert) = peer_certs.first() else {
         return Err(RemoteError::Transport(
             "mTLS: peer presented no certificate".into(),
@@ -394,7 +417,23 @@ pub fn verify_node_identity(
             "mTLS: node_id mismatch (cert CN={cn:?}, handshake={claimed_node_id:?})"
         )));
     }
-    Ok(())
+    let required = match role {
+        TopologyRole::Normal => return Ok(()),
+        TopologyRole::Hub => "parrot-role:hub",
+        TopologyRole::Border => "parrot-role:border",
+        TopologyRole::Directory => "parrot-role:directory",
+    };
+    if parsed
+        .subject()
+        .iter_organizational_unit()
+        .any(|ou| ou.as_str() == Ok(required))
+    {
+        Ok(())
+    } else {
+        Err(RemoteError::Handshake(format!(
+            "mTLS: leaf certificate lacks topology grant {required}"
+        )))
+    }
 }
 
 #[cfg(test)]

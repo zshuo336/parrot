@@ -119,7 +119,7 @@ async fn sensor(per_tick: usize) {
 async fn shared_hub_batches_independent_admissions_with_individual_receipts() {
     const SENDERS: usize = 12;
     const PER_SENDER: usize = 12;
-    let pki = Pki::new();
+    let pki = Pki::new().with_hub("batch-hub");
     let config = |name: &str, listen| RemoteConfig::tcp(name, listen).with_mtls(pki.node(name), []);
     let (activity, mut rx) = state();
     let (capture, mut records) = FrameCapture::channel(CaptureLimits {

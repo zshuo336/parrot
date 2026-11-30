@@ -1003,6 +1003,9 @@ impl Ingress {
                     back.close();
                     return;
                 }
+                if !back.may_advertise_route() {
+                    return;
+                }
                 // 方案 A 学习通道（07 §6.2）：hub 告知目标直连地址 → 记入
                 // 学习缓存，由 direct_dialer 后台拨号（不阻塞分发循环）。
                 match Frame::parse_route_hint(&frame.payload) {

@@ -63,7 +63,7 @@ enum Route {
 
 async fn recover(route: Route) {
     let directory = tempfile::tempdir().unwrap();
-    let pki = crate::pki::Pki::new();
+    let pki = crate::pki::Pki::new().with_hub("alias-hub");
     let source_tls = pki.node("recovery-source");
     let alias_tls = pki.node("alias-hub");
     for (name, pem) in [

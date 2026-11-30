@@ -300,7 +300,7 @@ impl Wire {
             .into());
         }
         if let Some(certs) = certs {
-            parrot_remote::tls::verify_node_identity(&certs, &ack.node_id)?;
+            parrot_remote::tls::verify_node_role(&certs, &ack.node_id, ack.topology_role)?;
         }
         parrot_remote::handshake::negotiate_caps(
             parrot_remote::handshake::caps::BIN,

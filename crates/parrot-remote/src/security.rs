@@ -129,7 +129,11 @@ impl PeerTrust {
     pub(crate) fn expecting(self, node: &str) -> Self {
         Self::Expected(Box::new(self), node.to_owned())
     }
-    pub(crate) fn verify(&self, claim: &str) -> Result<(), RemoteError> {
+    pub(crate) fn verify(
+        &self,
+        claim: &str,
+        role: crate::handshake::TopologyRole,
+    ) -> Result<(), RemoteError> {
         parrot_config::endpoint::validate_node_id(claim).map_err(|error| {
             RemoteError::Handshake(format!("invalid peer node identity: {error}"))
         })?;
@@ -140,9 +144,9 @@ impl PeerTrust {
                         "node identity mismatch: expected node {expected:?}, received {claim:?}"
                     )));
                 }
-                trust.verify(claim)
+                trust.verify(claim, role)
             }
-            Self::Certificates(certs, _) => crate::tls::verify_node_identity(certs, claim),
+            Self::Certificates(certs, _) => crate::tls::verify_node_role(certs, claim, role),
             _ => Ok(()),
         }
     }

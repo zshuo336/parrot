@@ -191,7 +191,11 @@ impl super::OwnedTransport for TcpTransport {
             .tls
             .as_ref()
             .ok_or_else(|| RemoteError::Transport("credential reload requires mTLS".into()))?;
-        crate::tls::validate_local_identity(cfg, &self.handshake.node_id)?;
+        crate::tls::validate_local_role(
+            cfg,
+            &self.handshake.node_id,
+            self.handshake.topology_role,
+        )?;
         live.replace(
             (
                 crate::tls::server_acceptor(cfg)?,

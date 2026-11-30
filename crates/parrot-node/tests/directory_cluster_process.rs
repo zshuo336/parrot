@@ -123,19 +123,25 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
 };
-fn certificates(root: &Path, names: &[&str]) {
+fn certificates(root: &Path, voters: &[&str], writer: &str) {
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let key = rcgen::KeyPair::generate().unwrap();
     let ca = params.self_signed(&key).unwrap().pem();
     std::fs::write(root.join("ca.pem"), ca).unwrap();
     let issuer = rcgen::Issuer::new(params, key);
-    for name in names {
+    for name in voters.iter().copied().chain(std::iter::once(writer)) {
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, *name);
+            .push(rcgen::DnType::CommonName, name);
+        if voters.contains(&name) {
+            params.distinguished_name.push(
+                rcgen::DnType::OrganizationalUnitName,
+                "parrot-role:directory",
+            );
+        }
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = params.signed_by(&key, &issuer).unwrap();
         std::fs::write(root.join(format!("{name}.pem")), certificate.pem()).unwrap();
@@ -216,7 +222,7 @@ async fn three_standard_assemblies_replicate_through_real_actors_and_recover_a_k
     std::fs::create_dir(&root).unwrap();
     let names = ["standard-a.test", "standard-b.test", "standard-c.test"];
     let writer = "standard-writer.test";
-    certificates(&root, &[names[0], names[1], names[2], writer]);
+    certificates(&root, &names, writer);
     let mut reserved = cluster_ports();
     let addresses: Vec<_> = reserved
         .iter()
@@ -594,7 +600,7 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
     let root = tempfile::tempdir().unwrap();
     let names = ["failover-a.test", "failover-b.test", "failover-c.test"];
     let writer = "failover-writer.test";
-    certificates(root.path(), &[names[0], names[1], names[2], writer]);
+    certificates(root.path(), &names, writer);
     let reserved = cluster_ports();
     let addresses: Vec<_> = reserved
         .iter()

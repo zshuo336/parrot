@@ -43,6 +43,7 @@ pub struct FrameSender {
     peer_node: Arc<PeerState>,
     cancelled: tokio_util::sync::CancellationToken,
     authentication: crate::security::PeerAuthentication,
+    peer_role: crate::handshake::TopologyRole,
     peer_capabilities: u32,
     negotiated_capabilities: u32,
     /// Immutable bound negotiated by this connection, shared by sender clones.
@@ -93,6 +94,7 @@ impl FrameSender {
             peer_node: cell,
             cancelled: tokio_util::sync::CancellationToken::new(),
             authentication: crate::security::PeerAuthentication::Unauthenticated,
+            peer_role: crate::handshake::TopologyRole::Normal,
             peer_capabilities: 0,
             negotiated_capabilities: 0,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
@@ -106,6 +108,7 @@ impl FrameSender {
             peer_node: Arc::new(PeerState::default()),
             cancelled: tokio_util::sync::CancellationToken::new(),
             authentication: crate::security::PeerAuthentication::Unauthenticated,
+            peer_role: crate::handshake::TopologyRole::Normal,
             peer_capabilities: 0,
             negotiated_capabilities: 0,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
@@ -130,6 +133,12 @@ impl FrameSender {
     /// Authentication established by the owning transport, never by HELLO fields.
     pub fn authentication(&self) -> crate::security::PeerAuthentication {
         self.authentication
+    }
+
+    pub(crate) fn may_advertise_route(&self) -> bool {
+        use crate::handshake::TopologyRole;
+        self.authentication != crate::security::PeerAuthentication::MutualTls
+            || matches!(self.peer_role, TopologyRole::Hub | TopologyRole::Border)
     }
 
     pub fn node_id(&self) -> &str {
@@ -788,7 +797,7 @@ where
                 .await?;
                 let theirs = HandshakeBody::decode_tlv(&hs.payload)
                     .map_err(|e| RemoteError::Handshake(format!("decode: {e}")))?;
-                peer.verify(&theirs.node_id)?;
+                peer.verify(&theirs.node_id, theirs.topology_role)?;
                 let common = negotiate_caps(local_handshake.capabilities, theirs.capabilities)
                     .map_err(|e| RemoteError::Handshake(format!("{:?}", e as u8)))?;
                 let mine_ack = HandshakeAckBody {
@@ -827,7 +836,7 @@ where
             }
         };
         if matches!(side, ConnSide::Connect) {
-            peer.verify(&peer_body.node_id)?;
+            peer.verify(&peer_body.node_id, peer_body.topology_role)?;
         }
         Ok::<_, RemoteError>(peer_body)
     };
@@ -866,6 +875,7 @@ where
     let mut back_sender = FrameSender::new(tx.clone(), remote_node_id.as_str());
     back_sender.cancelled = connection_token;
     back_sender.authentication = peer.authentication();
+    back_sender.peer_role = peer_role;
     back_sender.peer_capabilities = peer_body.capabilities;
     back_sender.negotiated_capabilities = local_handshake.capabilities & peer_body.capabilities;
     back_sender.max_frame_len = local_handshake
