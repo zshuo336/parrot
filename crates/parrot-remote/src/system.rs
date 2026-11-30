@@ -53,6 +53,9 @@ pub struct RemoteConfig {
     /// Node identity to service-key grants for local and incoming discovery.
     /// Denies all registrations/subscriptions unless explicitly configured.
     pub receptionist_acl: crate::acl::AclRules,
+    /// Exact local actor address to allowed mTLS source nodes. An empty policy
+    /// denies all incoming application messages. None preserves legacy access.
+    pub actor_acl: Option<parrot_config::actor_acl::ActorAcl>,
     /// Additional relay/key grants for third-party service advertisements.
     /// These delegate provenance to the authenticated relay, not to a claimed path.
     pub receptionist_relay_acl: crate::acl::AclRules,
@@ -128,6 +131,7 @@ impl RemoteConfig {
             capture: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
+            actor_acl: None,
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -208,6 +212,7 @@ impl RemoteConfig {
             capture: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
+            actor_acl: None,
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -236,6 +241,7 @@ impl RemoteConfig {
             capture: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
+            actor_acl: None,
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -381,18 +387,22 @@ impl RemoteConfig {
                 ca_path,
                 require_crl,
                 admin_nodes,
-            } => crate::RemoteSecurity::MutualTls {
-                credentials: crate::tls::TlsConfig::from_paths(cert_path, key_path, ca_path)
-                    .and_then(|tls| {
-                        if *require_crl {
-                            tls.require_crls()
-                        } else {
-                            Ok(tls)
-                        }
-                    })
-                    .map_err(|e| config_error("remote.security", e.to_string()))?,
-                admin_nodes: admin_nodes.iter().cloned().collect(),
-            },
+                actor_acl,
+            } => {
+                cfg.actor_acl = actor_acl.clone();
+                crate::RemoteSecurity::MutualTls {
+                    credentials: crate::tls::TlsConfig::from_paths(cert_path, key_path, ca_path)
+                        .and_then(|tls| {
+                            if *require_crl {
+                                tls.require_crls()
+                            } else {
+                                Ok(tls)
+                            }
+                        })
+                        .map_err(|e| config_error("remote.security", e.to_string()))?,
+                    admin_nodes: admin_nodes.iter().cloned().collect(),
+                }
+            }
         };
         cfg.topology_role = match r.remote.node.topology_role {
             parrot_config::TopologyRoleValue::Normal => crate::handshake::TopologyRole::Normal,
@@ -551,6 +561,16 @@ impl RemoteConfig {
     }
 
     fn validate(&self) -> Result<(), RemoteError> {
+        if let Some(policy) = &self.actor_acl {
+            if !matches!(self.security, crate::RemoteSecurity::MutualTls { .. }) {
+                return Err(RemoteError::Transport(
+                    "remote.security.actor_acl requires mtls".into(),
+                ));
+            }
+            policy
+                .validate()
+                .map_err(|e| RemoteError::Transport(e.to_string()))?;
+        }
         if self.persist_sender_sessions && self.ordered_receiver_state.is_none() {
             return Err(RemoteError::Transport(
                 "persist_sender_sessions requires ordered receiver state".into(),
@@ -880,6 +900,7 @@ impl RemoteActorSystem {
                 knobs.inbound_ask_bytes,
             )?
             .with_control_policy(config.security.control_policy())
+            .with_actor_acl(config.actor_acl.clone())
             .with_reorder_limits(
                 knobs.reorder_stream_capacity,
                 knobs.reorder_frame_capacity,

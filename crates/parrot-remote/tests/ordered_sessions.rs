@@ -1,4 +1,6 @@
 use bytes::Bytes;
+#[path = "ordered_sessions/actor_acl.rs"]
+mod actor_acl;
 #[path = "ordered_sessions/admission_measurements.rs"]
 mod admission_measurements;
 #[path = "ordered_sessions/endpoint_identity.rs"]
@@ -162,7 +164,7 @@ async fn seen(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<u64>, value: u
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), receiver.recv())
             .await
-            .unwrap(),
+            .unwrap_or_else(|_| panic!("timed out waiting for message {value}")),
         Some(value)
     );
 }

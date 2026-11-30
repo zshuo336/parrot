@@ -508,6 +508,13 @@ impl Ingress {
                 .map_err(|_| ErrCode::ProtocolViolation)?;
             let control = Control::decode(&payload).map_err(|_| ErrCode::ProtocolViolation)?;
             self.ordered_origin(&control.source, &frame, back)?;
+            if !self.allows_actor(
+                ordered::route::head(&frame.path),
+                back,
+                Some(ordered::source_node(&control.source)),
+            ) {
+                return Err(ErrCode::Forbidden);
+            }
             if ordered::route::required(&frame) {
                 if !back.supports_ordered_route() {
                     return Err(ErrCode::NotRemotable);
@@ -969,6 +976,22 @@ impl Ingress {
                     &frame.path,
                     code,
                     "ordered origin rejected",
+                ));
+            }
+            return;
+        }
+        if !self.allows_actor(
+            ordered::route::head(&frame.path),
+            back,
+            Some(ordered::source_node(&data.source)),
+        ) {
+            DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
+            if admission.is_some() {
+                back.send_reply(Frame::reply_err(
+                    cid,
+                    &frame.path,
+                    ErrCode::Forbidden,
+                    "actor access denied",
                 ));
             }
             return;

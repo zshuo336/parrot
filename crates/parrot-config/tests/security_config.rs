@@ -23,6 +23,44 @@ fn security_defaults_to_local_and_rejects_ignored_credentials() {
     ] { assert!(parse(text).is_err(), "accepted {text}"); }
 }
 #[test]
+fn actor_grants_validate_exact_addresses_and_require_mtls() {
+    let security = "[remote.security]\nmode='mtls'\ncert_path='cert'\nkey_path='key'\nca_path='ca'";
+    for path in [
+        "/",
+        "/a//b",
+        "/a/../b",
+        "actix://",
+        "actix:///a",
+        "parrot://host/target",
+        "/a?b",
+        "/a#b",
+    ] {
+        assert!(
+            parse(&format!("{security}\nactor_acl={{'{path}'=['client']}}")).is_err(),
+            "{path}"
+        );
+    }
+    assert!(parse(&format!("{security}\nactor_acl={{'/actor'=['bad/node']}}")).is_err());
+    for mode in ["local", "insecure-development"] {
+        assert!(parse(&format!("[remote.security]\nmode='{mode}'\nactor_acl={{}}")).is_err());
+    }
+    let cfg = parse(&format!(
+        "{security}\nactor_acl={{'actix://Echo/instance'=['client']}}"
+    ))
+    .unwrap();
+    let RemoteSecurityResolved::MutualTls {
+        actor_acl: Some(acl),
+        ..
+    } = cfg.remote.security
+    else {
+        panic!("missing policy")
+    };
+    assert!(acl.permits("actix://Echo/instance", "client"));
+    assert!(!acl.permits("/Echo/instance", "client"));
+    assert!(!acl.permits("actix://Echo/instance", "Client"));
+}
+
+#[test]
 fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
     let mut lower = ParrotConfig::default();
     lower.remote.security = RemoteSecuritySection {
@@ -32,9 +70,13 @@ fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
         ca_path: Some("ca.pem".into()),
         require_crl: Some(true),
         admin_nodes: Some(vec!["operator".into()]),
+        actor_acl: Some(parrot_config::actor_acl::ActorAcl(
+            [("/user/echo".into(), ["operator".into()].into())].into(),
+        )),
     };
     let mut higher = ParrotConfig::default();
     higher.remote.security.admin_nodes = Some(Vec::new());
+    higher.remote.security.actor_acl = Some(Default::default());
     let result = higher.with_fallback(lower.clone()).build().unwrap();
     let RemoteSecurityResolved::MutualTls {
         cert_path,
@@ -42,6 +84,7 @@ fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
         ca_path,
         require_crl,
         admin_nodes,
+        actor_acl,
     } = result.remote.security
     else {
         panic!("lost security mode")
@@ -51,6 +94,10 @@ fn security_layers_keep_credentials_and_explicit_empty_admin_allowlist() {
         ("cert.pem", "key.pem", "ca.pem")
     );
     assert!(require_crl, "lost inherited CRL requirement");
+    assert!(
+        actor_acl.unwrap().0.is_empty(),
+        "empty policy must revoke inherited actor grants"
+    );
     assert!(
         admin_nodes.is_empty(),
         "empty allowlist must revoke lower-layer authorization"

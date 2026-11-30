@@ -307,6 +307,7 @@ const ROUTE_HINT_MAX_BYTES: usize = 1024 * 1024;
 
 pub struct Ingress {
     control_policy: crate::security::ControlPolicy,
+    actor_acl: Option<parrot_config::actor_acl::ActorAcl>,
     /// Optional application route policy. When installed, every relay path
     /// is checked before a frame is admitted to the next-hop sender. The
     /// transport still authenticates the physical peer independently.
@@ -493,6 +494,7 @@ impl Ingress {
         }
         Ok(Self {
             control_policy: Default::default(),
+            actor_acl: None,
             route_acl: std::sync::RwLock::new(None),
             durable_relays: Default::default(),
             ask_open: std::sync::Mutex::new(true),
@@ -529,6 +531,23 @@ impl Ingress {
             reorder_gap_timeout: std::sync::Mutex::new(std::time::Duration::from_millis(250)),
             reorder_buffer_cap: std::sync::Mutex::new(1024),
         })
+    }
+
+    pub(crate) fn with_actor_acl(
+        mut self,
+        acl: Option<parrot_config::actor_acl::ActorAcl>,
+    ) -> Self {
+        self.actor_acl = acl;
+        self
+    }
+
+    fn allows_actor(&self, path: &str, back: &FrameSender, source: Option<&str>) -> bool {
+        let Some(acl) = &self.actor_acl else {
+            return true;
+        };
+        self.is_remote_target(path)
+            || (back.authentication() == crate::PeerAuthentication::MutualTls
+                && source.is_some_and(|node| acl.permits(local_path(path), node)))
     }
 
     pub fn with_control_policy(mut self, policy: crate::security::ControlPolicy) -> Self {
@@ -1730,6 +1749,16 @@ impl Ingress {
             self.on_durable_request(frame, back).await;
             return;
         }
+        let source = (frame.header.hop_count == 0).then(|| back.node_id());
+        if !self.allows_actor(&frame.path, back, source) {
+            back.send_reply(Frame::reply_err(
+                frame.header.correlation_id,
+                &frame.path,
+                ErrCode::Forbidden,
+                "actor access denied",
+            ));
+            return;
+        }
         let shadow = frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0;
         if shadow {
             let path = local_path(&frame.path);
@@ -2160,6 +2189,9 @@ impl Ingress {
                     ErrCode::ProtocolViolation,
                     "durable destination differs from bound envelope".into(),
                 ));
+            }
+            if !self.allows_actor(&frame.path, back, Some(&envelope.source)) {
+                return Err((ErrCode::Forbidden, "actor access denied".into()));
             }
             span = tracing::trace_span!(target: TARGET, "durable.ingress",
                 source = %envelope.source, session = %envelope.session,
@@ -2595,6 +2627,11 @@ impl Ingress {
         }
         if frame.type_key == crate::ordered::DATA_KEY {
             self.on_ordered_tell(frame, back).await;
+            return;
+        }
+        let source = (frame.header.hop_count == 0).then(|| back.node_id());
+        if !self.allows_actor(&frame.path, back, source) {
+            DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let seq = frame.header.seq;

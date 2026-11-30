@@ -102,6 +102,11 @@
 # Certificate identity must match node_id; mTLS seeds require node-id@host:port.
 # Authenticated administrators are separate from receptionist service grants.
 # admin_nodes = []
+# Optional exact local actor grants. An explicit empty table denies remote
+# application messages. Ordered and durable forwarding require trusted relays.
+# [remote.security.actor_acl]
+# "/user/jobs" = ["worker.example"]
+# "actix://Echo/instance" = ["frontend.example"]
 
 # ---------------------------------------------------------------------------
 # [remote.transport] —— 连接层（原写死常量参数化）

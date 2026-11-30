@@ -506,6 +506,53 @@ async fn real_connection_origin_spoof_destination_rewrite_and_untrusted_relay_ar
     source.shutdown().await.unwrap();
     receiver.close().await.unwrap();
 }
+#[path = "ordered_sessions/pki.rs"]
+mod pki;
+
+#[tokio::test]
+async fn actor_acl_checks_the_durable_source_before_committing() {
+    let ca = pki::Pki::new().with_hub("hub.test");
+    let config = |name| {
+        RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(ca.node(name), [])
+    };
+    let dir = Scratch::new();
+    let mut receiver = inbox(&dir, "inbox.test").await;
+    let mut cfg = config("inbox.test");
+    cfg.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
+        [("/state".into(), ["writer.test".into()].into())].into(),
+    ));
+    let target = node(cfg, Some(Arc::new(receiver.handle()))).await;
+    let hub = node(
+        config("hub.test").with_role(parrot_remote::handshake::TopologyRole::Hub),
+        None,
+    )
+    .await;
+    let writer = node(config("writer.test"), None).await;
+    let reader = node(config("reader.test"), None).await;
+    let hub_addr = NodeAddr::tcp("hub.test", hub.local_addr().unwrap());
+    for client in [&writer, &reader, &target] {
+        client.connect(&hub_addr).await.unwrap();
+    }
+    target
+        .ingress
+        .set_durable_relays(["hub.test".into()].into())
+        .unwrap();
+    let mut envelope = message(1);
+    envelope.receiver = "inbox.test".into();
+    envelope.source = "reader.test".into();
+    assert!(matches!(raw(&reader, "hub.test", &envelope, 0, None).await,
+        ReplyPayload::Err(parrot_remote::error::ErrCode::Forbidden, detail) if detail == "actor access denied"));
+    assert_eq!(receiver.handle().snapshot().revision, 0);
+    envelope.source = "writer.test".into();
+    success(raw(&writer, "hub.test", &envelope, 0, None).await, 1);
+    assert_eq!(receiver.handle().snapshot().revision, 1);
+    assert_eq!(value(&receiver.handle().snapshot().state), 7);
+    for instance in [&reader, &writer, &hub, &target] {
+        instance.shutdown().await.unwrap();
+    }
+    receiver.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn real_hub_requires_explicit_receiver_trust_and_preserves_durable_identity() {
     let dir = Scratch::new();

@@ -69,15 +69,7 @@ pub enum WireMirrorError {
     #[error("mirror group contains a duplicate or already registered source prefix")]
     Conflict,
 }
-pub(crate) fn canonical(path: &str) -> bool {
-    path.len() <= 4096
-        && path.starts_with('/')
-        && !path.chars().any(|c| c.is_control() || c == '?' || c == '#')
-        && (path == "/"
-            || path[1..]
-                .split('/')
-                .all(|s| !s.is_empty() && s != "." && s != ".."))
-}
+pub(crate) use parrot_config::actor_acl::canonical_actor_path as canonical;
 /// Canonical qualified shadow destination. Never accepts network endpoints,
 /// aliases or arbitrary URL schemes; the authenticated node table owns routing.
 pub(crate) fn remote_shadow(path: &str) -> Option<(&str, &str)> {
