@@ -265,6 +265,31 @@ impl RunningNode {
         config: crate::sharding::ShardConfig,
         factory: crate::sharding::ShardFactory,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(config, factory, crate::sharding::fence::Fencing::Graceful)
+    }
+
+    /// Hosts whose external business transactions use the PostgreSQL shard
+    /// fence may replace a held generation when placement selects this node.
+    #[cfg(feature = "postgres")]
+    pub fn install_postgres_shards(
+        &self,
+        config: crate::sharding::ShardConfig,
+        pool: sqlx::PgPool,
+        factory: crate::sharding::ShardFactory,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        let fencing = crate::sharding::fence::Fencing::Postgres {
+            pool,
+            group: config.directory_group.clone(),
+        };
+        self.install_shard_host(config, factory, fencing)
+    }
+
+    fn install_shard_host(
+        &self,
+        config: crate::sharding::ShardConfig,
+        factory: crate::sharding::ShardFactory,
+        fencing: crate::sharding::fence::Fencing,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         let factory = crate::sharding::owned::Owned::new(factory);
         Box::pin(parrot_api::trace::capture(async move {
             let _install = self.shard_install.lock().await;
@@ -286,6 +311,7 @@ impl RunningNode {
                 self.remote.clone(),
                 config,
                 factory,
+                fencing,
             )
             .await?;
             self.shards

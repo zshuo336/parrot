@@ -40,6 +40,9 @@ mod concurrency;
 #[cfg(unix)]
 #[path = "shard_router/example.rs"]
 mod example;
+#[cfg(feature = "postgres")]
+#[path = "shard_router/postgres.rs"]
+mod postgres;
 struct Empty;
 #[async_trait::async_trait]
 impl LocalLookup for Empty {

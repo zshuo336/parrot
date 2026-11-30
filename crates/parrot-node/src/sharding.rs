@@ -4,6 +4,7 @@
 //! replayed. Graceful handoff drains this router, retires the actual child,
 //! then releases its exact generation. Crash takeover and arbitrary external
 //! effects require a separate fencing policy; reachability is not retirement.
+pub(crate) mod fence;
 mod host;
 pub(crate) mod owned;
 
@@ -100,8 +101,16 @@ pub struct ShardEntity {
     pub generation: u64,
     pub value: Option<OwnershipValue>,
     authority: OwnershipClusterClient,
+    #[cfg(feature = "postgres")]
+    effect_ticket: Option<uuid::Uuid>,
 }
 impl ShardEntity {
+    /// Bearer ticket for this activation's PostgreSQL effect receiver. Pass it
+    /// to require_current in the same transaction as the matching business write.
+    #[cfg(feature = "postgres")]
+    pub fn postgres_effect_ticket(&self) -> Option<uuid::Uuid> {
+        self.effect_ticket
+    }
     /// Commit a state write under an application-persisted window and opaque request ID.
     /// Retry with the same window, ID, generation, expected revision and value.
     pub async fn write_value_in_window(
@@ -376,6 +385,7 @@ impl ShardRouter {
         remote: Arc<RemoteActorSystem>,
         config: ShardConfig,
         factory: owned::Owned<ShardFactory>,
+        fencing: fence::Fencing,
     ) -> ActorResult<Self> {
         if !segment(&config.name, 64)
             || !(1..=4096).contains(&config.max_entities)
@@ -401,6 +411,7 @@ impl ShardRouter {
                     prefix: format!("/shards/{}/", config.name),
                     authority,
                     factory,
+                    fencing,
                     placement: shared_placement.clone(),
                     entities: HashMap::new(),
                     limit: config.max_entities,
@@ -616,6 +627,7 @@ enum Entity {
     },
 }
 struct EntityHost {
+    fencing: fence::Fencing,
     node: String,
     prefix: String,
     authority: OwnershipClusterClient,
@@ -653,7 +665,9 @@ impl EntityHost {
                     ..
                 } => match ownership {
                     None => None,
-                    Some(record) if record.holder.is_none() => Some(record.generation),
+                    Some(record) if record.holder.is_none() || self.fencing.allows_takeover() => {
+                        Some(record.generation)
+                    }
                     Some(_) => {
                         return Err(error("shard generation still held; retirement unconfirmed"))
                     }
@@ -710,6 +724,24 @@ impl EntityHost {
         ctx: &dyn ActorContext,
     ) -> ActorResult<BoxedMessage> {
         self.claim(key).await?;
+        if let Some(Entity::Active { record, .. }) = self.entities.get(key) {
+            if self.fencing.allows_takeover() {
+                let _authority = self
+                    .authority_slots
+                    .acquire()
+                    .await
+                    .map_err(|_| ActorError::Stopped)?;
+                let current = self
+                    .authority
+                    .observe(&record.resource, self.timeout)
+                    .await
+                    .map_err(|e| error(e.to_string()))?;
+                if !matches!(current, OwnershipStatus::Applied { outcome: OwnershipOutcome::Observed(Some(ref actual)), .. } if actual == record)
+                {
+                    return Err(error("shard generation superseded"));
+                }
+            }
+        }
         if let Some(Entity::Owned(record)) = self.entities.get(key) {
             let record = record.clone();
             let resource = record.resource.clone();
@@ -735,12 +767,15 @@ impl EntityHost {
                 } if current == record => value,
                 _ => return Err(error("shard generation changed before activation")),
             };
+            let _effect_ticket = self.fencing.install(&record, true, self.timeout).await?;
             let entity = ShardEntity {
                 key: key.into(),
                 resource,
                 generation: record.generation,
                 value,
                 authority: self.authority.clone(),
+                #[cfg(feature = "postgres")]
+                effect_ticket: _effect_ticket,
             };
             let mut actor = Owned::new(call(|| (self.factory.get())(entity))??);
             let spawner = ctx
@@ -796,6 +831,7 @@ impl EntityHost {
             record, request, ..
         }) = self.entities.get(key)
         {
+            self.fencing.install(record, false, self.timeout).await?;
             let _authority = self
                 .authority_slots
                 .acquire()
@@ -820,7 +856,12 @@ impl EntityHost {
                 } if released.holder.is_none()
                     && released.resource == record.resource
                     && released.generation > record.generation => {}
-                OwnershipStatus::Retired => {
+                OwnershipStatus::Retired
+                | OwnershipStatus::Conflict
+                | OwnershipStatus::Applied {
+                    outcome: OwnershipOutcome::Rejected { .. },
+                    ..
+                } => {
                     // The child is already stopped. A newer committed generation
                     // fences this instance even if its release reply was lost.
                     let current = self

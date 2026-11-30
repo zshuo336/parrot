@@ -89,6 +89,7 @@ pub(super) struct Entry {
     bucket: usize,
 }
 pub(super) struct Host {
+    pub(super) fencing: fence::Fencing,
     pub(super) node: String,
     pub(super) prefix: String,
     pub(super) authority: OwnershipClusterClient,
@@ -133,6 +134,7 @@ impl Host {
             let actor = EntityWorker {
                 key: key.into(),
                 core: EntityHost {
+                    fencing: self.fencing.clone(),
                     node: self.node.clone(),
                     prefix: self.prefix.clone(),
                     authority: self.authority.clone(),
