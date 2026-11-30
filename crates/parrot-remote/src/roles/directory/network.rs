@@ -31,6 +31,7 @@ pub const RAFT_PATH: &str = "/_directory/raft/v1";
 const MAX_RPC: usize = 4 * 1024 * 1024;
 const COMMAND_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PEERS: usize = 16;
+const READ_SLOTS: usize = 64;
 const TICK: Duration = Duration::from_millis(20);
 
 /// Shared timing configuration; its jitter window scales with election_ms.
@@ -273,7 +274,7 @@ impl DirectoryHandle {
     /// Admitted linear reads, including queued commands and pending quorum waits.
     /// Released after completion, cancellation cleanup or owner shutdown.
     pub fn pending_linear_reads(&self) -> usize {
-        64 - self.reads.available_permits()
+        READ_SLOTS - self.reads.available_permits()
     }
     pub(crate) fn group(&self) -> &str {
         &self.group
@@ -450,7 +451,75 @@ impl LocalLookup for Lookup {
     }
 }
 
-type PendingPeer = (Vec<NodeAddr>, mpsc::Receiver<Bytes>);
+struct PeerOutbox {
+    replication: mpsc::Sender<Bytes>,
+    reads: mpsc::Sender<Bytes>,
+}
+struct PeerInbox {
+    replication: mpsc::Receiver<Bytes>,
+    reads: mpsc::Receiver<Bytes>,
+    prefer_reads: bool,
+}
+fn peer_queue() -> (PeerOutbox, PeerInbox) {
+    let (replication, rx) = mpsc::channel(1);
+    // A heartbeat and its ReadIndex probes are emitted in one disk turn.
+    // Reserve space for the small control frames without buffering more log data.
+    let (reads, read_rx) = mpsc::channel(READ_SLOTS);
+    (
+        PeerOutbox { replication, reads },
+        PeerInbox {
+            replication: rx,
+            reads: read_rx,
+            prefer_reads: false,
+        },
+    )
+}
+impl PeerOutbox {
+    fn enqueue(&self, group: &str, rpc: RaftRpc) -> Result<()> {
+        let queue = match rpc {
+            RaftRpc::ReadIndex { .. } | RaftRpc::ReadIndexResp { .. } => &self.reads,
+            _ => &self.replication,
+        };
+        let payload = bincode::serde::encode_to_vec(
+            WireRpc {
+                group: group.to_owned(),
+                rpc,
+            },
+            bincode::config::standard(),
+        )
+        .map_err(operation)?;
+        if payload.len() > MAX_RPC {
+            return Err(operation("outbound Raft RPC exceeds wire budget"));
+        }
+        // The Raft election/heartbeat retries a full queue; never block the owner.
+        let _ = queue.try_send(Bytes::from(payload));
+        Ok(())
+    }
+}
+impl PeerInbox {
+    async fn recv(&mut self) -> Option<Bytes> {
+        let (first, second) = if self.prefer_reads {
+            (&mut self.reads, &mut self.replication)
+        } else {
+            (&mut self.replication, &mut self.reads)
+        };
+        tokio::select! {
+            biased;
+            message = first.recv() => match message {
+                Some(payload) => {
+                    self.prefer_reads = !self.prefer_reads;
+                    Some(payload)
+                }
+                None => second.recv().await,
+            },
+            message = second.recv() => match message {
+                Some(payload) => Some(payload),
+                None => first.recv().await,
+            },
+        }
+    }
+}
+type PendingPeer = (Vec<NodeAddr>, PeerInbox);
 
 /// Owns a single Directory group and its RemoteActorSystem. Membership is fixed
 /// on disk. Alternate addresses identify the same voter. Standard parrot-node
@@ -561,7 +630,7 @@ impl NetworkDirectory {
         let stop = CancellationToken::new();
         let handle = DirectoryHandle {
             group: Arc::from(group.as_str()),
-            reads: Arc::new(Semaphore::new(64)),
+            reads: Arc::new(Semaphore::new(READ_SLOTS)),
             tx,
             budget: Arc::new(Semaphore::new(COMMAND_BYTES)),
             stop: stop.clone(),
@@ -572,7 +641,7 @@ impl NetworkDirectory {
         let mut outputs = HashMap::new();
         let mut inputs = Vec::new();
         for (id, candidates) in routes {
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = peer_queue();
             outputs.insert(id, tx);
             inputs.push((candidates, rx));
         }
@@ -620,21 +689,8 @@ impl NetworkDirectory {
                         finish_reads(&owner, &mut reads.pending);
                         publish(&owner, &status);
                         for (peer, rpc) in owner.outbox().map_err(operation)? {
-                            let payload = bincode::serde::encode_to_vec(
-                                WireRpc {
-                                    group: group.clone(),
-                                    rpc,
-                                },
-                                bincode::config::standard(),
-                            )
-                            .map_err(operation)?;
-                            if payload.len() > MAX_RPC {
-                                return Err(operation("outbound Raft RPC exceeds wire budget"));
-                            }
                             if let Some(output) = outputs.get(&peer) {
-                                // Dropped messages are retried by Raft's next election
-                                // or heartbeat. Never block disk progress on a peer.
-                                let _ = output.try_send(Bytes::from(payload));
+                                output.enqueue(&group, rpc)?;
                             }
                         }
                     }
@@ -890,7 +946,7 @@ async fn pump(
     remote: std::sync::Weak<RemoteActorSystem>,
     stop: CancellationToken,
     peers: Vec<NodeAddr>,
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: PeerInbox,
     attempt_timeout: Duration,
 ) {
     let node_id = peers[0].node_id.clone();

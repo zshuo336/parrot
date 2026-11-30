@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 async fn exercise(probe: Arc<Probe>) {
     let mut peer = Peer::new().await;
     let stop = CancellationToken::new();
-    let (tx, rx) = mpsc::channel(2);
+    let (tx, rx) = peer_queue();
     let sender = tokio::spawn(pump(
         Arc::downgrade(&peer.remote),
         stop.clone(),
@@ -16,7 +16,10 @@ async fn exercise(probe: Arc<Probe>) {
         rx,
         Duration::from_secs(3),
     ));
-    tx.send(Bytes::from_static(b"first-raft")).await.unwrap();
+    tx.replication
+        .send(Bytes::from_static(b"first-raft"))
+        .await
+        .unwrap();
     let path = format!("parrot://{}{RAFT_PATH}", peer.address.node_id);
     let first = peer.request_frame(&path, RAFT_KEY).await;
     assert_eq!(first.borrowed_ask_payload().unwrap(), b"first-raft");
@@ -25,7 +28,8 @@ async fn exercise(probe: Arc<Probe>) {
     peer.respond(cid, Bytes::new(), "rejected-acceptance").await;
     probe.wait().await;
     assert!(peer.remote.callbacks.is_empty());
-    tx.send(Bytes::from_static(b"second-raft"))
+    tx.replication
+        .send(Bytes::from_static(b"second-raft"))
         .await
         .expect("diagnostic killed the Raft sender queue");
     let next = tokio::time::timeout(Duration::from_secs(3), peer.request_frame(&path, RAFT_KEY))
