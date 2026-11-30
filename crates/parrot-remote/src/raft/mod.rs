@@ -3,8 +3,8 @@
 //! **只做**：leader 选举、日志复制、单一 commit 点、新鲜多数派 ReadIndex，
 //! 以及显式应用快照的绝对索引与有界分块安装。
 //! [`DurableRaft`] 与 Directory 宿主支持显式应用快照持久化及网络追赶。
-//! **不做**：membership 变更协议（joint consensus；不可通过重启替代）、
-//! 自动压缩调度、持久请求历史过期或无限状态容量。
+//! 内存组可显式启用联合共识。固定成员宿主继续使用原日志格式。
+//! 自动压缩调度、持久请求历史过期和无限状态容量未实现。
 //!
 //! 时钟注入（DEV_05 §10.2）：选举计时由 `Clock` 注入——测试确定性 /
 //! 生产 tokio interval。**勿用系统时间差判断任期**（时钟跳变混沌）。
@@ -17,7 +17,9 @@
 mod storage;
 pub(crate) use storage::{Application, LogReserve};
 pub use storage::{DurableRaft, RaftStorageError};
+mod membership;
 mod read;
+pub use membership::{MembershipError, VoterConfiguration};
 pub(crate) use read::ReadTicket;
 mod snapshot;
 pub use snapshot::{RaftSnapshot, SnapshotError};
@@ -301,6 +303,7 @@ pub struct RaftNode {
     // 待 apply 的已提交条目（宿主 drain）
     pending_apply: Vec<LogEntry>,
     reads: read::Reads,
+    membership: Option<membership::MembershipLog>,
     snapshots: snapshot::Snapshots,
 }
 
@@ -337,6 +340,7 @@ impl RaftNode {
             outbox: Vec::new(),
             pending_apply: Vec::new(),
             reads: Default::default(),
+            membership: None,
             snapshots: Default::default(),
         }
     }
@@ -456,6 +460,9 @@ impl RaftNode {
         if self.role != Role::Leader {
             return Err(NotLeader(self.leader_hint.clone()));
         }
+        if !self.can_vote(&self.id) {
+            return Err(NotLeader(None));
+        }
         let index = self
             .last_log_index()
             .checked_add(1)
@@ -463,11 +470,11 @@ impl RaftNode {
         self.log.push(LogEntry {
             term: self.current_term,
             index,
-            cmd,
+            cmd: self.encode_data(cmd),
         });
         self.broadcast_append();
         // 单节点集群：自投即多数派——直接推进 commit
-        if self.peers.is_empty() {
+        if self.peers.is_empty() || self.membership.is_some() {
             self.advance_commit();
         }
         Ok(index)
@@ -533,6 +540,9 @@ impl RaftNode {
     }
 
     fn start_election(&mut self) {
+        if !self.can_vote(&self.id) {
+            return;
+        }
         let Some(term) = self.current_term.checked_add(1) else {
             return; // Exhausted terms must never wrap and reuse a prior election.
         };
@@ -555,6 +565,9 @@ impl RaftNode {
         let (li, lt) = (self.last_log_index(), self.last_log_term());
         let (term, me) = (self.current_term, self.id.clone());
         for p in self.peers.clone() {
+            if !self.can_vote(&p) {
+                continue;
+            }
             self.outbox.push((
                 p,
                 RaftRpc::RequestVote {
@@ -566,7 +579,7 @@ impl RaftNode {
             ));
         }
         // 单节点集群：立即胜出
-        if self.votes_received.len() >= self.quorum() {
+        if self.election_won() {
             self.become_leader();
         }
     }
@@ -598,7 +611,13 @@ impl RaftNode {
         if from != candidate || !self.peers.contains(&from) {
             return;
         }
-        if term < self.current_term {
+        let candidate_log = (last_log_term, last_log_index);
+        let local_log = (self.last_log_term(), self.last_log_index());
+        // A lagging replica may not know it or the candidate was promoted.
+        // Candidates solicit and count only their own latest configuration.
+        // At equal log positions membership must already agree.
+        let locally_eligible = self.can_vote(&from) && self.can_vote(&self.id);
+        if term < self.current_term || (!locally_eligible && candidate_log <= local_log) {
             self.outbox.push((
                 from,
                 RaftRpc::RequestVoteResp {
@@ -610,8 +629,7 @@ impl RaftNode {
         }
         self.observe_term(term);
         // 日志新旧检查（§5.4.1：candidate 日志至少一样新）
-        let up_to_date = (last_log_term > self.last_log_term())
-            || (last_log_term == self.last_log_term() && last_log_index >= self.last_log_index());
+        let up_to_date = candidate_log >= local_log;
         let grant = up_to_date
             && (self.voted_for.is_none() || self.voted_for.as_deref() == Some(candidate.as_str()));
         if grant {
@@ -628,7 +646,7 @@ impl RaftNode {
     }
 
     fn step_vote_resp(&mut self, from: NodeId, term: Term, granted: bool) {
-        if !self.peers.iter().any(|p| p == &from) {
+        if !self.peers.contains(&from) || !self.can_vote(&from) {
             return;
         }
         if term > self.current_term {
@@ -641,7 +659,7 @@ impl RaftNode {
         if !self.votes_received.contains(&from) {
             self.votes_received.push(from);
         }
-        if self.votes_received.len() >= self.quorum() {
+        if self.election_won() {
             self.become_leader();
         }
     }
@@ -749,7 +767,19 @@ impl RaftNode {
         self.reads.pending.clear();
         self.last_heartbeat_ms = self.clock.now_ms();
 
-        let Some((keep, skip)) = self.append_plan(prev_log_index, prev_log_term, &entries) else {
+        let plan = self
+            .append_plan(prev_log_index, prev_log_term, &entries)
+            .and_then(|(keep, skip)| {
+                let after = self.snapshot_index() + keep as u64;
+                let changes = self
+                    .membership
+                    .as_ref()
+                    .map(|m| m.replacement(after, &entries[skip..]))
+                    .transpose()
+                    .ok()?;
+                Some((keep, skip, changes))
+            });
+        let Some((keep, skip, changes)) = plan else {
             self.outbox.push((
                 from,
                 RaftRpc::AppendEntriesResp {
@@ -763,6 +793,11 @@ impl RaftNode {
         let matched = prev_log_index + entries.len() as u64;
         self.log.truncate(keep);
         self.log.extend(entries.into_iter().skip(skip));
+        if let (Some(m), Some((count, additions))) = (&mut self.membership, changes) {
+            if m.replace(count, additions) {
+                self.invalidate_membership_reads();
+            }
+        }
         // commit 推进（min(leader_commit, 本地末尾)）
         let new_commit = leader_commit.min(matched);
         if new_commit > self.commit_index {
@@ -770,11 +805,7 @@ impl RaftNode {
             // 本实现 commit_index 单点由 leader 推进，follower 信任 leader_commit
             // 且 leader 已保证其 commit 过当前任期，安全）
             self.commit_index = new_commit;
-            let newly = self
-                .entries_between(self.last_applied, self.commit_index)
-                .to_vec();
-            self.pending_apply.extend(newly);
-            self.last_applied = self.commit_index;
+            self.record_applied_prefix();
         }
         self.outbox.push((
             from,
@@ -880,31 +911,38 @@ impl RaftNode {
 
     fn advance_commit(&mut self) {
         // 多数派 match_index 的中位数（含 leader 自己的 last_log_index）
-        let mut indexes: Vec<LogIndex> = self
-            .peers
-            .iter()
-            .map(|p| {
-                self.match_index
-                    .get(p)
-                    .copied()
-                    .unwrap_or(0)
-                    .min(self.last_log_index())
-            })
-            .collect();
-        indexes.push(self.last_log_index());
-        indexes.sort_unstable();
-        let majority = indexes[indexes.len().saturating_sub(self.quorum())];
+        let last = self.last_log_index();
+        let replicated = |p: &NodeId| {
+            if p == &self.id {
+                last
+            } else {
+                self.match_index.get(p).copied().unwrap_or(0).min(last)
+            }
+        };
+        let majority = if let Some(config) = self.voter_configuration() {
+            config.matched(replicated)
+        } else {
+            let mut indexes: Vec<_> = self.peers.iter().map(replicated).collect();
+            indexes.push(last);
+            let offset = indexes.len() - self.quorum();
+            *indexes.select_nth_unstable(offset).1
+        };
         // §5.4.2：只提交当前任期（当前任期条目复制到多数派才推进）
         if majority > self.commit_index {
             let cur_term_entry = self.term_at(majority) == Some(self.current_term);
             if cur_term_entry {
                 self.commit_index = majority;
-                let newly = self
-                    .entries_between(self.last_applied, self.commit_index)
-                    .to_vec();
-                self.pending_apply.extend(newly);
-                self.last_applied = self.commit_index;
+                self.record_applied_prefix();
                 self.broadcast_append(); // 通知 follower commit
+                if self
+                    .membership
+                    .as_ref()
+                    .is_some_and(|m| m.removal_committed(&self.id, majority))
+                {
+                    self.role = Role::Follower;
+                    self.leader_hint = None;
+                    return;
+                }
                 self.send_read_probes(false);
             }
         }
