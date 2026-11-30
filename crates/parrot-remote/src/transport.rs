@@ -638,6 +638,8 @@ pub struct RuntimeKnobs {
     pub decode_bytes: usize,
     /// Maximum retained directory records, including version fences.
     pub resolve_cache_capacity: usize,
+    /// Exact destination cursors retained by the node for ordinary Wire 1 TELL.
+    pub direct_sequence_capacity: usize,
     /// Maximum charged bytes across retained directory records.
     pub resolve_cache_bytes: usize,
     /// Maximum accepted inbound ASK futures per system.
@@ -685,6 +687,7 @@ impl Default for RuntimeKnobs {
             outbound_bytes: parrot_config::Defaults::outbound_bytes(),
             decode_bytes: parrot_config::Defaults::decode_bytes(),
             resolve_cache_capacity: parrot_config::Defaults::resolve_cache_capacity(),
+            direct_sequence_capacity: parrot_config::Defaults::direct_sequence_capacity(),
             resolve_cache_bytes: parrot_config::Defaults::resolve_cache_bytes(),
             inbound_ask_capacity: parrot_config::Defaults::inbound_ask_capacity(),
             inbound_ask_bytes: parrot_config::Defaults::inbound_ask_bytes(),

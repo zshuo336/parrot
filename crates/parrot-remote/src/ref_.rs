@@ -65,7 +65,7 @@ pub struct RemoteInner {
     pub uplink: Option<FrameSender>,
     /// Local per-destination TELL sequence, starting at one and skipping zero.
     /// This is not a persisted source/session identity across process restarts.
-    pub(crate) seq_counters: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    pub(crate) seq_counters: Arc<std::sync::Mutex<crate::direct_sequence::DirectSequences>>,
 }
 
 impl RemoteInner {
@@ -79,15 +79,17 @@ impl RemoteInner {
         frame
     }
 
-    /// Advance the local sequence modulo u32, skipping the unordered zero sentinel.
+    /// Return the next direct serial, or zero when no safe serial is available.
+    /// Callers that publish frames should use the fallible allocator.
     pub fn next_seq(&self, node: String) -> u32 {
-        let mut g = self.seq_counters.lock().unwrap();
-        let c = g.entry(node).or_insert(0u32);
-        *c = c.wrapping_add(1);
-        if *c == 0 {
-            *c = 1; // 回绕跳过 0 哨兵
-        }
-        *c
+        self.try_next_seq(&node).unwrap_or(0)
+    }
+
+    /// Reserve a nonzero direct serial within the node's legacy history budget.
+    pub fn try_next_seq(&self, node: &str) -> ActorResult<u32> {
+        self.seq_counters.lock().unwrap().next(node).ok_or_else(|| {
+            ErrCode::Overloaded.to_actor_error("no safe direct sequence available".into())
+        })
     }
     /// 出站链路：按 node_id 查（P1 单链路；fail-over 是 P2 重连任务职责）。
     fn sender_of(&self, node_id: &str) -> Option<FrameSender> {
@@ -344,7 +346,7 @@ impl RemoteActorRef {
                     // reorder stream at every hop. Keep that stream contiguous.
                     if crate::ingress::target_node(&frame.path).is_none_or(|target| target == peer)
                     {
-                        frame.header.seq = self.inner.next_seq(peer.to_owned());
+                        frame.header.seq = self.inner.try_next_seq(peer)?;
                     }
                     permit.send(frame);
                     Ok(())
@@ -824,7 +826,7 @@ mod tests {
                     0,
                     "rejected request leaked its callback"
                 );
-                assert!(inner.seq_counters.lock().unwrap().is_empty());
+                assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
             }
             assert!(rx_b.try_recv().is_err());
             drop(reservations);
@@ -928,6 +930,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_sequence_default_bounds_historical_targets_without_resetting_a_returning_peer()
+    {
+        let (inner, _rx) = test_inner_with_sender();
+        for seq in 1..=5 {
+            assert_eq!(inner.next_seq("returning".into()), seq);
+        }
+        for i in 0..4096 {
+            assert_ne!(inner.next_seq(format!("peer-{i}")), 0);
+        }
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 1024);
+        assert!(inner.next_seq("returning".into()) > 5);
+    }
+
+    #[tokio::test]
+    async fn direct_sequence_refusal_releases_writer_slot_and_never_emits_zero() {
+        let (inner, mut rx) = test_inner_with_sender();
+        {
+            let mut table = inner.seq_counters.lock().unwrap();
+            *table = crate::direct_sequence::DirectSequences::new(1);
+            table.seed("previous", u32::MAX / 2);
+        }
+        assert_eq!(inner.try_next_seq("resident").unwrap(), u32::MAX / 2 + 1);
+        let reference = RemoteActorRef::new("/x", "n1", inner.clone());
+        let slots = rx.capacity();
+        let error = reference
+            .deliver(Box::new(SizedPayload(vec![1])))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("overloaded"), "{error}");
+        assert_eq!(rx.capacity(), slots);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(inner.next_seq("n1".into()), crate::frame::SEQ_NONE);
+        assert_eq!(inner.try_next_seq("resident").unwrap(), u32::MAX / 2 + 2);
+    }
+
+    #[tokio::test]
     async fn legacy_relay_destination_churn_does_not_consume_direct_sequence_storage() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let inner = Arc::new(RemoteInner {
@@ -1010,7 +1048,7 @@ mod tests {
         );
         assert!(inner.callbacks.is_empty());
         // A rejected TELL must not consume a sequence and leave a wire gap.
-        assert!(inner.seq_counters.lock().unwrap().is_empty());
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
     }
 
     // 纯本地单测：NotRemotable 不发帧（RC6 语义的 registry 侧半边）

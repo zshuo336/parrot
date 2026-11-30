@@ -458,6 +458,7 @@ impl RemoteConfig {
             outbound_bytes: r.remote.transport.outbound_bytes,
             decode_bytes: r.remote.transport.decode_bytes,
             resolve_cache_capacity: r.remote.transport.resolve_cache_capacity,
+            direct_sequence_capacity: r.remote.transport.direct_sequence_capacity,
             resolve_cache_bytes: r.remote.transport.resolve_cache_bytes,
             inbound_ask_capacity: r.remote.transport.inbound_ask_capacity,
             inbound_ask_bytes: r.remote.transport.inbound_ask_bytes,
@@ -719,6 +720,7 @@ impl RemoteConfig {
             ("outbound_bytes", k.outbound_bytes),
             ("decode_bytes", k.decode_bytes),
             ("resolve_cache_capacity", k.resolve_cache_capacity),
+            ("direct_sequence_capacity", k.direct_sequence_capacity),
             ("resolve_cache_bytes", k.resolve_cache_bytes),
             ("inbound_ask_per_source", k.inbound_ask_per_source),
             ("relay_capacity", k.relay_capacity),
@@ -838,7 +840,7 @@ pub struct RemoteActorSystem {
     pub nodes: NodeTable,
     pub callbacks: Arc<CallbackRegistry>,
     pub ingress: Arc<Ingress>,
-    seq_counters: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    seq_counters: Arc<std::sync::Mutex<crate::direct_sequence::DirectSequences>>,
     pub(crate) outbound_ordered: Arc<crate::ordered::Outbound>,
     /// K1/S1：SWIM 成员表（gossip 入站合并点——Arc 共享给钩子与驱动）。
     pub membership: Arc<tokio::sync::Mutex<crate::swim::Membership>>,
@@ -1076,7 +1078,9 @@ impl RemoteActorSystem {
             nodes,
             callbacks,
             ingress,
-            seq_counters: Default::default(),
+            seq_counters: Arc::new(std::sync::Mutex::new(
+                crate::direct_sequence::DirectSequences::new(knobs.direct_sequence_capacity),
+            )),
             membership,
             receptionist: Arc::new(std::sync::Mutex::new(
                 crate::receptionist::Receptionist::with_limits(

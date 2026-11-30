@@ -114,6 +114,95 @@ async fn retired(system: &RemoteActorSystem, sender: &FrameSender) {
 }
 
 #[tokio::test]
+async fn configured_direct_sequence_capacity_reclaims_and_resumes_over_tcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parrot.toml");
+    std::fs::write(&path, "[remote.node]\nnode_id='cursor-client'\nbind='127.0.0.1:0'\n[remote.transport]\ndirect_sequence_capacity=1\n").unwrap();
+    let resolved = parrot_config::ParrotConfig::default()
+        .load_file(path)
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = RemoteActorSystem::new(
+        RemoteConfig::from_resolved(&resolved).unwrap(),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    let start_peer = |id: String, echo: Echo| async move {
+        let peer = RemoteActorSystem::new(
+            RemoteConfig::tcp(id, Some("127.0.0.1:0".parse().unwrap())),
+            Arc::new(echo),
+        )
+        .unwrap();
+        peer.ingress
+            .set_reorder_knobs(Duration::from_millis(10), 32);
+        peer.start().await.unwrap();
+        peer
+    };
+    async fn wait_seen(echo: &Echo, values: &[u64]) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while echo.0.lock().unwrap().len() < values.len() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(echo.0.lock().unwrap().as_slice(), values);
+    }
+    let echo = Echo::default();
+    let first = start_peer("cursor-first".into(), echo.clone()).await;
+    client.start().await.unwrap();
+    // Complete before the original receiver worker's 30-second idle retirement.
+    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(12), async {
+        connect(&client, &first).await;
+        let link = client.direct_sender_of("cursor-first").unwrap();
+        assert!(!link.supports_ordered_tell());
+        let actor = client.remote_ref("parrot://cursor-first/echo").unwrap();
+        for n in [1, 2] {
+            actor
+                .deliver(Box::new(crate::ingress::TestAsk(n)))
+                .await
+                .unwrap();
+        }
+        wait_seen(&echo, &[1, 2]).await;
+        link.close();
+        retired(&client, &link).await;
+        for n in 0..8 {
+            let id = format!("sequence-peer-{n}");
+            let seen = Echo::default();
+            let other = start_peer(id.clone(), seen.clone()).await;
+            connect(&client, &other).await;
+            let r = client.remote_ref(&format!("parrot://{id}/echo")).unwrap();
+            r.deliver(Box::new(crate::ingress::TestAsk(n)))
+                .await
+                .unwrap();
+            wait_seen(&seen, &[n]).await;
+            other.shutdown().await.unwrap();
+            let counters = client.seq_counters.lock().unwrap();
+            assert_eq!(counters.len(), 1);
+            assert!(counters.get("cursor-first").is_none());
+        }
+        connect(&client, &first).await;
+        for n in [3, 4] {
+            actor
+                .deliver(Box::new(crate::ingress::TestAsk(n)))
+                .await
+                .unwrap();
+        }
+        wait_seen(&echo, &[1, 2, 3, 4]).await;
+        assert_eq!(client.seq_counters.lock().unwrap().len(), 1);
+    }))
+    .catch_unwind()
+    .await;
+    client.shutdown().await.unwrap();
+    first.shutdown().await.unwrap();
+    match result {
+        Ok(timeout) => timeout.unwrap(),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
 async fn cold_direct_tcp_receiver_delivers_the_senders_wrapping_stream() {
     let target_id = "cold-wrap-target";
     let source = RemoteActorSystem::new(
@@ -144,7 +233,7 @@ async fn cold_direct_tcp_receiver_delivers_the_senders_wrapping_stream() {
             .seq_counters
             .lock()
             .unwrap()
-            .insert(target_id.into(), u32::MAX - 2);
+            .seed(target_id, u32::MAX - 2);
         for value in 1..=4 {
             actor
                 .deliver(Box::new(crate::ingress::TestAsk(value)))
