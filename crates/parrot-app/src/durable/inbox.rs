@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Application inbox declarations and the packaged counter transition.
 use bytes::Bytes;
-use parrot_remote::durable::{DurableEnvelope, InboxError, InboxLimits, TransactionalInbox};
+use parrot_remote::durable::{
+    DurableEnvelope, InboxError, InboxLimits, StreamRetirement, TransactionalInbox,
+};
 use std::path::{Path, PathBuf};
 
 pub const FACTORY: &str = "parrot.transactional-inbox";
@@ -11,6 +13,8 @@ pub const FACTORY: &str = "parrot.transactional-inbox";
 pub struct InboxConfig {
     pub directory: PathBuf,
     pub handler: String,
+    #[serde(default)]
+    pub retire_streams: Vec<StreamRetirement>,
 }
 
 impl InboxConfig {
@@ -25,6 +29,9 @@ impl InboxConfig {
             return Err(
                 "inbox requires an absolute directory and a handler name of 1..256 bytes".into(),
             );
+        }
+        for stream in &config.retire_streams {
+            stream.validate().map_err(|e| e.to_string())?;
         }
         Ok(config)
     }

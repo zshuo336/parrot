@@ -71,6 +71,12 @@ pub(super) async fn spawn(
         .await
         .map_err(|e| DeployError::Engine(e.to_string()))?;
     let handle = Arc::new(inbox.handle());
+    if !config.retire_streams.is_empty() {
+        handle
+            .retire_streams(&config.retire_streams)
+            .await
+            .map_err(|e| DeployError::Engine(e.to_string()))?;
+    }
     let actor = engine
         .spawn_at(
             InboxActor {

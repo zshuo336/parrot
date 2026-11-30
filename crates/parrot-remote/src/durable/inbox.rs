@@ -84,10 +84,12 @@ pub struct InboxSnapshot {
     pub state: Bytes,
     pub revision: u64,
     pub streams: usize,
+    /// Streams fenced at their final committed watermark, retained across restarts.
+    pub retired_streams: usize,
     pub closed: bool,
     pub terminal_error: Option<InboxError>,
 }
-struct Command {
+struct Delivery {
     message: DurableEnvelope,
     span: tracing::Span,
     context: Option<parrot_api::trace::TraceContext>,
@@ -95,6 +97,41 @@ struct Command {
     _budget: OwnedSemaphorePermit,
     accepted: oneshot::Sender<Result<(), InboxError>>,
     reply: oneshot::Sender<Result<(), InboxError>>,
+}
+/// Trusted receiver-side instruction. The exact final sequence is a
+/// precondition, so an operator cannot accidentally acknowledge unseen work.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamRetirement {
+    pub source: String,
+    pub session: String,
+    pub through: u64,
+}
+impl StreamRetirement {
+    pub fn validate(&self) -> Result<(), InboxError> {
+        if !valid_stream(&self.source, &self.session, self.through) {
+            return Err(InboxError::Invalid(
+                "invalid retirement identity or watermark".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+fn valid_stream(source: &str, session: &str, through: u64) -> bool {
+    source.len() <= 1024
+        && parrot_config::endpoint::validate_node_id(source).is_ok()
+        && !session.is_empty()
+        && session.len() <= 1024
+        && !session.contains('\0')
+        && through != 0
+}
+enum Command {
+    Deliver(Box<Delivery>),
+    Retire {
+        streams: Vec<StreamRetirement>,
+        _budget: OwnedSemaphorePermit,
+        reply: oneshot::Sender<Result<(), InboxError>>,
+    },
 }
 /// A durable local admission. The business transition can still reject the input.
 pub struct InboxCompletion(oneshot::Receiver<Result<(), InboxError>>);
@@ -113,6 +150,50 @@ pub struct InboxHandle {
     pid: u32,
 }
 impl InboxHandle {
+    fn reserve(
+        &self,
+        size: u32,
+    ) -> Result<(mpsc::Permit<'_, Command>, OwnedSemaphorePermit), InboxError> {
+        if self.pid != std::process::id() || self.stop.is_cancelled() {
+            return Err(InboxError::Closed);
+        }
+        let permit = self.tx.try_reserve().map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => InboxError::Capacity,
+            mpsc::error::TrySendError::Closed(_) => InboxError::Closed,
+        })?;
+        let budget = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(size)
+            .map_err(|_| InboxError::Capacity)?;
+        Ok((permit, budget))
+    }
+
+    /// Fence every listed stream atomically. Repeating the same final watermarks
+    /// is idempotent. A mismatched watermark or exhausted archive leaves all
+    /// streams unchanged. Cancelled callers may retry the same request.
+    pub async fn retire_streams(&self, streams: &[StreamRetirement]) -> Result<(), InboxError> {
+        let mut size = 0u32;
+        for stream in streams {
+            stream.validate()?;
+            size = size
+                .checked_add(
+                    (std::mem::size_of::<StreamRetirement>()
+                        + stream.source.len()
+                        + stream.session.len()) as u32,
+                )
+                .ok_or(InboxError::Capacity)?;
+        }
+        let (permit, budget) = self.reserve(size)?;
+        let (reply, result) = oneshot::channel();
+        permit.send(Command::Retire {
+            streams: streams.to_vec(),
+            _budget: budget,
+            reply,
+        });
+        result.await.map_err(|_| InboxError::Closed)?
+    }
+
     /// A cheap immutable view. Callers retaining old views own their memory.
     pub fn snapshot(&self) -> InboxSnapshot {
         self.status.borrow().clone()
@@ -141,15 +222,7 @@ impl InboxHandle {
             message.validate().map_err(InboxError::Invalid)?;
             let size = u32::try_from(message.encoded_len().map_err(InboxError::Invalid)?)
                 .map_err(|_| InboxError::Capacity)?;
-            let permit = self.tx.try_reserve().map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => InboxError::Capacity,
-                mpsc::error::TrySendError::Closed(_) => InboxError::Closed,
-            })?;
-            let budget = self
-                .budget
-                .clone()
-                .try_acquire_many_owned(size)
-                .map_err(|_| InboxError::Capacity)?;
+            let (permit, budget) = self.reserve(size)?;
             let message = DurableEnvelope {
                 payload: Bytes::copy_from_slice(&message.payload),
                 ..message
@@ -160,7 +233,7 @@ impl InboxHandle {
             source = %message.source, session = %message.session,
             receiver = %message.receiver, path = %message.path, sequence = message.sequence);
             let queued = Phase::new(span.clone(), "inbox.queue");
-            permit.send(Command {
+            permit.send(Command::Deliver(Box::new(Delivery {
                 message,
                 context: parrot_api::trace::TraceContext::current(),
                 span,
@@ -168,7 +241,7 @@ impl InboxHandle {
                 _budget: budget,
                 accepted,
                 reply: tx,
-            });
+            })));
             admission.await.map_err(|_| {
                 self.status
                     .borrow()
@@ -269,25 +342,40 @@ impl TransactionalInbox {
                                     cmd = rx.recv() => cmd,
                                 }
                             });
-                            let Some(cmd) = cmd else {
+                            let Some(command) = cmd else {
                                 break;
                             };
-                            if cmd.accepted.is_closed() {
-                                continue;
-                            }
-                            cmd.queued.finish(true);
-                            let timing = Phase::new(cmd.span.clone(), "inbox.transaction");
-                            let result = parrot_api::trace::in_scope(cmd.context, || {
-                                cmd.span.in_scope(|| {
-                                    store.process(&cmd.message, cmd.accepted, transition.value())
-                                })
-                            });
-                            timing.finish(result.is_ok());
+                            let (result, reply) = match command {
+                                Command::Deliver(cmd) => {
+                                    let cmd = *cmd;
+                                    if cmd.accepted.is_closed() {
+                                        continue;
+                                    }
+                                    cmd.queued.finish(true);
+                                    let timing = Phase::new(cmd.span.clone(), "inbox.transaction");
+                                    let result = parrot_api::trace::in_scope(cmd.context, || {
+                                        cmd.span.in_scope(|| {
+                                            store.process(
+                                                &cmd.message,
+                                                cmd.accepted,
+                                                transition.value(),
+                                            )
+                                        })
+                                    });
+                                    timing.finish(result.is_ok());
+                                    (result, cmd.reply)
+                                }
+                                Command::Retire {
+                                    streams,
+                                    _budget,
+                                    reply,
+                                } => (store.retire(&streams), reply),
+                            };
                             let fatal = matches!(&result, Err(InboxError::Storage(_)));
                             if result.is_ok() {
                                 status_tx.send_replace(store.view());
                             }
-                            let _ = cmd.reply.send(result.clone());
+                            let _ = reply.send(result.clone());
                             if fatal {
                                 return result;
                             }
@@ -380,6 +468,7 @@ impl Drop for TransactionalInbox {
     }
 }
 
+type Watermarks = BTreeMap<(String, String), u64>;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Saved {
     version: u8,
@@ -388,7 +477,11 @@ struct Saved {
     revision: u64,
     state: Bytes,
     // Ordered serialization gives a canonical snapshot independent of hash seeds.
-    streams: BTreeMap<(String, String), u64>,
+    streams: Watermarks,
+    // Version 2 appends this map after the v1 fields. Ordinary business
+    // transitions share the immutable archive when preparing their next state.
+    #[serde(skip)]
+    retired: Arc<Watermarks>,
 }
 struct Store {
     directory: PathBuf,
@@ -466,21 +559,8 @@ impl Store {
             Ok(_) => {
                 let file = open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?;
                 let (bytes, pending) = snapshot::read(file, limits)?;
-                let saved: Saved = parrot_api::message::serde_remote_deserialize_with_limits(
-                    &bytes,
-                    parrot_api::message::RemoteDecodeLimits {
-                        max_payload_bytes: limits.max_snapshot_bytes,
-                        // Saved and its six fields cost seven serde visits;
-                        // each stream adds a tuple, two strings and a u64.
-                        // Match the writer's configurable stream budget instead
-                        // of imposing the general Wire decoder's hidden ceiling.
-                        // The byte cap bounds this even for huge stream limits.
-                        max_values: limits.max_streams.min(limits.max_snapshot_bytes) * 4 + 7,
-                        ..Default::default()
-                    },
-                )
-                .map_err(InboxError::Storage)?;
-                if saved.version != 1 || saved.node != node || saved.path != path {
+                let saved = snapshot::decode_state(&bytes, limits)?;
+                if saved.node != node || saved.path != path {
                     return Err(InboxError::Invalid(
                         "saved receiver binding mismatch".into(),
                     ));
@@ -510,6 +590,7 @@ impl Store {
                         revision: 0,
                         state: initial,
                         streams: BTreeMap::new(),
+                        retired: Arc::default(),
                     },
                     None,
                     false,
@@ -524,6 +605,15 @@ impl Store {
             owner,
         };
         store.validate(&store.saved)?;
+        store.validate_streams(&store.saved.retired)?;
+        if store
+            .saved
+            .retired
+            .keys()
+            .any(|key| store.saved.streams.contains_key(key))
+        {
+            return Err(InboxError::Storage("stream both retired and active".into()));
+        }
         if recovered {
             // Only a validated committed snapshot permits dropping an abandoned
             // pre-rename temporary. Never follow a substituted special file.
@@ -556,25 +646,25 @@ impl Store {
         Ok((store, pending))
     }
     fn validate(&self, saved: &Saved) -> Result<(), InboxError> {
+        if saved.state.len() > self.limits.max_state_bytes {
+            return Err(InboxError::Capacity);
+        }
+        self.validate_streams(&saved.streams)
+    }
+    fn validate_streams(&self, streams: &Watermarks) -> Result<(), InboxError> {
+        if streams.len() > self.limits.max_streams {
+            return Err(InboxError::Capacity);
+        }
         let mut size = 0usize;
-        for ((source, session), seq) in &saved.streams {
-            if source.len() > 1024
-                || parrot_config::endpoint::validate_node_id(source).is_err()
-                || session.is_empty()
-                || session.len() > 1024
-                || session.contains('\0')
-                || *seq == 0
-            {
+        for ((source, session), seq) in streams {
+            if !valid_stream(source, session, *seq) {
                 return Err(InboxError::Storage("invalid saved stream identity".into()));
             }
             size = size
                 .checked_add(source.len() + session.len())
                 .ok_or(InboxError::Capacity)?;
         }
-        if saved.state.len() > self.limits.max_state_bytes
-            || saved.streams.len() > self.limits.max_streams
-            || size > self.limits.max_stream_bytes
-        {
+        if size > self.limits.max_stream_bytes {
             return Err(InboxError::Capacity);
         }
         Ok(())
@@ -584,14 +674,48 @@ impl Store {
             state: self.saved.state.clone(),
             revision: self.saved.revision,
             streams: self.saved.streams.len(),
+            retired_streams: self.saved.retired.len(),
             ..Default::default()
         }
+    }
+    fn retire(&mut self, streams: &[StreamRetirement]) -> Result<(), InboxError> {
+        let mut next = None;
+        for stream in streams {
+            let key = (stream.source.clone(), stream.session.clone());
+            let saved = next.as_ref().unwrap_or(&self.saved);
+            if saved.retired.get(&key) == Some(&stream.through) {
+                continue;
+            }
+            if saved.streams.get(&key) != Some(&stream.through) {
+                return Err(InboxError::Invalid(
+                    "retirement requires the exact committed stream watermark".into(),
+                ));
+            }
+            let saved = next.get_or_insert_with(|| self.saved.clone());
+            saved.version = 2;
+            saved.streams.remove(&key);
+            Arc::make_mut(&mut saved.retired).insert(key, stream.through);
+        }
+        if let Some(saved) = next {
+            self.validate_streams(&saved.retired)?;
+            self.write(&saved, snapshot::Write::Retire)?;
+            self.saved = saved;
+        }
+        Ok(())
     }
     fn prepare(&self, message: &DurableEnvelope) -> Result<Option<Saved>, InboxError> {
         if message.receiver != self.saved.node || message.path != self.saved.path {
             return Err(InboxError::Invalid("receiver binding mismatch".into()));
         }
         let key = (message.source.clone(), message.session.clone());
+        if let Some(&through) = self.saved.retired.get(&key) {
+            if message.sequence <= through {
+                return Ok(None);
+            }
+            return Err(InboxError::Invalid(format!(
+                "stream retired at sequence {through}"
+            )));
+        }
         let watermark = self.saved.streams.get(&key).copied().unwrap_or(0);
         if message.sequence <= watermark {
             return Ok(None);
@@ -690,14 +814,7 @@ impl Store {
     }
 
     fn write(&self, saved: &Saved, operation: snapshot::Write<'_>) -> Result<(), InboxError> {
-        let mut counter = super::SizeCounter {
-            size: 12,
-            cap: self.limits.max_snapshot_bytes,
-        };
-        bincode::serde::encode_into_std_write(saved, &mut counter, bincode::config::standard())
-            .map_err(|_| InboxError::Capacity)?;
-        let state = bincode::serde::encode_to_vec(saved, bincode::config::standard())
-            .map_err(|e| InboxError::Storage(e.to_string()))?;
+        let state = snapshot::encode_state(saved, self.limits)?;
         let (magic, body) = operation.encode(state)?;
         let (file_phase, dir_phase) = operation.phases();
         let next = self.directory.join("inbox.next");

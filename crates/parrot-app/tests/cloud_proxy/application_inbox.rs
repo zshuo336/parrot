@@ -128,6 +128,143 @@ async fn stop(child: &mut tokio::process::Child) {
 }
 
 #[tokio::test]
+async fn retired_stream_replays_only_committed_wal_then_new_session_commits_after_restart() {
+    use parrot_remote::durable::{DurableOutbox, OutboxConfig};
+    use std::path::Path;
+
+    async fn outbox(
+        dir: &Path,
+        sender: &Arc<RemoteActorSystem>,
+        addr: &NodeAddr,
+        session: &str,
+    ) -> DurableOutbox {
+        DurableOutbox::open(
+            dir,
+            sender,
+            addr.clone(),
+            "/user/orders",
+            session,
+            OutboxConfig {
+                transactional: true,
+                retry_min: Duration::from_millis(10),
+                retry_max: Duration::from_millis(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+    async fn enqueue(out: &DurableOutbox, n: u64) -> u64 {
+        let bytes = parrot_api::message::serde_remote_serialize(&n).unwrap();
+        out.handle()
+            .enqueue("bin:deploy::NInc#v1", &bytes)
+            .await
+            .unwrap()
+    }
+    async fn wait_ack(out: &DurableOutbox, seq: u64) {
+        tokio::time::timeout(Duration::from_secs(10), out.handle().wait_acked(seq))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let receiver_dir = Scratch::new();
+    let wal_dir = Scratch::new();
+    let ca = pki::Pki::new();
+    let mut receiver = inbox_manifest(&receiver_dir, "parrot.counter.v1");
+    provision(
+        &receiver_dir,
+        &mut receiver,
+        "warehouse.test",
+        ca.node("warehouse.test"),
+    );
+    let (mut edge, socket) = launch_cli(&receiver_dir, &receiver).await;
+    stop(&mut edge).await;
+    receiver.config_overlay.as_mut().unwrap()["remote"]["node"]
+        .as_table_mut()
+        .unwrap()
+        .insert("bind".into(), socket.to_string().into());
+    let addr = NodeAddr::tcp("warehouse.test", socket);
+    let sender = RemoteActorSystem::new(
+        RemoteConfig::tcp("sender.test", None).with_mtls(ca.node("sender.test"), []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    sender.start().await.unwrap();
+    let original = wal_dir.0.join("original");
+    let copy = wal_dir.0.join("copy");
+    let mut old = outbox(&original, &sender, &addr, "old").await;
+    assert_eq!(enqueue(&old, 7).await, 1);
+    assert_eq!(enqueue(&old, 10).await, 2);
+    assert_eq!(old.handle().status().last_acked, 0);
+    old.close().await.unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    for entry in std::fs::read_dir(&original).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+    }
+    let (mut edge, _) = launch_cli(&receiver_dir, &receiver).await;
+    let mut old = outbox(&original, &sender, &addr, "old").await;
+    wait_ack(&old, 2).await;
+    old.close().await.unwrap();
+    stop(&mut edge).await;
+
+    let mut closing = receiver.clone();
+    let retire: toml::Table =
+        toml::from_str("retire_streams=[{source='sender.test', session='old', through=2}]")
+            .unwrap();
+    closing.components[0]
+        .config
+        .as_mut()
+        .unwrap()
+        .extend(retire);
+    let (mut edge, _) = launch_cli(&receiver_dir, &closing).await;
+    edge.kill().await.unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(edge.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+    // The operator can now remove the instruction; the fence lives on disk.
+    let (mut edge, _) = launch_cli(&receiver_dir, &receiver).await;
+    let mut late = outbox(&copy, &sender, &addr, "old").await;
+    wait_ack(&late, 2).await;
+    assert_eq!(enqueue(&late, 99).await, 3);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !late
+            .handle()
+            .status()
+            .last_error
+            .is_some_and(|s| s.contains("stream retired at sequence 2"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sender must receive the retirement refusal");
+    let rejected = late.handle().status();
+    assert_eq!((rejected.last_acked, rejected.pending), (2, 1));
+    let mut fresh = outbox(&wal_dir.0.join("fresh"), &sender, &addr, "new").await;
+    assert_eq!(enqueue(&fresh, 5).await, 1);
+    wait_ack(&fresh, 1).await;
+    fresh.close().await.unwrap();
+    late.close().await.unwrap();
+    sender.shutdown().await.unwrap();
+    stop(&mut edge).await;
+    let mut restored = parrot_app::durable::inbox::COUNTER
+        .open(
+            &receiver_dir.0.join("inbox"),
+            "warehouse.test",
+            "/user/orders",
+        )
+        .await
+        .unwrap();
+    let view = restored.handle().snapshot();
+    assert_eq!(
+        (view.revision, view.streams, view.retired_streams),
+        (3, 1, 1)
+    );
+    assert_eq!(view.state.as_ref(), 22u64.to_le_bytes());
+    restored.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn two_manifest_runners_deliver_over_mtls_and_recover_the_receiver_after_sigkill() {
     let receiver_dir = Scratch::new();
     let sender_dir = Scratch::new();

@@ -1307,6 +1307,175 @@ async fn command_and_snapshot_budgets_reject_without_publishing_a_new_revision()
 }
 
 #[tokio::test]
+async fn retirement_preserves_late_receipts_and_refuses_atomic_batch_and_archive_overflow() {
+    let dir = Scratch::new();
+    let limits = InboxLimits {
+        max_streams: 1,
+        ..InboxLimits::default()
+    };
+    let open = || {
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::from_static(&[0; 8]),
+            limits,
+            add,
+        )
+    };
+    let mut owner = open().await.unwrap();
+    let handle = owner.handle();
+    let fence = |session: &str, through| StreamRetirement {
+        source: "source".into(),
+        session: session.into(),
+        through,
+    };
+    handle.apply(message(1)).await.unwrap();
+    handle.apply(message(2)).await.unwrap();
+    let state = dir.0.join("inbox.state");
+    let v1 = std::fs::read(&state).unwrap();
+    for invalid in [
+        fence("unknown", 1),
+        fence("session", 1),
+        fence("session", 3),
+    ] {
+        assert!(matches!(
+            handle.retire_streams(&[fence("session", 2), invalid]).await,
+            Err(InboxError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read(&state).unwrap(), v1);
+    }
+    handle.retire_streams(&[fence("session", 2)]).await.unwrap();
+    let retired = std::fs::read(&state).unwrap();
+    assert_ne!(v1, retired);
+    handle.retire_streams(&[fence("session", 2)]).await.unwrap();
+    assert_eq!(std::fs::read(&state).unwrap(), retired);
+    owner.close().await.unwrap();
+    let mut owner = open().await.unwrap();
+    let h = owner.handle();
+    assert_eq!(
+        (
+            h.snapshot().streams,
+            h.snapshot().retired_streams,
+            h.snapshot().revision
+        ),
+        (0, 1, 2)
+    );
+    for seq in [2, 1] {
+        h.apply(message(seq)).await.unwrap();
+    }
+    assert!(matches!(
+        h.apply(message(3)).await,
+        Err(InboxError::Invalid(_))
+    ));
+    let mut fresh = message(1);
+    fresh.session = "new".into();
+    h.apply(fresh.clone()).await.unwrap();
+    assert!(matches!(
+        h.retire_streams(&[fence("new", 1)]).await,
+        Err(InboxError::Capacity)
+    ));
+    fresh.sequence = 2;
+    h.apply(fresh).await.unwrap();
+    owner.close().await.unwrap();
+    let mut owner = open().await.unwrap();
+    let h = owner.handle();
+    assert_eq!(
+        (
+            h.snapshot().streams,
+            h.snapshot().retired_streams,
+            h.snapshot().revision
+        ),
+        (1, 1, 4)
+    );
+    assert_eq!(value(&h.snapshot().state), 28);
+    assert!(h.apply(message(3)).await.is_err());
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_work_from_another_source_recovers_with_the_retirement_fence_intact() {
+    let dir = Scratch::new();
+    let next = dir.0.join("inbox.next");
+    let mut owner = TransactionalInbox::open(
+        &dir.0,
+        "receiver",
+        "/state",
+        Bytes::from_static(&[0; 8]),
+        InboxLimits::default(),
+        move |prior, m| {
+            if m.source == "other" {
+                // Fail the commit after admission of an unrelated stream.
+                std::fs::write(&next, b"interrupt commit").unwrap();
+            }
+            add(prior, m)
+        },
+    )
+    .await
+    .unwrap();
+    let handle = owner.handle();
+    handle.apply(message(1)).await.unwrap();
+    handle
+        .retire_streams(&[StreamRetirement {
+            source: "source".into(),
+            session: "session".into(),
+            through: 1,
+        }])
+        .await
+        .unwrap();
+    let mut other = message(1);
+    other.source = "other".into();
+    let admission = handle.accept(other.clone()).await.unwrap();
+    assert!(matches!(
+        admission.completed().await,
+        Err(InboxError::Storage(_))
+    ));
+    assert!(owner.close().await.is_err());
+    let mut owner = inbox(&dir, "receiver").await;
+    let h = owner.handle();
+    assert_eq!(
+        (
+            h.snapshot().revision,
+            h.snapshot().streams,
+            h.snapshot().retired_streams
+        ),
+        (2, 1, 1)
+    );
+    h.apply(other).await.unwrap();
+    h.apply(message(1)).await.unwrap();
+    assert!(matches!(
+        h.apply(message(2)).await,
+        Err(InboxError::Invalid(_))
+    ));
+    assert_eq!(value(&h.snapshot().state), 14);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retirement_write_failure_preserves_an_active_stream_for_recovery() {
+    let dir = Scratch::new();
+    let mut owner = inbox(&dir, "receiver").await;
+    let handle = owner.handle();
+    handle.apply(message(1)).await.unwrap();
+    std::fs::write(dir.0.join("inbox.next"), b"prevent retirement rename").unwrap();
+    let fence = StreamRetirement {
+        source: "source".into(),
+        session: "session".into(),
+        through: 1,
+    };
+    assert!(matches!(
+        handle.retire_streams(&[fence]).await,
+        Err(InboxError::Storage(_))
+    ));
+    assert!(owner.close().await.is_err());
+    let mut owner = inbox(&dir, "receiver").await;
+    assert_eq!(owner.handle().snapshot().retired_streams, 0);
+    owner.handle().apply(message(2)).await.unwrap();
+    assert_eq!(value(&owner.handle().snapshot().state), 14);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn large_valid_stream_history_is_recoverable_under_its_configured_snapshot_budget() {
     // Independently build a valid version-1 checkpoint representing 300,000
     // committed streams. Raising configured limits must not let writes outgrow a

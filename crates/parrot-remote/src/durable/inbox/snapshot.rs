@@ -2,7 +2,7 @@
 //! The pending format wraps the last committed snapshot and one admitted
 //! envelope. Replacing it with a v1 snapshot commits and retires that envelope
 //! in the same rename. Old readers reject a pending snapshot.
-use super::{crc32, storage, DurableEnvelope, InboxError, InboxLimits};
+use super::{crc32, storage, DurableEnvelope, InboxError, InboxLimits, Saved, Watermarks};
 use bytes::Bytes;
 use parrot_api::trace::{TraceContext, TraceParent};
 use std::{fs::File, io::Read};
@@ -21,6 +21,7 @@ pub(super) enum Write<'a> {
     Accept(&'a DurableEnvelope),
     Commit,
     Reject,
+    Retire,
 }
 
 impl Write<'_> {
@@ -47,7 +48,50 @@ impl Write<'_> {
             Self::Accept(_) => ("inbox.accept_file_sync", "inbox.accept_directory_sync"),
             Self::Commit => ("inbox.file_sync", "inbox.directory_sync"),
             Self::Reject => ("inbox.reject_file_sync", "inbox.reject_directory_sync"),
+            Self::Retire => ("inbox.retire_file_sync", "inbox.retire_directory_sync"),
         }
+    }
+}
+
+pub(super) fn encode_state(saved: &Saved, limits: InboxLimits) -> Result<Vec<u8>, InboxError> {
+    fn bounded(value: impl serde::Serialize, cap: usize) -> Result<Vec<u8>, InboxError> {
+        let mut counter = super::super::SizeCounter { size: 12, cap };
+        let config = bincode::config::standard();
+        bincode::serde::encode_into_std_write(&value, &mut counter, config)
+            .map_err(|_| InboxError::Capacity)?;
+        bincode::serde::encode_to_vec(value, config).map_err(|e| InboxError::Storage(e.to_string()))
+    }
+    if saved.version == 1 {
+        bounded(saved, limits.max_snapshot_bytes)
+    } else {
+        bounded((saved, saved.retired.as_ref()), limits.max_snapshot_bytes)
+    }
+}
+
+pub(super) fn decode_state(bytes: &[u8], limits: InboxLimits) -> Result<Saved, InboxError> {
+    use parrot_api::message::{serde_remote_deserialize_with_limits as decode, RemoteDecodeLimits};
+    // Four visits per stream. V2 adds an outer tuple and the retirement map.
+    let map_budget = limits.max_streams.min(limits.max_snapshot_bytes) * 4;
+    let mut budget = RemoteDecodeLimits {
+        max_payload_bytes: limits.max_snapshot_bytes,
+        max_values: map_budget + 7,
+        ..Default::default()
+    };
+    match bytes.first() {
+        Some(1) => decode(bytes, budget).map_err(InboxError::Storage),
+        Some(2) => {
+            budget.max_values += map_budget + 2;
+            let (mut saved, retired): (Saved, Watermarks) =
+                decode(bytes, budget).map_err(InboxError::Storage)?;
+            if retired.is_empty() {
+                return Err(InboxError::Storage("empty retirement archive".into()));
+            }
+            saved.retired = retired.into();
+            Ok(saved)
+        }
+        _ => Err(InboxError::Storage(
+            "unsupported inbox snapshot version".into(),
+        )),
     }
 }
 
