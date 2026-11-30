@@ -231,6 +231,22 @@ async fn packaged_node_persists_the_selected_automatic_snapshot_policy() {
             matches!((&original,&seen), (OwnershipStatus::Applied {outcome: OwnershipOutcome::Changed(old),..},
             OwnershipStatus::Applied {outcome: OwnershipOutcome::Observed(Some(current)),..}) if old == current)
         );
+        let current = ownership
+            .observe(&route, "partition", timeout)
+            .await
+            .unwrap();
+        assert_eq!(
+            current, seen,
+            "the fresh read observes the same applied prefix"
+        );
+        let value = ownership
+            .read_value(&route, "partition", timeout)
+            .await
+            .unwrap();
+        assert!(
+            matches!((&original, value), (OwnershipStatus::Applied {outcome: OwnershipOutcome::Changed(old),..},
+            OwnershipStatus::Applied {outcome: OwnershipOutcome::ValueObserved{ownership: Some(current),value:None},..}) if old == &current)
+        );
         recovered.kill().await.unwrap();
         assert_eq!(
             recovered.wait().await.unwrap().signal(),

@@ -29,6 +29,121 @@ fn claim() -> Command {
 }
 
 type RawInput = (Frame, FrameSender, String);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_views_do_not_grow_the_log_and_ignore_retired_request_ids() {
+    use parrot_remote::roles::directory::ownership::OwnershipClient;
+    let root = tempfile::tempdir().unwrap();
+    let name = format!("views-{}", uuid::Uuid::new_v4());
+    let mut host = NetworkDirectory::start_with_timing(
+        root.path(),
+        "views",
+        RemoteConfig::mem(&name),
+        vec![],
+        Arc::new(Empty),
+        DirectoryTiming {
+            election_ms: 100,
+            heartbeat_ms: 20,
+            rpc_timeout_ms: 200,
+        },
+    )
+    .await
+    .unwrap();
+    let route = NodeAddr::mem(&name);
+    let remote = remote(&format!("reader-{name}"));
+    remote.start().await.unwrap();
+    let direct = OwnershipClient::new(remote.clone(), "views").unwrap();
+    let cluster =
+        OwnershipClusterClient::new(remote.clone(), "views", vec![route.clone()]).unwrap();
+    let timeout = Duration::from_secs(5);
+    let change = cluster
+        .submit_and_wait("claim", &claim(), timeout)
+        .await
+        .unwrap();
+    let Status::Applied {
+        index,
+        outcome: Outcome::Changed(record),
+        ..
+    } = change
+    else {
+        panic!("{change:?}");
+    };
+    let before = host.handle().compact().await.unwrap();
+    assert_eq!(before, index);
+    let checkpoint = std::fs::read(root.path().join("raft.state")).unwrap();
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let (direct, cluster, route, record) = (
+            direct.clone(),
+            cluster.clone(),
+            route.clone(),
+            record.clone(),
+        );
+        reads.spawn(async move {
+            for _ in 0..8 {
+                let a=direct.observe(&route,"entity",timeout).await.unwrap();
+                let b=cluster.read_value("entity",timeout).await.unwrap();
+                assert!(matches!(a, Status::Applied{outcome:Outcome::Observed(Some(r)), ..} if r==record));
+                assert!(matches!(b, Status::Applied{outcome:Outcome::ValueObserved{ownership:Some(r), value:None}, ..} if r==record));
+            }
+        });
+    }
+    while let Some(done) = reads.join_next().await {
+        done.unwrap();
+    }
+    let after = host.handle().compact().await.unwrap();
+    assert_eq!(
+        after, before,
+        "fresh observations appended to the replicated log"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("raft.state")).unwrap(),
+        checkpoint
+    );
+    assert_eq!(
+        direct.retire_through(&route, "z", timeout).await.unwrap(),
+        Status::Retired
+    );
+    let visible = cluster.observe("entity", timeout).await.unwrap();
+    assert!(matches!(visible,Status::Applied{outcome:Outcome::Observed(Some(r)),..} if r==record));
+    assert_eq!(
+        direct
+            .submit_and_wait(&route, "claim", &claim(), timeout)
+            .await
+            .unwrap(),
+        Status::Retired
+    );
+    let historical = Command::ReadValue {
+        resource: "entity".into(),
+    };
+    let original = cluster
+        .submit_and_wait("zz-read", &historical, timeout)
+        .await
+        .unwrap();
+    let update = Command::WriteValue {
+        resource: "entity".into(),
+        generation: record.generation,
+        expected_revision: None,
+        value: vec![7],
+    };
+    cluster
+        .submit_and_wait("zz-write", &update, timeout)
+        .await
+        .unwrap();
+    assert_eq!(
+        cluster
+            .submit_and_wait("zz-read", &historical, timeout)
+            .await
+            .unwrap(),
+        original
+    );
+    assert!(
+        matches!(direct.read_value(&route,"entity",timeout).await.unwrap(),Status::Applied{outcome:Outcome::ValueObserved{value:Some(v),..},..} if v.value.as_ref()==[7])
+    );
+    eprintln!("OWNERSHIP_VIEWS samples=192 before={before} after={after} checkpoint_bytes={} historical_retry=true",checkpoint.len());
+    host.close().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
 async fn raw_peer() -> (
     Arc<RemoteActorSystem>,
     MemoryTransport,

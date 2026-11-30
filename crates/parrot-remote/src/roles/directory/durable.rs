@@ -493,16 +493,22 @@ impl DurableDirectory {
     ) -> Result<DirectoryReadTicket, DurableDirectoryError> {
         self.check()?;
         super::validate_query(query)?;
+        Ok(DirectoryReadTicket {
+            read: self.begin_quorum_read()?,
+            query: query.clone(),
+        })
+    }
+    pub(super) fn begin_quorum_read(
+        &mut self,
+    ) -> Result<crate::raft::ReadTicket, DurableDirectoryError> {
+        self.check()?;
         let read = self.raft.begin_read()?;
         if self.raft.last_log_term() != self.current_term() {
             self.raft
                 .propose_with_reserve(request::READ_BARRIER.to_vec(), RETIREMENT_ROOM)?;
             self.apply_pending()?;
         }
-        Ok(DirectoryReadTicket {
-            read,
-            query: query.clone(),
-        })
+        Ok(read)
     }
     /// None means pending, not a successful missing-key read. Some(entry=None)
     /// is a quorum-confirmed absent result. Term/role loss fails this invocation.
@@ -510,16 +516,41 @@ impl DurableDirectory {
         &self,
         ticket: &mut DirectoryReadTicket,
     ) -> Result<Option<DirectoryRead>, DurableDirectoryError> {
-        self.check()?;
         Ok(self
-            .raft
-            .poll_read(&mut ticket.read, self.applied)?
-            .map(|index| DirectoryRead {
-                entry: self.sm.query(&ticket.query),
-                barrier_index: index,
-                applied_index: self.applied,
-                term: ticket.read.term(),
-            }))
+            .poll_quorum_read(&mut ticket.read)?
+            .map(|index| self.directory_view(&ticket.query, index, ticket.read.term())))
+    }
+    pub(super) fn poll_quorum_read(
+        &self,
+        ticket: &mut crate::raft::ReadTicket,
+    ) -> Result<Option<u64>, DurableDirectoryError> {
+        self.check()?;
+        Ok(self.raft.poll_read(ticket, self.applied)?)
+    }
+    pub(super) fn directory_view(
+        &self,
+        query: &DirQuery,
+        barrier_index: u64,
+        term: u64,
+    ) -> DirectoryRead {
+        DirectoryRead {
+            entry: self.sm.query(query),
+            barrier_index,
+            applied_index: self.applied,
+            term,
+        }
+    }
+    pub(super) fn ownership_view(
+        &self,
+        resource: &str,
+        view: super::ownership::View,
+        term: u64,
+    ) -> super::ownership::OwnershipStatus {
+        super::ownership::OwnershipStatus::Applied {
+            index: self.applied,
+            term,
+            outcome: self.ownership.view(resource, view),
+        }
     }
     pub fn state_local(&self) -> Result<&DirectorySm, DurableDirectoryError> {
         self.check()?;

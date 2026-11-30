@@ -1,6 +1,7 @@
 //! Retry one immutable invocation through a bounded, explicitly trusted route set.
 use super::{
-    deadline, encode, NetworkDirectoryError, OwnershipClient, OwnershipCommand, OwnershipStatus,
+    current_operation, deadline, encode, NetworkDirectoryError, Operation, OwnershipClient,
+    OwnershipCommand, OwnershipStatus, View,
 };
 use crate::{NodeAddr, RemoteActorSystem};
 use std::{
@@ -90,6 +91,21 @@ impl OwnershipClusterClient {
         let end = deadline(timeout)?;
         encode(&self.direct.client, id, command)
             .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.retry(
+            Operation::Submit {
+                id: id.into(),
+                command: command.clone(),
+            },
+            end,
+        )
+        .await
+    }
+    async fn retry(
+        &self,
+        operation: Operation,
+        end: Instant,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let payload = self.direct.encode_wire(operation)?;
         let mut index = self.preferred.load(Ordering::Relaxed);
         let retry = tokio::time::timeout_at(end, async {
             loop {
@@ -100,7 +116,7 @@ impl OwnershipClusterClient {
                 let attempt = end.min(now + self.attempt_timeout);
                 match self
                     .direct
-                    .submit_before(&self.peers[index], id, command, attempt)
+                    .send_wire(&self.peers[index], payload.clone(), attempt)
                     .await
                 {
                     Ok(status) if status.terminal() => {
@@ -126,35 +142,33 @@ impl OwnershipClusterClient {
         }
     }
 
-    /// A fresh quorum-committed observation, not a cached previous invocation.
+    /// Obtain a fresh leader/quorum observation through the configured routes.
     pub async fn observe(
         &self,
         resource: &str,
         timeout: Duration,
     ) -> Result<OwnershipStatus, NetworkDirectoryError> {
-        self.submit_and_wait(
-            &uuid::Uuid::new_v4().to_string(),
-            &OwnershipCommand::Observe {
-                resource: resource.into(),
-            },
-            timeout,
-        )
-        .await
+        self.current(resource, View::Owner, timeout).await
     }
 
-    /// Fresh coherent ownership and state; retries within this invocation retain
-    /// its original ID while subsequent calls allocate distinct IDs.
+    /// Return coherent ownership and state at the successful read attempt.
     pub async fn read_value(
         &self,
         resource: &str,
         timeout: Duration,
     ) -> Result<OwnershipStatus, NetworkDirectoryError> {
-        self.submit_and_wait(
-            &uuid::Uuid::new_v4().to_string(),
-            &OwnershipCommand::ReadValue {
-                resource: resource.into(),
-            },
-            timeout,
+        self.current(resource, View::Value, timeout).await
+    }
+    async fn current(
+        &self,
+        resource: &str,
+        view: View,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let end = deadline(timeout)?;
+        self.retry(
+            current_operation(resource, view, timeout.min(self.attempt_timeout))?,
+            end,
         )
         .await
     }

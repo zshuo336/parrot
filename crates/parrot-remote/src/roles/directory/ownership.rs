@@ -55,22 +55,19 @@ impl OwnershipCommand {
     }
     fn validate(&self) -> Result<(), DirectoryApplyError> {
         let resource = self.resource();
-        if resource.is_empty()
-            || resource.len() > 4096
-            || resource.chars().any(char::is_control)
-            || matches!(
-                self,
-                Self::Claim {
-                    expected: Some(0),
+        validate_resource(resource)?;
+        if matches!(
+            self,
+            Self::Claim {
+                expected: Some(0),
+                ..
+            } | Self::Release { expected: 0, .. }
+                | Self::WriteValue { generation: 0, .. }
+                | Self::WriteValue {
+                    expected_revision: Some(0),
                     ..
-                } | Self::Release { expected: 0, .. }
-                    | Self::WriteValue { generation: 0, .. }
-                    | Self::WriteValue {
-                        expected_revision: Some(0),
-                        ..
-                    }
-            )
-            || matches!(self, Self::WriteValue { value, .. } if value.len() > MAX_VALUE_BYTES)
+                }
+        ) || matches!(self, Self::WriteValue { value, .. } if value.len() > MAX_VALUE_BYTES)
         {
             return Err(DirectoryApplyError::Invalid(
                 "invalid ownership resource or generation".into(),
@@ -86,6 +83,21 @@ impl OwnershipCommand {
         )
         .into())
     }
+}
+
+fn validate_resource(resource: &str) -> Result<(), DirectoryApplyError> {
+    if resource.is_empty() || resource.len() > 4096 || resource.chars().any(char::is_control) {
+        return Err(DirectoryApplyError::Invalid(
+            "invalid ownership resource".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum View {
+    Owner,
+    Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +219,16 @@ pub(super) struct State {
     values: HashMap<String, OwnershipValue>,
 }
 impl State {
+    pub(super) fn view(&self, resource: &str, view: View) -> OwnershipOutcome {
+        let record = self.records.get(resource).cloned();
+        match view {
+            View::Owner => OwnershipOutcome::Observed(record),
+            View::Value => OwnershipOutcome::ValueObserved {
+                ownership: record,
+                value: self.values.get(resource).cloned(),
+            },
+        }
+    }
     pub fn status(&self, client: &str, id: &str, digest: [u8; 32]) -> Option<OwnershipStatus> {
         self.requests
             .get(&(client.into(), id.into()))
@@ -327,6 +349,11 @@ pub(super) enum Operation {
     RetireThrough {
         through: String,
     },
+    Current {
+        resource: String,
+        view: View,
+        timeout_ms: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct WireRequest {
@@ -339,6 +366,19 @@ pub(super) fn wire_decode(bytes: &[u8], group: &str) -> Result<Operation, Networ
             .map_err(NetworkDirectoryError::Invalid)?;
     if request.group != group {
         return Err(NetworkDirectoryError::Forbidden);
+    }
+    if let Operation::Current {
+        resource,
+        timeout_ms,
+        ..
+    } = &request.operation
+    {
+        validate_resource(resource).map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        if !(1..=60_000).contains(timeout_ms) {
+            return Err(NetworkDirectoryError::Invalid(
+                "ownership read timeout must be 1..60000ms".into(),
+            ));
+        }
     }
     Ok(request.operation)
 }
@@ -463,22 +503,14 @@ impl OwnershipClient {
         .await
         .map_err(|_| NetworkDirectoryError::Timeout)?
     }
-    /// Fresh invocation identity; cannot return a previous read's cached result.
+    /// Read the holder after a fresh quorum confirmation at the addressed leader.
     pub async fn observe(
         &self,
         peer: &NodeAddr,
         resource: &str,
         timeout: Duration,
     ) -> Result<OwnershipStatus, NetworkDirectoryError> {
-        self.submit_and_wait(
-            peer,
-            &uuid::Uuid::new_v4().to_string(),
-            &OwnershipCommand::Observe {
-                resource: resource.into(),
-            },
-            timeout,
-        )
-        .await
+        self.current(peer, resource, View::Owner, timeout).await
     }
     /// Fresh, coherent committed ownership/state. An old explicit ReadValue ID
     /// intentionally returns its original view, even after a later write.
@@ -488,15 +520,18 @@ impl OwnershipClient {
         resource: &str,
         timeout: Duration,
     ) -> Result<OwnershipStatus, NetworkDirectoryError> {
-        self.submit_and_wait(
-            peer,
-            &uuid::Uuid::new_v4().to_string(),
-            &OwnershipCommand::ReadValue {
-                resource: resource.into(),
-            },
-            timeout,
-        )
-        .await
+        self.current(peer, resource, View::Value, timeout).await
+    }
+    async fn current(
+        &self,
+        peer: &NodeAddr,
+        resource: &str,
+        view: View,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let end = deadline(timeout)?;
+        self.call(peer, current_operation(resource, view, timeout)?, end)
+            .await
     }
     async fn call(
         &self,
@@ -507,6 +542,10 @@ impl OwnershipClient {
         if Instant::now() >= deadline {
             return Err(NetworkDirectoryError::Timeout);
         }
+        let bytes = self.encode_wire(operation)?;
+        self.send_wire(peer, bytes, deadline).await
+    }
+    fn encode_wire(&self, operation: Operation) -> Result<Vec<u8>, NetworkDirectoryError> {
         let bytes = bincode::serde::encode_to_vec(
             WireRequest {
                 group: self.group.clone(),
@@ -518,10 +557,30 @@ impl OwnershipClient {
         if bytes.len() > MAX_WIRE {
             return Err(NetworkDirectoryError::Capacity);
         }
+        Ok(bytes)
+    }
+    async fn send_wire(
+        &self,
+        peer: &NodeAddr,
+        bytes: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
         self.directory
             .call_wire(peer, bytes, PATH, KEY, REPLY_KEY, deadline)
             .await
     }
+}
+fn current_operation(
+    resource: &str,
+    view: View,
+    timeout: Duration,
+) -> Result<Operation, NetworkDirectoryError> {
+    validate_resource(resource).map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+    Ok(Operation::Current {
+        resource: resource.into(),
+        view,
+        timeout_ms: timeout.as_millis().max(1) as u64,
+    })
 }
 fn deadline(timeout: Duration) -> Result<Instant, NetworkDirectoryError> {
     Instant::now()

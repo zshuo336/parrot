@@ -162,6 +162,7 @@ enum Request {
     Ownership(
         String,
         Bytes,
+        Instant,
         oneshot::Sender<Result<super::ownership::OwnershipStatus>>,
     ),
     Propose(Vec<u8>, oneshot::Sender<Result<DurableDirectoryProposal>>),
@@ -178,11 +179,74 @@ struct Command {
     _budget: OwnedSemaphorePermit,
 }
 struct PendingRead {
-    ticket: super::DirectoryReadTicket,
+    ticket: crate::raft::ReadTicket,
     deadline: Instant,
-    reply: oneshot::Sender<Result<super::DirectoryRead>>,
+    reply: ReadReply,
     _slot: OwnedSemaphorePermit,
     _budget: OwnedSemaphorePermit,
+}
+
+enum ReadReply {
+    Directory(DirQuery, oneshot::Sender<Result<super::DirectoryRead>>),
+    Ownership(
+        String,
+        super::ownership::View,
+        oneshot::Sender<Result<super::ownership::OwnershipStatus>>,
+    ),
+}
+impl ReadReply {
+    fn closed(&self) -> bool {
+        match self {
+            Self::Directory(_, reply) => reply.is_closed(),
+            Self::Ownership(_, _, reply) => reply.is_closed(),
+        }
+    }
+    fn finish(self, owner: &DurableDirectory, result: Result<(u64, u64)>) {
+        match self {
+            Self::Directory(query, reply) => {
+                let _ = reply.send(
+                    result.map(|(barrier, term)| owner.directory_view(&query, barrier, term)),
+                );
+            }
+            Self::Ownership(resource, view, reply) => {
+                let _ =
+                    reply.send(result.map(|(_, term)| owner.ownership_view(&resource, view, term)));
+            }
+        }
+    }
+}
+
+struct Reads {
+    slots: Arc<Semaphore>,
+    pending: Vec<PendingRead>,
+}
+impl Reads {
+    fn begin(
+        &mut self,
+        owner: &mut DurableDirectory,
+        reply: ReadReply,
+        deadline: Instant,
+        slot: OwnedSemaphorePermit,
+        budget: OwnedSemaphorePermit,
+    ) {
+        if reply.closed() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            reply.finish(owner, Err(NetworkDirectoryError::Timeout));
+            return;
+        }
+        match owner.begin_quorum_read().map_err(durable_error) {
+            Ok(ticket) => self.pending.push(PendingRead {
+                ticket,
+                deadline,
+                reply,
+                _slot: slot,
+                _budget: budget,
+            }),
+            Err(error) => reply.finish(owner, Err(error)),
+        }
+    }
 }
 
 /// Clones do not own the disk thread or network lifetime. Drop/close of the
@@ -259,7 +323,10 @@ impl DirectoryHandle {
         self.check()?;
         let size = payload.len() + client.len();
         let (tx, rx) = oneshot::channel();
-        self.submit(Request::Ownership(client.into(), payload, tx), size)?;
+        self.submit(
+            Request::Ownership(client.into(), payload, Instant::now(), tx),
+            size,
+        )?;
         self.response(rx).await
     }
     fn check(&self) -> Result<()> {
@@ -510,6 +577,7 @@ impl NetworkDirectory {
             inputs.push((candidates, rx));
         }
         let (ready, opened) = oneshot::channel();
+        let read_slots = handle.reads.clone();
         let worker = std::thread::Builder::new()
             .name("parrot-directory".into())
             .spawn(move || {
@@ -529,7 +597,10 @@ impl NetworkDirectory {
                     publish(&owner, &status);
                     let _ = ready.send(());
                     let mut tick = Instant::now();
-                    let mut reads = Vec::new();
+                    let mut reads = Reads {
+                        slots: read_slots,
+                        pending: Vec::new(),
+                    };
                     while !stop.is_cancelled() {
                         if tick.elapsed() >= TICK {
                             owner.tick().map_err(operation)?;
@@ -546,7 +617,7 @@ impl NetworkDirectory {
                         if owner.is_closed() {
                             return Err(operation("durable owner fenced after failure"));
                         }
-                        finish_reads(&owner, &mut reads);
+                        finish_reads(&owner, &mut reads.pending);
                         publish(&owner, &status);
                         for (peer, rpc) in owner.outbox().map_err(operation)? {
                             let payload = bincode::serde::encode_to_vec(
@@ -693,33 +764,16 @@ fn publish(owner: &DurableDirectory, status: &watch::Sender<DirectoryObservation
         terminal_error: None,
     });
 }
-fn apply(
-    owner: &mut DurableDirectory,
-    group: &str,
-    command: Command,
-    reads: &mut Vec<PendingRead>,
-) {
+fn apply(owner: &mut DurableDirectory, group: &str, command: Command, reads: &mut Reads) {
     match command.request {
         Request::Read(query, deadline, slot, reply) => {
-            if reply.is_closed() {
-                return;
-            }
-            if Instant::now() >= deadline {
-                let _ = reply.send(Err(NetworkDirectoryError::Timeout));
-                return;
-            }
-            match owner.begin_linear_read(&query).map_err(durable_error) {
-                Ok(ticket) => reads.push(PendingRead {
-                    ticket,
-                    deadline,
-                    reply,
-                    _slot: slot,
-                    _budget: command._budget,
-                }),
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
-            }
+            reads.begin(
+                owner,
+                ReadReply::Directory(query, reply),
+                deadline,
+                slot,
+                command._budget,
+            );
         }
         Request::Client(client, bytes, reply) => {
             if !reply.is_closed() {
@@ -742,21 +796,38 @@ fn apply(
                 let _ = reply.send(result);
             }
         }
-        Request::Ownership(client, bytes, reply) => {
+        Request::Ownership(client, bytes, received, reply) => {
             if !reply.is_closed() {
-                let result = super::ownership::wire_decode(&bytes, group).and_then(|operation| {
-                    match operation {
-                        super::ownership::Operation::RetireThrough { through } => owner
-                            .retire_ownership_through(&client, &through)
-                            .map_err(durable_error),
-                        super::ownership::Operation::Submit { id, command } => owner
-                            .submit_ownership(&client, &id, &command)
-                            .map_err(durable_error),
-                        super::ownership::Operation::Status { id, digest } => owner
-                            .ownership_status(&client, &id, digest)
-                            .map_err(durable_error),
-                    }
-                });
+                use super::ownership::Operation;
+                let result = match super::ownership::wire_decode(&bytes, group) {
+                    Ok(Operation::Current {
+                        resource,
+                        view,
+                        timeout_ms,
+                    }) => match reads.slots.clone().try_acquire_owned() {
+                        Ok(slot) => {
+                            reads.begin(
+                                owner,
+                                ReadReply::Ownership(resource, view, reply),
+                                received + Duration::from_millis(timeout_ms),
+                                slot,
+                                command._budget,
+                            );
+                            return;
+                        }
+                        Err(_) => Err(NetworkDirectoryError::Capacity),
+                    },
+                    Ok(Operation::RetireThrough { through }) => owner
+                        .retire_ownership_through(&client, &through)
+                        .map_err(durable_error),
+                    Ok(Operation::Submit { id, command }) => owner
+                        .submit_ownership(&client, &id, &command)
+                        .map_err(durable_error),
+                    Ok(Operation::Status { id, digest }) => owner
+                        .ownership_status(&client, &id, digest)
+                        .map_err(durable_error),
+                    Err(error) => Err(error),
+                };
                 let _ = reply.send(result);
             }
         }
@@ -792,7 +863,7 @@ fn finish_reads(owner: &DurableDirectory, reads: &mut Vec<PendingRead>) {
     let mut i = 0;
     while i < reads.len() {
         let pending = &mut reads[i];
-        if pending.reply.is_closed() {
+        if pending.reply.closed() {
             reads.swap_remove(i);
             continue;
         }
@@ -800,16 +871,17 @@ fn finish_reads(owner: &DurableDirectory, reads: &mut Vec<PendingRead>) {
             Err(NetworkDirectoryError::Timeout)
         } else {
             owner
-                .poll_linear_read(&mut pending.ticket)
+                .poll_quorum_read(&mut pending.ticket)
                 .map_err(durable_error)
         };
         match result {
             Ok(None) => i += 1,
             result => {
                 let pending = reads.swap_remove(i);
-                let _ = pending
-                    .reply
-                    .send(result.map(|read| read.expect("completed read")));
+                pending.reply.finish(
+                    owner,
+                    result.map(|read| (read.expect("completed read"), pending.ticket.term())),
+                );
             }
         }
     }
