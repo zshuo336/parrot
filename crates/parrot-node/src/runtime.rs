@@ -17,24 +17,49 @@ use std::{
 
 pub type NodeError = Box<dyn std::error::Error + Send + Sync>;
 
+struct SingletonLookup(Weak<RwLock<Vec<crate::singleton::SingletonRouter>>>);
+impl parrot::system::PrefixResolver for SingletonLookup {
+    fn resolve(&self, path: &str) -> Option<parrot_api::types::BoxedActorRef> {
+        self.0
+            .upgrade()?
+            .read()
+            .ok()?
+            .iter()
+            .find_map(|router| router.resolve_local(path))
+    }
+}
+
 struct NodeGateway {
     remote: Weak<RemoteActorSystem>,
     engine: Weak<ThreadActorSystem>,
     shards: Weak<RwLock<(bool, Vec<crate::sharding::ShardRouter>)>>,
+    singletons: Weak<RwLock<Vec<crate::singleton::SingletonRouter>>>,
 }
 impl parrot::system::RemoteGateway for NodeGateway {
     fn lookup(&self, path: &str) -> Option<parrot_api::types::BoxedActorRef> {
         let remote = self.remote.upgrade()?;
         if let Some(local) = remote.local_actor_path(path) {
-            return self.engine.upgrade()?.resolve_actor(local).or_else(|| {
-                self.shards
-                    .upgrade()?
-                    .read()
-                    .ok()?
-                    .1
-                    .iter()
-                    .find_map(|router| router.resolve_local(local))
-            });
+            return self
+                .engine
+                .upgrade()?
+                .resolve_actor(local)
+                .or_else(|| {
+                    self.shards
+                        .upgrade()?
+                        .read()
+                        .ok()?
+                        .1
+                        .iter()
+                        .find_map(|router| router.resolve_local(local))
+                })
+                .or_else(|| {
+                    self.singletons
+                        .upgrade()?
+                        .read()
+                        .ok()?
+                        .iter()
+                        .find_map(|router| router.resolve_local(local))
+                });
         }
         remote.gateway().lookup(path)
     }
@@ -48,6 +73,7 @@ pub struct RunningNode {
     directory_handle: Option<DirectoryHandle>,
     inboxes: tokio::sync::Mutex<Vec<parrot_remote::durable::TransactionalInbox>>,
     shards: Arc<RwLock<(bool, Vec<crate::sharding::ShardRouter>)>>,
+    singletons: Arc<RwLock<Vec<crate::singleton::SingletonRouter>>>,
     shard_install: tokio::sync::Mutex<()>,
 }
 impl RunningNode {
@@ -204,6 +230,7 @@ impl RunningNode {
             inboxes: tokio::sync::Mutex::new(inboxes),
             directory: directory.map(tokio::sync::Mutex::new),
             shards: Arc::new(RwLock::new((false, Vec::new()))),
+            singletons: Arc::default(),
             shard_install: tokio::sync::Mutex::new(()),
         };
         let result: Result<(), NodeError> = async {
@@ -223,6 +250,10 @@ impl RunningNode {
                 settings.wasm_epoch_ticks,
                 options,
             )?;
+            let singleton_lookup = Arc::new(SingletonLookup(Arc::downgrade(&node.singletons)));
+            for prefix in ["/singletons/", "/_singletons/"] {
+                facade.register_prefix_resolver(prefix, singleton_lookup.clone())?;
+            }
             for name in &settings.actors {
                 crate::spawn_builtin(&node.thread, name).await?;
             }
@@ -235,6 +266,7 @@ impl RunningNode {
                     remote: Arc::downgrade(&node.remote),
                     engine: Arc::downgrade(&node.thread),
                     shards: Arc::downgrade(&node.shards),
+                    singletons: Arc::downgrade(&node.singletons),
                 }))
                 .await?;
             if let Some(directory) = &node.directory {
@@ -328,6 +360,42 @@ impl RunningNode {
             Ok(host)
         }))
     }
+    /// Host one elected actor and publish its stable business route.
+    pub fn install_singleton(
+        &self,
+        config: crate::singleton::SingletonConfig,
+        factory: crate::singleton::SingletonFactory,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::singleton::SingletonRouter, NodeError>>
+    {
+        let factory = crate::sharding::owned::Owned::new(factory);
+        Box::pin(parrot_api::trace::capture(async move {
+            let _install = self.shard_install.lock().await;
+            if self.shards.read().unwrap_or_else(|e| e.into_inner()).0 {
+                return Err("node host admission is closed".into());
+            }
+            if self
+                .singletons
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.name() == config.name)
+            {
+                return Err("singleton already installed".into());
+            }
+            let router = crate::singleton::SingletonRouter::start(
+                &self.thread,
+                self.remote.clone(),
+                config,
+                factory,
+            )
+            .await?;
+            self.singletons
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(router.clone());
+            Ok(router)
+        }))
+    }
     /// Standard processes must stop advertising readiness after a disk owner fails.
     pub async fn wait_directory_failure(&self) -> NodeError {
         if let Some(handle) = &self.directory_handle {
@@ -349,17 +417,34 @@ impl RunningNode {
     pub async fn shutdown(&self) -> Result<(), NodeError> {
         // Shard authority must remain reachable until accepted work is drained
         // and actual child retirement is confirmed. Always attempt all owners.
-        let hosts = {
+        let (hosts, singletons) = {
             let _install = self.shard_install.lock().await;
             let mut hosts = self.shards.write().unwrap_or_else(|e| e.into_inner());
             hosts.0 = true;
             for host in &hosts.1 {
                 host.reject();
             }
-            hosts.1.clone()
+            let singletons = self
+                .singletons
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for host in &singletons {
+                host.reject();
+            }
+            (hosts.1.clone(), singletons)
         };
         let mut shard_errors = Vec::new();
         let shard_deadline = tokio::time::Instant::now() + self.thread.config().shutdown_timeout;
+        for host in singletons {
+            match tokio::time::timeout_at(shard_deadline, host.close()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => shard_errors.push(e.to_string()),
+                Err(_) => {
+                    shard_errors.push(format!("singleton {} drain deadline elapsed", host.name()))
+                }
+            }
+        }
         for host in hosts {
             match tokio::time::timeout_at(shard_deadline, host.close()).await {
                 Ok(Ok(())) => {}

@@ -47,6 +47,9 @@ mod directory_failover;
 #[path = "shard_router/example.rs"]
 mod example;
 #[cfg(feature = "postgres")]
+#[path = "support/partition.rs"]
+mod network_partition;
+#[cfg(feature = "postgres")]
 #[path = "shard_router/partition.rs"]
 mod partition;
 #[cfg(feature = "postgres")]

@@ -1,7 +1,7 @@
 //! Keep user values and delegate futures outside borrowed unwind boundaries.
 use parrot_api::{errors::ActorError, types::ActorResult};
 
-pub(super) fn call<T>(callback: impl FnOnce() -> T) -> ActorResult<T> {
+pub(crate) fn call<T>(callback: impl FnOnce() -> T) -> ActorResult<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).map_err(|payload| {
         let text = payload
             .downcast_ref::<String>()
@@ -24,13 +24,13 @@ impl<T> Owned<T> {
     pub(crate) fn new(value: T) -> Self {
         Self(Some(value))
     }
-    pub(super) fn get(&self) -> &T {
+    pub(crate) fn get(&self) -> &T {
         self.0.as_ref().expect("owned shard input")
     }
-    pub(super) fn take(&mut self) -> T {
+    pub(crate) fn take(&mut self) -> T {
         self.0.take().expect("owned shard input")
     }
-    pub(super) fn finish<R>(mut self, result: ActorResult<R>) -> ActorResult<R> {
+    pub(crate) fn finish<R>(mut self, result: ActorResult<R>) -> ActorResult<R> {
         let cleanup = self.retire();
         match result {
             Err(error) => Err(error),
@@ -43,7 +43,7 @@ impl<T> Owned<T> {
             },
         }
     }
-    pub(super) fn retire(&mut self) -> ActorResult<()> {
+    pub(crate) fn retire(&mut self) -> ActorResult<()> {
         match self.0.take() {
             Some(value) => call(|| drop(value)),
             None => Ok(()),
@@ -56,7 +56,7 @@ impl<T> Drop for Owned<T> {
     }
 }
 
-pub(super) fn resolve<'a, T: Send + 'a>(
+pub(crate) fn resolve<'a, T: Send + 'a>(
     future: parrot_api::types::BoxedFuture<'a, ActorResult<T>>,
 ) -> impl std::future::Future<Output = ActorResult<T>> + Send + 'a {
     let mut future = Owned::new(future);

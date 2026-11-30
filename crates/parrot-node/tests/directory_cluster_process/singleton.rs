@@ -127,14 +127,18 @@ impl Probe {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn quorum_renewal_owner_kill_and_stale_replay() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
+pub(super) async fn directory_fixture(
+    root: &Path,
+    candidates: &[&str],
+) -> (
+    Vec<String>,
+    Vec<Child>,
+    Arc<RemoteActorSystem>,
+    OwnershipClusterClient,
+) {
     let voters = ["election-x.test", "election-y.test", "election-z.test"];
-    let candidates = ["candidate-a.test", "candidate-b.test"];
     let auditor = "election-reader.test";
-    let admins = [candidates.as_slice(), &[auditor]].concat();
+    let admins = [candidates, &[auditor]].concat();
     certificates_for_clients(root, &voters, &admins);
     let mut reserved = cluster_ports();
     let peers: Vec<_> = voters
@@ -166,6 +170,14 @@ async fn quorum_renewal_owner_kill_and_stale_replay() {
     let remote = transport(root, auditor);
     remote.start().await.unwrap();
     let directory = OwnershipClusterClient::new(remote.clone(), GROUP, peers).unwrap();
+    (routes, nodes, remote, directory)
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_renewal_owner_kill_and_stale_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let candidates = ["candidate-a.test", "candidate-b.test"];
+    let (routes, mut nodes, remote, directory) = directory_fixture(root, &candidates).await;
     assert!(matches!(
         directory.observe(RESOURCE, WAIT).await.unwrap(),
         OwnershipStatus::Applied {

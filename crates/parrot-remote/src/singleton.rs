@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 mod election;
-pub use election::{SingletonElection, SingletonGrant};
+pub use election::{SingletonElection, SingletonGrant, SingletonLeaseView};
 
 /// Host lease duration and suggested tick cadence. These are not a measured
 /// cluster takeover bound. Zero or unrepresentable leases do not grant authority.

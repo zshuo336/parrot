@@ -33,9 +33,25 @@ pub struct SingletonGrant {
 /// clock which advances across pauses within the documented drift bound.
 /// Dropping the handle cancels renewal. A successor waits out the last grant.
 pub struct SingletonElection {
+    view: SingletonLeaseView,
+    driver: JoinHandle<()>,
+}
+
+/// Read-only admission check. Clones cannot keep the election driver running.
+#[derive(Clone)]
+pub struct SingletonLeaseView {
     grants: watch::Receiver<Option<SingletonGrant>>,
     shutdown: watch::Receiver<bool>,
-    driver: JoinHandle<()>,
+}
+impl SingletonLeaseView {
+    pub fn current(&self) -> Option<SingletonGrant> {
+        if *self.shutdown.borrow() || self.grants.has_changed().is_err() {
+            return None;
+        }
+        self.grants
+            .borrow()
+            .filter(|g| Instant::now() < g.expires_at)
+    }
 }
 
 impl SingletonElection {
@@ -81,8 +97,7 @@ impl SingletonElection {
             }
         });
         Ok(Self {
-            grants,
-            shutdown,
+            view: SingletonLeaseView { grants, shutdown },
             driver,
         })
     }
@@ -90,18 +105,18 @@ impl SingletonElection {
     /// Check current local authority immediately before admitting work.
     /// A previously copied grant is historical after loss or expiry.
     pub fn current(&self) -> Option<SingletonGrant> {
-        if *self.shutdown.borrow() || self.grants.has_changed().is_err() {
-            return None;
-        }
-        self.grants
-            .borrow()
-            .filter(|g| Instant::now() < g.expires_at)
+        self.view.current()
+    }
+
+    pub fn view(&self) -> SingletonLeaseView {
+        self.view.clone()
     }
 
     /// Wait for acquisition, renewal, loss or driver exit. Notifications can
     /// coalesce. Compare the current epoch with the attached actor's epoch.
     pub async fn changed(&mut self) -> Result<(), NetworkDirectoryError> {
-        self.grants
+        self.view
+            .grants
             .changed()
             .await
             .map_err(|_| NetworkDirectoryError::Closed)

@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+pub(super) use super::network_partition::relay;
 use super::*;
 use parrot_remote::sharding::HashRing;
 use std::path::PathBuf;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::watch,
-    task::JoinSet,
-    time::Instant,
-};
+use tokio::{sync::watch, time::Instant};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL with shard fence and credit fixture"]
@@ -19,37 +15,6 @@ async fn split_and_heal_with_the_old_actor_still_running() {
 #[ignore = "requires isolated PostgreSQL with shard fence and credit fixture"]
 async fn recover_after_partition_successor_dies_before_release() {
     process_contract(Scenario::SuccessorLoss).await;
-}
-
-// Each relay forwards encrypted bytes to exactly one fixture listener. Changing
-// the switch closes existing streams and gates new connections on both sides.
-pub(super) async fn relay(member: &NodeAddr, mut split: watch::Receiver<bool>) -> NodeAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let route = NodeAddr::tcp(&member.node_id, listener.local_addr().unwrap());
-    let endpoint = member.addr;
-    tokio::spawn(async move {
-        let mut streams = JoinSet::new();
-        loop {
-            tokio::select! {
-                biased;
-                changed = split.changed() => {
-                    if changed.is_err() { break; }
-                    streams.shutdown().await;
-                }
-                Some(result) = streams.join_next() => { result.unwrap(); }
-                accepted = listener.accept() => {
-                    let (mut downstream, _) = accepted.unwrap();
-                    if *split.borrow() { continue; }
-                    streams.spawn(async move {
-                        if let Ok(mut upstream) = TcpStream::connect(endpoint).await {
-                            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
-                        }
-                    });
-                }
-            }
-        }
-    });
-    route
 }
 
 pub(super) async fn exercise(

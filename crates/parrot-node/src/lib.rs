@@ -60,6 +60,7 @@ pub use host_options::HostOptions;
 pub mod native;
 pub mod runtime;
 pub mod sharding;
+pub mod singleton;
 #[cfg(feature = "dylib")]
 pub use native::NativeTrust;
 #[cfg(feature = "dylib")]
@@ -357,7 +358,7 @@ impl LocalLookup for FacadeLookup {
     async fn lookup(&self, path: &str) -> Option<Box<dyn ActorRef>> {
         // Remote work must enter the shard admission/ownership boundary; real
         // parent/child engine paths are private implementation identities.
-        if path.starts_with("/_shard_hosts/") {
+        if path.starts_with("/_shard_hosts/") || path.starts_with("/_singleton_hosts/") {
             return None;
         }
         node()
