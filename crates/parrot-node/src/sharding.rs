@@ -647,6 +647,9 @@ enum Entity {
         replace: bool,
     },
     Owned(OwnershipRecord),
+    // Retired locally after observing a newer generation. Preserve that fact
+    // across requests while the successor still holds the key.
+    Superseded(OwnershipRecord),
     Active {
         record: OwnershipRecord,
         actor: Owned<BoxedActorRef>,
@@ -658,6 +661,7 @@ enum Entity {
     },
 }
 struct EntityHost {
+    recycle: Arc<AtomicBool>,
     fencing: fence::Fencing,
     node: String,
     prefix: String,
@@ -770,23 +774,34 @@ impl EntityHost {
         message: &mut Owned<BoxedMessage>,
         ctx: &dyn ActorContext,
     ) -> ActorResult<BoxedMessage> {
+        if self.recycle.load(Ordering::Acquire) {
+            return Err(error("shard generation superseded"));
+        }
         self.claim(key).await?;
-        if let Some(Entity::Active { record, .. }) = self.entities.get(key) {
+        if let Some(Entity::Active { record, .. } | Entity::Superseded(record)) =
+            self.entities.get(key)
+        {
             if self.fencing.allows_takeover() {
-                let _authority = self
-                    .authority_slots
-                    .acquire()
-                    .await
-                    .map_err(|_| ActorError::Stopped)?;
-                let current = self
-                    .authority
-                    .observe(&record.resource, self.timeout)
-                    .await
-                    .map_err(|e| error(e.to_string()))?;
-                if !matches!(current, OwnershipStatus::Applied { outcome: OwnershipOutcome::Observed(Some(ref actual)), .. } if actual == record)
-                {
-                    return Err(error("shard generation superseded"));
-                }
+                let record = record.clone();
+                let current = {
+                    let _authority = self
+                        .authority_slots
+                        .acquire()
+                        .await
+                        .map_err(|_| ActorError::Stopped)?;
+                    self.authority
+                        .observe(&record.resource, self.timeout)
+                        .await
+                        .map_err(|e| error(e.to_string()))?
+                };
+                let OwnershipStatus::Applied {
+                    outcome: OwnershipOutcome::Observed(Some(current)),
+                    ..
+                } = current
+                else {
+                    return Err(error("invalid shard ownership observation"));
+                };
+                self.check_generation(key, &record, &current).await?;
             }
         }
         if let Some(Entity::Owned(record)) = self.entities.get(key) {
@@ -811,7 +826,10 @@ impl EntityHost {
                             value,
                         },
                     ..
-                } if current == record => value,
+                } => {
+                    self.check_generation(key, &record, &current).await?;
+                    value
+                }
                 _ => return Err(error("shard generation changed before activation")),
             };
             let _effect_ticket = self.fencing.install(&record, true, self.timeout).await?;
@@ -844,7 +862,42 @@ impl EntityHost {
             _ => Err(error("shard generation is retiring")),
         }
     }
+    async fn check_generation(
+        &mut self,
+        key: &str,
+        record: &OwnershipRecord,
+        successor: &OwnershipRecord,
+    ) -> ActorResult<()> {
+        if successor == record {
+            return Ok(());
+        }
+        if !self.fencing.allows_takeover() {
+            return Err(error("shard generation changed before activation"));
+        }
+        if successor.resource != record.resource || successor.generation <= record.generation {
+            return Err(error("superseding shard generation not confirmed"));
+        }
+        if !matches!(self.entities.get(key), Some(Entity::Superseded(_))) {
+            if let Some(Entity::Active { actor, .. }) = self.entities.get(key) {
+                stop_for_owned_cleanup(actor.get().as_ref()).await?;
+            }
+            // Installing NULL for the old epoch cannot revoke its successor.
+            self.fencing.install(record, false, self.timeout).await?;
+            self.entities
+                .insert(key.into(), Entity::Superseded(record.clone()));
+        }
+        if successor.holder.is_none() {
+            self.entities.remove(key);
+            // Force a new worker/parent scope before any fresh activation.
+            self.recycle.store(true, Ordering::Release);
+        }
+        Err(error("shard generation superseded"))
+    }
     async fn retire(&mut self, key: &str) -> ActorResult<()> {
+        if matches!(self.entities.get(key), Some(Entity::Superseded(_))) {
+            self.entities.remove(key);
+            return Ok(());
+        }
         if !self.entities.contains_key(key) {
             return Ok(());
         }

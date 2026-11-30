@@ -41,6 +41,9 @@ mod concurrency;
 #[path = "shard_router/example.rs"]
 mod example;
 #[cfg(feature = "postgres")]
+#[path = "shard_router/partition.rs"]
+mod partition;
+#[cfg(feature = "postgres")]
 #[path = "shard_router/postgres.rs"]
 mod postgres;
 struct Empty;
@@ -127,7 +130,7 @@ async fn shard_worker() {
     );
     #[cfg(feature = "postgres")]
     let router = if std::env::var_os("SHARD_TEST_FENCE").is_some() {
-        postgres::install(&node, config).await
+        postgres::install(&node, config, events.clone()).await
     } else {
         node.install_shards(config, factory(&events)).await.unwrap()
     };
@@ -300,6 +303,8 @@ enum Scenario {
     FenceOrder,
     #[cfg(feature = "postgres")]
     CrashRejoin,
+    #[cfg(feature = "postgres")]
+    Partition,
 }
 async fn process_contract(scenario: Scenario) {
     use parrot_remote::sharding::HashRing;
@@ -313,7 +318,7 @@ async fn process_contract(scenario: Scenario) {
     ];
     let postgres = !matches!(scenario, Scenario::Graceful);
     #[cfg(feature = "postgres")]
-    let third = matches!(scenario, Scenario::CrashRejoin);
+    let third = matches!(scenario, Scenario::CrashRejoin | Scenario::Partition);
     #[cfg(not(feature = "postgres"))]
     let third = false;
     let c_name = "router-c.test";
@@ -381,6 +386,14 @@ async fn process_contract(scenario: Scenario) {
     remote.start().await.unwrap();
     let authority =
         OwnershipClusterClient::new(remote.clone(), "router-process", vec![peer.clone()]).unwrap();
+    #[cfg(feature = "postgres")]
+    if matches!(scenario, Scenario::Partition) {
+        drop(sockets);
+        partition::exercise(&remote, &authority, &members, &peer, &configs).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
     drop(sockets[0].take());
     let a = process(&configs[0], &members, &peer, postgres).await;
     drop(sockets[1].take());

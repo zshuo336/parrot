@@ -39,6 +39,7 @@ struct Cell {
     sender: mpsc::Sender<Queued>,
     idle: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    recycle: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
 }
 impl Cell {
@@ -107,11 +108,9 @@ pub(super) struct Host {
 }
 impl Host {
     async fn cell(&mut self, key: &str, ctx: &dyn ActorContext) -> ActorResult<&mut Entry> {
-        if self
-            .entities
-            .get(key)
-            .is_some_and(|entry| entry.cell.exited.load(Ordering::Acquire))
-        {
+        if self.entities.get(key).is_some_and(|entry| {
+            entry.cell.exited.load(Ordering::Acquire) || entry.cell.recycle.load(Ordering::Acquire)
+        }) {
             self.entities[key].cell.control(false, true).await?;
             let removed = self.entities.remove(key).unwrap();
             self.bucket_loads[removed.bucket] -= 1;
@@ -131,9 +130,11 @@ impl Host {
             let (sender, receiver) = mpsc::channel(self.queue_capacity);
             let idle = Arc::new(AtomicBool::new(false));
             let exited = Arc::new(AtomicBool::new(false));
+            let recycle = Arc::new(AtomicBool::new(false));
             let actor = EntityWorker {
                 key: key.into(),
                 core: EntityHost {
+                    recycle: recycle.clone(),
                     fencing: self.fencing.clone(),
                     node: self.node.clone(),
                     prefix: self.prefix.clone(),
@@ -181,6 +182,7 @@ impl Host {
                 sender,
                 idle,
                 exited,
+                recycle,
                 active: Arc::new(AtomicUsize::new(0)),
             };
             self.entities.insert(

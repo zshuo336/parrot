@@ -2,18 +2,28 @@
 use super::*;
 use sqlx::PgPool;
 
-async fn pool(key: &str) -> PgPool {
+pub(super) async fn pool(key: &str) -> PgPool {
     PgPool::connect(&std::env::var(key).unwrap()).await.unwrap()
 }
-pub(super) async fn install(node: &RunningNode, config: ShardConfig) -> ShardRouter {
+pub(super) async fn install(
+    node: &RunningNode,
+    config: ShardConfig,
+    events: Arc<Events>,
+) -> ShardRouter {
     let host = pool("PARROT_TEST_PG_HOST").await;
     let business = pool("PARROT_TEST_PG_BUSINESS").await;
     node.install_postgres_shards(
         config,
         host,
         Arc::new(move |entity| {
+            events
+                .created
+                .lock()
+                .unwrap()
+                .push((entity.key.clone(), entity.generation, None));
             Ok(Box::new(Account {
                 pool: business.clone(),
+                events: events.clone(),
                 entity,
             }))
         }),
@@ -23,9 +33,15 @@ pub(super) async fn install(node: &RunningNode, config: ShardConfig) -> ShardRou
 }
 struct Account {
     pool: PgPool,
+    events: Arc<Events>,
     entity: ShardEntity,
 }
-async fn gate(tx: &mut sqlx::PgTransaction<'_>, phase: &str, key: i64) {
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.events.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+pub(super) async fn gate(tx: &mut sqlx::PgTransaction<'_>, phase: &str, key: i64) {
     sqlx::query("SELECT set_config('application_name',$1,true)")
         .bind(phase)
         .execute(&mut **tx)
@@ -109,7 +125,11 @@ impl Actor for Account {
         })
     }
 }
-async fn effect(actor: BoxedActorRef, amount: i64, phase: &'static str) -> ActorResult<(u64, i64)> {
+pub(super) async fn effect(
+    actor: BoxedActorRef,
+    amount: i64,
+    phase: &'static str,
+) -> ActorResult<(u64, i64)> {
     let reply = actor
         .send_with_timeout(Box::new(NPut(phase.into(), amount.to_string())), Some(WAIT))
         .await?
@@ -118,7 +138,7 @@ async fn effect(actor: BoxedActorRef, amount: i64, phase: &'static str) -> Actor
     let (epoch, balance) = reply.0.as_ref().unwrap().split_once(':').unwrap();
     Ok((epoch.parse().unwrap(), balance.parse().unwrap()))
 }
-async fn blocked(admin: &PgPool, role: &str, app: Option<&str>) {
+pub(super) async fn blocked(admin: &PgPool, role: &str, app: Option<&str>) {
     tokio::time::timeout(WAIT,async {
         loop {
             let waiting:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename=$1 AND ($2::text IS NULL OR application_name=$2) AND cardinality(pg_blocking_pids(pid)) > 0)")
@@ -141,7 +161,11 @@ async fn normal_route_recovers_state_on_owner_loss_and_rejoin() {
     process_contract(Scenario::CrashRejoin).await;
 }
 
-async fn restored(actor: &dyn ActorRef, previous: u64, deadline: tokio::time::Instant) -> u64 {
+pub(super) async fn restored(
+    actor: &dyn ActorRef,
+    previous: u64,
+    deadline: tokio::time::Instant,
+) -> u64 {
     tokio::time::timeout_at(deadline, async {
         loop {
             if let Ok(reply) = actor.send(Box::new(NGet(String::new()))).await {
