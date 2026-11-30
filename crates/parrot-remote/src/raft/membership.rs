@@ -9,6 +9,13 @@ const DATA: u8 = 0;
 const JOINT: u8 = 1;
 const FINAL: u8 = 2;
 const MAX_MEMBERS: usize = 256;
+pub(super) fn application_bytes(framed: bool, record: &[u8]) -> Option<&[u8]> {
+    if framed {
+        record.strip_prefix(&[DATA])
+    } else {
+        Some(record)
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -229,8 +236,8 @@ impl MembershipLog {
 impl RaftNode {
     /// Start a fresh in-memory group with preprovisioned replication routes.
     /// Every participant must use the same initial voters and full roster.
-    /// Nonvoters receive the log and cannot campaign. Disk recovery and
-    /// persistence for this mode requires a configuration-aware host.
+    /// Nonvoters receive the log and cannot campaign. For disk recovery use
+    /// [`super::DurableRaft::open_reconfigurable`].
     pub fn new_reconfigurable(
         id: impl Into<String>,
         mut voters: Vec<NodeId>,
@@ -278,45 +285,54 @@ impl RaftNode {
     /// Append the joint phase. The returned index proves local admission.
     pub fn begin_membership_change(
         &mut self,
-        mut next: Vec<NodeId>,
+        next: Vec<NodeId>,
     ) -> Result<LogIndex, MembershipError> {
-        let m = self.change_ready()?;
-        if m.active().incoming.is_some() {
-            return Err(MembershipError::Phase);
-        }
-        canonical(&mut next)?;
-        if !m.valid_set(&next) || next == m.active().voters {
-            return Err(MembershipError::Invalid);
-        }
-        let mut cmd = vec![JOINT];
-        bincode::serde::encode_into_std_write(next, &mut cmd, bincode::config::standard())
-            .map_err(|_| MembershipError::Invalid)?;
-        self.append_configuration(cmd)
+        let entry = self.prepare_configuration(Some(next))?;
+        self.append_configuration(entry)
     }
     /// Append the final phase once both majorities have committed the joint phase.
     pub fn finish_membership_change(&mut self) -> Result<LogIndex, MembershipError> {
-        let m = self.change_ready()?;
-        if m.active().incoming.is_none() {
-            return Err(MembershipError::Phase);
-        }
-        self.append_configuration(vec![FINAL])
+        let entry = self.prepare_configuration(None)?;
+        self.append_configuration(entry)
     }
-    fn append_configuration(&mut self, cmd: Vec<u8>) -> Result<LogIndex, MembershipError> {
-        let after = self.last_log_index();
-        let index = after.checked_add(1).ok_or(MembershipError::Invalid)?;
-        let entry = LogEntry {
-            term: self.current_term,
-            index,
-            cmd,
+    pub(super) fn prepare_configuration(
+        &self,
+        next: Option<Vec<NodeId>>,
+    ) -> Result<LogEntry, MembershipError> {
+        let m = self.change_ready()?;
+        let cmd = match (next, m.active().incoming.is_some()) {
+            (Some(mut next), false) => {
+                canonical(&mut next)?;
+                if !m.valid_set(&next) || next == m.active().voters {
+                    return Err(MembershipError::Invalid);
+                }
+                let mut cmd = vec![JOINT];
+                bincode::serde::encode_into_std_write(next, &mut cmd, bincode::config::standard())
+                    .map_err(|_| MembershipError::Invalid)?;
+                cmd
+            }
+            (None, true) => vec![FINAL],
+            _ => return Err(MembershipError::Phase),
         };
+        Ok(LogEntry {
+            term: self.current_term,
+            index: self
+                .last_log_index()
+                .checked_add(1)
+                .ok_or(MembershipError::Invalid)?,
+            cmd,
+        })
+    }
+    pub(super) fn append_configuration(
+        &mut self,
+        entry: LogEntry,
+    ) -> Result<LogIndex, MembershipError> {
+        let after = self.last_log_index();
         let m = self.membership.as_mut().expect("validated group");
         let (keep, change) = m.replacement(after, std::slice::from_ref(&entry))?;
         m.replace(keep, change);
         self.invalidate_membership_reads();
-        self.log.push(entry);
-        self.broadcast_append();
-        self.advance_commit();
-        Ok(index)
+        Ok(self.append_proposal(entry))
     }
     pub(super) fn invalidate_membership_reads(&mut self) {
         self.reads.invalidate_configuration();
@@ -324,10 +340,7 @@ impl RaftNode {
             .retain(|(_, rpc)| !matches!(rpc, super::RaftRpc::ReadIndex { .. }));
     }
     pub(super) fn application_entry(&self, entry: &LogEntry) -> Option<LogEntry> {
-        if self.membership.is_none() {
-            return Some(entry.clone());
-        }
-        let data = entry.cmd.strip_prefix(&[DATA])?;
+        let data = application_bytes(self.membership.is_some(), &entry.cmd)?;
         Some(LogEntry {
             index: entry.index,
             term: entry.term,

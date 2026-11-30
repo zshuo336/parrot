@@ -55,7 +55,7 @@ mod tests {
             data: state.to_vec(),
         };
         assert_eq!(
-            node.step_snapshot("a".into(), rpc, |_| Err(SnapshotError::Invalid)),
+            node.step_snapshot("a".into(), rpc, |_, _| Err(SnapshotError::Invalid)),
             Err(SnapshotError::Invalid)
         );
         assert_eq!(node.snapshot_index(), 0);
@@ -92,7 +92,7 @@ pub enum SnapshotError {
 pub(super) struct Snapshots {
     current: Option<Arc<RaftSnapshot>>,
     // Empty for the original fixed-group wire format.
-    header: Vec<u8>,
+    pub(super) header: Vec<u8>,
     digest: [u8; 32],
     pub(super) pending_apply: bool,
     incoming: Option<Incoming>,
@@ -275,7 +275,7 @@ impl RaftNode {
         &mut self,
         from: NodeId,
         rpc: RaftRpc,
-        validate: impl FnOnce(&RaftSnapshot) -> Result<(), SnapshotError>,
+        validate: impl FnOnce(&RaftSnapshot, &[u8]) -> Result<(), SnapshotError>,
     ) -> Result<(), SnapshotError> {
         let RaftRpc::InstallSnapshot {
             term,
@@ -395,7 +395,7 @@ impl RaftNode {
             term: snapshot_term,
             data: payload,
         };
-        if let Err(error) = validate(&snapshot) {
+        if let Err(error) = validate(&snapshot, &header) {
             self.snapshot_response(from, index, identity, 0, false);
             return Err(error);
         }

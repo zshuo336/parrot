@@ -439,7 +439,7 @@ impl RaftNode {
                 self.step_read_response(from, term, context)
             }
             rpc @ RaftRpc::InstallSnapshot { .. } => {
-                let _ = self.step_snapshot(from, rpc, |_| Ok(()));
+                let _ = self.step_snapshot(from, rpc, |_, _| Ok(()));
             }
             RaftRpc::InstallSnapshotResp {
                 term,
@@ -457,6 +457,11 @@ impl RaftNode {
     ///
     /// 非 leader → Err（宿主转发给 leader_hint）。
     pub fn propose(&mut self, cmd: Vec<u8>) -> Result<LogIndex, NotLeader> {
+        let entry = self.prepare_data(cmd)?;
+        Ok(self.append_proposal(entry))
+    }
+
+    fn prepare_data(&self, cmd: Vec<u8>) -> Result<LogEntry, NotLeader> {
         if self.role != Role::Leader {
             return Err(NotLeader(self.leader_hint.clone()));
         }
@@ -467,17 +472,22 @@ impl RaftNode {
             .last_log_index()
             .checked_add(1)
             .ok_or_else(|| NotLeader(self.leader_hint.clone()))?;
-        self.log.push(LogEntry {
+        Ok(LogEntry {
             term: self.current_term,
             index,
             cmd: self.encode_data(cmd),
-        });
+        })
+    }
+
+    fn append_proposal(&mut self, entry: LogEntry) -> LogIndex {
+        let index = entry.index;
+        self.log.push(entry);
         self.broadcast_append();
         // 单节点集群：自投即多数派——直接推进 commit
         if self.peers.is_empty() || self.membership.is_some() {
             self.advance_commit();
         }
-        Ok(index)
+        index
     }
 
     /// 出站 RPC 队列（宿主取走清空）。

@@ -140,6 +140,37 @@ impl DurableDirectory {
         clock: Arc<dyn Clock>,
         automatic_snapshots: bool,
     ) -> Result<Self, DurableDirectoryError> {
+        Self::open_configured(
+            directory,
+            cluster,
+            id,
+            peers,
+            None,
+            clock,
+            automatic_snapshots,
+        )
+    }
+    /// Open a Directory replica with an immutable replication roster and
+    /// log-driven voting membership. Use the original bootstrap voters on reopen.
+    pub fn open_reconfigurable(
+        directory: impl AsRef<Path>,
+        cluster: impl Into<String>,
+        id: impl Into<String>,
+        voters: Vec<NodeId>,
+        roster: Vec<NodeId>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, DurableDirectoryError> {
+        Self::open_configured(directory, cluster, id, roster, Some(voters), clock, true)
+    }
+    fn open_configured(
+        directory: impl AsRef<Path>,
+        cluster: impl Into<String>,
+        id: impl Into<String>,
+        peers: Vec<NodeId>,
+        voters: Option<Vec<NodeId>>,
+        clock: Arc<dyn Clock>,
+        automatic_snapshots: bool,
+    ) -> Result<Self, DurableDirectoryError> {
         let cluster = cluster.into();
         if cluster.is_empty() || cluster.chars().any(char::is_control) {
             return Err(DirectoryApplyError::Invalid("invalid cluster identifier".into()).into());
@@ -156,6 +187,7 @@ impl DurableDirectory {
             format!("directory-v1:{cluster}"),
             id,
             peers,
+            voters,
             clock,
             crate::raft::Application {
                 validate_command: |bytes| {
@@ -187,6 +219,30 @@ impl DurableDirectory {
         this.apply_pending()?;
         Ok(this)
     }
+    pub fn voter_configuration(
+        &self,
+    ) -> Result<Option<&crate::raft::VoterConfiguration>, DurableDirectoryError> {
+        self.check()?;
+        Ok(self.raft.voter_configuration()?)
+    }
+    pub fn begin_membership_change(
+        &mut self,
+        next: Vec<NodeId>,
+    ) -> Result<LogIndex, DurableDirectoryError> {
+        self.change_membership(Some(next))
+    }
+    pub fn finish_membership_change(&mut self) -> Result<LogIndex, DurableDirectoryError> {
+        self.change_membership(None)
+    }
+    fn change_membership(
+        &mut self,
+        next: Option<Vec<NodeId>>,
+    ) -> Result<LogIndex, DurableDirectoryError> {
+        self.check()?;
+        let index = self.raft.change_membership(next, MAINTENANCE_ROOM)?;
+        self.apply_pending()?;
+        Ok(index)
+    }
     pub fn tick(&mut self) -> Result<(), DurableDirectoryError> {
         self.check()?;
         self.raft.tick()?;
@@ -209,7 +265,9 @@ impl DurableDirectory {
                 return Err(DirectoryApplyError::Capacity.into());
             }
             for e in entries {
-                request::decode(&e.cmd)?;
+                if let Some(bytes) = self.raft.application_bytes(&e.cmd) {
+                    request::decode(bytes)?;
+                }
             }
         }
         self.raft.step_validated(from, rpc, |snapshot| {
@@ -340,9 +398,9 @@ impl DurableDirectory {
         if matches!(domain, Domain::ShardWrites(_)) {
             self.check_window_room(domain, client)?;
         }
-        for entry in &self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..] {
+        for (entry, cmd) in self.pending_commands() {
             if entry.term == term {
-                if let Some(bytes) = entry.cmd.strip_prefix(super::history::MAGIC) {
+                if let Some(bytes) = cmd.strip_prefix(super::history::MAGIC) {
                     let pending = Retirement::decode(bytes)?;
                     if pending.domain == domain
                         && pending.client == client
@@ -434,8 +492,8 @@ impl DurableDirectory {
             });
         }
         let mut pending = DirectoryRequestStatus::Unknown;
-        for entry in &self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..] {
-            if let StoredCommand::Request(saved) = request::decode(&entry.cmd)? {
+        for (entry, cmd) in self.pending_commands() {
+            if let StoredCommand::Request(saved) = request::decode(cmd)? {
                 if saved.client == client && saved.id == id {
                     if super::directory_command_digest(&saved.command)? == digest {
                         pending = DirectoryRequestStatus::Pending {
@@ -509,8 +567,8 @@ impl DurableDirectory {
             return Ok(());
         }
         let mut reservations = HashSet::new();
-        for entry in pending {
-            let scope = match request::decode(&entry.cmd)? {
+        for (_, cmd) in self.pending_commands() {
+            let scope = match request::decode(cmd)? {
                 StoredCommand::Retire(r) if matches!(r.domain, Domain::ShardWrites(_)) => {
                     (r.domain, r.client)
                 }
@@ -587,8 +645,8 @@ impl DurableDirectory {
             return Ok(status);
         }
         let mut pending = OwnershipStatus::Unknown;
-        for entry in &self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..] {
-            if let StoredCommand::Ownership(saved) = request::decode(&entry.cmd)? {
+        for (entry, cmd) in self.pending_commands() {
+            if let StoredCommand::Ownership(saved) = request::decode(cmd)? {
                 if saved.client == client && saved.id == id {
                     if saved.digest == digest {
                         pending = OwnershipStatus::Pending {
@@ -698,7 +756,12 @@ impl DurableDirectory {
         let Some(entry) = self.raft.log().get(slot) else {
             return Ok(DurableDirectoryStatus::Conflict);
         };
-        if entry.term != receipt.term || Sha256::digest(&entry.cmd)[..] != receipt.digest {
+        if entry.term != receipt.term
+            || self
+                .raft
+                .application_bytes(&entry.cmd)
+                .is_none_or(|cmd| Sha256::digest(cmd)[..] != receipt.digest)
+        {
             return Ok(DurableDirectoryStatus::Conflict);
         }
         Ok(if self.applied >= receipt.index {
@@ -736,6 +799,11 @@ impl DurableDirectory {
         } else {
             Ok(())
         }
+    }
+    fn pending_commands(&self) -> impl Iterator<Item = (&crate::raft::LogEntry, &[u8])> {
+        self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..]
+            .iter()
+            .filter_map(|e| self.raft.application_bytes(&e.cmd).map(|cmd| (e, cmd)))
     }
     fn apply_pending(&mut self) -> Result<(), DurableDirectoryError> {
         if let Some(snapshot) = self.raft.pending_snapshot()? {
@@ -838,15 +906,24 @@ impl DurableDirectory {
                 }
             }
         }
-        if let Some(last) = entries.last() {
-            self.applied = last.index;
+        if self.applied < self.raft.commit_index() {
+            // Configuration entries advance the absolute applied position too.
+            self.applied = self.raft.commit_index();
             if self.automatic_snapshots {
                 self.applied_command_bytes +=
                     entries.iter().map(|entry| entry.cmd.len()).sum::<usize>();
                 self.maybe_compact(retired)?;
             }
         }
-        self.receipts.retain(|_, proofs| {
+        self.receipts.retain(|index, proofs| {
+            if *index <= self.applied {
+                for proof in proofs {
+                    if let Some(decision) = proof.decision.upgrade() {
+                        decision.store(2, Ordering::Relaxed);
+                    }
+                }
+                return false;
+            }
             proofs.retain(|proof| proof.decision.strong_count() != 0);
             !proofs.is_empty()
         });

@@ -318,7 +318,7 @@ fn snapshot_from_a_different_bootstrap_set_is_rejected_before_state_adoption() {
     let mut foreign = Group::new(OLD);
     let target = foreign.node("b");
     assert_eq!(
-        target.step_snapshot("a".into(), rpc, |_| Ok(())),
+        target.step_snapshot("a".into(), rpc, |_, _| Ok(())),
         Err(SnapshotError::Membership)
     );
     assert_eq!(target.snapshot_index(), 0);

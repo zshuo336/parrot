@@ -6,6 +6,7 @@ pub(super) struct Capacity {
     binding: usize,
     reserved: usize,
     control: Option<fn(&[u8]) -> bool>,
+    framed: bool,
 }
 #[derive(Default, Clone, Copy)]
 pub(super) struct Prefix {
@@ -22,11 +23,17 @@ impl Capacity {
                 .snapshot
                 .as_ref()
                 .map_or(Ok(0), |snapshot| size(snapshot.as_ref()))?;
+        let binding = if saved.version == 4 {
+            binding + size(&saved.membership_header)? + 1
+        } else {
+            binding
+        };
         let reserved = binding + size(&(u64::MAX, longest, &[] as &[LogEntry], u64::MAX))? + 40 - 1;
         let mut this = Self {
             prefix: vec![Prefix::default()],
             binding,
             reserved,
+            framed: saved.version == 4,
             control: if saved.snapshot.is_some() && reserved + 1 + RECOVERY_BYTES > MAX_SNAPSHOT {
                 application.recovery_control
             } else {
@@ -68,7 +75,9 @@ impl Capacity {
         Ok(sizes)
     }
     pub(super) fn is_control(&self, cmd: &[u8]) -> bool {
-        self.control.is_some_and(|classify| classify(cmd))
+        self.control.is_some_and(|classify| {
+            super::super::membership::application_bytes(self.framed, cmd).is_some_and(classify)
+        })
     }
     pub(super) fn recovering_snapshot(&self) -> bool {
         self.control.is_some()
