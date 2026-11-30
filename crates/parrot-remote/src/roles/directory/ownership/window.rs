@@ -129,7 +129,7 @@ mod tests {
         .await
         .unwrap();
         let remote = RemoteActorSystem::new(
-            RemoteConfig::mem(&format!("caller-{uuid}")),
+            RemoteConfig::mem(format!("caller-{uuid}")),
             Arc::new(Empty),
         )
         .unwrap();
