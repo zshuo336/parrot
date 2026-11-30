@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Application inbox declarations and the packaged counter transition.
+use bytes::Bytes;
+use parrot_remote::durable::{DurableEnvelope, InboxError, InboxLimits, TransactionalInbox};
+use std::path::{Path, PathBuf};
+
+pub const FACTORY: &str = "parrot.transactional-inbox";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxConfig {
+    pub directory: PathBuf,
+    pub handler: String,
+}
+
+impl InboxConfig {
+    pub fn from_table(table: Option<&toml::Table>) -> Result<Self, String> {
+        let config: Self = toml::Value::Table(table.cloned().ok_or("inbox config required")?)
+            .try_into()
+            .map_err(|e: toml::de::Error| e.to_string())?;
+        if !config.directory.is_absolute()
+            || config.handler.is_empty()
+            || config.handler.len() > 256
+        {
+            return Err(
+                "inbox requires an absolute directory and a handler name of 1..256 bytes".into(),
+            );
+        }
+        Ok(config)
+    }
+}
+
+/// Link a pure transition into an application runner. Its state format and
+/// compatibility checks belong to that application, including during recovery.
+pub struct InboxHandler {
+    pub name: &'static str,
+    pub initial: &'static [u8],
+    pub validate_state: fn(&[u8]) -> Result<(), String>,
+    pub apply: fn(&[u8], &DurableEnvelope) -> Result<Bytes, String>,
+}
+parrot_api::message::inventory::collect!(InboxHandler);
+
+impl InboxHandler {
+    pub fn named(name: &str) -> Result<&'static Self, String> {
+        let mut found =
+            parrot_api::message::inventory::iter::<Self>().filter(|entry| entry.name == name);
+        let entry = found
+            .next()
+            .ok_or_else(|| format!("unknown inbox handler {name}"))?;
+        if found.next().is_some() {
+            return Err(format!("ambiguous inbox handler {name}"));
+        }
+        Ok(entry)
+    }
+
+    pub async fn open(
+        &'static self,
+        directory: &Path,
+        node: &str,
+        path: &str,
+    ) -> Result<TransactionalInbox, InboxError> {
+        (self.validate_state)(self.initial).map_err(InboxError::Invalid)?;
+        let inbox = TransactionalInbox::open(
+            directory,
+            node,
+            path,
+            Bytes::from_static(self.initial),
+            InboxLimits::default(),
+            move |prior, message| {
+                (self.validate_state)(prior)?;
+                let next = (self.apply)(prior, message)?;
+                (self.validate_state)(&next)?;
+                Ok(next)
+            },
+        )
+        .await?;
+        (self.validate_state)(&inbox.handle().snapshot().state).map_err(InboxError::Invalid)?;
+        Ok(inbox)
+    }
+}
+
+pub const COUNTER: InboxHandler = InboxHandler {
+    name: "parrot.counter.v1",
+    initial: &[0; 8],
+    validate_state: |state| {
+        if state.len() == 8 {
+            Ok(())
+        } else {
+            Err("invalid durable counter state".into())
+        }
+    },
+    apply: |state, message| {
+        if message.type_key != "bin:deploy::NInc#v1" {
+            return Err("durable counter requires NInc".into());
+        }
+        let delta: u64 = parrot_api::message::serde_remote_deserialize(&message.payload)?;
+        let total = u64::from_le_bytes(
+            state
+                .try_into()
+                .map_err(|_| "invalid durable counter state")?,
+        )
+        .checked_add(delta)
+        .ok_or("durable counter overflow")?;
+        Ok(Bytes::copy_from_slice(&total.to_le_bytes()))
+    },
+};
+parrot_api::message::inventory::submit!(COUNTER);

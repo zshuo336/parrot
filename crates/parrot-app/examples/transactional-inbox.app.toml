@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name = "warehouse"
+version = "1.0.0"
+
+[[components]]
+name = "orders"
+engine = "parrot"
+
+[components.artifact.Props]
+factory = "parrot.transactional-inbox"
+
+[components.config]
+directory = "/var/lib/parrot/warehouse/orders"
+handler = "parrot.counter.v1"
+
+[components.hooks]
+on_drain = "."
+
+[config_overlay.remote.node]
+node_id = "warehouse"
+bind = "127.0.0.1:19881"

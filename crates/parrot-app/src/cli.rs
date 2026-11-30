@@ -459,9 +459,14 @@ async fn cmd_run(
     let root = std::env::var_os("PARROT_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(find_repo_root);
-    let gateway =
-        ProcessGatewayFactory::new_with_routes_and_budget(root, remote.clone(), routes, budget);
-    let spawner = ThreadPropsSpawner::with_remote(thread.clone(), remote.clone());
+    let gateway = ProcessGatewayFactory::new_with_routes_and_budget(
+        root,
+        remote.clone(),
+        routes.clone(),
+        budget,
+    );
+    let spawner = ThreadPropsSpawner::with_remote(thread.clone(), remote.clone())
+        .with_application_routes(routes);
     #[cfg(feature = "dylib")]
     let spawner = match native_messaging {
         Some(policy) => spawner.with_dylib_messaging(policy.grants().to_vec())?,

@@ -39,6 +39,7 @@ pub mod cloud_proxy;
 pub mod dylib;
 #[cfg(all(test, unix))]
 mod gateway_process_tests;
+mod inbox;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
@@ -76,6 +77,7 @@ parrot_api::message::inventory::collect!(ThreadPropsFactory);
 pub struct ThreadPropsSpawner {
     engine: Arc<ThreadActorSystem>,
     remote: Option<Arc<RemoteActorSystem>>,
+    application_routes: Option<Arc<GatewayRoutes>>,
     cleanup: Arc<cleanup::Registry>,
     limits: ApplicationLimits,
     #[cfg(feature = "wasm")]
@@ -203,6 +205,7 @@ impl ThreadPropsSpawner {
             limits: ApplicationLimits::default(),
             engine,
             remote: None,
+            application_routes: None,
             #[cfg(feature = "wasm")]
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
@@ -223,11 +226,18 @@ impl ThreadPropsSpawner {
             limits: ApplicationLimits::default(),
             engine,
             remote: Some(remote),
+            application_routes: None,
             #[cfg(feature = "wasm")]
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
             dylib: Arc::new(dylib::DylibHost::default()),
         }
+    }
+
+    /// Use the same path registry as the remote system's ApplicationLookup.
+    pub fn with_application_routes(mut self, routes: Arc<GatewayRoutes>) -> Self {
+        self.application_routes = Some(routes);
+        self
     }
 }
 #[async_trait::async_trait]
@@ -425,6 +435,25 @@ impl ThreadPropsSpawner {
         if reply.is_closed() {
             return Err(DeployError::Engine("props caller cancelled".into()));
         }
+        if factory == crate::durable::inbox::FACTORY {
+            let [path] = paths.as_slice() else {
+                return Err(DeployError::Config(
+                    "one transactional inbox requires one instance".into(),
+                ));
+            };
+            let (Some(remote), Some(routes)) = (&self.remote, &self.application_routes) else {
+                return Err(DeployError::Config(
+                    "transactional inbox requires application host routes".into(),
+                ));
+            };
+            let config = crate::durable::inbox::InboxConfig::from_table(config)
+                .map_err(DeployError::Config)?;
+            let actor =
+                inbox::spawn(&self.engine, &remote.config.node_id, routes, path, config).await?;
+            let mut owned = OwnedReferences::with_capacity(1);
+            owned.push(actor);
+            return Ok(owned);
+        }
         if factory == crate::durable::CLOUD_PROXY_FACTORY {
             if paths.len() != 1 {
                 return Err(DeployError::Config("one cloud proxy owns exactly one durable stream; use separate components for separate streams".into()));
@@ -504,11 +533,14 @@ impl LocalLookup for HostLookup {
 
 /// Exact application paths published by successfully deployed gateways.
 #[derive(Default)]
-pub struct GatewayRoutes(std::sync::RwLock<std::collections::HashMap<String, String>>);
+pub struct GatewayRoutes {
+    forwarding: std::sync::RwLock<std::collections::HashMap<String, String>>,
+    inboxes: inbox::Routes,
+}
 impl GatewayRoutes {
     fn remove_node(&self, node: &str) {
         let prefix = format!("parrot://{node}/");
-        self.0
+        self.forwarding
             .write()
             .unwrap()
             .retain(|_, target| !target.starts_with(&prefix));
@@ -530,7 +562,13 @@ impl LocalLookup for ApplicationLookup {
         .await
     }
     fn forwarding_target(&self, path: &str) -> Option<String> {
-        self.routes.0.read().unwrap().get(path).cloned()
+        self.routes.forwarding.read().unwrap().get(path).cloned()
+    }
+    fn durable_receiver(
+        &self,
+        path: &str,
+    ) -> Option<Arc<dyn parrot_remote::durable::DurableReceiver>> {
+        self.routes.inboxes.get(path)
     }
 }
 
@@ -628,7 +666,7 @@ impl GatewayProcesses {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
         let children = std::mem::take(&mut *self.procs.lock().unwrap());
-        self.routes.0.write().unwrap().clear();
+        self.routes.forwarding.write().unwrap().clear();
         // Drop all senders before awaiting any completion. Cancellation cannot
         // strand peers, and a later kill_all also waits for earlier retirements.
         drop(children);
@@ -1064,10 +1102,14 @@ impl GatewayFactory for ProcessGatewayFactory {
             )));
         }
         self.procs.wait_component(&comp.name).await?;
-        if paths
-            .iter()
-            .any(|path| self.procs.routes.0.read().unwrap().contains_key(path))
-        {
+        if paths.iter().any(|path| {
+            self.procs
+                .routes
+                .forwarding
+                .read()
+                .unwrap()
+                .contains_key(path)
+        }) {
             return Err(DeployError::Config(
                 "gateway application path already deployed".into(),
             ));
@@ -1117,7 +1159,7 @@ impl GatewayFactory for ProcessGatewayFactory {
         .await;
         match result {
             Ok(refs) => {
-                let mut routes = self.procs.routes.0.write().unwrap();
+                let mut routes = self.procs.routes.forwarding.write().unwrap();
                 for path in paths {
                     routes.insert(path.clone(), format!("parrot://{node_id}{path}"));
                 }

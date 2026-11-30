@@ -593,6 +593,8 @@ pub enum ManifestError {
     BadHook(String),
     #[error("invalid cloud proxy component: {0}")]
     BadCloudProxy(String),
+    #[error("invalid transactional inbox component: {0}")]
+    BadInbox(String),
 }
 
 pub(crate) fn valid_path_segment(value: &str) -> bool {
@@ -760,6 +762,21 @@ pub fn validate_with_limits(
             );
         }
         let count = c.instances.instance_count();
+        if matches!(&c.artifact, ArtifactRef::Props { factory } if factory == crate::durable::inbox::FACTORY)
+        {
+            if count != 1 || c.engine != EngineKind::Parrot {
+                report!(
+                    c.name.len() + 64,
+                    ManifestError::BadInbox(format!("{} requires one Parrot instance", c.name))
+                );
+            }
+            if let Err(error) = crate::durable::inbox::InboxConfig::from_table(c.config.as_ref()) {
+                report!(
+                    c.name.len() + error.len() + 2,
+                    ManifestError::BadInbox(format!("{}: {error}", c.name))
+                );
+            }
+        }
         if matches!(&c.artifact, ArtifactRef::Props { factory } if factory == crate::durable::CLOUD_PROXY_FACTORY)
         {
             if count != 1 || c.engine != EngineKind::Parrot {

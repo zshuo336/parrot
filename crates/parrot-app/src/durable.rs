@@ -7,6 +7,8 @@ use parrot_remote::{
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
+pub mod inbox;
+
 pub const CLOUD_PROXY_FACTORY: &str = "parrot.cloud-proxy";
 pub const CLOUD_PROXY_MAX_BATCH_RECORDS: usize = 256;
 /// Logical bookkeeping charge in addition to compact key/payload byte lengths.
