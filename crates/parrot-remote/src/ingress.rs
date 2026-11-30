@@ -423,6 +423,8 @@ struct ResolvePending {
     cache_key: String,
     min_version: u64,
     invalidated: bool,
+    // Absence carries no version and cannot supersede an overlapping result.
+    saw_positive: bool,
     identity: Arc<()>,
 }
 
@@ -610,6 +612,13 @@ impl Ingress {
             per_source,
             ..RelayTable::new()
         });
+        self
+    }
+
+    /// Set the record and charged-byte limits of this ingress's directory cache.
+    pub fn with_resolve_cache_limits(mut self, capacity: usize, bytes: usize) -> Self {
+        self.resolve_cache =
+            std::sync::Mutex::new(crate::cache::ResolveCache::with_limits(capacity, bytes));
         self
     }
 
@@ -1330,7 +1339,9 @@ impl Ingress {
             || response
                 .entry
                 .as_ref()
-                .is_some_and(|entry| entry.version < pending.min_version)
+                .map_or(pending.saw_positive, |entry| {
+                    entry.version < pending.min_version
+                })
         {
             drop(pending_map);
             pending.notify(Some(ReplyPayload::Err(
@@ -1340,6 +1351,19 @@ impl Ingress {
             return;
         }
         let mut cache = self.resolve_cache.lock().unwrap();
+        for slot in pending_map
+            .values_mut()
+            .filter(|slot| slot.cache_key == pending.cache_key)
+        {
+            if let Some(entry) = &response.entry {
+                slot.min_version = slot.min_version.max(entry.version);
+                slot.saw_positive = true;
+            } else {
+                // The authority did not supply a deletion version. A concurrent
+                // lookup must retry before publishing another route.
+                slot.invalidated = true;
+            }
+        }
         if let Some(entry) = &response.entry {
             cache.put_with_ttl(
                 pending.cache_key.clone(),
@@ -1449,15 +1473,10 @@ impl Ingress {
                 "resolve peer is not authorized".into(),
             ));
         }
-        let payload = crate::resolve::encode_query(&crate::resolve::Query {
-            key: key.to_owned(),
-            min_version,
-        })
-        .map_err(|e| crate::RemoteError::Codec(e.to_string()))?;
         let cid = self.callbacks.next_cid();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let identity = Arc::new(());
-        {
+        let payload = {
             let open = self.ask_open.lock().unwrap();
             let mut pending = self.resolve_pending.lock().unwrap();
             if !*open {
@@ -1470,19 +1489,29 @@ impl Ingress {
                     "resolve pending limit or correlation collision".into(),
                 ));
             }
+            let cache_key = resolve_cache_key(sender, key);
+            let min_version =
+                min_version.max(self.resolve_cache.lock().unwrap().version_floor(&cache_key));
+            let payload = crate::resolve::encode_query(&crate::resolve::Query {
+                key: key.to_owned(),
+                min_version,
+            })
+            .map_err(|e| crate::RemoteError::Codec(e.to_string()))?;
             pending.insert(
                 cid,
                 ResolvePending {
                     tx,
                     connection: sender.clone(),
                     key: key.to_owned(),
-                    cache_key: resolve_cache_key(sender, key),
+                    cache_key,
                     min_version,
                     invalidated: false,
+                    saw_positive: false,
                     identity: identity.clone(),
                 },
             );
-        }
+            payload
+        };
         let _lease = ResolvePendingLease {
             table: self.resolve_pending.clone(),
             cid,

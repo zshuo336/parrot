@@ -264,6 +264,7 @@ fn slot(
             cache_key: resolve_cache_key(sender, "/route"),
             min_version: 0,
             invalidated: false,
+            saw_positive: false,
             identity: Arc::new(()),
         },
     );

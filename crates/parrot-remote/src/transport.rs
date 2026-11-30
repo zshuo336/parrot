@@ -632,6 +632,10 @@ pub struct RuntimeKnobs {
     pub outbound_bytes: usize,
     /// Node-wide encoded bytes reserved by frames currently being read or decoded.
     pub decode_bytes: usize,
+    /// Maximum retained directory records, including version fences.
+    pub resolve_cache_capacity: usize,
+    /// Maximum charged bytes across retained directory records.
+    pub resolve_cache_bytes: usize,
     /// Maximum accepted inbound ASK futures per system.
     pub inbound_ask_capacity: usize,
     /// Sum of encoded ASK path, key and payload lengths retained by those futures.
@@ -676,6 +680,8 @@ impl Default for RuntimeKnobs {
             outbound_frames: parrot_config::Defaults::outbound_frames(),
             outbound_bytes: parrot_config::Defaults::outbound_bytes(),
             decode_bytes: parrot_config::Defaults::decode_bytes(),
+            resolve_cache_capacity: parrot_config::Defaults::resolve_cache_capacity(),
+            resolve_cache_bytes: parrot_config::Defaults::resolve_cache_bytes(),
             inbound_ask_capacity: parrot_config::Defaults::inbound_ask_capacity(),
             inbound_ask_bytes: parrot_config::Defaults::inbound_ask_bytes(),
             inbound_ask_per_source: parrot_config::Defaults::inbound_ask_per_source(),

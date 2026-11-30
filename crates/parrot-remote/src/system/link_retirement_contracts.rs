@@ -114,6 +114,82 @@ async fn retired(system: &RemoteActorSystem, sender: &FrameSender) {
 }
 
 #[tokio::test]
+async fn configured_cache_serves_large_directory_reply_then_reuses_space_over_tcp() {
+    use crate::roles::directory::DirEntry;
+    struct Directory(Mutex<DirEntry>);
+    #[async_trait::async_trait]
+    impl LocalLookup for Directory {
+        async fn lookup(&self, _: &str) -> Option<BoxedActorRef> {
+            None
+        }
+        async fn resolve_directory(&self, _: &str, _: u64) -> Result<Option<DirEntry>, String> {
+            Ok(Some(self.0.lock().unwrap().clone()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parrot.toml");
+    std::fs::write(&path, "[remote.node]\nnode_id='cache-client'\nbind='127.0.0.1:0'\n[remote.transport]\nresolve_cache_bytes=512\nresolve_cache_capacity=1\n").unwrap();
+    let resolved = parrot_config::ParrotConfig::default()
+        .load_file(path)
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = RemoteActorSystem::new(
+        RemoteConfig::from_resolved(&resolved)
+            .unwrap()
+            .with_insecure_development(),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    let directory = Arc::new(Directory(Mutex::new(DirEntry {
+        endpoints: vec!["tcp://a:1".into()],
+        version: 1,
+        ttl_s: 60,
+    })));
+    let peer = RemoteActorSystem::new(
+        config("cache-directory".into(), TopologyRole::Normal, None),
+        directory.clone(),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    peer.start().await.unwrap();
+    connect(&client, &peer).await;
+    let sender = client.direct_sender_of("cache-directory").unwrap();
+    let lookup = |key| {
+        client
+            .ingress
+            .resolve_remote(&sender, key, 0, Duration::from_secs(3))
+    };
+    let cached = |key| {
+        client
+            .ingress
+            .cached_resolve(&sender, key, std::time::Instant::now())
+    };
+    assert_eq!(lookup("first").await.unwrap().unwrap().version, 1);
+    assert_eq!(cached("first").unwrap().0, ["tcp://a:1"]);
+    let large = vec!["tcp://b:2".to_owned(); 64];
+    *directory.0.lock().unwrap() = DirEntry {
+        endpoints: large.clone(),
+        version: 2,
+        ttl_s: 60,
+    };
+    assert_eq!(lookup("first").await.unwrap().unwrap().endpoints, large);
+    assert!(cached("first").is_none());
+    *directory.0.lock().unwrap() = DirEntry {
+        endpoints: vec!["tcp://c:3".into()],
+        version: 3,
+        ttl_s: 60,
+    };
+    assert_eq!(lookup("first").await.unwrap().unwrap().version, 3);
+    assert_eq!(cached("first").unwrap().0, ["tcp://c:3"]);
+    assert_eq!(lookup("second").await.unwrap().unwrap().version, 3);
+    assert!(cached("first").is_none());
+    assert_eq!(cached("second").unwrap().0, ["tcp://c:3"]);
+    client.shutdown().await.unwrap();
+    peer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn decode_budget_is_shared_with_handshakes_and_recovers_on_disconnect() {
     use crate::transport::{run_connection_owned, ConnParams, ConnSide, FrameCodec};
     use futures::{SinkExt, StreamExt};

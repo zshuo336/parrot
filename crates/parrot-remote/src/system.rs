@@ -457,6 +457,8 @@ impl RemoteConfig {
             outbound_frames: r.remote.transport.outbound_frames,
             outbound_bytes: r.remote.transport.outbound_bytes,
             decode_bytes: r.remote.transport.decode_bytes,
+            resolve_cache_capacity: r.remote.transport.resolve_cache_capacity,
+            resolve_cache_bytes: r.remote.transport.resolve_cache_bytes,
             inbound_ask_capacity: r.remote.transport.inbound_ask_capacity,
             inbound_ask_bytes: r.remote.transport.inbound_ask_bytes,
             inbound_ask_per_source: r.remote.transport.inbound_ask_per_source,
@@ -716,6 +718,8 @@ impl RemoteConfig {
             ("outbound_frames", k.outbound_frames),
             ("outbound_bytes", k.outbound_bytes),
             ("decode_bytes", k.decode_bytes),
+            ("resolve_cache_capacity", k.resolve_cache_capacity),
+            ("resolve_cache_bytes", k.resolve_cache_bytes),
             ("inbound_ask_per_source", k.inbound_ask_per_source),
             ("relay_capacity", k.relay_capacity),
             ("relay_per_source", k.relay_per_source),
@@ -956,6 +960,7 @@ impl RemoteActorSystem {
                 knobs.inbound_ask_bytes_per_source,
             )?
             .with_relay_limits(knobs.relay_capacity, knobs.relay_per_source)
+            .with_resolve_cache_limits(knobs.resolve_cache_capacity, knobs.resolve_cache_bytes)
             .with_control_policy(config.security.control_policy())
             .with_actor_acl(config.actor_acl.clone())
             .with_reorder_limits(

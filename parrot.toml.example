@@ -130,6 +130,9 @@
 #outbound_bytes = 134217728
 # 节点在读取和解码中的帧编码字节总额，握手与已建连接共享。
 #decode_bytes = 134217728
+# 目录缓存中路由和失效版本记录共享条数与字节限额。超限的单条回复仍可供本次查询使用。
+#resolve_cache_capacity = 65536
+#resolve_cache_bytes = 67108864
 # Queue size must fit channel permits; interval * max_loss must fit the clock.
 # 系统级未完成入站 ASK 上限（含等待 lookup / actor / 回复队列）
 #inbound_ask_capacity = 1024

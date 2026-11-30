@@ -462,6 +462,14 @@ fn direct_configs_reject_invalid_values_before_transport_side_effects() {
             ..Default::default()
         },
         parrot_remote::transport::RuntimeKnobs {
+            resolve_cache_bytes: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            resolve_cache_capacity: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
             reorder_stream_capacity: 0,
             ..Default::default()
         },

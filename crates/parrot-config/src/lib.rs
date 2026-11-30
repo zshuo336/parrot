@@ -216,6 +216,8 @@ pub struct TransportSection {
     pub outbound_frames: Option<usize>,
     pub outbound_bytes: Option<usize>,
     pub decode_bytes: Option<usize>,
+    pub resolve_cache_capacity: Option<usize>,
+    pub resolve_cache_bytes: Option<usize>,
     pub inbound_ask_capacity: Option<usize>,
     pub inbound_ask_bytes: Option<usize>,
     pub inbound_ask_per_source: Option<usize>,
@@ -298,6 +300,12 @@ impl Defaults {
     }
     pub fn decode_bytes() -> usize {
         128 * 1024 * 1024
+    }
+    pub fn resolve_cache_capacity() -> usize {
+        65_536
+    }
+    pub fn resolve_cache_bytes() -> usize {
+        64 * 1024 * 1024
     }
     pub fn inbound_ask_capacity() -> usize {
         1024
@@ -567,6 +575,8 @@ pub struct TransportResolved {
     pub outbound_frames: usize,
     pub outbound_bytes: usize,
     pub decode_bytes: usize,
+    pub resolve_cache_capacity: usize,
+    pub resolve_cache_bytes: usize,
     pub inbound_ask_capacity: usize,
     pub inbound_ask_bytes: usize,
     pub inbound_ask_per_source: usize,
@@ -663,7 +673,7 @@ impl ParrotConfig {
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
             max_context_tasks, default_ask_timeout_ms, shutdown_timeout_ms);
         merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme);
-        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, outbound_frames, outbound_bytes, decode_bytes, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, relay_capacity, relay_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
+        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, outbound_frames, outbound_bytes, decode_bytes, resolve_cache_capacity, resolve_cache_bytes, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, relay_capacity, relay_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
         merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap, stream_capacity, frame_capacity, byte_capacity, ordered_relays, receiver_state, persist_sender_sessions);
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
         merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl, actor_relays);
@@ -742,6 +752,8 @@ impl ParrotConfig {
             ("outbound_frames", tr.outbound_frames),
             ("outbound_bytes", tr.outbound_bytes),
             ("decode_bytes", tr.decode_bytes),
+            ("resolve_cache_capacity", tr.resolve_cache_capacity),
+            ("resolve_cache_bytes", tr.resolve_cache_bytes),
             ("inbound_ask_capacity", tr.inbound_ask_capacity),
             ("inbound_ask_bytes", tr.inbound_ask_bytes),
             ("inbound_ask_per_source", tr.inbound_ask_per_source),
@@ -981,6 +993,12 @@ impl ParrotConfig {
                     outbound_frames: tr.outbound_frames.unwrap_or_else(Defaults::outbound_frames),
                     outbound_bytes: tr.outbound_bytes.unwrap_or_else(Defaults::outbound_bytes),
                     decode_bytes: tr.decode_bytes.unwrap_or_else(Defaults::decode_bytes),
+                    resolve_cache_capacity: tr
+                        .resolve_cache_capacity
+                        .unwrap_or_else(Defaults::resolve_cache_capacity),
+                    resolve_cache_bytes: tr
+                        .resolve_cache_bytes
+                        .unwrap_or_else(Defaults::resolve_cache_bytes),
                     inbound_ask_capacity: tr
                         .inbound_ask_capacity
                         .unwrap_or_else(Defaults::inbound_ask_capacity),
@@ -1249,6 +1267,14 @@ impl ParrotConfig {
         m.insert(
             "remote.transport.decode_bytes",
             "节点在读取和解码中的帧编码字节总上限，含长度前缀（默认 134217728）",
+        );
+        m.insert(
+            "remote.transport.resolve_cache_capacity",
+            "节点目录路由及失效版本记录总数上限（默认 65536）",
+        );
+        m.insert(
+            "remote.transport.resolve_cache_bytes",
+            "节点目录缓存记录、键和端点存储总字节上限（默认 67108864）",
         );
         m.insert(
             "remote.transport.outbound_bytes",
@@ -1750,6 +1776,8 @@ outbound_queue = 512
 outbound_frames = 712
 outbound_bytes = 710000
 decode_bytes = 720000
+resolve_cache_capacity = 73
+resolve_cache_bytes = 84000
 inbound_ask_capacity = 19
 inbound_ask_bytes = 98304
 inbound_ask_per_source = 7
@@ -1895,6 +1923,8 @@ rpc_timeout_ms = 2400
         assert_eq!(r.remote.transport.outbound_frames, 712);
         assert_eq!(r.remote.transport.outbound_bytes, 710000);
         assert_eq!(r.remote.transport.decode_bytes, 720000);
+        assert_eq!(r.remote.transport.resolve_cache_capacity, 73);
+        assert_eq!(r.remote.transport.resolve_cache_bytes, 84000);
         assert_eq!(r.remote.transport.inbound_ask_capacity, 19);
         assert_eq!(r.remote.transport.inbound_ask_bytes, 98304);
         assert_eq!(r.remote.transport.inbound_ask_per_source, 7);
