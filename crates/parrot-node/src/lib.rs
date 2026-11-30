@@ -54,6 +54,7 @@ use parrot_remote::LocalLookup;
 pub mod configuration;
 pub mod directory;
 mod host_options;
+pub mod inboxes;
 pub use host_options::HostOptions;
 #[cfg(feature = "dylib")]
 pub mod native;

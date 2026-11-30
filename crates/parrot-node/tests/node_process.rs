@@ -13,6 +13,8 @@ use tokio::{
 struct Fixture(PathBuf);
 #[path = "node_process/credential_feed.rs"]
 mod credential_feed;
+#[path = "node_process/durable_inbox.rs"]
+mod durable_inbox;
 #[cfg(unix)]
 #[path = "node_process/tenant_resources.rs"]
 mod tenant_resources;

@@ -100,7 +100,22 @@ async fn run() -> Result<(), NodeError> {
     };
     #[cfg(not(feature = "dylib"))]
     debug_assert!(native_digests.is_empty());
-    let node = RunningNode::start_with_credentials(&settings, &options, credentials).await?;
+    let mut inboxes = Vec::new();
+    if let Some(directory) = std::env::var_os("PARROT_DURABLE_COUNTER_DIR") {
+        if directory.is_empty() {
+            return Err("PARROT_DURABLE_COUNTER_DIR must name a storage directory".into());
+        }
+        let id = settings
+            .resolved
+            .remote
+            .node
+            .node_id
+            .as_deref()
+            .ok_or("durable counter requires node identity")?;
+        inboxes
+            .push(parrot_node::inboxes::open_counter(std::path::Path::new(&directory), id).await?);
+    }
+    let node = RunningNode::start_with_inboxes(&settings, &options, credentials, inboxes).await?;
     if let (Some(feed), Some(update)) = (&mut feed, initial) {
         feed.accept(&update);
     }

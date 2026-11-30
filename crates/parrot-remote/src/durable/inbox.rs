@@ -168,11 +168,17 @@ impl DurableReceiver for InboxHandle {
 /// effects: only returned state and stream watermarks participate in the commit.
 /// One owned thread performs all file I/O and calls transitions serially.
 pub struct TransactionalInbox {
+    binding: (String, String),
     handle: InboxHandle,
     worker: Option<std::thread::JoinHandle<()>>,
     join_failed: bool,
 }
 impl TransactionalInbox {
+    /// Receiver identity and local path validated while opening the snapshot.
+    pub fn binding(&self) -> (&str, &str) {
+        (&self.binding.0, &self.binding.1)
+    }
+
     pub fn open<'a, F>(
         directory: impl Into<PathBuf> + 'a,
         node: &'a str,
@@ -201,6 +207,7 @@ impl TransactionalInbox {
                 ));
             }
             let (node, path, directory) = (node.to_owned(), path.to_owned(), directory.into());
+            let binding = (node.clone(), path.clone());
             let initial = Bytes::copy_from_slice(&initial);
             let runtime = tokio::runtime::Handle::try_current()
                 .map_err(|e| InboxError::Invalid(e.to_string()))?;
@@ -274,6 +281,7 @@ impl TransactionalInbox {
                 })
                 .map_err(|e| InboxError::Storage(e.to_string()))?;
             let mut inbox = Self {
+                binding,
                 handle,
                 worker: Some(worker),
                 join_failed: false,

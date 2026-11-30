@@ -1,5 +1,5 @@
 //! The executable and integration tests use the same node assembly path.
-use crate::{configuration::NodeSettings, FacadeLookup, NodeComponentExecutor, NodeState, NODE};
+use crate::{configuration::NodeSettings, NodeComponentExecutor, NodeState, NODE};
 use parrot::{
     system::ParrotActorSystem,
     thread::{config::ThreadActorSystemConfig, system::ThreadActorSystem},
@@ -46,6 +46,7 @@ pub struct RunningNode {
     pub remote: Arc<RemoteActorSystem>,
     directory: Option<tokio::sync::Mutex<NetworkDirectory>>,
     directory_handle: Option<DirectoryHandle>,
+    inboxes: tokio::sync::Mutex<Vec<parrot_remote::durable::TransactionalInbox>>,
     shards: Arc<RwLock<(bool, Vec<crate::sharding::ShardRouter>)>>,
     shard_install: tokio::sync::Mutex<()>,
 }
@@ -114,6 +115,16 @@ impl RunningNode {
         options: &crate::HostOptions,
         credentials: Option<&parrot_remote::tls::TlsConfig>,
     ) -> Result<Self, NodeError> {
+        Self::start_with_inboxes(settings, options, credentials, Vec::new()).await
+    }
+
+    /// Own and serve the bound transactional paths until transport retirement.
+    pub async fn start_with_inboxes(
+        settings: &NodeSettings,
+        options: &crate::HostOptions,
+        credentials: Option<&parrot_remote::tls::TlsConfig>,
+        inboxes: Vec<parrot_remote::durable::TransactionalInbox>,
+    ) -> Result<Self, NodeError> {
         settings.validate()?;
         // Resolve discovery and fixed voting routes independently, under one
         // startup deadline. Multi-address DNS does not add voting members.
@@ -153,6 +164,7 @@ impl RunningNode {
         {
             cfg.extra_caps |= parrot_remote::handshake::caps::WASM;
         }
+        let lookup = Arc::new(crate::inboxes::HostedLookup::new(&cfg.node_id, &inboxes)?);
         let directory = if let Some(directory) = &settings.resolved.remote.directory {
             Some(
                 NetworkDirectory::prepare_with_timing(
@@ -160,7 +172,7 @@ impl RunningNode {
                     &directory.group,
                     cfg.clone(),
                     peers,
-                    Arc::new(FacadeLookup),
+                    lookup.clone(),
                     DirectoryTiming {
                         election_ms: directory.election_ms,
                         heartbeat_ms: directory.heartbeat_ms,
@@ -174,7 +186,7 @@ impl RunningNode {
         };
         let remote = match &directory {
             Some(owner) => owner.remote().clone(),
-            None => RemoteActorSystem::new(cfg, Arc::new(FacadeLookup))?,
+            None => RemoteActorSystem::new(cfg, lookup)?,
         };
         let facade = Arc::new(ParrotActorSystem::new(ActorSystemConfig::default()).await?);
         let thread = ThreadActorSystem::try_shared(ThreadActorSystemConfig::from_resolved(
@@ -185,6 +197,7 @@ impl RunningNode {
             thread,
             remote,
             directory_handle: directory.as_ref().map(NetworkDirectory::handle),
+            inboxes: tokio::sync::Mutex::new(inboxes),
             directory: directory.map(tokio::sync::Mutex::new),
             shards: Arc::new(RwLock::new((false, Vec::new()))),
             shard_install: tokio::sync::Mutex::new(()),
@@ -337,11 +350,17 @@ impl RunningNode {
                 .await
                 .map_err(|e| Box::new(e) as NodeError)
         };
+        let mut inbox_errors = Vec::new();
+        for inbox in self.inboxes.lock().await.iter_mut() {
+            if let Err(error) = inbox.close().await {
+                inbox_errors.push(format!("{}: {error}", inbox.binding().1));
+            }
+        }
         let local = self.thread.shutdown_internal().await;
         match (remote, local) {
-            (Ok(()), Ok(())) if shard_errors.is_empty() => Ok(()),
+            (Ok(()), Ok(())) if shard_errors.is_empty() && inbox_errors.is_empty() => Ok(()),
             (remote, local) => Err(format!(
-                "node shutdown: shards={shard_errors:?}, remote={remote:?}, thread={local:?}"
+                "node shutdown: shards={shard_errors:?}, inboxes={inbox_errors:?}, remote={remote:?}, thread={local:?}"
             )
             .into()),
         }
