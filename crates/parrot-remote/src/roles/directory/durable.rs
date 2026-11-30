@@ -10,6 +10,8 @@ use crate::raft::{
 };
 
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+mod legacy_capacity;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -153,12 +155,17 @@ impl DurableDirectory {
             id,
             peers,
             clock,
-            |bytes| {
-                request::decode(bytes)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+            crate::raft::Application {
+                validate_command: |bytes| {
+                    request::decode(bytes)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+                validate_replay: checkpoint::validate_replay,
+                recovery_control: Some(|bytes| {
+                    bytes == request::READ_BARRIER || bytes.starts_with(super::history::MAGIC)
+                }),
             },
-            checkpoint::validate_replay,
         )?;
         let mut this = Self {
             raft,

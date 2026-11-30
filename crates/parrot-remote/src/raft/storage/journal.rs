@@ -4,8 +4,8 @@ use serde::de::DeserializeOwned;
 const MAGIC_V2: &[u8; 8] = b"PRAFT02\0";
 const MAGIC_V3: &[u8; 8] = b"PRAFT03\0";
 const HEADER: usize = 72;
-const MAX_RECORD: usize = MAX_SNAPSHOT + 64;
-const MAX_FILE: usize = 2 * MAX_SNAPSHOT + 4 * HEADER;
+const MAX_RECORD: usize = MAX_SNAPSHOT + RECOVERY_BYTES + 64;
+const MAX_FILE: usize = 2 * (MAX_SNAPSHOT + RECOVERY_BYTES) + 4 * HEADER;
 
 pub(super) struct Journal {
     length: usize,
@@ -50,7 +50,7 @@ impl Journal {
         saved: &impl serde::Serialize,
         magic: &[u8; 8],
     ) -> Result<(), RaftStorageError> {
-        // Keep the logical v1 capacity, including its 40-byte envelope.
+        // Capacity preflight enforces the application-specific logical budget.
         bincode::serde::encode_into_std_write(saved, &mut Counter(40), bincode::config::standard())
             .map_err(|_| RaftStorageError::Capacity)?;
         let body = encode(saved)?;
@@ -241,7 +241,7 @@ pub(super) fn read(
     cluster: &str,
     id: &str,
     peers: &[NodeId],
-    validate_command: &impl Fn(&[u8]) -> Result<(), String>,
+    application: Application,
 ) -> Result<(Saved, Journal), RaftStorageError> {
     let mut bytes = Vec::new();
     regular(path, Kind::Read)?
@@ -275,7 +275,7 @@ pub(super) fn read(
         } else {
             saved = decode(body)?;
         }
-        if body.len() + 40 > MAX_SNAPSHOT {
+        if body.len() + 40 > MAX_SNAPSHOT + RECOVERY_BYTES {
             return Err(RaftStorageError::Capacity);
         }
         journal.length = 8 + HEADER + body.len();
@@ -295,12 +295,16 @@ pub(super) fn read(
     }
     validate(&saved)?;
     for entry in &saved.log {
-        validate_command(&entry.cmd).map_err(RaftStorageError::Invalid)?;
+        (application.validate_command)(&entry.cmd).map_err(RaftStorageError::Invalid)?;
     }
     if journal.legacy {
         return Ok((saved, journal));
     }
-    let mut capacity = Capacity::new(&saved)?;
+    let mut capacity = Capacity::new(&saved, application)?;
+    if journal.checkpoint_length - 8 - HEADER + 40 > capacity.checkpoint_limit() {
+        return Err(RaftStorageError::Capacity);
+    }
+    capacity.check_saved(&saved, saved.log.len(), &[])?;
     while journal.length < bytes.len() {
         let Some(Frame { body, hash }) = next(&bytes, journal.length, &journal.hash)? else {
             journal.tail = true;
@@ -344,7 +348,7 @@ pub(super) fn read(
                 return Err(invalid("invalid journal log transition"));
             }
             term = entry.term;
-            validate_command(&entry.cmd).map_err(RaftStorageError::Invalid)?;
+            (application.validate_command)(&entry.cmd).map_err(RaftStorageError::Invalid)?;
         }
         let sizes = capacity.project(keep, &delta.entries)?;
         saved.term = delta.term;

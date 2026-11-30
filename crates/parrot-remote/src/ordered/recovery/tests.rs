@@ -26,7 +26,7 @@ async fn handoff_preserves_outstanding_sender_records_until_they_are_drained() {
         .contains("outstanding sender tickets"));
     let owner = ReceiverOwner::open(&cfg, "node").unwrap();
     let journal = sender::Journal::open(&owner, true, 1).unwrap().unwrap();
-    assert_eq!(journal.pending(), [ticket.clone()]);
+    assert_eq!(journal.pending(), std::slice::from_ref(&ticket));
     journal.record(ticket, true).await.unwrap();
     drop((journal, owner));
     handoff::seal(&cfg, "node", &target).unwrap();

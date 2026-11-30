@@ -18,6 +18,13 @@ mod journal;
 use capacity::Capacity;
 
 const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
+const RECOVERY_BYTES: usize = 4096;
+#[derive(Clone, Copy)]
+pub(crate) struct Application {
+    pub validate_command: fn(&[u8]) -> Result<(), String>,
+    pub validate_replay: fn(Option<&RaftSnapshot>, &[LogEntry]) -> Result<(), String>,
+    pub recovery_control: Option<fn(&[u8]) -> bool>,
+}
 const MAX_ENTRIES: usize = 65_536;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LogReserve {
@@ -76,6 +83,7 @@ pub struct DurableRaft {
     node: RaftNode,
     saved: Saved,
     capacity: Capacity,
+    application: Application,
     journal: journal::Journal,
     directory: PathBuf,
     failed: bool,
@@ -112,8 +120,11 @@ impl DurableRaft {
             id,
             peers,
             clock,
-            |_| Ok(()),
-            |_, _| Ok(()),
+            Application {
+                validate_command: |_| Ok(()),
+                validate_replay: |_, _| Ok(()),
+                recovery_control: None,
+            },
         )
     }
 
@@ -125,8 +136,7 @@ impl DurableRaft {
         id: impl Into<String>,
         peers: Vec<NodeId>,
         clock: Arc<dyn Clock>,
-        validate_command: impl Fn(&[u8]) -> Result<(), String>,
-        validate_replay: impl Fn(Option<&RaftSnapshot>, &[LogEntry]) -> Result<(), String>,
+        application: Application,
     ) -> Result<Self, RaftStorageError> {
         let directory = directory.as_ref().to_path_buf();
         let cluster = cluster.into();
@@ -164,8 +174,8 @@ impl DurableRaft {
         };
         let (saved, journal) = if exists {
             let (saved, journal) =
-                journal::read(&main, &cluster, &node.id, &node.peers, &validate_command)?;
-            validate_replay(
+                journal::read(&main, &cluster, &node.id, &node.peers, application)?;
+            (application.validate_replay)(
                 saved.snapshot.as_deref(),
                 &saved.log[..(saved.commit - saved.base()) as usize],
             )
@@ -189,11 +199,12 @@ impl DurableRaft {
             }
             (snapshot(&node, cluster), journal::Journal::initial())
         };
-        let capacity = Capacity::new(&saved)?;
+        let capacity = Capacity::new(&saved, application)?;
         let mut this = Self {
             node,
             saved,
             capacity,
+            application,
             journal,
             directory,
             failed: false,
@@ -261,7 +272,9 @@ impl DurableRaft {
                 let candidate = installed(saved, snapshot, term);
                 let checked = validate_snapshot(snapshot)
                     .map_err(|error| invalid(&error))
-                    .and_then(|()| preflight(&candidate, LogReserve::default()));
+                    .and_then(|()| {
+                        preflight(&candidate, self.application, LogReserve::default(), true)
+                    });
                 if let Err(error) = checked {
                     rejected = Some(error);
                     return Err(SnapshotError::Invalid);
@@ -303,7 +316,7 @@ impl DurableRaft {
                 {
                     if skip < entries.len() {
                         self.capacity
-                            .check(keep, &entries[skip..], LogReserve::default())?;
+                            .check(keep, &entries[skip..], LogReserve::default(), true)?;
                         log_change = Some(keep);
                     }
                 }
@@ -317,7 +330,7 @@ impl DurableRaft {
     }
     pub(crate) fn has_room(&self, reserve: LogReserve) -> bool {
         self.capacity
-            .check(self.node.log.len(), &[], reserve)
+            .check(self.node.log.len(), &[], reserve, false)
             .is_ok()
     }
     pub(crate) fn propose_with_reserve(
@@ -341,8 +354,12 @@ impl DurableRaft {
             term: self.node.current_term,
             cmd,
         };
-        self.capacity
-            .check(self.node.log.len(), std::slice::from_ref(&entry), reserve)?;
+        self.capacity.check(
+            self.node.log.len(),
+            std::slice::from_ref(&entry),
+            reserve,
+            self.capacity.is_control(&entry.cmd),
+        )?;
         let keep = self.node.log.len();
         let index = self
             .node
@@ -399,9 +416,22 @@ impl DurableRaft {
             return Err(SnapshotError::NotApplied.into());
         }
         let term = self.node.term_at(index).ok_or(SnapshotError::Invalid)?;
+        // A small retirement may release only part of the required reserve.
+        // Publish each strictly smaller legacy image inside the ordinary limit.
+        let reserve = if self.capacity.recovering_snapshot()
+            && self
+                .saved
+                .snapshot
+                .as_ref()
+                .is_some_and(|old| data.len() < old.data.len())
+        {
+            LogReserve::default()
+        } else {
+            reserve
+        };
         let snapshot = RaftSnapshot { index, term, data };
         let candidate = installed(&self.saved, &snapshot, self.saved.term);
-        preflight(&candidate, reserve)?;
+        preflight(&candidate, self.application, reserve, false)?;
         self.node.compact(index, snapshot.data)?;
         self.finish(None)
     }
@@ -489,7 +519,7 @@ impl DurableRaft {
             let mut saved = snapshot(&self.node, self.saved.cluster.clone());
             // Local compaction can retain committed entries after its boundary.
             saved.commit = self.node.commit_index;
-            let result = Capacity::new(&saved).and_then(|capacity| {
+            let result = Capacity::new(&saved, self.application).and_then(|capacity| {
                 self.journal.checkpoint(&self.directory, &saved)?;
                 Ok(capacity)
             });
@@ -511,7 +541,7 @@ impl DurableRaft {
         }
         let keep = log_change.unwrap_or(self.node.log.len());
         let suffix = &self.node.log[keep..];
-        let result: Result<Vec<usize>, RaftStorageError> = (|| {
+        let result: Result<Vec<capacity::Prefix>, RaftStorageError> = (|| {
             let sizes = self.capacity.project(keep, suffix)?;
             self.capacity.check_actual(&self.node, keep, &sizes)?;
             let delta = (
@@ -626,10 +656,15 @@ fn installed(saved: &Saved, snapshot: &RaftSnapshot, term: Term) -> Saved {
     next.snapshot = Some(Arc::new(snapshot.clone()));
     next
 }
-fn preflight(saved: &Saved, reserve: LogReserve) -> Result<(), RaftStorageError> {
+fn preflight(
+    saved: &Saved,
+    application: Application,
+    reserve: LogReserve,
+    recovery: bool,
+) -> Result<(), RaftStorageError> {
     validate(saved)?;
-    let capacity = Capacity::new(saved)?;
-    capacity.check(saved.log.len(), &[], reserve)
+    let capacity = Capacity::new(saved, application)?;
+    capacity.check(saved.log.len(), &[], reserve, recovery)
 }
 fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
@@ -648,7 +683,7 @@ impl From<std::io::Error> for RaftStorageError {
 struct Counter(usize);
 impl Write for Counter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if b.len() > MAX_SNAPSHOT - self.0 {
+        if b.len() > MAX_SNAPSHOT + RECOVERY_BYTES - self.0 {
             return Err(std::io::Error::other("snapshot limit"));
         }
         self.0 += b.len();

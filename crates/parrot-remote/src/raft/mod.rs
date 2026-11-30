@@ -15,7 +15,7 @@
 //! 显式磁盘宿主见 [`DurableRaft`]；本内核自身不执行持久化。
 
 mod storage;
-pub(crate) use storage::LogReserve;
+pub(crate) use storage::{Application, LogReserve};
 pub use storage::{DurableRaft, RaftStorageError};
 mod read;
 pub(crate) use read::ReadTicket;
