@@ -12,6 +12,8 @@ use std::sync::Arc;
 mod history;
 #[path = "directory_snapshot/maintenance_capacity.rs"]
 mod maintenance_capacity;
+#[path = "directory_snapshot/shard_control.rs"]
+mod shard_control;
 #[path = "directory_snapshot/write_windows.rs"]
 mod write_windows;
 

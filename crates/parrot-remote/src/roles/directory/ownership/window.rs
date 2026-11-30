@@ -111,6 +111,13 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn window_retry_after_real_commit_and_lost_wire_reply_returns_original_revision() {
+        lost_reply(false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shard_release_retry_after_lost_wire_reply_returns_original_generation() {
+        lost_reply(true).await;
+    }
+    async fn lost_reply(release: bool) {
         let root = tempfile::tempdir().unwrap();
         let uuid = uuid::Uuid::new_v4().to_string();
         let host_id = format!("dir-{uuid}");
@@ -128,11 +135,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let remote = RemoteActorSystem::new(
-            RemoteConfig::mem(format!("caller-{uuid}")),
-            Arc::new(Empty),
-        )
-        .unwrap();
+        let remote =
+            RemoteActorSystem::new(RemoteConfig::mem(format!("caller-{uuid}")), Arc::new(Empty))
+                .unwrap();
         remote.start().await.unwrap();
         let direct =
             OwnershipClusterClient::new(remote.clone(), "group", vec![NodeAddr::mem(host_id)])
@@ -156,11 +161,18 @@ mod tests {
         else {
             panic!("{result:?}")
         };
-        let write = OwnershipCommand::WriteValue {
-            resource: record.resource,
-            generation: record.generation,
-            expected_revision: None,
-            value: b"committed".to_vec(),
+        let command = if release {
+            OwnershipCommand::Release {
+                resource: record.resource,
+                expected: record.generation,
+            }
+        } else {
+            OwnershipCommand::WriteValue {
+                resource: record.resource,
+                generation: record.generation,
+                expected_revision: None,
+                value: b"committed".to_vec(),
+            }
         };
         let name = format!("relay-{uuid}");
         let (inbound, mut rx) = tokio::sync::mpsc::channel(4);
@@ -182,8 +194,13 @@ mod tests {
             .unwrap()
             .with_attempt_timeout(Duration::from_millis(300))
             .unwrap();
-        let task =
-            tokio::spawn(async move { client.write_in_window(1, &uuid, &write, timeout).await });
+        let task = tokio::spawn(async move {
+            if release {
+                client.submit_shard_control(&uuid, &command, timeout).await
+            } else {
+                client.write_in_window(1, &uuid, &command, timeout).await
+            }
+        });
         let handle = host.handle();
         let (first, _, caller) = tokio::time::timeout(timeout, rx.recv())
             .await
@@ -193,13 +210,20 @@ mod tests {
             .await
             .unwrap();
         let OwnershipStatus::Applied {
-            index,
-            outcome: OwnershipOutcome::ValueChanged { .. },
-            ..
+            index, ref outcome, ..
         } = original
         else {
             panic!("{original:?}")
         };
+        if release {
+            assert!(
+                matches!(outcome,OwnershipOutcome::Changed(r) if r.holder.is_none() && r.generation==index)
+            );
+        } else {
+            assert!(
+                matches!(outcome,OwnershipOutcome::ValueChanged{value,..} if value.revision==index)
+            );
+        }
         // The real Directory committed, but the relay drops the first reply.
         let (second, back, caller2) = tokio::time::timeout(timeout, rx.recv())
             .await

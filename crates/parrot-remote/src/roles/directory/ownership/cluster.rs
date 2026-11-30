@@ -100,6 +100,28 @@ impl OwnershipClusterClient {
         )
         .await
     }
+    /// Retry the host's immutable claim or release. Its receipt remains
+    /// available while the resulting generation is current. A superseded
+    /// invocation returns Retired, including when another host owns the resource.
+    pub async fn submit_shard_control(
+        &self,
+        id: &str,
+        command: &OwnershipCommand,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let end = deadline(timeout)?;
+        super::control::encode(&self.direct.client, id, command)
+            .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.retry(
+            Operation::ShardControl {
+                id: id.into(),
+                command: command.clone(),
+                timeout_ms: timeout.min(self.attempt_timeout).as_millis().max(1) as u64,
+            },
+            end,
+        )
+        .await
+    }
     /// Retry an immutable state write in the client's numbered window for this resource.
     /// Retain the original window, ID and command until the application acknowledges it.
     pub async fn write_in_window(

@@ -254,6 +254,7 @@ impl DurableDirectory {
         }
         let slot = (self.applied - self.raft.snapshot_index() - 1) as usize;
         let term = self.raft.log()[slot].term;
+        self.ownership.prune(&self.floors);
         let bytes = checkpoint::encode(
             self.applied,
             term,
@@ -478,6 +479,28 @@ impl DurableDirectory {
         )?;
         let key = super::ownership::window::key(command.resource(), window, id);
         self.submit_ownership_bytes(client, &key, command.digest()?, bytes)
+    }
+    /// Submit one shard-host transition. Once a later transition replaces its
+    /// result, Retired proves the source generation is spent. A caller that
+    /// lost a release response can inspect current ownership before cleanup.
+    pub fn submit_shard_control(
+        &mut self,
+        client: &str,
+        nonce: &str,
+        command: &super::ownership::OwnershipCommand,
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        use super::ownership::control;
+        self.check()?;
+        let bytes = control::encode(client, nonce, command)?;
+        let key = control::key(command.resource(), control::generation(command)?);
+        let digest = Sha256::digest(&bytes).into();
+        if let Some(status) = self
+            .ownership
+            .shard_control_status(client, &key, digest, command)?
+        {
+            return Ok(status);
+        }
+        self.submit_ownership_bytes(client, &key, digest, bytes)
     }
     fn check_window_room(&self, domain: Domain, client: &str) -> Result<(), DurableDirectoryError> {
         let pending = &self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..];

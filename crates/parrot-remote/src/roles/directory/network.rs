@@ -188,9 +188,9 @@ struct PendingRead {
 }
 
 enum ReadReply {
-    WindowWrite {
+    ShardRequest {
         client: String,
-        window: u64,
+        write_window: Option<u64>,
         id: String,
         command: super::ownership::OwnershipCommand,
         reply: oneshot::Sender<Result<super::ownership::OwnershipStatus>>,
@@ -207,22 +207,24 @@ impl ReadReply {
         match self {
             Self::Directory(_, reply) => reply.is_closed(),
             Self::Ownership(_, _, reply) => reply.is_closed(),
-            Self::WindowWrite { reply, .. } => reply.is_closed(),
+            Self::ShardRequest { reply, .. } => reply.is_closed(),
         }
     }
     fn finish(self, owner: &mut DurableDirectory, result: Result<(u64, u64)>) {
         match self {
-            Self::WindowWrite {
+            Self::ShardRequest {
                 client,
-                window,
+                write_window,
                 id,
                 command,
                 reply,
             } => {
                 let _ = reply.send(result.and_then(|_| {
-                    owner
-                        .write_in_window(&client, window, &id, &command)
-                        .map_err(durable_error)
+                    match write_window {
+                        Some(window) => owner.write_in_window(&client, window, &id, &command),
+                        None => owner.submit_shard_control(&client, &id, &command),
+                    }
+                    .map_err(durable_error)
                 }));
             }
             Self::Directory(query, reply) => {
@@ -876,63 +878,88 @@ fn apply(owner: &mut DurableDirectory, group: &str, command: Command, reads: &mu
         Request::Ownership(client, bytes, received, reply) => {
             if !reply.is_closed() {
                 use super::ownership::Operation;
-                let result = match super::ownership::wire_decode(&bytes, group) {
+                let (target, timeout_ms) = match super::ownership::wire_decode(&bytes, group) {
                     Ok(Operation::Current {
                         resource,
                         view,
                         timeout_ms,
-                    }) => match reads.slots.clone().try_acquire_owned() {
-                        Ok(slot) => {
-                            reads.begin(
-                                owner,
-                                ReadReply::Ownership(resource, view, reply),
-                                received + Duration::from_millis(timeout_ms),
-                                slot,
-                                command._budget,
-                            );
-                            return;
-                        }
-                        Err(_) => Err(NetworkDirectoryError::Capacity),
-                    },
-                    Ok(Operation::RetireThrough { through }) => owner
-                        .retire_ownership_through(&client, &through)
-                        .map_err(durable_error),
+                    }) => (ReadReply::Ownership(resource, view, reply), timeout_ms),
                     Ok(Operation::WindowWrite {
                         window,
                         id,
-                        command: write,
+                        command,
                         timeout_ms,
-                    }) => match reads.slots.clone().try_acquire_owned() {
-                        Ok(slot) => {
-                            reads.begin(
-                                owner,
-                                ReadReply::WindowWrite {
-                                    client,
-                                    window,
-                                    id,
-                                    command: write,
-                                    reply,
-                                },
-                                received + Duration::from_millis(timeout_ms),
-                                slot,
-                                command._budget,
-                            );
-                            return;
-                        }
-                        Err(_) => Err(NetworkDirectoryError::Capacity),
-                    },
-                    Ok(Operation::RetireWriteWindows { resource, through }) => owner
-                        .retire_write_windows(&client, &resource, through)
-                        .map_err(durable_error),
-                    Ok(Operation::Submit { id, command }) => owner
-                        .submit_ownership(&client, &id, &command)
-                        .map_err(durable_error),
-                    Ok(Operation::Status { id, digest }) => owner
-                        .ownership_status(&client, &id, digest)
-                        .map_err(durable_error),
-                    Err(error) => Err(error),
+                    }) => (
+                        ReadReply::ShardRequest {
+                            client,
+                            write_window: Some(window),
+                            id,
+                            command,
+                            reply,
+                        },
+                        timeout_ms,
+                    ),
+                    Ok(Operation::ShardControl {
+                        id,
+                        command,
+                        timeout_ms,
+                    }) => (
+                        ReadReply::ShardRequest {
+                            client,
+                            write_window: None,
+                            id,
+                            command,
+                            reply,
+                        },
+                        timeout_ms,
+                    ),
+                    Ok(Operation::RetireThrough { through }) => {
+                        let _ = reply.send(
+                            owner
+                                .retire_ownership_through(&client, &through)
+                                .map_err(durable_error),
+                        );
+                        return;
+                    }
+                    Ok(Operation::RetireWriteWindows { resource, through }) => {
+                        let _ = reply.send(
+                            owner
+                                .retire_write_windows(&client, &resource, through)
+                                .map_err(durable_error),
+                        );
+                        return;
+                    }
+                    Ok(Operation::Submit { id, command }) => {
+                        let _ = reply.send(
+                            owner
+                                .submit_ownership(&client, &id, &command)
+                                .map_err(durable_error),
+                        );
+                        return;
+                    }
+                    Ok(Operation::Status { id, digest }) => {
+                        let _ = reply.send(
+                            owner
+                                .ownership_status(&client, &id, digest)
+                                .map_err(durable_error),
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
                 };
-                let _ = reply.send(result);
+                match reads.slots.clone().try_acquire_owned() {
+                    Ok(slot) => reads.begin(
+                        owner,
+                        target,
+                        received + Duration::from_millis(timeout_ms),
+                        slot,
+                        command._budget,
+                    ),
+                    Err(_) => target.finish(owner, Err(NetworkDirectoryError::Capacity)),
+                }
             }
         }
         Request::Propose(bytes, reply) => {

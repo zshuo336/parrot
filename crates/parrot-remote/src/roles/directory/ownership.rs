@@ -16,6 +16,7 @@ const MAX_WIRE: usize = 12 * 1024;
 const MAX_RESOURCES: usize = 4096;
 pub(super) mod checkpoint;
 mod cluster;
+pub(super) mod control;
 pub(super) mod window;
 pub use cluster::OwnershipClusterClient;
 /// Maximum externalized state per resource. Empty state still has a revision.
@@ -198,6 +199,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Request, DirectoryApplyError> {
     if let Some(payload) = bytes.strip_prefix(window::MAGIC) {
         return window::decode(payload);
     }
+    if let Some(payload) = bytes.strip_prefix(control::MAGIC) {
+        return control::decode(payload);
+    }
     let payload = bytes
         .strip_prefix(MAGIC)
         .ok_or_else(|| DirectoryApplyError::Invalid("ownership schema".into()))?;
@@ -223,6 +227,47 @@ pub(super) struct State {
     values: HashMap<String, OwnershipValue>,
 }
 impl State {
+    pub(super) fn shard_control_status(
+        &self,
+        client: &str,
+        key: &str,
+        digest: [u8; 32],
+        command: &OwnershipCommand,
+    ) -> Result<Option<OwnershipStatus>, DirectoryApplyError> {
+        let expected = control::generation(command)?;
+        let record = self.records.get(command.resource());
+        let current = record.map_or(0, |r| r.generation);
+        if expected < current {
+            if let Some((saved, status @ OwnershipStatus::Applied { index, .. })) =
+                self.requests.get(&(client.into(), key.into()))
+            {
+                if *index == current {
+                    return Ok(Some(if *saved == digest {
+                        status.clone()
+                    } else {
+                        OwnershipStatus::Conflict
+                    }));
+                }
+            }
+            return Ok(Some(OwnershipStatus::Retired));
+        }
+        let holder = record.and_then(|r| r.holder.as_deref());
+        if expected > current
+            || match command {
+                OwnershipCommand::Claim { .. } => holder.is_some(),
+                OwnershipCommand::Release { .. } => holder != Some(client),
+                _ => true,
+            }
+        {
+            return Err(DirectoryApplyError::Invalid(
+                "ineligible shard control transition".into(),
+            ));
+        }
+        if record.is_none() && self.records.len() >= MAX_RESOURCES {
+            return Err(DirectoryApplyError::Capacity);
+        }
+        Ok(None)
+    }
     pub(super) fn view(&self, resource: &str, view: View) -> OwnershipOutcome {
         let record = self.records.get(resource).cloned();
         match view {
@@ -245,6 +290,19 @@ impl State {
             })
     }
     pub fn apply(&mut self, request: Request, index: u64, term: u64) {
+        if request.id.starts_with('\x01')
+            && !matches!(
+                self.shard_control_status(
+                    &request.client,
+                    &request.id,
+                    request.digest,
+                    &request.command
+                ),
+                Ok(None)
+            )
+        {
+            return;
+        }
         let key = (request.client.clone(), request.id);
         if self.requests.contains_key(&key) {
             return;
@@ -368,6 +426,11 @@ pub(super) enum Operation {
         resource: String,
         through: u64,
     },
+    ShardControl {
+        id: String,
+        command: OwnershipCommand,
+        timeout_ms: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct WireRequest {
@@ -381,8 +444,9 @@ pub(super) fn wire_decode(bytes: &[u8], group: &str) -> Result<Operation, Networ
     if request.group != group {
         return Err(NetworkDirectoryError::Forbidden);
     }
-    if let Operation::Current { timeout_ms, .. } | Operation::WindowWrite { timeout_ms, .. } =
-        &request.operation
+    if let Operation::Current { timeout_ms, .. }
+    | Operation::WindowWrite { timeout_ms, .. }
+    | Operation::ShardControl { timeout_ms, .. } = &request.operation
     {
         if !(1..=60_000).contains(timeout_ms) {
             return Err(NetworkDirectoryError::Invalid(

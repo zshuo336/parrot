@@ -671,7 +671,7 @@ impl EntityHost {
         if let Some(Entity::Claim { request, expected }) = self.entities.get(key) {
             let result = self
                 .authority
-                .submit_and_wait(
+                .submit_shard_control(
                     request,
                     &OwnershipCommand::Claim {
                         resource,
@@ -803,7 +803,7 @@ impl EntityHost {
                 .map_err(|_| ActorError::Stopped)?;
             let result = self
                 .authority
-                .submit_and_wait(
+                .submit_shard_control(
                     request,
                     &OwnershipCommand::Release {
                         resource: record.resource.clone(),
@@ -820,6 +820,19 @@ impl EntityHost {
                 } if released.holder.is_none()
                     && released.resource == record.resource
                     && released.generation > record.generation => {}
+                OwnershipStatus::Retired => {
+                    // The child is already stopped. A newer committed generation
+                    // fences this instance even if its release reply was lost.
+                    let current = self
+                        .authority
+                        .observe(&record.resource, self.timeout)
+                        .await
+                        .map_err(|e| error(e.to_string()))?;
+                    if !matches!(current,OwnershipStatus::Applied{outcome:OwnershipOutcome::Observed(Some(owner)),..} if owner.resource==record.resource && owner.generation>record.generation)
+                    {
+                        return Err(error("superseding shard generation not confirmed"));
+                    }
+                }
                 _ => return Err(error("shard release not confirmed")),
             }
         } else {

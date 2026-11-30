@@ -62,7 +62,7 @@ impl State {
         let mut generations: HashSet<_> = self.records.values().map(|r| r.generation).collect();
         let mut revisions: HashSet<_> = self.values.values().map(|v| v.revision).collect();
         for ((client, id), (_, status)) in &self.requests {
-            if floors.ownership_retired(client, id) {
+            if id.starts_with('\x01') || floors.ownership_retired(client, id) {
                 continue;
             }
             if let OwnershipStatus::Applied { outcome, .. } = status {
@@ -100,7 +100,7 @@ impl State {
             }
         }
         self.requests.retain(|(client, id), (_, status)| {
-            !floors.ownership_retired(client, id)
+            (!id.starts_with('\x01') && !floors.ownership_retired(client, id))
                 || match status {
                     OwnershipStatus::Applied {
                         outcome: OwnershipOutcome::Changed(record),
@@ -265,7 +265,21 @@ impl Image {
         let mut previous = None;
         let mut positions = HashSet::new();
         for request in self.requests {
-            window::validate_stored_id(&request.client, &request.id)?;
+            if let Some((scope, epoch)) = control::parts(&request.id) {
+                super::super::request::identity(&request.client, "control")?;
+                let generation = u64::from_str_radix(epoch, 16).map_err(|_| invalid())?;
+                let Outcome::Changed(record) = &request.outcome else {
+                    return Err(invalid());
+                };
+                if generation >= request.index
+                    || window::scope(&record.resource) != scope
+                    || (generation == 0 && record.holder.is_none())
+                {
+                    return Err(invalid());
+                }
+            } else {
+                window::validate_stored_id(&request.client, &request.id)?;
+            }
             if let Some((scope, epoch, _)) = window::parts(&request.id) {
                 let record = match &request.outcome {
                     Outcome::ValueChanged { ownership, .. } => Some(ownership),
@@ -526,6 +540,33 @@ mod tests {
             );
         }
         state
+    }
+    #[test]
+    fn control_checkpoint_accepts_only_an_earlier_source_and_matching_ownership_change() {
+        for (original, resource, source, valid) in [
+            ("claim", "resource", 0, true),
+            ("release", "resource", 1, true),
+            ("release", "resource", 0, false),
+            ("claim", "other", 0, false),
+            ("claim", "resource", 1, false),
+            ("write", "resource", 1, false),
+        ] {
+            let mut image = state().capture();
+            image
+                .requests
+                .iter_mut()
+                .find(|r| r.id == original)
+                .unwrap()
+                .id = control::key(resource, source);
+            image
+                .requests
+                .sort_by(|a, b| (&a.client, &a.id).cmp(&(&b.client, &b.id)));
+            assert_eq!(
+                image.restore(8, 2).is_ok(),
+                valid,
+                "{original} {resource} {source}"
+            );
+        }
     }
     #[test]
     fn window_receipts_bind_a_canonical_key_to_a_write_and_its_resource() {

@@ -82,6 +82,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StoredCommand, DirectoryApplyError>
     }
     if bytes.starts_with(super::ownership::MAGIC)
         || bytes.starts_with(super::ownership::window::MAGIC)
+        || bytes.starts_with(super::ownership::control::MAGIC)
     {
         return super::ownership::decode(bytes).map(StoredCommand::Ownership);
     }

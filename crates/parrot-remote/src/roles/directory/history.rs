@@ -76,6 +76,9 @@ impl Floors {
             .is_some_and(|floor| id <= floor.as_str())
     }
     pub fn ownership_retired(&self, client: &str, id: &str) -> bool {
+        if id.starts_with('\x01') {
+            return false;
+        }
         match super::ownership::window::parts(id) {
             Some((scope, epoch, _)) => self.retired(Domain::ShardWrites(scope), client, epoch),
             None => self.retired(Domain::Ownership, client, id),

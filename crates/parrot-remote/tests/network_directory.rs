@@ -1832,6 +1832,20 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
         .write_in_window(1, "retry", &write, Duration::from_secs(5))
         .await
         .unwrap();
+    let control = OwnershipCommand::Claim {
+        resource: "control".into(),
+        expected: None,
+    };
+    assert!(matches!(
+        windows
+            .submit_shard_control("nonce", &control, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        OwnershipStatus::Applied {
+            outcome: OwnershipOutcome::Changed(_),
+            ..
+        }
+    ));
     assert!(matches!(
         prior,
         OwnershipStatus::Applied {
@@ -1889,6 +1903,15 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
             Err(NetworkDirectoryError::Timeout)
         ),
         "an isolated leader returned its cached window receipt"
+    );
+    assert!(
+        matches!(
+            windows
+                .submit_shard_control("nonce", &control, Duration::from_millis(200))
+                .await,
+            Err(NetworkDirectoryError::Timeout)
+        ),
+        "an isolated leader returned its cached control receipt"
     );
     assert!(handle
         .query_local(&query("worker"))
