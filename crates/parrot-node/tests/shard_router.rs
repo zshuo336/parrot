@@ -40,6 +40,9 @@ const WAIT: Duration = Duration::from_secs(10);
 mod competition;
 #[path = "shard_router/concurrency.rs"]
 mod concurrency;
+#[cfg(all(unix, feature = "postgres"))]
+#[path = "shard_router/directory_failover.rs"]
+mod directory_failover;
 #[cfg(unix)]
 #[path = "shard_router/example.rs"]
 mod example;
@@ -130,18 +133,14 @@ async fn shard_worker() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
-    let authority: NodeAddr = std::env::var("SHARD_WORKER_AUTHORITY")
+    let authorities = std::env::var("SHARD_WORKER_AUTHORITY")
         .unwrap()
-        .parse()
-        .unwrap();
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
     let node = RunningNode::start(&settings).await.unwrap();
     let events = new_events();
-    let config = ShardConfig::new(
-        "process",
-        members.clone(),
-        "router-process",
-        vec![authority],
-    );
+    let config = ShardConfig::new("process", members.clone(), "router-process", authorities);
     #[cfg(feature = "postgres")]
     let router = if std::env::var_os("SHARD_TEST_FENCE").is_some() {
         postgres::install(&node, config, events.clone()).await
@@ -176,6 +175,9 @@ async fn shard_worker() {
 }
 
 fn certificates(root: &std::path::Path, names: &[&str]) {
+    certificates_with_voters(root, names, &[]);
+}
+fn certificates_with_voters(root: &std::path::Path, names: &[&str], voters: &[&str]) {
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let key = rcgen::KeyPair::generate().unwrap();
@@ -188,6 +190,12 @@ fn certificates(root: &std::path::Path, names: &[&str]) {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, *name);
+        if voters.contains(name) {
+            params.distinguished_name.push(
+                rcgen::DnType::OrganizationalUnitName,
+                "parrot-role:directory",
+            );
+        }
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, &issuer).unwrap();
         std::fs::write(root.join(format!("{name}.pem")), cert.pem()).unwrap();
@@ -211,11 +219,21 @@ async fn process(
     authority: &NodeAddr,
     postgres: bool,
 ) -> Process {
-    let addresses = members
-        .iter()
-        .map(|m| format!("tcp://{}@{}", m.node_id, m.addr))
-        .collect::<Vec<_>>()
-        .join(",");
+    process_with_authorities(config, members, std::slice::from_ref(authority), postgres).await
+}
+async fn process_with_authorities(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+    postgres: bool,
+) -> Process {
+    let addresses = |nodes: &[NodeAddr]| {
+        nodes
+            .iter()
+            .map(|m| format!("tcp://{}@{}", m.node_id, m.addr))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
     cmd.env_remove("SHARD_TEST_FENCE")
         .env_remove("PARROT_TEST_PG_ADMIN");
@@ -225,11 +243,8 @@ async fn process(
     let child = cmd
         .args(["--ignored", "--exact", "shard_worker", "--nocapture"])
         .env("SHARD_WORKER_CONFIG", config)
-        .env("SHARD_WORKER_MEMBERS", addresses)
-        .env(
-            "SHARD_WORKER_AUTHORITY",
-            format!("tcp://{}@{}", authority.node_id, authority.addr),
-        )
+        .env("SHARD_WORKER_MEMBERS", addresses(members))
+        .env("SHARD_WORKER_AUTHORITY", addresses(authorities))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -251,7 +266,10 @@ async fn collect_process(mut child: tokio::process::Child) -> Process {
             if output.read_line(&mut line).await.unwrap() == 0 {
                 break;
             }
-            if line.contains("SHARD_READY") || line.contains("SHARDED_REGISTER_READY=") {
+            if line.contains("SHARD_READY")
+                || line.contains("SHARDED_REGISTER_READY=")
+                || line.starts_with("PARROT_NODE_READY=")
+            {
                 if let Some(tx) = tx.take() {
                     let _ = tx.send(());
                 }

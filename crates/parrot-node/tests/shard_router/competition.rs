@@ -16,7 +16,10 @@ async fn contenders_create_one_owner_for_an_unassigned_key() {
     process_contract(Scenario::Competition { seed_owner: false }).await;
 }
 
-async fn contender(remote: Arc<RemoteActorSystem>, path: String) -> ActorResult<(u64, i64)> {
+pub(super) async fn contender(
+    remote: Arc<RemoteActorSystem>,
+    path: String,
+) -> ActorResult<(u64, i64)> {
     tokio::time::timeout(WAIT, async {
         loop {
             let result =
