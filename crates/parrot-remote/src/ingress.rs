@@ -940,6 +940,8 @@ impl Ingress {
             return;
         }
         if frame.validate_payload_flags().is_err()
+            || (frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0
+                && (!back.direct_serial || self.is_remote_target(&frame.path)))
             || (frame.header.flags & crate::frame::flags::ACTOR_ORIGIN != 0
                 && !back.receive_actor_origin)
             || (frame.header.flags & crate::frame::flags::TRACE_CONTEXT != 0
@@ -2873,16 +2875,30 @@ impl Ingress {
     }
 
     /// Forward distance in the ordered sequence space; zero is an unordered sentinel.
-    fn sequence_distance(expected: u32, sequence: u32) -> u32 {
+    fn sequence_distance(expected: u64, sequence: u64) -> u64 {
         if sequence >= expected {
             sequence - expected
+        } else if expected > u64::from(u32::MAX) {
+            u64::MAX
         } else {
-            u32::MAX - expected + sequence
+            u64::from(u32::MAX) - expected + sequence
         }
     }
 
-    fn next_sequence(sequence: u32) -> u32 {
-        sequence.wrapping_add(1).max(1)
+    fn late_sequence(expected: u64, sequence: u64) -> bool {
+        if expected.max(sequence) > u64::from(u32::MAX) {
+            sequence < expected
+        } else {
+            Self::sequence_distance(expected, sequence) > u64::from(u32::MAX / 2)
+        }
+    }
+
+    fn next_sequence(sequence: u64) -> u64 {
+        if sequence == u64::from(u32::MAX) {
+            1
+        } else {
+            sequence + 1
+        }
     }
 
     /// per 源节点重排循环：expected/BTreeMap 状态机 + 缺口期限冲刷。
@@ -2901,9 +2917,9 @@ impl Ingress {
         initial_expected: Option<u32>,
     ) {
         let from = &registration.source;
-        let mut buf: std::collections::BTreeMap<u32, ReorderPending> = Default::default();
+        let mut buf: std::collections::BTreeMap<u64, ReorderPending> = Default::default();
         let mut established = initial_expected.is_some();
-        let mut expected = initial_expected.unwrap_or(1);
+        let mut expected = u64::from(initial_expected.unwrap_or(1));
         let mut newest = expected;
         // 旋钮启动时快照（任务生命周期内固定——避免运行中改配置引发
         // expected 语义漂移；下个任务自然用新值）
@@ -2977,7 +2993,11 @@ impl Ingress {
                 };
                 let previous_expected = expected;
                 let had_gap = !buf.is_empty();
-                let seq = f.frame.header.seq;
+                let seq = if f.frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0 {
+                    f.frame.header.correlation_id
+                } else {
+                    u64::from(f.frame.header.seq)
+                };
                 if !established {
                     // An idle worker forgets its cursor. Until the first delivery,
                     // keep the observed serial interval within one half-range.
@@ -2986,8 +3006,8 @@ impl Ingress {
                         newest = seq;
                     } else {
                         let distance = Self::sequence_distance(expected, seq);
-                        if distance > u32::MAX / 2 {
-                            if Self::sequence_distance(seq, newest) <= u32::MAX / 2 {
+                        if Self::late_sequence(expected, seq) {
+                            if !Self::late_sequence(seq, newest) {
                                 expected = seq;
                             }
                         } else if distance > Self::sequence_distance(expected, newest) {
@@ -3008,7 +3028,7 @@ impl Ingress {
                         }
                         expected = Self::next_sequence(expected);
                     }
-                } else if Self::sequence_distance(expected, seq) > u32::MAX / 2 {
+                } else if Self::late_sequence(expected, seq) {
                     // seq "小于" expected（回绕安全比较）→ 迟到帧，丢弃
                     LATE_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(from = %from, seq, expected, "late TELL dropped (gap already flushed)");
@@ -3060,10 +3080,15 @@ impl Ingress {
     /// TELL 实际投递（本地命中 / hub 中转 / 死信）——原 on_tell 主体。
     async fn deliver_reordered(&self, pending: ReorderPending, source: &str) {
         let ReorderPending {
-            frame,
+            mut frame,
             permit,
             direct_source,
         } = pending;
+        if frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0 {
+            frame.header.flags &= !crate::frame::flags::DIRECT_SERIAL;
+            frame.header.seq = crate::frame::SEQ_NONE;
+            frame.header.correlation_id = 0;
+        }
         self.tell_from(
             frame,
             &FrameSender::detached(),
@@ -3468,6 +3493,43 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("reorder worker did not consume admitted frames");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wide_direct_preserves_buffered_legacy_work_and_rejects_late_duplicates() {
+        let (ingress, sink) = recording_ingress();
+        let mut back = FrameSender::anon(tokio::sync::mpsc::channel(8).0);
+        back.direct_serial = true;
+        let wide = |value, serial| {
+            let mut frame = seq_tell(value, 1);
+            frame.header.flags |= crate::frame::flags::DIRECT_SERIAL;
+            frame.header.correlation_id = serial;
+            frame
+        };
+        let base = u64::from(u32::MAX) + 1;
+        for frame in [
+            seq_tell(1, 1),
+            seq_tell(3, 3),
+            wide(5, base + 1),
+            wide(4, base),
+            wide(99, base),
+            seq_tell(2, 2),
+        ] {
+            ingress.dispatch(frame, &back, "peer").await;
+        }
+        tokio::time::sleep(Duration::from_millis(251)).await;
+        assert_eq!(*sink.lock().unwrap(), [1, 2, 3, 4, 5]);
+        for frame in [seq_tell(99, 4), wide(99, base), wide(6, base + 2)] {
+            ingress.dispatch(frame, &back, "peer").await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(*sink.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
+        let old = FrameSender::anon(tokio::sync::mpsc::channel(4).0);
+        ingress.dispatch(wide(99, base + 3), &old, "peer").await;
+        assert!(old.is_closed());
+        assert_eq!(sink.lock().unwrap().len(), 6);
+        ingress.close();
+        ingress.wait_closed().await;
     }
 
     #[tokio::test(start_paused = true)]

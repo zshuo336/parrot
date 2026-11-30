@@ -52,6 +52,7 @@ pub struct FrameSender {
     negotiated_capabilities: u32,
     pub(crate) send_actor_origin: bool,
     pub(crate) receive_actor_origin: bool,
+    pub(crate) direct_serial: bool,
     /// Immutable bound negotiated by this connection, shared by sender clones.
     max_frame_len: u32,
 }
@@ -116,6 +117,7 @@ impl FrameSender {
             negotiated_capabilities: 0,
             send_actor_origin: false,
             receive_actor_origin: false,
+            direct_serial: false,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
     }
@@ -279,6 +281,12 @@ impl FrameSender {
     }
 
     fn check_member_features(&self, frame: &Frame) -> Result<(), RemoteError> {
+        if frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0 && !self.direct_serial {
+            return Err(FrameError::UnsupportedFlags {
+                flags: frame.header.flags,
+            }
+            .into());
+        }
         if crate::ordered::requires_sender_sessions(frame) && !self.supports_sender_sessions() {
             return Err(RemoteError::Transport(
                 "ordered actor sender was not negotiated".into(),
@@ -808,13 +816,16 @@ where
         let mtls = peer.authentication() == crate::PeerAuthentication::MutualTls;
         let requests_origin =
             |name: &str| mtls && owner.is_some_and(|tasks| tasks.actor_relays.contains(name));
-        let (peer_body, send_origin, receive_origin) = match side {
+        let (peer_body, send_origin, receive_origin, direct_serial) = match side {
             ConnSide::Connect => {
                 let mut body = BytesMut::new();
                 local_handshake
                     .encode_tlv(&mut body)
                     .map_err(|e| RemoteError::Handshake(format!("local encode: {e}")))?;
                 let receive_origin = peer.expected_node().is_some_and(requests_origin);
+                if owner.is_some() {
+                    crate::handshake::offer_direct_serial(&mut body);
+                }
                 if receive_origin {
                     crate::handshake::request_actor_origin(&mut body);
                 }
@@ -834,8 +845,9 @@ where
                     &metrics,
                 )
                 .await?;
-                let (ack_body, send_origin) = HandshakeAckBody::decode_with_origin(&ack.payload)
-                    .map_err(|e| RemoteError::Handshake(format!("ack decode: {e}")))?;
+                let (ack_body, send_origin, direct_serial) =
+                    HandshakeAckBody::decode_extensions(&ack.payload)
+                        .map_err(|e| RemoteError::Handshake(format!("ack decode: {e}")))?;
                 let common = negotiate_caps(local_handshake.capabilities, ack_body.capabilities)
                     .map_err(|_| RemoteError::Handshake("no common codec".into()))?;
                 let chosen_cap = match ack_body.chosen_codec.as_str() {
@@ -861,6 +873,7 @@ where
                     },
                     send_origin,
                     receive_origin,
+                    direct_serial && owner.is_some(),
                 )
             }
             ConnSide::Accept => {
@@ -871,8 +884,9 @@ where
                     &metrics,
                 )
                 .await?;
-                let (theirs, send_origin) = HandshakeBody::decode_with_origin(&hs.payload)
-                    .map_err(|e| RemoteError::Handshake(format!("decode: {e}")))?;
+                let (theirs, send_origin, direct_serial) =
+                    HandshakeBody::decode_extensions(&hs.payload)
+                        .map_err(|e| RemoteError::Handshake(format!("decode: {e}")))?;
                 peer.verify(&theirs.node_id, theirs.topology_role)?;
                 let receive_origin = requests_origin(&theirs.node_id);
                 let common = negotiate_caps(local_handshake.capabilities, theirs.capabilities)
@@ -902,6 +916,10 @@ where
                 if receive_origin {
                     crate::handshake::request_actor_origin(&mut body);
                 }
+                let direct_serial = direct_serial && owner.is_some();
+                if direct_serial {
+                    crate::handshake::offer_direct_serial(&mut body);
+                }
                 let frame = Frame::handshake_ack(body.freeze());
                 if let Some(capture) = &capture {
                     capture.observe(crate::capture::CaptureDirection::Tx, &frame);
@@ -911,16 +929,21 @@ where
                     .await
                     .map_err(|e| RemoteError::Handshake(format!("ack send: {e}")))?;
                 metrics.sent(measured);
-                (theirs, send_origin, receive_origin)
+                (theirs, send_origin, receive_origin, direct_serial)
             }
         };
         if matches!(side, ConnSide::Connect) {
             peer.verify(&peer_body.node_id, peer_body.topology_role)?;
         }
-        Ok::<_, RemoteError>((peer_body, mtls && send_origin, receive_origin))
+        Ok::<_, RemoteError>((
+            peer_body,
+            mtls && send_origin,
+            receive_origin,
+            direct_serial,
+        ))
     };
     let connection_token = peer.connection_token();
-    let (peer_body, send_origin, receive_origin) = tokio::select! {
+    let (peer_body, send_origin, receive_origin, direct_serial) = tokio::select! {
         biased;
         _ = connection_token.cancelled() => return Err(RemoteError::Transport("TLS credentials retired during handshake".into())),
         _ = wait_shutdown(&mut shutdown) => return Err(RemoteError::Transport("connection shut down during handshake".into())),
@@ -957,6 +980,7 @@ where
     back_sender.authentication = peer.authentication();
     back_sender.send_actor_origin = send_origin;
     back_sender.receive_actor_origin = receive_origin;
+    back_sender.direct_serial = direct_serial;
     back_sender.peer_role = peer_role;
     back_sender.peer_capabilities = peer_body.capabilities;
     back_sender.negotiated_capabilities = local_handshake.capabilities & peer_body.capabilities;

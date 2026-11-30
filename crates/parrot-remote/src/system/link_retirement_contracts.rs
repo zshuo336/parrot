@@ -114,6 +114,185 @@ async fn retired(system: &RemoteActorSystem, sender: &FrameSender) {
 }
 
 #[tokio::test]
+#[ignore = "requires PARROT_PRE_SERIAL_NODE pointing to a packaged node without direct serial support"]
+async fn wide_direct_pre_extension_node_refuses_exhausted_tell_and_serves_echo() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let binary = std::env::var_os("PARROT_PRE_SERIAL_NODE").unwrap();
+    let mut cmd = tokio::process::Command::new(binary);
+    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_")) {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .env("PARROT_NODE_ID", "old-serial")
+        .env("PARROT_BIND", "127.0.0.1:0")
+        .env("PARROT_ACTORS", "echo")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let address = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("older node exited before readiness");
+            if let Some(address) = line.strip_prefix("PARROT_NODE_READY=") {
+                break address.parse().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let source = RemoteActorSystem::new(
+        RemoteConfig::tcp("mixed-source", Some("127.0.0.1:0".parse().unwrap())).with_knobs(
+            crate::transport::RuntimeKnobs {
+                direct_sequence_capacity: 1,
+                ..Default::default()
+            },
+        ),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    source.start().await.unwrap();
+    let result = AssertUnwindSafe(async {
+        source
+            .connect(&NodeAddr::tcp("old-serial", address))
+            .await
+            .unwrap();
+        let link = source.direct_sender_of("old-serial").unwrap();
+        assert!(!link.direct_serial);
+        {
+            let mut table = source.seq_counters.lock().unwrap();
+            table.seed("seed", u32::MAX / 2);
+            assert_eq!(table.next("pin"), Some(u32::MAX / 2 + 1));
+        }
+        let path = "parrot://old-serial/user/echo";
+        let refused = source
+            .remote_ref(path)
+            .unwrap()
+            .deliver(Box::new(crate::ingress::TestAsk(8)))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("overloaded"), "{refused}");
+        let cid = source.callbacks.next_cid();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        source
+            .callbacks
+            .insert_on(cid, "old-serial", tx, &link)
+            .unwrap();
+        let payload = parrot_api::message::serde_remote_serialize(&42u64).unwrap();
+        link.send(Frame::ask(
+            cid,
+            path,
+            "bin:deploy::NEcho#v1",
+            payload.into(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::registry::ReplyPayload::Ok(bytes, key) = reply else {
+            panic!("echo failed: {reply:?}");
+        };
+        assert_eq!(key, "bin:deploy::NEchoed#v1");
+        assert_eq!(
+            parrot_api::message::serde_remote_deserialize::<u64>(&bytes).unwrap(),
+            42
+        );
+        assert!(source
+            .direct_sender_of("old-serial")
+            .unwrap()
+            .same_connection(&link));
+    })
+    .catch_unwind()
+    .await;
+    source.shutdown().await.unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn wide_direct_tcp_recovers_exhausted_history_and_keeps_receiving_after_reconnect() {
+    let source = RemoteActorSystem::new(
+        RemoteConfig::tcp("wide-source", Some("127.0.0.1:0".parse().unwrap())).with_knobs(
+            crate::transport::RuntimeKnobs {
+                direct_sequence_capacity: 2,
+                ..Default::default()
+            },
+        ),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    let echo = Echo::default();
+    let peer = RemoteActorSystem::new(
+        RemoteConfig::tcp("wide-peer", Some("127.0.0.1:0".parse().unwrap())),
+        Arc::new(echo.clone()),
+    )
+    .unwrap();
+    peer.ingress
+        .set_reorder_knobs(Duration::from_millis(10), 32);
+    source.start().await.unwrap();
+    peer.start().await.unwrap();
+    let result = AssertUnwindSafe(async {
+        connect(&source, &peer).await;
+        let link = source.direct_sender_of("wide-peer").unwrap();
+        assert!(!link.supports_ordered_tell());
+        source
+            .seq_counters
+            .lock()
+            .unwrap()
+            .seed("seeded", u32::MAX / 2);
+        let actor = source.remote_ref("parrot://wide-peer/echo").unwrap();
+        for value in 1..=4 {
+            if value == 2 {
+                let mut table = source.seq_counters.lock().unwrap();
+                for key in ["pin-a", "pin-b"] {
+                    assert_eq!(table.next(key), Some(u32::MAX / 2 + 1));
+                }
+                assert_eq!(table.next("wide-peer"), None);
+            }
+            if value == 4 {
+                link.close();
+                retired(&source, &link).await;
+                connect(&source, &peer).await;
+                assert!(!source
+                    .direct_sender_of("wide-peer")
+                    .unwrap()
+                    .same_connection(&link));
+            }
+            actor
+                .deliver(Box::new(crate::ingress::TestAsk(value)))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while echo.0.lock().unwrap().len() < value as usize {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(*echo.0.lock().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(source.seq_counters.lock().unwrap().len(), 2);
+    })
+    .catch_unwind()
+    .await;
+    source.shutdown().await.unwrap();
+    peer.shutdown().await.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
 async fn configured_direct_sequence_capacity_reclaims_and_resumes_over_tcp() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parrot.toml");

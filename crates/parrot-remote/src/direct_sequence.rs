@@ -12,6 +12,7 @@ pub(crate) struct DirectSequences {
     exact: HashMap<Arc<str>, u32>,
     reclaimable: VecDeque<Arc<str>>,
     retired_floor: u32,
+    last_wide: u64,
 }
 
 impl Default for DirectSequences {
@@ -27,6 +28,7 @@ impl DirectSequences {
             exact: HashMap::new(),
             reclaimable: VecDeque::new(),
             retired_floor: 0,
+            last_wide: u64::from(u32::MAX),
         }
     }
 
@@ -65,6 +67,17 @@ impl DirectSequences {
         }
         self.exact.insert(key, next);
         Some(next)
+    }
+
+    pub(crate) fn next_wire(&mut self, peer: &str, wide: bool) -> Option<u64> {
+        if let Some(serial) = self.next(peer) {
+            return Some(serial.into());
+        }
+        if !wide || peer.len() > u16::MAX as usize || self.last_wide >= u64::MAX - 1 {
+            return None;
+        }
+        self.last_wide += 1;
+        Some(self.last_wide)
     }
 
     #[cfg(test)]

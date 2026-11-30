@@ -76,6 +76,8 @@ pub mod flags {
     pub const TRACE_CONTEXT: u16 = 1 << 6;
     pub const MIRROR_SHADOW: u16 = 1 << 7;
     pub const ACTOR_ORIGIN: u16 = 1 << 8;
+    /// Negotiated ordinary direct TELL serial in the otherwise unused correlation field.
+    pub const DIRECT_SERIAL: u16 = 1 << 9;
 }
 
 /// 端到端序列号哨兵：0 = 本帧不参与重排（旧实现/异构网关发的帧——
@@ -732,7 +734,21 @@ impl Frame {
             | flags::BATCH
             | flags::TRACE_CONTEXT
             | flags::MIRROR_SHADOW
-            | flags::ACTOR_ORIGIN;
+            | flags::ACTOR_ORIGIN
+            | flags::DIRECT_SERIAL;
+        if self.header.flags & flags::DIRECT_SERIAL != 0
+            && (self.header.frame_type != frame_type::TELL
+                || self.header.hop_count != 0
+                || self.header.seq != 1
+                || !(u64::from(u32::MAX) + 1..u64::MAX).contains(&self.header.correlation_id)
+                || self.header.flags
+                    & !(flags::DIRECT_SERIAL | flags::URGENT | flags::TRACE_CONTEXT)
+                    != 0)
+        {
+            return Err(FrameError::UnsupportedFlags {
+                flags: self.header.flags,
+            });
+        }
         if self.header.flags & flags::ACTOR_ORIGIN != 0 && self.actor_origin().is_none() {
             return Err(FrameError::UnsupportedFlags {
                 flags: self.header.flags,
@@ -1965,6 +1981,29 @@ pub fn golden_vectors() -> &'static [GoldenVector] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wide_direct_serial_is_reserved_for_negotiated_single_hop_ordinary_tell() {
+        use super::*;
+        let mut frame = Frame::tell_with_seq("/echo", "k", Bytes::new(), 1);
+        frame.header.flags = flags::DIRECT_SERIAL | flags::URGENT;
+        frame.header.correlation_id = u64::from(u32::MAX) + 1;
+        assert!(frame.validate_payload_flags().is_ok());
+        for case in 0..9 {
+            let mut invalid = frame.clone();
+            match case {
+                0 => invalid.header.correlation_id = u32::MAX.into(),
+                1 => invalid.header.correlation_id = u64::MAX,
+                2 => invalid.header.seq = 0,
+                3 => invalid.header.seq = 2,
+                4 => invalid.header.hop_count = 1,
+                5 => invalid.header.frame_type = frame_type::ASK,
+                6 => invalid.header.flags |= flags::TELL_ACK,
+                7 => invalid.header.flags |= flags::BATCH,
+                _ => invalid.header.flags |= flags::TRACING,
+            }
+            assert!(invalid.validate_payload_flags().is_err(), "case {case}");
+        }
+    }
     use super::*;
 
     #[test]

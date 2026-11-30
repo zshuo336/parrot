@@ -346,7 +346,24 @@ impl RemoteActorRef {
                     // reorder stream at every hop. Keep that stream contiguous.
                     if crate::ingress::target_node(&frame.path).is_none_or(|target| target == peer)
                     {
-                        frame.header.seq = self.inner.try_next_seq(peer)?;
+                        let serial = self
+                            .inner
+                            .seq_counters
+                            .lock()
+                            .unwrap()
+                            .next_wire(peer, sender.direct_serial)
+                            .ok_or_else(|| {
+                                ErrCode::Overloaded
+                                    .to_actor_error("no safe direct sequence available".into())
+                            })?;
+                        match u32::try_from(serial) {
+                            Ok(narrow) => frame.header.seq = narrow,
+                            Err(_) => {
+                                frame.header.flags |= crate::frame::flags::DIRECT_SERIAL;
+                                frame.header.seq = 1;
+                                frame.header.correlation_id = serial;
+                            }
+                        }
                     }
                     permit.send(frame);
                     Ok(())
