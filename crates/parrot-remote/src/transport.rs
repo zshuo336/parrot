@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod batching;
+mod frame_reader;
+use frame_reader::FrameReader;
 mod lifecycle;
 mod outbound_queue;
 use outbound_queue::{Budget as OutboundBudget, Queued, Writer};
@@ -22,7 +24,7 @@ pub mod quic;
 pub mod tcp;
 
 use bytes::BytesMut;
-use futures::{SinkExt, StreamExt};
+use futures::SinkExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{Decoder, Encoder};
@@ -546,18 +548,6 @@ impl Encoder<Frame> for NegotiatedFrameCodec {
     }
 }
 
-impl Decoder for NegotiatedFrameCodec {
-    type Item = Frame;
-    type Error = FrameError;
-    fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
-        Frame::decode_with_limit(buf, self.max_frame_len)
-    }
-
-    fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
-        decode_eof_with(self, buf)
-    }
-}
-
 fn decode_eof_with<C>(codec: &mut C, buf: &mut BytesMut) -> Result<Option<Frame>, FrameError>
 where
     C: Decoder<Item = Frame, Error = FrameError>,
@@ -640,6 +630,8 @@ pub struct RuntimeKnobs {
     pub outbound_frames: usize,
     /// Encoded bytes including the four-byte length prefix of each input frame.
     pub outbound_bytes: usize,
+    /// Node-wide encoded bytes reserved by frames currently being read or decoded.
+    pub decode_bytes: usize,
     /// Maximum accepted inbound ASK futures per system.
     pub inbound_ask_capacity: usize,
     /// Sum of encoded ASK path, key and payload lengths retained by those futures.
@@ -683,6 +675,7 @@ impl Default for RuntimeKnobs {
             outbound_queue: OUTBOUND_QUEUE,
             outbound_frames: parrot_config::Defaults::outbound_frames(),
             outbound_bytes: parrot_config::Defaults::outbound_bytes(),
+            decode_bytes: parrot_config::Defaults::decode_bytes(),
             inbound_ask_capacity: parrot_config::Defaults::inbound_ask_capacity(),
             inbound_ask_bytes: parrot_config::Defaults::inbound_ask_bytes(),
             inbound_ask_per_source: parrot_config::Defaults::inbound_ask_per_source(),
@@ -772,8 +765,18 @@ where
     }
     let metrics = owner.map(|o| o.metrics.clone()).unwrap_or_default();
     let mut metric_lease = crate::metrics::ConnectionMetricLease::new(metrics.clone());
-    let mut framed = tokio_util::codec::Framed::new(io, NegotiatedFrameCodec::default());
     let max = tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize);
+    if !(1..=max).contains(&knobs.decode_bytes) {
+        return Err(RemoteError::Transport(
+            "invalid decode byte capacity".into(),
+        ));
+    }
+    let decode = owner
+        .map(|o| o.admission.decode.clone())
+        .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(knobs.decode_bytes)));
+    let (read_io, write_io) = tokio::io::split(io);
+    let mut reader = FrameReader::new(read_io, decode);
+    let mut sink = tokio_util::codec::FramedWrite::new(write_io, NegotiatedFrameCodec::default());
     if [knobs.outbound_frames, knobs.outbound_bytes]
         .iter()
         .any(|n| !(1..=max).contains(n))
@@ -807,13 +810,12 @@ where
                     capture.observe(crate::capture::CaptureDirection::Tx, &frame);
                 }
                 let measured = crate::metrics::FrameMetric::of(&frame);
-                framed
-                    .send(frame)
+                sink.send(frame)
                     .await
                     .map_err(|e| RemoteError::Handshake(format!("send: {e}")))?;
                 metrics.sent(measured);
                 let ack = recv_expect(
-                    &mut framed,
+                    &mut reader,
                     frame_type::HANDSHAKE_ACK,
                     capture.as_ref(),
                     &metrics,
@@ -850,7 +852,7 @@ where
             }
             ConnSide::Accept => {
                 let hs = recv_expect(
-                    &mut framed,
+                    &mut reader,
                     frame_type::HANDSHAKE,
                     capture.as_ref(),
                     &metrics,
@@ -892,8 +894,7 @@ where
                     capture.observe(crate::capture::CaptureDirection::Tx, &frame);
                 }
                 let measured = crate::metrics::FrameMetric::of(&frame);
-                framed
-                    .send(frame)
+                sink.send(frame)
                     .await
                     .map_err(|e| RemoteError::Handshake(format!("ack send: {e}")))?;
                 metrics.sent(measured);
@@ -915,9 +916,9 @@ where
         }
     };
     // Enforce the same bound on both established codecs and queue admission.
-    framed
-        .codec_mut()
+    sink.encoder_mut()
         .set_max_frame_len(local_handshake.max_frame_len.min(peer_body.max_frame_len));
+    reader.max_frame_len = sink.encoder().max_frame_len;
     if let Some(capture) = &capture {
         capture.established(&peer_body.node_id);
     }
@@ -968,7 +969,6 @@ where
         // Cancelling drive destroys both halves and the outbound queue before
         // the disconnect callback/closed notification, including blocked IO.
         let drive = async move {
-            let (mut sink, mut stream) = framed.split();
             let mut rx = rx;
             let ack_needed = tokio::sync::Notify::new();
             let heartbeat_needed = tokio::sync::Notify::new();
@@ -978,7 +978,7 @@ where
             let (last_seen, mut activity) =
                 tokio::sync::watch::channel(tokio::time::Instant::now());
             let read = async {
-                while let Some(Ok(frame)) = stream.next().await {
+                while let Ok(Some(frame)) = reader.next_frame().await {
                     tracing::trace!(target: crate::durable::timing::TARGET, parent: None,
                         local_node = %timing_local, peer_node = %node_id_cb,
                         connection = timing_connection, cid = frame.header.correlation_id,
@@ -1215,18 +1215,17 @@ async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 async fn recv_expect<S>(
-    framed: &mut tokio_util::codec::Framed<S, NegotiatedFrameCodec>,
+    reader: &mut FrameReader<S>,
     expect: u8,
     capture: Option<&crate::capture::ConnectionCapture>,
     metrics: &crate::metrics::TransportMetrics,
 ) -> Result<Frame, RemoteError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + Unpin,
 {
-    use futures::StreamExt;
     let deadline = Duration::from_secs(5);
-    match tokio::time::timeout(deadline, framed.next()).await {
-        Ok(Some(Ok(f))) => {
+    match tokio::time::timeout(deadline, reader.next_frame()).await {
+        Ok(Ok(Some(f))) => {
             metrics.received(&f);
             if let Some(capture) = capture {
                 capture.observe(crate::capture::CaptureDirection::Rx, &f);
@@ -1241,8 +1240,8 @@ where
                 )))
             }
         }
-        Ok(Some(Err(e))) => Err(RemoteError::Handshake(format!("io: {e}"))),
-        Ok(None) => Err(RemoteError::Handshake("closed during handshake".into())),
+        Ok(Err(e)) => Err(RemoteError::Handshake(format!("io: {e}"))),
+        Ok(Ok(None)) => Err(RemoteError::Handshake("closed during handshake".into())),
         Err(_) => Err(RemoteError::Handshake("handshake timeout 5s".into())),
     }
 }
@@ -1255,10 +1254,10 @@ mod tests {
     use super::*;
     use crate::node::NodeAddr;
 
-    #[test]
-    fn negotiated_frame_limit_applies_to_encode_and_decode() {
+    #[tokio::test]
+    async fn negotiated_frame_limit_applies_to_encode_and_decode() {
         use bytes::Bytes;
-        use tokio_util::codec::{Decoder, Encoder};
+        use tokio_util::codec::Encoder;
 
         let frame = Frame::tell("/x", "k", Bytes::from(vec![0xA5; 40]));
         let mut codec = NegotiatedFrameCodec { max_frame_len: 64 };
@@ -1270,9 +1269,14 @@ mod tests {
         Frame::tell("/x", "k", Bytes::from(vec![0xA5; 40]))
             .encode(&mut full)
             .unwrap();
-        let error = codec.decode(&mut full).unwrap_err();
-        assert!(matches!(error, FrameError::TooLarge { max: 64, .. }));
-        assert_eq!(full.len(), 4 + 28 + 2 + 1 + 40);
+        let mut reader =
+            FrameReader::new(full.as_ref(), Arc::new(tokio::sync::Semaphore::new(256)));
+        reader.max_frame_len = codec.max_frame_len;
+        let error = reader.next_frame().await.unwrap_err();
+        assert!(matches!(
+            error,
+            RemoteError::Frame(FrameError::TooLarge { max: 64, .. })
+        ));
     }
 
     #[test]

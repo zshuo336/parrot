@@ -114,6 +114,125 @@ async fn retired(system: &RemoteActorSystem, sender: &FrameSender) {
 }
 
 #[tokio::test]
+async fn decode_budget_is_shared_with_handshakes_and_recovers_on_disconnect() {
+    use crate::transport::{run_connection_owned, ConnParams, ConnSide, FrameCodec};
+    use futures::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parrot.toml");
+    std::fs::write(&path, "[remote.node]\nnode_id='decode-source'\nbind='127.0.0.1:0'\n[remote.transport]\ndecode_bytes=512\n").unwrap();
+    let resolved = parrot_config::ParrotConfig::default()
+        .load_file(path)
+        .unwrap()
+        .build()
+        .unwrap();
+    let echo = Echo::default();
+    let mut cfg = RemoteConfig::from_resolved(&resolved)
+        .unwrap()
+        .with_insecure_development();
+    cfg.heartbeat_enabled = false;
+    let source = RemoteActorSystem::new(cfg, Arc::new(echo.clone())).unwrap();
+    let healthy = RemoteActorSystem::new(
+        config("decode-healthy".into(), TopologyRole::Normal, None),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    let joining = RemoteActorSystem::new(
+        config("decode-joining".into(), TopologyRole::Normal, None),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    for node in [&source, &healthy, &joining] {
+        node.start().await.unwrap();
+    }
+    connect(&healthy, &source).await;
+    let original = healthy.direct_sender_of("decode-source").unwrap();
+    let wait = Duration::from_secs(3);
+
+    // An eight-byte pipe makes progress past the prefix observable. The
+    // legitimate frame cannot finish until this fixture supplies its tail.
+    let (io, peer) = tokio::io::duplex(8);
+    let params = ConnParams {
+        side: ConnSide::Accept,
+        local_addr: None,
+        peer_addr: None,
+        scheme: "mem",
+        local_handshake: source.config.handshake(),
+        inbound: source.inbound_tx.clone(),
+        on_disconnect: Arc::new(|_| {}),
+        shutdown: source.shutdown_tx.subscribe(),
+        knobs: source.config.knobs,
+    };
+    let mut peer = tokio_util::codec::Framed::new(peer, FrameCodec);
+    let hello = async {
+        let mut body = bytes::BytesMut::new();
+        HandshakeBody {
+            node_id: "decode-fixture".into(),
+            ..Default::default()
+        }
+        .encode_tlv(&mut body)
+        .unwrap();
+        peer.send(Frame::handshake(body.freeze())).await.unwrap();
+        assert_eq!(
+            peer.next().await.unwrap().unwrap().header.frame_type,
+            crate::frame::frame_type::HANDSHAKE_ACK
+        );
+    };
+    let (link, ()) = tokio::time::timeout(wait, async {
+        tokio::join!(
+            run_connection_owned(io, params, Some(&source.direct_connections)),
+            hello
+        )
+    })
+    .await
+    .unwrap();
+    let link = link.unwrap();
+    let mut peer = peer.into_inner();
+    let mut wire = bytes::BytesMut::new();
+    Frame::tell(
+        "/a",
+        "t",
+        bytes::Bytes::from(vec![1; 512 - 4 - crate::frame::BODY_FIXED_OVERHEAD - 3]),
+    )
+    .encode(&mut wire)
+    .unwrap();
+    assert_eq!(wire.len(), 512);
+    tokio::time::timeout(wait, peer.write_all(&wire[..64]))
+        .await
+        .unwrap()
+        .unwrap();
+    let addr = NodeAddr::tcp("decode-source", source.local_addr().unwrap());
+    let refused = tokio::time::timeout(wait, joining.connect(&addr))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    assert!(joining.links_snapshot().await.is_empty());
+    drop(peer);
+    tokio::time::timeout(wait, link.closed)
+        .await
+        .unwrap()
+        .unwrap();
+    connect(&joining, &source).await;
+    for (node, value) in [(&healthy, 11), (&joining, 12)] {
+        let actor = node.remote_ref("parrot://decode-source/echo").unwrap();
+        let reply = actor
+            .send_with_timeout(Box::new(crate::ingress::TestAsk(value)), Some(wait))
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.downcast_ref::<crate::ingress::TestAsk>().unwrap().0,
+            value
+        );
+    }
+    assert_eq!(*echo.0.lock().unwrap(), vec![11, 12]);
+    assert!(original.same_connection(&healthy.direct_sender_of("decode-source").unwrap()));
+    for node in [&source, &healthy, &joining] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn node_outbound_budget_covers_pending_write_until_flush_or_disconnect() {
     use crate::transport::{run_connection_owned, ConnParams, ConnSide, FrameCodec};
     use futures::{SinkExt, StreamExt};

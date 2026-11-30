@@ -60,6 +60,7 @@ pub(crate) async fn notify_safely<F: Future>(future: F) -> F::Output {
 
 #[derive(Clone)]
 pub(crate) struct ConnectionAdmission {
+    pub(super) decode: Arc<Semaphore>,
     pub(super) outbound: super::OutboundBudget,
     connections: Arc<Semaphore>,
     handshakes: Arc<Semaphore>,
@@ -77,6 +78,7 @@ impl ConnectionAdmission {
         let max = Semaphore::MAX_PERMITS.min(u32::MAX as usize);
         Self {
             outbound: super::OutboundBudget::new(knobs),
+            decode: Arc::new(Semaphore::new(knobs.decode_bytes.min(max))),
             connections: Arc::new(Semaphore::new(knobs.connection_capacity.min(max))),
             handshakes: Arc::new(Semaphore::new(knobs.handshake_capacity.min(max))),
             valid: (1..=max).contains(&knobs.connection_capacity)

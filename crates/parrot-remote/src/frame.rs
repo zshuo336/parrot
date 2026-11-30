@@ -490,11 +490,19 @@ impl Frame {
         buf: &mut BytesMut,
         max_frame_len: u32,
     ) -> Result<Option<Frame>, FrameError> {
-        let max_frame_len = max_frame_len.min(MAX_FRAME_LEN);
         if buf.len() < 4 {
             return Ok(None);
         }
-        let body_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let body_len = Self::checked_body_len(buf[..4].try_into().unwrap(), max_frame_len)?;
+        if buf.len() < 4 + body_len as usize {
+            return Ok(None); // 半包
+        }
+        Self::decode_body(buf, body_len).map(Some)
+    }
+
+    pub(crate) fn checked_body_len(prefix: [u8; 4], limit: u32) -> Result<u32, FrameError> {
+        let max_frame_len = limit.min(MAX_FRAME_LEN);
+        let body_len = u32::from_le_bytes(prefix);
         if body_len > max_frame_len {
             tracing::warn!(
                 len = body_len,
@@ -513,9 +521,10 @@ impl Frame {
                 klen: 0,
             });
         }
-        if buf.len() < 4 + body_len as usize {
-            return Ok(None); // 半包
-        }
+        Ok(body_len)
+    }
+
+    fn decode_body(buf: &mut BytesMut, body_len: u32) -> Result<Frame, FrameError> {
         // Parse only this frame: malformed inner lengths must never consume a
         // following frame. Validate every variable field before slicing it.
         let mut body = buf.split_to(4 + body_len as usize);
@@ -643,12 +652,12 @@ impl Frame {
             hop_limit,
             seq,
         };
-        Ok(Some(Frame {
+        Ok(Frame {
             header,
             path,
             type_key: key,
             payload,
-        }))
+        })
     }
 
     /// PARROT_TRACE=frame 的单行摘要（E5.5：人类/机器/LLM 三态可读）。
