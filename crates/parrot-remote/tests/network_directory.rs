@@ -1216,17 +1216,19 @@ async fn snapshot_capacity_over_mtls_keeps_reads_deduplication_and_smaller_write
     .await
     .unwrap();
     let limit = Duration::from_secs(10);
-    let large = DirCmd::Upsert {
-        node: "large".into(),
+    // Every key stays live across compaction, so exhausting the budget tests
+    // the retained application state even with automatic snapshots enabled.
+    let large = |index| DirCmd::Upsert {
+        node: format!("large-{index}"),
         endpoints: vec!["x".repeat(4096); 240],
     };
-    let digest = directory_command_digest(&large).unwrap();
     let mut accepted = 0;
     let mut rejected = None;
     for index in 0..20 {
         let id = format!("large-{index}");
         let before = std::fs::read(dir.0.join("raft.state")).unwrap();
-        match client.submit(&route, &id, &large, limit).await {
+        let command = large(index);
+        match client.submit(&route, &id, &command, limit).await {
             Ok(Status::Applied { revision, .. }) => {
                 accepted += 1;
                 assert_eq!(revision, accepted);
@@ -1238,13 +1240,13 @@ async fn snapshot_capacity_over_mtls_keeps_reads_deduplication_and_smaller_write
                 );
                 assert!(!host.handle().observation().closed);
                 assert_eq!(std::fs::read(dir.0.join("raft.state")).unwrap(), before);
-                rejected = Some(id);
+                rejected = Some((id, directory_command_digest(&command).unwrap()));
                 break;
             }
             result => panic!("unexpected result: {result:?}"),
         }
     }
-    let rejected = rejected.expect("cumulative snapshot bound must be enforced");
+    let (rejected, digest) = rejected.expect("cumulative snapshot bound must be enforced");
     assert!(accepted > 0);
     assert_eq!(
         client
@@ -1255,7 +1257,7 @@ async fn snapshot_capacity_over_mtls_keeps_reads_deduplication_and_smaller_write
     );
     assert!(matches!(
         client
-            .submit(&route, "large-0", &large, limit)
+            .submit(&route, "large-0", &large(0), limit)
             .await
             .unwrap(),
         Status::Applied { revision: 1, .. }

@@ -42,6 +42,66 @@ enum Outcome {
 }
 
 impl State {
+    /// Checkpoint validation ties live values and observations to the original
+    /// write and generation. Keep those proofs even after the caller gives up
+    /// the corresponding retry result.
+    pub(in super::super) fn prune(&mut self, floors: &super::super::history::Floors) {
+        use super::super::history::Domain;
+        let mut generations: HashSet<_> = self.records.values().map(|r| r.generation).collect();
+        let mut revisions: HashSet<_> = self.values.values().map(|v| v.revision).collect();
+        for ((client, id), (_, status)) in &self.requests {
+            if floors.retired(Domain::Ownership, client, id) {
+                continue;
+            }
+            if let OwnershipStatus::Applied { outcome, .. } = status {
+                let record = match outcome {
+                    OwnershipOutcome::Changed(record) => Some(record),
+                    OwnershipOutcome::Observed(record)
+                    | OwnershipOutcome::Rejected {
+                        current: record, ..
+                    } => record.as_ref(),
+                    OwnershipOutcome::ValueChanged { ownership, value } => {
+                        revisions.insert(value.revision);
+                        Some(ownership)
+                    }
+                    OwnershipOutcome::ValueObserved { ownership, value } => {
+                        if let Some(value) = value {
+                            revisions.insert(value.revision);
+                        }
+                        ownership.as_ref()
+                    }
+                };
+                if let Some(record) = record {
+                    generations.insert(record.generation);
+                }
+            }
+        }
+        for (_, status) in self.requests.values() {
+            if let OwnershipStatus::Applied {
+                outcome: OwnershipOutcome::ValueChanged { ownership, value },
+                ..
+            } = status
+            {
+                if revisions.contains(&value.revision) {
+                    generations.insert(ownership.generation);
+                }
+            }
+        }
+        self.requests.retain(|(client, id), (_, status)| {
+            !floors.retired(Domain::Ownership, client, id)
+                || match status {
+                    OwnershipStatus::Applied {
+                        outcome: OwnershipOutcome::Changed(record),
+                        ..
+                    } => generations.contains(&record.generation),
+                    OwnershipStatus::Applied {
+                        outcome: OwnershipOutcome::ValueChanged { value, .. },
+                        ..
+                    } => revisions.contains(&value.revision),
+                    _ => false,
+                }
+        });
+    }
     pub(in super::super) fn check_positions(
         &self,
         positions: &mut HashSet<u64>,

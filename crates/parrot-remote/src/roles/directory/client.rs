@@ -69,6 +69,7 @@ pub(super) struct WireRequest {
 pub(super) enum Operation {
     Submit { id: String, command: DirCmd },
     Status { id: String, digest: [u8; 32] },
+    RetireThrough { through: String },
 }
 pub(super) fn decode(bytes: &[u8]) -> Result<WireRequest> {
     parrot_api::message::serde_remote_deserialize_with_limits(
@@ -147,6 +148,27 @@ impl DirectoryClient {
         let deadline = request_deadline(timeout)?;
         self.submit_before(peer, id, command, deadline).await
     }
+    /// Acknowledge all ordinary request IDs up to this inclusive UTF-8 byte
+    /// boundary. Retry the same boundary on Pending or an uncertain reply.
+    /// Retired proves it was committed. Later submissions must sort above it.
+    pub async fn retire_through(
+        &self,
+        peer: &NodeAddr,
+        through: &str,
+        timeout: Duration,
+    ) -> Result<DirectoryRequestStatus> {
+        let deadline = request_deadline(timeout)?;
+        request::identity(&self.remote.config.node_id, through)
+            .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.call(
+            peer,
+            Operation::RetireThrough {
+                through: through.into(),
+            },
+            deadline,
+        )
+        .await
+    }
     async fn submit_before(
         &self,
         peer: &NodeAddr,
@@ -216,7 +238,9 @@ impl DirectoryClient {
                 check_deadline(deadline)?;
                 if matches!(
                     status,
-                    DirectoryRequestStatus::Applied { .. } | DirectoryRequestStatus::Conflict
+                    DirectoryRequestStatus::Applied { .. }
+                        | DirectoryRequestStatus::Conflict
+                        | DirectoryRequestStatus::Retired
                 ) {
                     return Ok(status);
                 }

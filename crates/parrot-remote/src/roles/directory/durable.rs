@@ -1,5 +1,6 @@
 use super::{
     checkpoint::{self, Requests},
+    history::{Domain, Floors, Retirement},
     request::{self, StoredCommand},
     DirectoryRequestStatus,
 };
@@ -93,6 +94,7 @@ pub struct DurableDirectory {
     peers: Vec<NodeId>,
     identity: Arc<()>,
     requests: Requests,
+    floors: Floors,
     ownership: super::ownership::State,
     receipts: BTreeMap<LogIndex, Vec<ReceiptProof>>,
 }
@@ -151,6 +153,7 @@ impl DurableDirectory {
             peers: members,
             identity: Arc::new(()),
             requests: HashMap::new(),
+            floors: Floors::default(),
             ownership: Default::default(),
             receipts: BTreeMap::new(),
         };
@@ -230,6 +233,7 @@ impl DurableDirectory {
             &self.sm,
             &self.requests,
             &self.ownership,
+            &self.floors,
         )?;
         self.raft.compact(self.applied, bytes)?;
         self.applied_command_bytes = 0;
@@ -238,6 +242,72 @@ impl DurableDirectory {
     }
     pub fn snapshot_index(&self) -> LogIndex {
         self.raft.snapshot_index()
+    }
+
+    /// Permanently retire ordinary request IDs up to and including `through` in
+    /// UTF-8 byte order for this authenticated client. Pending needs a quorum.
+    pub fn retire_requests_through(
+        &mut self,
+        client: &str,
+        through: &str,
+    ) -> Result<DirectoryRequestStatus, DurableDirectoryError> {
+        Ok(match self.retire(Domain::Directory, client, through)? {
+            Some((index, term)) => DirectoryRequestStatus::Pending { index, term },
+            None => DirectoryRequestStatus::Retired,
+        })
+    }
+
+    /// Retire only the caller's ownership result history. Live fencing
+    /// generations, values and other clients' results remain valid.
+    pub fn retire_ownership_through(
+        &mut self,
+        client: &str,
+        through: &str,
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        use super::ownership::OwnershipStatus;
+        Ok(match self.retire(Domain::Ownership, client, through)? {
+            Some((index, term)) => OwnershipStatus::Pending { index, term },
+            None => OwnershipStatus::Retired,
+        })
+    }
+
+    fn retire(
+        &mut self,
+        domain: Domain,
+        client: &str,
+        through: &str,
+    ) -> Result<Option<(LogIndex, Term)>, DurableDirectoryError> {
+        self.check()?;
+        request::identity(client, through)?;
+        if self.floors.retired(domain, client, through) {
+            return Ok(None);
+        }
+        if self.role() != Role::Leader {
+            return Err(RaftStorageError::NotLeader(self.leader_hint().map(str::to_owned)).into());
+        }
+        let term = self.current_term();
+        for entry in &self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..] {
+            if entry.term == term {
+                if let Some(bytes) = entry.cmd.strip_prefix(super::history::MAGIC) {
+                    let pending = Retirement::decode(bytes)?;
+                    if pending.domain == domain
+                        && pending.client == client
+                        && pending.through.as_str() >= through
+                    {
+                        return Ok(Some((entry.index, term)));
+                    }
+                }
+            }
+        }
+        let bytes = Retirement {
+            domain,
+            client: client.into(),
+            through: through.into(),
+        }
+        .encode()?;
+        let index = self.raft.propose(bytes)?;
+        self.apply_pending()?;
+        Ok((!self.floors.retired(domain, client, through)).then_some((index, term)))
     }
     pub fn outbox(&mut self) -> Result<Vec<(NodeId, RaftRpc)>, DurableDirectoryError> {
         self.check()?;
@@ -256,9 +326,9 @@ impl DurableDirectory {
         let digest = super::directory_command_digest(command)?;
         let status = self.request_status(client, id, digest)?;
         match &status {
-            DirectoryRequestStatus::Applied { .. } | DirectoryRequestStatus::Conflict => {
-                return Ok(status)
-            }
+            DirectoryRequestStatus::Applied { .. }
+            | DirectoryRequestStatus::Conflict
+            | DirectoryRequestStatus::Retired => return Ok(status),
             DirectoryRequestStatus::Pending { term, .. } => {
                 if self.role() != Role::Leader {
                     return Err(
@@ -294,6 +364,9 @@ impl DurableDirectory {
     ) -> Result<DirectoryRequestStatus, DurableDirectoryError> {
         self.check()?;
         request::identity(client, id)?;
+        if self.floors.retired(Domain::Directory, client, id) {
+            return Ok(DirectoryRequestStatus::Retired);
+        }
         if let Some((saved, status)) = self.requests.get(&(client.into(), id.into())) {
             return Ok(if *saved == digest {
                 status.clone()
@@ -332,7 +405,9 @@ impl DurableDirectory {
         let digest = command.digest()?;
         let status = self.ownership_status(client, id, digest)?;
         match &status {
-            OwnershipStatus::Applied { .. } | OwnershipStatus::Conflict => return Ok(status),
+            OwnershipStatus::Applied { .. }
+            | OwnershipStatus::Conflict
+            | OwnershipStatus::Retired => return Ok(status),
             OwnershipStatus::Pending { term, .. } => {
                 if self.role() != Role::Leader {
                     return Err(
@@ -360,6 +435,9 @@ impl DurableDirectory {
         use super::ownership::OwnershipStatus;
         self.check()?;
         request::identity(client, id)?;
+        if self.floors.retired(Domain::Ownership, client, id) {
+            return Ok(OwnershipStatus::Retired);
+        }
         if let Some(status) = self.ownership.status(client, id, digest) {
             return Ok(status);
         }
@@ -494,6 +572,7 @@ impl DurableDirectory {
             let (index, term) = (snapshot.index, snapshot.term);
             self.sm = restored.sm;
             self.requests = restored.requests;
+            self.floors = restored.floors;
             self.ownership = restored.ownership;
             self.applied = index;
             self.applied_command_bytes = 0;
@@ -530,12 +609,34 @@ impl DurableDirectory {
                 }
             }
             match cmd {
+                StoredCommand::Retire(retirement) => {
+                    let domain = retirement.domain;
+                    if self.floors.advance(retirement) {
+                        match domain {
+                            Domain::Directory => self
+                                .requests
+                                .retain(|(client, id), _| !self.floors.retired(domain, client, id)),
+                            Domain::Ownership => self.ownership.prune(&self.floors),
+                        }
+                    }
+                }
                 StoredCommand::ReadBarrier => {}
                 StoredCommand::Ownership(request) => {
-                    self.ownership.apply(request, entry.index, entry.term)
+                    if !self
+                        .floors
+                        .retired(Domain::Ownership, &request.client, &request.id)
+                    {
+                        self.ownership.apply(request, entry.index, entry.term);
+                    }
                 }
                 StoredCommand::Plain(command) => self.sm.apply_validated(command),
                 StoredCommand::Request(request) => {
+                    if self
+                        .floors
+                        .retired(Domain::Directory, &request.client, &request.id)
+                    {
+                        continue;
+                    }
                     let key = (request.client, request.id);
                     if let std::collections::hash_map::Entry::Vacant(slot) =
                         self.requests.entry(key)
@@ -599,15 +700,30 @@ impl DurableDirectory {
             .map(|e| request::decode(&e.cmd))
             .collect::<Result<_, _>>()?;
         let mut new = HashSet::new();
+        let mut retiring = HashMap::<&str, &str>::new();
         let mut revisions = 0u64;
         for command in &commands {
             let changes = match command {
+                StoredCommand::Retire(bound) => {
+                    if bound.domain == Domain::Directory {
+                        let floor = retiring.entry(&bound.client).or_default();
+                        *floor = (*floor).max(bound.through.as_str());
+                    }
+                    false
+                }
                 StoredCommand::ReadBarrier => false,
                 StoredCommand::Ownership(_) => false,
                 StoredCommand::Plain(_) => true,
                 StoredCommand::Request(request) => {
                     let key = (request.client.clone(), request.id.clone());
-                    !self.requests.contains_key(&key) && new.insert(key)
+                    !self
+                        .floors
+                        .retired(Domain::Directory, &request.client, &request.id)
+                        && !retiring
+                            .get(request.client.as_str())
+                            .is_some_and(|floor| request.id.as_str() <= *floor)
+                        && !self.requests.contains_key(&key)
+                        && new.insert(key)
                 }
             };
             revisions += u64::from(changes);

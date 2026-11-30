@@ -45,6 +45,7 @@ async fn packaged_node_persists_the_selected_automatic_snapshot_policy() {
     .unwrap();
     transport.start().await.unwrap();
     let client = DirectoryClient::new(transport.clone(), "auto-directory").unwrap();
+    let ownership = OwnershipClient::new(transport.clone(), "auto-directory").unwrap();
     let query = DirQuery::Resolve {
         prefix_or_node: "worker".into(),
     };
@@ -148,9 +149,91 @@ async fn packaged_node_persists_the_selected_automatic_snapshot_policy() {
             latest.endpoints,
             vec![format!("0069{}", "x".repeat(1020)); 64]
         );
+        let claim = OwnershipCommand::Claim {
+            resource: "partition".into(),
+            expected: None,
+        };
+        let original = ownership
+            .submit_and_wait(&route, "req-1", &claim, timeout)
+            .await
+            .unwrap();
+        assert!(matches!(
+            original,
+            OwnershipStatus::Applied {
+                outcome: OwnershipOutcome::Changed(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            client
+                .retire_through(&route, "req-1", timeout)
+                .await
+                .unwrap(),
+            DirectoryRequestStatus::Retired
+        );
+        assert_eq!(
+            ownership
+                .submit_and_wait(&route, "req-1", &claim, timeout)
+                .await
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            ownership
+                .retire_through(&route, "req-1", timeout)
+                .await
+                .unwrap(),
+            OwnershipStatus::Retired
+        );
         restarted.kill().await.unwrap();
         assert_eq!(
             restarted.wait().await.unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+        let mut recovered = start(&config);
+        ready(&mut recovered).await;
+        wait_for_leader(&client, &route, &query).await;
+        assert_eq!(
+            client
+                .submit_and_wait(&route, "req-1", &update(1), timeout)
+                .await
+                .unwrap(),
+            DirectoryRequestStatus::Retired
+        );
+        assert_eq!(
+            ownership
+                .submit_and_wait(&route, "req-1", &claim, timeout)
+                .await
+                .unwrap(),
+            OwnershipStatus::Retired
+        );
+        assert_eq!(
+            client
+                .query_linearizable(&route, &query, timeout)
+                .await
+                .unwrap()
+                .entry
+                .unwrap(),
+            latest
+        );
+        let seen = ownership
+            .submit_and_wait(
+                &route,
+                "req-2",
+                &OwnershipCommand::Observe {
+                    resource: "partition".into(),
+                },
+                timeout,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!((&original,&seen), (OwnershipStatus::Applied {outcome: OwnershipOutcome::Changed(old),..},
+            OwnershipStatus::Applied {outcome: OwnershipOutcome::Observed(Some(current)),..}) if old == current)
+        );
+        recovered.kill().await.unwrap();
+        assert_eq!(
+            recovered.wait().await.unwrap().signal(),
             Some(libc::SIGKILL)
         );
         eprintln!(

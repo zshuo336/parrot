@@ -11,6 +11,7 @@
 mod checkpoint;
 mod command;
 mod durable;
+mod history;
 mod request;
 pub use request::{directory_command_digest, DirectoryRequestStatus};
 pub mod client;

@@ -141,10 +141,12 @@ pub enum OwnershipStatus {
     },
     /// The client/id belongs to different command bytes.
     Conflict,
+    /// The client retired this ID, including IDs it never submitted.
+    Retired,
 }
 impl OwnershipStatus {
     pub(super) fn terminal(&self) -> bool {
-        matches!(self, Self::Applied { .. } | Self::Conflict)
+        matches!(self, Self::Applied { .. } | Self::Conflict | Self::Retired)
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -322,6 +324,9 @@ pub(super) enum Operation {
         id: String,
         digest: [u8; 32],
     },
+    RetireThrough {
+        through: String,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct WireRequest {
@@ -346,6 +351,26 @@ pub struct OwnershipClient {
     client: String,
 }
 impl OwnershipClient {
+    /// Acknowledge this client's ownership IDs through an inclusive UTF-8 byte
+    /// boundary. Retry on Pending until Retired. Ordinary directory IDs are independent.
+    pub async fn retire_through(
+        &self,
+        peer: &NodeAddr,
+        through: &str,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let deadline = deadline(timeout)?;
+        super::request::identity(&self.client, through)
+            .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.call(
+            peer,
+            Operation::RetireThrough {
+                through: through.into(),
+            },
+            deadline,
+        )
+        .await
+    }
     pub fn new(
         remote: Arc<RemoteActorSystem>,
         group: impl Into<String>,

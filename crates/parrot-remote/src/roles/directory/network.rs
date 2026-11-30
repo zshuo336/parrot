@@ -728,6 +728,9 @@ fn apply(
                         return Err(NetworkDirectoryError::Forbidden);
                     }
                     match request.operation {
+                        super::client::Operation::RetireThrough { through } => owner
+                            .retire_requests_through(&client, &through)
+                            .map_err(durable_error),
                         super::client::Operation::Submit { id, command } => owner
                             .submit_request(&client, &id, &command)
                             .map_err(durable_error),
@@ -743,6 +746,9 @@ fn apply(
             if !reply.is_closed() {
                 let result = super::ownership::wire_decode(&bytes, group).and_then(|operation| {
                     match operation {
+                        super::ownership::Operation::RetireThrough { through } => owner
+                            .retire_ownership_through(&client, &through)
+                            .map_err(durable_error),
                         super::ownership::Operation::Submit { id, command } => owner
                             .submit_ownership(&client, &id, &command)
                             .map_err(durable_error),

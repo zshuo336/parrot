@@ -1,3 +1,4 @@
+use super::history::{Domain, Floors, Retirement};
 use super::{
     ownership, request, DirCmd, DirEntry, DirectoryApplyError, DirectoryRequestStatus, DirectorySm,
 };
@@ -13,6 +14,7 @@ type RequestKey = (String, String);
 type RequestResult = ([u8; 32], DirectoryRequestStatus);
 pub(super) type Requests = HashMap<RequestKey, RequestResult>;
 pub(super) struct Recovered {
+    pub floors: Floors,
     pub sm: DirectorySm,
     pub requests: Requests,
     pub ownership: ownership::State,
@@ -35,6 +37,7 @@ pub(super) fn encode(
     sm: &DirectorySm,
     requests: &Requests,
     ownership: &ownership::State,
+    floors: &Floors,
 ) -> Result<Vec<u8>, DirectoryApplyError> {
     fn sorted<V: Clone>(map: &HashMap<String, V>) -> Vec<(String, V)> {
         let mut entries: Vec<_> = map
@@ -49,8 +52,9 @@ pub(super) fn encode(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     requests.sort_by(|a, b| a.0.cmp(&b.0));
+    let bounds = floors.capture();
     let image = Image {
-        version: 1,
+        version: if bounds.is_empty() { 1 } else { 2 },
         index,
         term,
         revision: sm.version,
@@ -60,7 +64,14 @@ pub(super) fn encode(
         requests,
         ownership: ownership.capture(),
     };
-    bincode::serde::encode_into_std_write(&image, &mut Counter(0), bincode::config::standard())
+    if bounds.is_empty() {
+        encode_image(&image)
+    } else {
+        encode_image(&(image, bounds))
+    }
+}
+fn encode_image<T: Serialize>(image: &T) -> Result<Vec<u8>, DirectoryApplyError> {
+    bincode::serde::encode_into_std_write(image, &mut Counter(0), bincode::config::standard())
         .map_err(|_| DirectoryApplyError::Capacity)?;
     bincode::serde::encode_to_vec(image, bincode::config::standard())
         .map_err(|error| DirectoryApplyError::Invalid(error.to_string()))
@@ -72,17 +83,34 @@ fn ordered<K: Ord, V>(entries: &[(K, V)]) -> bool {
     entries.windows(2).all(|pair| pair[0].0 < pair[1].0)
 }
 pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryApplyError> {
-    let image: Image = parrot_api::message::serde_remote_deserialize_with_limits(
-        &snapshot.data,
-        parrot_api::message::RemoteDecodeLimits {
-            max_payload_bytes: MAX_BYTES,
-            max_values: 2 * MAX_BYTES,
-            max_depth: 24,
-        },
-    )
-    .map_err(DirectoryApplyError::Invalid)?;
-    if image.version != 1
-        || image.index != snapshot.index
+    let limits = parrot_api::message::RemoteDecodeLimits {
+        max_payload_bytes: MAX_BYTES,
+        max_values: 2 * MAX_BYTES,
+        max_depth: 24,
+    };
+    use parrot_api::message::serde_remote_deserialize_with_limits as decode;
+    let mut floors = Floors::default();
+    let image: Image = match snapshot.data.first() {
+        Some(1) => decode(&snapshot.data, limits).map_err(DirectoryApplyError::Invalid)?,
+        Some(2) => {
+            let (image, bounds): (Image, Vec<Retirement>) =
+                decode(&snapshot.data, limits).map_err(DirectoryApplyError::Invalid)?;
+            if bounds.is_empty()
+                || !bounds
+                    .windows(2)
+                    .all(|p| (p[0].domain, &p[0].client) < (p[1].domain, &p[1].client))
+            {
+                return Err(invalid());
+            }
+            for bound in bounds {
+                request::identity(&bound.client, &bound.through)?;
+                floors.advance(bound);
+            }
+            image
+        }
+        _ => return Err(invalid()),
+    };
+    if image.index != snapshot.index
         || image.term != snapshot.term
         || image.index == 0
         || image.term == 0
@@ -130,7 +158,8 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
         else {
             return Err(invalid());
         };
-        if *index == 0
+        if floors.retired(Domain::Directory, client, id)
+            || *index == 0
             || *index > image.index
             || *term == 0
             || *term > image.term
@@ -145,6 +174,7 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
     let ownership = image.ownership.restore(image.index, image.term)?;
     ownership.check_positions(&mut positions)?;
     Ok(Recovered {
+        floors,
         sm: DirectorySm {
             nodes: image.nodes.into_iter().collect(),
             borders: image.borders.into_iter().collect(),
@@ -164,13 +194,22 @@ pub(super) fn validate_replay(
         .transpose()
         .map_err(|error| error.to_string())?;
     let mut revision = recovered.as_ref().map_or(0, |state| state.sm.version);
-    let mut known: HashSet<_> =
-        recovered.map_or_else(HashSet::new, |state| state.requests.into_keys().collect());
+    let (mut known, mut floors): (HashSet<_>, Floors) = recovered
+        .map_or_else(Default::default, |state| {
+            (state.requests.into_keys().collect(), state.floors)
+        });
     for entry in entries {
         let changes = match request::decode(&entry.cmd).map_err(|error| error.to_string())? {
             request::StoredCommand::ReadBarrier | request::StoredCommand::Ownership(_) => false,
             request::StoredCommand::Plain(_) => true,
-            request::StoredCommand::Request(request) => known.insert((request.client, request.id)),
+            request::StoredCommand::Request(request) => {
+                !floors.retired(Domain::Directory, &request.client, &request.id)
+                    && known.insert((request.client, request.id))
+            }
+            request::StoredCommand::Retire(retirement) => {
+                floors.advance(retirement);
+                false
+            }
         };
         revision = revision
             .checked_add(u64::from(changes))
@@ -219,12 +258,76 @@ mod tests {
                 },
             ),
         )]);
-        let bytes = encode(3, 2, &sm, &requests, &ownership::State::default()).unwrap();
+        let bytes = encode(
+            3,
+            2,
+            &sm,
+            &requests,
+            &ownership::State::default(),
+            &Floors::default(),
+        )
+        .unwrap();
         bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
             .unwrap()
             .0
     }
 
+    #[test]
+    fn retirement_image_rejects_duplicate_or_invalid_floors_and_visible_retired_requests() {
+        fn bound(domain: Domain, client: &str, through: &str) -> Retirement {
+            Retirement {
+                domain,
+                client: client.into(),
+                through: through.into(),
+            }
+        }
+        for case in 0..7 {
+            let mut image = image();
+            image.version = 2;
+            let floors = match case {
+                0 => vec![],
+                1 => vec![
+                    bound(Domain::Ownership, "c", "1"),
+                    bound(Domain::Directory, "c", "1"),
+                ],
+                2 => vec![
+                    bound(Domain::Directory, "c", "1"),
+                    bound(Domain::Directory, "c", "2"),
+                ],
+                3 => vec![bound(Domain::Ownership, "c", "")],
+                4 => vec![bound(Domain::Directory, "client", "request")],
+                _ => vec![
+                    bound(Domain::Directory, "c", "1"),
+                    bound(Domain::Ownership, "c", "1"),
+                ],
+            };
+            let mut data = encode_image(&(image, floors)).unwrap();
+            if case == 5 {
+                data.push(0);
+            }
+            let snapshot = RaftSnapshot {
+                index: 3,
+                term: 2,
+                data,
+            };
+            let result = decode(&snapshot);
+            assert_eq!(result.is_ok(), case == 6, "case {case}");
+            if let Ok(restored) = result {
+                assert_eq!(
+                    encode(
+                        3,
+                        2,
+                        &restored.sm,
+                        &restored.requests,
+                        &restored.ownership,
+                        &restored.floors
+                    )
+                    .unwrap(),
+                    snapshot.data
+                );
+            }
+        }
+    }
     #[test]
     fn checkpoint_encoding_is_canonical_and_rejects_inconsistent_application_images() {
         let original = image();
@@ -236,7 +339,15 @@ mod tests {
         };
         let restored = decode(&snapshot).unwrap();
         assert_eq!(
-            encode(3, 2, &restored.sm, &restored.requests, &restored.ownership).unwrap(),
+            encode(
+                3,
+                2,
+                &restored.sm,
+                &restored.requests,
+                &restored.ownership,
+                &restored.floors
+            )
+            .unwrap(),
             bytes
         );
         for case in 0..14 {

@@ -652,6 +652,12 @@ impl EntityHost {
                 } if record.holder.as_deref() == Some(&self.node) => {
                     self.entities.insert(key.into(), Entity::Owned(record));
                 }
+                OwnershipStatus::Retired => {
+                    self.entities.remove(key);
+                    return Err(error(
+                        "shard claim receipt retired; ownership must be observed again",
+                    ));
+                }
                 OwnershipStatus::Applied { .. } | OwnershipStatus::Conflict => {
                     self.entities.remove(key);
                     return Err(error("shard claim rejected"));

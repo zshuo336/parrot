@@ -8,6 +8,9 @@ use parrot_remote::{
 };
 use std::sync::Arc;
 
+#[path = "directory_snapshot/history.rs"]
+mod history;
+
 fn put(node: &str, endpoint: &str) -> DirCmd {
     DirCmd::Upsert {
         node: node.into(),
