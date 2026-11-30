@@ -366,6 +366,22 @@ impl Actor for Host {
                     *self.placement.write().unwrap_or_else(|e| e.into_inner()) = placement;
                     self.drain(false, reply, ctx).await;
                 }
+                Command::Refresh(placement, reply) => {
+                    // An operator update invalidates every probe of the old endpoints.
+                    let current = {
+                        let mut guard = self.placement.write().unwrap_or_else(|e| e.into_inner());
+                        let current = Arc::ptr_eq(&guard.routes, &placement.routes);
+                        if current {
+                            *guard = placement;
+                        }
+                        current
+                    };
+                    if current {
+                        self.drain(false, reply, ctx).await;
+                    } else {
+                        reply.complete(Ok(Box::new(())));
+                    }
+                }
                 Command::Close(reply) => self.drain(true, reply, ctx).await,
             }
             Ok(Box::new(()) as BoxedMessage)

@@ -1,12 +1,12 @@
 //! Bounded, path-aware shard hosting for an explicitly configured Node cluster.
 //!
-//! Only absent/released ownership is claimed. Ordinary messages are never
-//! replayed. Graceful handoff drains this router, retires the actual child,
-//! then releases its exact generation. Crash takeover and arbitrary external
-//! effects require a separate fencing policy; reachability is not retirement.
+//! Graceful handoff drains the router, retires the child and releases its exact
+//! generation. PostgreSQL-fenced hosts also converge placement on surviving
+//! routes and conditionally claim held generations on demand.
 pub(crate) mod fence;
 mod host;
 pub(crate) mod owned;
+mod reachability;
 
 use host::Host;
 use owned::{call, resolve, Owned};
@@ -196,7 +196,7 @@ pub type ShardFactory = Arc<dyn Fn(ShardEntity) -> ActorResult<RuntimeActor> + S
 
 struct Placement {
     ring: HashRing,
-    routes: BTreeMap<String, NodeAddr>,
+    routes: Arc<BTreeMap<String, NodeAddr>>,
 }
 impl Placement {
     fn new(members: Vec<NodeAddr>, scheme: &str) -> ActorResult<Self> {
@@ -215,7 +215,10 @@ impl Placement {
         }
         let ring = HashRing::try_new(&routes.keys().cloned().collect::<Vec<_>>(), 256)
             .map_err(|e| error(e.to_string()))?;
-        Ok(Self { ring, routes })
+        Ok(Self {
+            ring,
+            routes: Arc::new(routes),
+        })
     }
     fn route(&self, key: &str) -> Option<NodeAddr> {
         self.routes.get(self.ring.node(key)?).cloned()
@@ -259,6 +262,7 @@ enum Command {
     Work(Work),
     Passivate(String, Reply),
     Rebalance(Placement, Reply),
+    Refresh(Placement, Reply),
     Close(Reply),
 }
 
@@ -322,7 +326,7 @@ impl Shared {
 /// references remain bound to this host and reject work after close. Keep the
 /// runtime alive and retry close after an interrupted control operation.
 #[derive(Clone)]
-pub struct ShardRouter(Arc<Shared>);
+pub struct ShardRouter(Arc<Shared>, tokio::sync::watch::Sender<()>);
 impl ShardRouter {
     pub fn path(&self, key: &str) -> ActorResult<String> {
         if !segment(key, 256) {
@@ -340,7 +344,8 @@ impl ShardRouter {
     }
     /// Explicit graceful placement change. Install matching membership on every
     /// host; requests may fail during convergence and require application retry.
-    /// Empty membership drains all local entities. No automatic crash takeover.
+    /// Empty membership drains all local entities. Fenced routers monitor only
+    /// the endpoints in the latest operator-supplied membership.
     pub async fn update_members(&self, members: Vec<NodeAddr>) -> ActorResult<()> {
         let replacement = Placement::new(members, self.0.remote.config.scheme)?;
         self.0
@@ -355,6 +360,7 @@ impl ShardRouter {
         if *retired {
             return Ok(());
         }
+        self.reject();
         if !self.0.drained.load(Ordering::Acquire) {
             self.0.control(Command::Close, true).await?;
         }
@@ -367,6 +373,7 @@ impl ShardRouter {
     }
     pub(crate) fn reject(&self) {
         self.0.closed.store(true, Ordering::Release);
+        self.1.send_replace(());
     }
     pub(crate) fn resolve_local(&self, path: &str) -> Option<BoxedActorRef> {
         for direct in [true, false] {
@@ -404,6 +411,7 @@ impl ShardRouter {
         .map_err(|e| error(e.to_string()))?;
         let shared_placement = Arc::new(RwLock::new(placement));
         let drained = Arc::new(AtomicBool::new(false));
+        let monitor = fencing.allows_takeover();
         let parent = thread
             .spawn(
                 Box::new(Host {
@@ -429,7 +437,7 @@ impl ShardRouter {
             .await
             .map_err(|e| error(e.to_string()))?;
         // The parent and proxy must see the same placement, including updates.
-        Ok(Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             remote,
             placement: shared_placement,
             parent: Owned::new(parent),
@@ -441,7 +449,19 @@ impl ShardRouter {
             drained,
             name: config.name,
             timeout: config.authority_timeout,
-        })))
+        });
+        let (stop, mut stopped) = tokio::sync::watch::channel(());
+        if monitor {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => {}
+                    _ = reachability::monitor(shared) => {}
+                }
+            });
+        }
+        Ok(Self(shared, stop))
     }
     pub(crate) fn publish(&self, facade: &ParrotActorSystem) -> ActorResult<()> {
         for direct in [true, false] {
@@ -517,10 +537,20 @@ impl RoutedRef {
                     if self.direct {
                         return Err(error("stale shard destination"));
                     }
-                    tokio::time::timeout(self.shared.timeout, self.shared.remote.connect(&target))
+                    if !self
+                        .shared
+                        .remote
+                        .missing_direct_connections(&[&target.node_id])
+                        .is_empty()
+                    {
+                        tokio::time::timeout(
+                            self.shared.timeout,
+                            self.shared.remote.connect(&target),
+                        )
                         .await
                         .map_err(|_| ActorError::Timeout)?
                         .map_err(|e| error(e.to_string()))?;
+                    }
                     let remote = self
                         .shared
                         .remote

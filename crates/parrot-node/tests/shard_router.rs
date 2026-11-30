@@ -291,9 +291,17 @@ async fn control(remote: &Arc<RemoteActorSystem>, node: &str, command: &str, val
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover() {
-    process_contract(false).await;
+    process_contract(Scenario::Graceful).await;
 }
-async fn process_contract(postgres: bool) {
+#[derive(Clone, Copy)]
+enum Scenario {
+    Graceful,
+    #[cfg(feature = "postgres")]
+    FenceOrder,
+    #[cfg(feature = "postgres")]
+    CrashRejoin,
+}
+async fn process_contract(scenario: Scenario) {
     use parrot_remote::sharding::HashRing;
     use std::net::TcpListener;
     let root = tempfile::tempdir().unwrap();
@@ -303,23 +311,36 @@ async fn process_contract(postgres: bool) {
         "router-dir.test",
         "router-client.test",
     ];
-    certificates(root.path(), &names);
-    let mut sockets: Vec<_> = (0..3)
+    let postgres = !matches!(scenario, Scenario::Graceful);
+    #[cfg(feature = "postgres")]
+    let third = matches!(scenario, Scenario::CrashRejoin);
+    #[cfg(not(feature = "postgres"))]
+    let third = false;
+    let c_name = "router-c.test";
+    certificates(
+        root.path(),
+        &[names[0], names[1], names[2], names[3], c_name],
+    );
+    let mut sockets: Vec<_> = (0..3 + usize::from(third))
         .map(|_| Some(TcpListener::bind("127.0.0.1:0").unwrap()))
         .collect();
     let addresses: Vec<_> = sockets
         .iter()
         .map(|s| s.as_ref().unwrap().local_addr().unwrap())
         .collect();
-    let members = vec![
+    let mut members = vec![
         NodeAddr::tcp(names[0], addresses[0]),
         NodeAddr::tcp(names[1], addresses[1]),
     ];
+    if third {
+        members.push(NodeAddr::tcp(c_name, addresses[3]));
+    }
     let peer = NodeAddr::tcp(names[2], addresses[2]);
     let mut configs = Vec::new();
-    for i in 0..2 {
+    for (i, member) in members.iter().enumerate() {
         let path = root.path().join(format!("node{i}.toml"));
-        let text = format!("[remote.node]\nnode_id={:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n", names[i], addresses[i].to_string(), root.path().join(format!("{}.pem", names[i])), root.path().join(format!("{}.key", names[i])), root.path().join("ca.pem"));
+        let name = &member.node_id;
+        let text = format!("[remote.node]\nnode_id={name:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n", member.addr.to_string(), root.path().join(format!("{name}.pem")), root.path().join(format!("{name}.key")), root.path().join("ca.pem"));
         std::fs::write(&path, text).unwrap();
         configs.push(path);
     }
@@ -330,7 +351,10 @@ async fn process_contract(postgres: bool) {
         "router-process",
         RemoteConfig::tcp(names[2], Some(addresses[2])).with_mtls(
             tls(root.path(), names[2]),
-            vec![names[0].into(), names[1].into(), names[3].into()],
+            members
+                .iter()
+                .map(|m| m.node_id.clone())
+                .chain([names[3].into()]),
         ),
         vec![],
         Arc::new(Empty),
@@ -361,6 +385,18 @@ async fn process_contract(postgres: bool) {
     let a = process(&configs[0], &members, &peer, postgres).await;
     drop(sockets[1].take());
     let b = process(&configs[1], &members, &peer, postgres).await;
+    #[cfg(feature = "postgres")]
+    if third {
+        drop(sockets[3].take());
+        let c = process(&configs[2], &members, &peer, true).await;
+        remote.connect(&members[2]).await.unwrap();
+        postgres::crash_rejoin(&remote, &authority, &members, &peer, &configs[0], a).await;
+        finish(b, false).await;
+        finish(c, false).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
     for member in &members {
         remote.connect(member).await.unwrap();
     }

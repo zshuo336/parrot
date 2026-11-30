@@ -49,7 +49,34 @@ impl Actor for Account {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if msg.is::<NGet>() {
+                let state = self
+                    .entity
+                    .value
+                    .as_ref()
+                    .map(|v| v.value.as_ref())
+                    .unwrap_or_default();
+                return Ok(Box::new(NGot(Some(format!(
+                    "{}:{}",
+                    self.entity.generation,
+                    std::str::from_utf8(state).unwrap()
+                )))) as BoxedMessage);
+            }
             let NPut(phase, amount) = *msg.downcast::<NPut>().unwrap();
+            if phase == "save" {
+                let status = self
+                    .entity
+                    .write_value("before-crash", None, amount.into_bytes(), WAIT)
+                    .await?;
+                assert!(matches!(
+                    status,
+                    OwnershipStatus::Applied {
+                        outcome: OwnershipOutcome::ValueChanged { .. },
+                        ..
+                    }
+                ));
+                return Ok(Box::new(NGot(Some("saved".into()))) as BoxedMessage);
+            }
             let mut tx = self.pool.begin().await.unwrap();
             if phase == "before" {
                 gate(&mut tx, "shard-before", 41).await;
@@ -105,7 +132,96 @@ async fn blocked(admin: &PgPool, role: &str, app: Option<&str>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated PostgreSQL database with shard fence and credit fixture"]
 async fn receiver_orders_inflight_effects_and_rejects_a_surviving_actor_after_takeover() {
-    process_contract(true).await;
+    process_contract(Scenario::FenceOrder).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated PostgreSQL database with shard fence and credit fixture"]
+async fn normal_route_recovers_state_on_owner_loss_and_rejoin() {
+    process_contract(Scenario::CrashRejoin).await;
+}
+
+async fn restored(actor: &dyn ActorRef, previous: u64, deadline: tokio::time::Instant) -> u64 {
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            if let Ok(reply) = actor.send(Box::new(NGet(String::new()))).await {
+                let value = reply.downcast::<NGot>().unwrap().0.unwrap();
+                let (epoch, state) = value.split_once(':').unwrap();
+                let epoch: u64 = epoch.parse().unwrap();
+                if epoch > previous {
+                    assert_eq!(state, "saved-before-crash");
+                    return epoch;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("normal shard route did not restore state within deadline")
+}
+
+pub(super) async fn crash_rejoin(
+    remote: &Arc<RemoteActorSystem>,
+    authority: &OwnershipClusterClient,
+    members: &[NodeAddr],
+    peer: &NodeAddr,
+    first_config: &std::path::Path,
+    a: Process,
+) {
+    use parrot_remote::sharding::HashRing;
+    let names: Vec<_> = members.iter().map(|m| m.node_id.clone()).collect();
+    let full = HashRing::new(&names, 256);
+    let survivors = HashRing::new(&names[1..], 256);
+    let key = (0..1000)
+        .map(|i| format!("crash{i}"))
+        .find(|k| full.node(k) == Some(&names[0]) && survivors.node(k) == Some(&names[1]))
+        .unwrap();
+    let resource = format!("/shards/process/{key}");
+    // The same client reference enters through C before failure, after loss of
+    // A, and after A returns. C must forward to the real holder in all phases.
+    let via_c = || -> BoxedActorRef {
+        Box::new(
+            remote
+                .remote_ref(&format!("parrot://{}{resource}", names[2]))
+                .unwrap(),
+        )
+    };
+    let old = effect(via_c(), 7, "now").await.unwrap();
+    assert_eq!(old.1, 7);
+    assert_eq!(
+        owner(authority, &resource).await.unwrap().holder,
+        Some(names[0].clone())
+    );
+    let actor = via_c();
+    assert_eq!(
+        actor
+            .send(Box::new(NPut("save".into(), "saved-before-crash".into())))
+            .await
+            .unwrap()
+            .downcast::<NGot>()
+            .unwrap()
+            .0
+            .as_deref(),
+        Some("saved")
+    );
+    let start = tokio::time::Instant::now();
+    finish(a, true).await;
+    let epoch = restored(actor.as_ref(), old.0, start + Duration::from_secs(5)).await;
+    let recovery = start.elapsed();
+    assert_eq!(
+        owner(authority, &resource).await.unwrap().holder,
+        Some(names[1].clone())
+    );
+    assert_eq!(effect(via_c(), 3, "now").await.unwrap(), (epoch, 10));
+    let restarted = process(first_config, members, peer, true).await;
+    let back = restored(actor.as_ref(), epoch, tokio::time::Instant::now() + WAIT).await;
+    assert_eq!(
+        owner(authority, &resource).await.unwrap().holder,
+        Some(names[0].clone())
+    );
+    assert_eq!(effect(via_c(), 2, "now").await.unwrap(), (back, 12));
+    eprintln!("automatic crash_recovery_ms={} generations={},{},{} balance=12 route=C hosts=A,B,A state=saved-before-crash", recovery.as_millis(), old.0, epoch, back);
+    finish(restarted, false).await;
 }
 
 pub(super) async fn exercise(
