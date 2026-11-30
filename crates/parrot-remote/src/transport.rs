@@ -640,6 +640,10 @@ pub struct RuntimeKnobs {
     pub inbound_ask_per_source: usize,
     /// Encoded bytes held by those requests, across connections.
     pub inbound_ask_bytes_per_source: usize,
+    /// Pending downstream replies across this node.
+    pub relay_capacity: usize,
+    /// Pending downstream replies charged to one request source.
+    pub relay_per_source: usize,
     /// System-wide slow dispatch operations, including queued and active work.
     pub inbound_dispatch_capacity: usize,
     /// Slow dispatch operations retained per physical connection.
@@ -673,6 +677,8 @@ impl Default for RuntimeKnobs {
             inbound_ask_bytes: parrot_config::Defaults::inbound_ask_bytes(),
             inbound_ask_per_source: parrot_config::Defaults::inbound_ask_per_source(),
             inbound_ask_bytes_per_source: parrot_config::Defaults::inbound_ask_bytes_per_source(),
+            relay_capacity: parrot_config::Defaults::relay_capacity(),
+            relay_per_source: parrot_config::Defaults::relay_per_source(),
             inbound_dispatch_capacity: parrot_config::Defaults::inbound_dispatch_capacity(),
             inbound_dispatch_per_connection:
                 parrot_config::Defaults::inbound_dispatch_per_connection(),

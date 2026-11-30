@@ -434,6 +434,14 @@ fn direct_configs_reject_invalid_values_before_transport_side_effects() {
             ..Default::default()
         },
         parrot_remote::transport::RuntimeKnobs {
+            relay_capacity: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            relay_per_source: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
             inbound_ask_bytes_per_source: usize::MAX,
             ..Default::default()
         },

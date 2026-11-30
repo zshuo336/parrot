@@ -133,6 +133,9 @@
 # 同一认证来源跨连接共享的 ASK / 确认 TELL 在途数量与编码字节预算
 #inbound_ask_per_source = 256
 #inbound_ask_bytes_per_source = 16777216
+# Hub 已转发、仍在等回复的关联记录数（全节点与每来源）
+#relay_capacity = 65536
+#relay_per_source = 4096
 # 系统级慢入站操作上限（TELL / STOP / 管理等，含排队与在途）
 #inbound_dispatch_capacity = 1024
 # 每条实际连接的慢操作上限；超额关闭该连接而非全局等待

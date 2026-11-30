@@ -121,16 +121,36 @@ impl RelayMetrics {
 ///
 /// hub 路由（07 §6）核心结构：入站 ASK 目标节点非本节点时，分配新 cid
 /// 转发到目标节点；REPLY/REPLY_ERR 回来按新 cid 查表还原 orig_cid，经
-/// 保存的回源 sender 送回发起方。容量 65536，65s TTL；系统每秒清理，
+/// 保存的回源 sender 送回发起方。节点和每来源容量可配置，65s TTL；系统每秒清理，
 /// 来源/目标断连时按实际连接清理；同节点其他连接不受牵连。
 pub struct RelayTable {
-    slots: std::sync::Mutex<std::collections::HashMap<u64, RelaySlot>>,
+    slots: std::sync::Mutex<RelaySlots>,
     closed: std::sync::atomic::AtomicBool,
     ttl: std::time::Duration,
     capacity: usize,
+    per_source: usize,
+}
+
+#[derive(Default)]
+struct RelaySlots {
+    pending: HashMap<u64, RelaySlot>,
+    sources: HashMap<Arc<str>, usize>,
+}
+
+impl RelaySlots {
+    fn remove(&mut self, cid: &u64) -> Option<RelaySlot> {
+        let slot = self.pending.remove(cid)?;
+        let count = self.sources.get_mut(&slot.source).expect("live relay slot");
+        *count -= 1;
+        if *count == 0 {
+            self.sources.remove(&slot.source);
+        }
+        Some(slot)
+    }
 }
 
 struct RelaySlot {
+    source: Arc<str>,
     orig_cid: u64,
     back: FrameSender,
     target: FrameSender,
@@ -153,7 +173,8 @@ impl RelayTable {
             slots: Default::default(),
             closed: Default::default(),
             ttl: std::time::Duration::from_secs(65),
-            capacity: 65536,
+            capacity: parrot_config::Defaults::relay_capacity(),
+            per_source: parrot_config::Defaults::relay_per_source(),
         }
     }
 
@@ -165,20 +186,44 @@ impl RelayTable {
         back: FrameSender,
         target: &FrameSender,
     ) -> bool {
+        self.insert_for(
+            forward_cid,
+            orig_cid,
+            &back,
+            target,
+            budget_source(None, &back),
+        )
+    }
+
+    fn insert_for(
+        &self,
+        forward_cid: u64,
+        orig_cid: u64,
+        back: &FrameSender,
+        target: &FrameSender,
+        source: &str,
+    ) -> bool {
         let mut slots = self.slots.lock().unwrap();
         if self.closed.load(Ordering::Acquire)
-            || slots.len() >= self.capacity
-            || slots.contains_key(&forward_cid)
+            || slots.pending.len() >= self.capacity
+            || slots.pending.contains_key(&forward_cid)
             || back.is_closed()
             || target.is_closed()
         {
             return false;
         }
-        slots.insert(
+        let source = match slots.sources.get_key_value(source) {
+            Some((key, count)) if *count < self.per_source => key.clone(),
+            Some(_) => return false,
+            None => Arc::from(source),
+        };
+        *slots.sources.entry(source.clone()).or_default() += 1;
+        slots.pending.insert(
             forward_cid,
             RelaySlot {
+                source,
                 orig_cid,
-                back,
+                back: back.clone(),
                 target: target.clone(),
                 created: std::time::Instant::now(),
             },
@@ -199,7 +244,7 @@ impl RelayTable {
     /// taking it must not prevent the expiry worker from notifying its source.
     fn take_from(&self, cid: u64, source: &FrameSender) -> RelayReply {
         let mut slots = self.slots.lock().unwrap();
-        let Some(slot) = slots.get(&cid) else {
+        let Some(slot) = slots.pending.get(&cid) else {
             return RelayReply::Missing;
         };
         if !slot.target.same_connection(source) {
@@ -219,6 +264,7 @@ impl RelayTable {
     pub fn fail_connection(&self, connection: &FrameSender) -> Vec<(u64, FrameSender)> {
         let mut slots = self.slots.lock().unwrap();
         let ids: Vec<_> = slots
+            .pending
             .iter()
             .filter(|(_, slot)| {
                 slot.back.same_connection(connection) || slot.target.same_connection(connection)
@@ -237,6 +283,7 @@ impl RelayTable {
     pub fn fail_target(&self, target: &str) -> Vec<(u64, u64, FrameSender)> {
         let mut slots = self.slots.lock().unwrap();
         let ids: Vec<_> = slots
+            .pending
             .iter()
             .filter(|(_, slot)| slot.target.node_id() == target)
             .map(|(cid, _)| *cid)
@@ -254,6 +301,7 @@ impl RelayTable {
     pub fn expire(&self) -> Vec<(u64, FrameSender)> {
         let mut slots = self.slots.lock().unwrap();
         let ids: Vec<_> = slots
+            .pending
             .iter()
             .filter(|(_, slot)| slot.created.elapsed() >= self.ttl)
             .map(|(cid, _)| *cid)
@@ -264,7 +312,7 @@ impl RelayTable {
     }
 
     pub fn len(&self) -> usize {
-        self.slots.lock().unwrap().len()
+        self.slots.lock().unwrap().pending.len()
     }
 
     fn close_admission(&self) {
@@ -275,7 +323,7 @@ impl RelayTable {
         debug_assert!(self.closed.load(Ordering::Acquire));
         let slots = std::mem::take(&mut *self.slots.lock().unwrap());
         let cleanup = Cleanup::default();
-        for slot in slots.into_values() {
+        for slot in slots.pending.into_values() {
             // The destination may already be executing the request.
             let _ = cleanup.call(|| {
                 slot.back.send_reply(Frame::reply_err(
@@ -297,6 +345,15 @@ impl RelayTable {
 impl Default for RelayTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn budget_source<'a>(origin: Option<&'a str>, back: &'a FrameSender) -> &'a str {
+    match back.authentication() {
+        crate::PeerAuthentication::MutualTls => origin.unwrap_or(back.node_id()),
+        crate::PeerAuthentication::InProcess => back.node_id(),
+        // Unverified HELLO names share one allowance.
+        crate::PeerAuthentication::Unauthenticated => "",
     }
 }
 
@@ -545,6 +602,15 @@ impl Ingress {
             reorder_gap_timeout: std::sync::Mutex::new(std::time::Duration::from_millis(250)),
             reorder_buffer_cap: std::sync::Mutex::new(1024),
         })
+    }
+
+    pub(crate) fn with_relay_limits(mut self, capacity: usize, per_source: usize) -> Self {
+        self.relay_table = Arc::new(RelayTable {
+            capacity,
+            per_source,
+            ..RelayTable::new()
+        });
+        self
     }
 
     pub(crate) fn with_actor_acl(
@@ -1632,14 +1698,7 @@ impl Ingress {
             .checked_add(frame.path.len())
             .and_then(|n| n.checked_add(frame.type_key.len()));
         let permits = if *open {
-            let source = match back.authentication() {
-                crate::PeerAuthentication::MutualTls => {
-                    Self::business_source(&frame, back).unwrap_or(back.node_id())
-                }
-                crate::PeerAuthentication::InProcess => back.node_id(),
-                // Unverified HELLO names do not create independent allowances.
-                crate::PeerAuthentication::Unauthenticated => "",
-            };
+            let source = budget_source(Self::business_source(&frame, back), back);
             bytes.and_then(|bytes| self.ask_budget.acquire(source, bytes))
         } else {
             None
@@ -2468,11 +2527,12 @@ impl Ingress {
         let mut fwd = frame.clone();
         fwd.header.correlation_id = forward_cid;
         fwd.header.hop_count = next_hop;
-        let source = sender
-            .send_actor_origin
-            .then(|| Self::business_source(frame, back))
-            .flatten();
-        fwd.forward_actor_origin(source);
+        let origin = Self::business_source(frame, back);
+        fwd.forward_actor_origin(if sender.send_actor_origin {
+            origin
+        } else {
+            None
+        });
         let traced = if fwd.type_key == crate::ordered::CONTROL_KEY {
             Ok(fwd)
         } else {
@@ -2514,10 +2574,13 @@ impl Ingress {
                 return Some(ErrCode::ConnectionLost);
             }
         };
-        if !self
-            .relay_table
-            .insert(forward_cid, orig_cid, back.clone(), &sender)
-        {
+        if !self.relay_table.insert_for(
+            forward_cid,
+            orig_cid,
+            back,
+            &sender,
+            budget_source(origin, back),
+        ) {
             let code = if self.relay_table.closed.load(Ordering::Acquire) {
                 ErrCode::Stopped
             } else if sender.is_closed() || back.is_closed() {
@@ -4566,6 +4629,64 @@ mod tests {
         );
         assert_eq!(table.take(2).unwrap().0, 102);
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn relay_source_quota_survives_collisions_and_retires_on_every_exit() {
+        let table = RelayTable {
+            capacity: 3,
+            per_source: 2,
+            ..RelayTable::new()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let back = FrameSender::new(tx, "shared-relay");
+        let (tx, _dest_rx) = tokio::sync::mpsc::channel(8);
+        let dest = FrameSender::new(tx, "dest");
+        let insert = |cid, source| table.insert_for(cid, cid + 100, &back, &dest, source);
+
+        assert!(insert(1, "a"));
+        assert!(!insert(1, "b"));
+        assert!(insert(2, "a"));
+        assert!(!insert(3, "a"));
+        assert!(matches!(table.take_from(1, &back), RelayReply::WrongSource));
+        assert!(!insert(3, "a"));
+        assert!(insert(3, "b"));
+        assert!(!insert(4, "c"));
+        assert_eq!(table.take(1).unwrap().0, 101);
+        assert!(insert(4, "a"));
+        assert!(matches!(
+            table.take_from(4, &dest),
+            RelayReply::Matched {
+                original_cid: 104,
+                ..
+            }
+        ));
+        assert!(insert(5, "a"));
+        assert_eq!(table.fail_connection(&dest).len(), 3);
+        assert!(table.slots.lock().unwrap().sources.is_empty());
+
+        assert!(insert(6, "b"));
+        assert!(table.fail_connection(&back).is_empty());
+        assert!(insert(7, "b"));
+        assert_eq!(table.fail_target("dest").len(), 1);
+        assert!(table.slots.lock().unwrap().sources.is_empty());
+        assert!(insert(8, "a"));
+        table
+            .slots
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&8)
+            .unwrap()
+            .created -= table.ttl;
+        assert_eq!(table.expire()[0].0, 108);
+        assert!(table.slots.lock().unwrap().sources.is_empty());
+        assert!(insert(9, "a"));
+        table.close_admission();
+        table.drain_closed();
+        assert!(!insert(10, "b"));
+        assert!(table.is_empty());
+        assert!(table.slots.lock().unwrap().sources.is_empty());
     }
 
     #[test]

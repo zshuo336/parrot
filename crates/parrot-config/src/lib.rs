@@ -217,6 +217,8 @@ pub struct TransportSection {
     pub inbound_ask_bytes: Option<usize>,
     pub inbound_ask_per_source: Option<usize>,
     pub inbound_ask_bytes_per_source: Option<usize>,
+    pub relay_capacity: Option<usize>,
+    pub relay_per_source: Option<usize>,
     pub inbound_dispatch_capacity: Option<usize>,
     pub inbound_dispatch_per_connection: Option<usize>,
     pub inbound_dispatch_bytes: Option<usize>,
@@ -296,6 +298,12 @@ impl Defaults {
     }
     pub fn inbound_ask_bytes_per_source() -> usize {
         16 * 1024 * 1024
+    }
+    pub fn relay_capacity() -> usize {
+        65_536
+    }
+    pub fn relay_per_source() -> usize {
+        4096
     }
     pub fn inbound_dispatch_capacity() -> usize {
         1024
@@ -548,6 +556,8 @@ pub struct TransportResolved {
     pub inbound_ask_bytes: usize,
     pub inbound_ask_per_source: usize,
     pub inbound_ask_bytes_per_source: usize,
+    pub relay_capacity: usize,
+    pub relay_per_source: usize,
     pub inbound_dispatch_capacity: usize,
     pub inbound_dispatch_per_connection: usize,
     pub inbound_dispatch_bytes: usize,
@@ -638,7 +648,7 @@ impl ParrotConfig {
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
             max_context_tasks, default_ask_timeout_ms, shutdown_timeout_ms);
         merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme);
-        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
+        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, relay_capacity, relay_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
         merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap, stream_capacity, frame_capacity, byte_capacity, ordered_relays, receiver_state, persist_sender_sessions);
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
         merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl, actor_relays);
@@ -717,6 +727,8 @@ impl ParrotConfig {
             ("inbound_ask_capacity", tr.inbound_ask_capacity),
             ("inbound_ask_bytes", tr.inbound_ask_bytes),
             ("inbound_ask_per_source", tr.inbound_ask_per_source),
+            ("relay_capacity", tr.relay_capacity),
+            ("relay_per_source", tr.relay_per_source),
             (
                 "inbound_ask_bytes_per_source",
                 tr.inbound_ask_bytes_per_source,
@@ -960,6 +972,10 @@ impl ParrotConfig {
                     inbound_ask_bytes_per_source: tr
                         .inbound_ask_bytes_per_source
                         .unwrap_or_else(Defaults::inbound_ask_bytes_per_source),
+                    relay_capacity: tr.relay_capacity.unwrap_or_else(Defaults::relay_capacity),
+                    relay_per_source: tr
+                        .relay_per_source
+                        .unwrap_or_else(Defaults::relay_per_source),
                     inbound_dispatch_capacity: tr
                         .inbound_dispatch_capacity
                         .unwrap_or_else(Defaults::inbound_dispatch_capacity),
@@ -1204,6 +1220,14 @@ impl ParrotConfig {
         m.insert(
             "remote.transport.inbound_ask_per_source",
             "每来源在途 ASK 与确认 TELL 数量上限（默认 256）",
+        );
+        m.insert(
+            "remote.transport.relay_capacity",
+            "节点等待转发回复的关联记录上限（默认 65536）",
+        );
+        m.insert(
+            "remote.transport.relay_per_source",
+            "每来源等待转发回复的关联记录上限（默认 4096）",
         );
         m.insert(
             "remote.transport.inbound_ask_bytes_per_source",
@@ -1694,6 +1718,8 @@ inbound_ask_capacity = 19
 inbound_ask_bytes = 98304
 inbound_ask_per_source = 7
 inbound_ask_bytes_per_source = 24576
+relay_capacity = 33
+relay_per_source = 9
 inbound_dispatch_capacity = 23
 inbound_dispatch_per_connection = 5
 inbound_dispatch_bytes = 131072
@@ -1834,6 +1860,8 @@ rpc_timeout_ms = 2400
         assert_eq!(r.remote.transport.inbound_ask_bytes, 98304);
         assert_eq!(r.remote.transport.inbound_ask_per_source, 7);
         assert_eq!(r.remote.transport.inbound_ask_bytes_per_source, 24576);
+        assert_eq!(r.remote.transport.relay_capacity, 33);
+        assert_eq!(r.remote.transport.relay_per_source, 9);
         assert_eq!(r.remote.transport.inbound_dispatch_capacity, 23);
         assert_eq!(r.remote.transport.inbound_dispatch_per_connection, 5);
         assert_eq!(r.remote.transport.inbound_dispatch_bytes, 131072);
