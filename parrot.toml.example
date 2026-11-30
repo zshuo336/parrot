@@ -192,11 +192,13 @@
 
 # Optional persistent Directory group. Also set remote.node.topology_role = "directory"
 # and configure mTLS for TCP/QUIC. The data directory must already exist.
-# Voting peers are independent from remote.node.seeds; [] explicitly means solo.
+# Replication routes are independent from remote.node.seeds. By default all replicas vote.
 # [remote.directory]
 # storage_dir = "/private/parrot/directory"
 # group = "control-plane"
 # peers = ["tcp://directory-b@127.0.0.1:9802", "tcp://directory-c@127.0.0.1:9803"]
+# Optional on a fresh group. Keep these original IDs on every restart.
+# initial_voters = ["directory-a", "directory-b"]
 # election_ms = 2000
 # heartbeat_ms = 150
 # rpc_timeout_ms = 5000

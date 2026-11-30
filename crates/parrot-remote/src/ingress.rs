@@ -1691,6 +1691,7 @@ impl Ingress {
                 | crate::roles::directory::client::READ_KEY
                 | crate::roles::directory::client::CLIENT_KEY
                 | crate::roles::directory::ownership::KEY
+                | crate::roles::directory::membership::KEY
                 | crate::roles::directory::network::RAFT_KEY
         ) {
             return;
@@ -1854,6 +1855,10 @@ impl Ingress {
     }
 
     async fn on_request_scoped(&self, mut frame: Frame, back: &FrameSender) {
+        if frame.type_key == crate::roles::directory::membership::KEY {
+            self.on_directory_membership(frame, back).await;
+            return;
+        }
         if frame.type_key == crate::roles::directory::ownership::KEY {
             self.on_directory_ownership(frame, back).await;
             return;
@@ -2218,6 +2223,36 @@ impl Ingress {
                 "",
                 ownership::REPLY_KEY,
                 bytes::Bytes::from(bytes),
+            ),
+            Err(e) => Frame::reply_err(
+                frame.header.correlation_id,
+                &frame.path,
+                ErrCode::CodecError,
+                &e.to_string(),
+            ),
+        };
+        let _ = back.send(reply).await;
+    }
+    async fn on_directory_membership(&self, frame: Frame, back: &FrameSender) {
+        use crate::roles::directory::{membership, network::NetworkDirectoryError};
+        let result = async {
+            self.authorize_directory_client(&frame, back, membership::PATH)?;
+            let endpoint = self
+                .local
+                .directory_receiver()
+                .ok_or(NetworkDirectoryError::Closed)?;
+            let (_, payload) = frame
+                .split_reply_to()
+                .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+            endpoint.membership_request(payload).await
+        }
+        .await;
+        let reply = match bincode::serde::encode_to_vec(result, bincode::config::standard()) {
+            Ok(bytes) => Frame::reply(
+                frame.header.correlation_id,
+                "",
+                membership::REPLY,
+                bytes.into(),
             ),
             Err(e) => Frame::reply_err(
                 frame.header.correlation_id,

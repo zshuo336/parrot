@@ -173,6 +173,7 @@ impl NodeSettings {
             "PARROT_DIRECTORY_PATH",
             "PARROT_DIRECTORY_GROUP",
             "PARROT_DIRECTORY_PEERS",
+            "PARROT_DIRECTORY_INITIAL_VOTERS",
             "PARROT_DIRECTORY_AUTOMATIC_SNAPSHOTS",
             "PARROT_DIRECTORY_ELECTION_MS",
             "PARROT_DIRECTORY_HEARTBEAT_MS",
@@ -184,6 +185,10 @@ impl NodeSettings {
                 match key {
                     "PARROT_DIRECTORY_PATH" => section.storage_dir = Some(value),
                     "PARROT_DIRECTORY_GROUP" => section.group = Some(value),
+                    "PARROT_DIRECTORY_INITIAL_VOTERS" => {
+                        section.initial_voters =
+                            Some(value.split(',').map(|id| id.trim().to_owned()).collect());
+                    }
                     "PARROT_DIRECTORY_AUTOMATIC_SNAPSHOTS" => {
                         section.automatic_snapshots = Some(
                             value

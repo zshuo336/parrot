@@ -1,6 +1,7 @@
-//! An explicitly assembled, fixed-membership Directory over authenticated Wire
+//! An explicitly assembled Directory over authenticated Wire
 //! ASK/REPLY. One disk thread owns Raft and the applied state; one bounded async
 //! sender per peer reconnects and delivers its outbox. Queries are local reads.
+use super::membership::{MembershipOperation, MembershipStatus, MembershipVersion};
 use super::{
     DirCmd, DirEntry, DirQuery, DurableDirectory, DurableDirectoryError, DurableDirectoryProposal,
     DurableDirectoryStatus,
@@ -36,6 +37,11 @@ const TICK: Duration = Duration::from_millis(20);
 
 /// Shared timing configuration; its jitter window scales with election_ms.
 pub use parrot_config::directory::DirectoryTiming;
+
+pub struct DirectoryStorageOptions {
+    pub automatic_snapshots: bool,
+    pub initial_voters: Option<Vec<String>>,
+}
 
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum NetworkDirectoryError {
@@ -149,6 +155,7 @@ impl Default for DirectoryObservation {
     }
 }
 enum Request {
+    Membership(Bytes, Instant, oneshot::Sender<Result<MembershipStatus>>),
     Read(
         DirQuery,
         Instant,
@@ -188,6 +195,11 @@ struct PendingRead {
 }
 
 enum ReadReply {
+    Membership {
+        expected: MembershipVersion,
+        next: Option<Vec<String>>,
+        reply: oneshot::Sender<Result<MembershipStatus>>,
+    },
     ShardRequest {
         client: String,
         write_window: Option<u64>,
@@ -205,6 +217,7 @@ enum ReadReply {
 impl ReadReply {
     fn closed(&self) -> bool {
         match self {
+            Self::Membership { reply, .. } => reply.is_closed(),
             Self::Directory(_, reply) => reply.is_closed(),
             Self::Ownership(_, _, reply) => reply.is_closed(),
             Self::ShardRequest { reply, .. } => reply.is_closed(),
@@ -212,6 +225,24 @@ impl ReadReply {
     }
     fn finish(self, owner: &mut DurableDirectory, result: Result<(u64, u64)>) {
         match self {
+            Self::Membership {
+                expected,
+                next,
+                reply,
+            } => {
+                let _ = reply.send(result.and_then(|_| {
+                    let view = owner.membership_status().map_err(durable_error)?;
+                    if view.version != expected {
+                        return Err(invalid("membership observation is stale"));
+                    }
+                    match next {
+                        Some(voters) => owner.begin_membership_change(voters),
+                        None => owner.finish_membership_change(),
+                    }
+                    .map_err(durable_error)?;
+                    owner.membership_status().map_err(durable_error)
+                }));
+            }
             Self::ShardRequest {
                 client,
                 write_window,
@@ -288,6 +319,15 @@ pub struct DirectoryHandle {
     pid: u32,
 }
 impl DirectoryHandle {
+    pub(crate) async fn membership_request(&self, bytes: Bytes) -> Result<MembershipStatus> {
+        if bytes.len() > 32 * 1024 {
+            return Err(NetworkDirectoryError::Capacity);
+        }
+        let size = bytes.len();
+        let (tx, rx) = oneshot::channel();
+        self.submit(Request::Membership(bytes, Instant::now(), tx), size)?;
+        self.response(rx).await
+    }
     /// Schedule a durable application checkpoint on the group's disk owner.
     pub async fn compact(&self) -> Result<u64> {
         let (tx, rx) = oneshot::channel();
@@ -544,8 +584,8 @@ impl PeerInbox {
 }
 type PendingPeer = (Vec<NodeAddr>, PeerInbox);
 
-/// Owns a single Directory group and its RemoteActorSystem. Membership is fixed
-/// on disk. Alternate addresses identify the same voter. Standard parrot-node
+/// Owns a single Directory group and its RemoteActorSystem. Alternate
+/// addresses identify the same replica. Standard parrot-node
 /// installs this owner when its Directory role and persistent group are configured.
 pub struct NetworkDirectory {
     handle: DirectoryHandle,
@@ -609,6 +649,29 @@ impl NetworkDirectory {
         fallback: Arc<dyn LocalLookup>,
         timing: DirectoryTiming,
         automatic_snapshots: bool,
+    ) -> Result<Self> {
+        Self::prepare_configured(
+            directory,
+            group,
+            config,
+            peers,
+            fallback,
+            timing,
+            DirectoryStorageOptions {
+                automatic_snapshots,
+                initial_voters: None,
+            },
+        )
+        .await
+    }
+    pub async fn prepare_configured(
+        directory: impl Into<PathBuf>,
+        group: impl Into<String>,
+        config: RemoteConfig,
+        peers: Vec<NodeAddr>,
+        fallback: Arc<dyn LocalLookup>,
+        timing: DirectoryTiming,
+        options: DirectoryStorageOptions,
     ) -> Result<Self> {
         timing.validate().map_err(invalid)?;
         tokio::runtime::Handle::try_current().map_err(invalid)?;
@@ -674,18 +737,24 @@ impl NetworkDirectory {
             .name("parrot-directory".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut owner = DurableDirectory::open_with_automatic_snapshots(
+                    let mut roster = members;
+                    if options.initial_voters.is_some() {
+                        roster.push(id.clone());
+                    }
+                    let mut owner = DurableDirectory::open_configured(
                         directory,
                         &group,
                         id,
-                        members,
+                        roster,
+                        options.initial_voters,
                         Arc::new(RealClock {
                             election_ms: timing.election_ms,
                             heartbeat_ms: timing.heartbeat_ms,
                         }),
-                        automatic_snapshots,
+                        options.automatic_snapshots,
                     )
                     .map_err(operation)?;
+                    let replication_group = owner.replication_group(&group);
                     publish(&owner, &status);
                     let _ = ready.send(());
                     let mut tick = Instant::now();
@@ -700,7 +769,7 @@ impl NetworkDirectory {
                         }
                         match rx.recv_timeout(TICK.saturating_sub(tick.elapsed())) {
                             Ok(command) if !stop.is_cancelled() => {
-                                apply(&mut owner, &group, command, &mut reads)
+                                apply(&mut owner, &group, &replication_group, command, &mut reads)
                             }
                             Ok(_) => break,
                             Err(sync::RecvTimeoutError::Timeout) => {}
@@ -713,7 +782,7 @@ impl NetworkDirectory {
                         publish(&owner, &status);
                         for (peer, rpc) in owner.outbox().map_err(operation)? {
                             if let Some(output) = outputs.get(&peer) {
-                                output.enqueue(&group, rpc)?;
+                                output.enqueue(&replication_group, rpc)?;
                             }
                         }
                     }
@@ -843,8 +912,61 @@ fn publish(owner: &DurableDirectory, status: &watch::Sender<DirectoryObservation
         terminal_error: None,
     });
 }
-fn apply(owner: &mut DurableDirectory, group: &str, command: Command, reads: &mut Reads) {
+fn apply(
+    owner: &mut DurableDirectory,
+    group: &str,
+    replication_group: &str,
+    command: Command,
+    reads: &mut Reads,
+) {
     match command.request {
+        Request::Membership(bytes, received, reply) => {
+            if reply.is_closed() {
+                return;
+            }
+            let request = super::membership::decode(&bytes, group).and_then(|(op, timeout)| {
+                let view = owner.membership_status().map_err(durable_error)?;
+                let (expected, next) = match op {
+                    MembershipOperation::Observe => return Ok((view, None)),
+                    MembershipOperation::Begin { expected, voters } => (expected, Some(voters)),
+                    MembershipOperation::Finish { expected } => (expected, None),
+                };
+                if view.configuration.is_none() {
+                    return Err(invalid("fixed group"));
+                }
+                if !view.is_leader {
+                    return Err(NetworkDirectoryError::NotLeader(view.leader));
+                }
+                if expected != view.version {
+                    return Err(invalid("membership observation is stale"));
+                }
+                let slot = reads
+                    .slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| NetworkDirectoryError::Capacity)?;
+                Ok((view, Some((expected, next, received + timeout, slot))))
+            });
+            match request {
+                Ok((_, Some((expected, next, deadline, slot)))) => reads.begin(
+                    owner,
+                    ReadReply::Membership {
+                        expected,
+                        next,
+                        reply,
+                    },
+                    deadline,
+                    slot,
+                    command._budget,
+                ),
+                Ok((view, None)) => {
+                    let _ = reply.send(Ok(view));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+        }
         Request::Read(query, deadline, slot, reply) => {
             reads.begin(
                 owner,
@@ -972,7 +1094,7 @@ fn apply(owner: &mut DurableDirectory, group: &str, command: Command, reads: &mu
         }
         Request::Receive(peer, bytes, reply) => {
             if !reply.is_closed() {
-                let result = decode(&bytes, group, &peer)
+                let result = decode(&bytes, replication_group, &peer)
                     .and_then(|rpc| owner.step(peer, rpc).map_err(durable_error));
                 let _ = reply.send(result);
             }

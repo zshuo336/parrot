@@ -74,7 +74,7 @@ impl VoterConfiguration {
 type Change = (LogIndex, VoterConfiguration);
 pub(super) struct MembershipLog {
     roster: Vec<NodeId>,
-    binding: [u8; 32],
+    pub(super) binding: [u8; 32],
     base: VoterConfiguration,
     changes: Vec<Change>,
 }
@@ -94,6 +94,9 @@ fn canonical(ids: &mut [NodeId]) -> Result<(), MembershipError> {
     Ok(())
 }
 impl MembershipLog {
+    pub(super) fn position(&self, base: LogIndex) -> LogIndex {
+        self.changes.last().map_or(base, |(at, _)| *at)
+    }
     fn new(roster: Vec<NodeId>, voters: Vec<NodeId>) -> Self {
         let mut binding = Sha256::new();
         binding.update(b"parrot:raft:voter-roster#v1");

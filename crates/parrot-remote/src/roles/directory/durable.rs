@@ -121,6 +121,39 @@ pub struct DurableDirectory {
     receipts: BTreeMap<LogIndex, Vec<ReceiptProof>>,
 }
 impl DurableDirectory {
+    const APPLICATION: crate::raft::Application = crate::raft::Application {
+        validate_command: |bytes| {
+            request::decode(bytes)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        validate_replay: checkpoint::validate_replay,
+        recovery_control: Some(|bytes| {
+            bytes == request::READ_BARRIER || bytes.starts_with(super::history::MAGIC)
+        }),
+    };
+    /// Offline conversion of one existing fixed replica. Stop every old voter
+    /// before conversion. Supply the whole old electorate and the new roster.
+    /// Returns false if the identical binding is already in use.
+    pub fn migrate_fixed(
+        directory: &Path,
+        group: &str,
+        id: String,
+        voters: Vec<NodeId>,
+        roster: Vec<NodeId>,
+    ) -> Result<bool, DurableDirectoryError> {
+        if group.is_empty() || group.len() > 1011 || group.chars().any(char::is_control) {
+            return Err(DirectoryApplyError::Invalid("invalid cluster identifier".into()).into());
+        }
+        Ok(DurableRaft::migrate_fixed(
+            directory,
+            format!("directory-v1:{group}"),
+            id,
+            voters,
+            roster,
+            Self::APPLICATION,
+        )?)
+    }
     pub fn open(
         directory: impl AsRef<Path>,
         cluster: impl Into<String>,
@@ -162,7 +195,7 @@ impl DurableDirectory {
     ) -> Result<Self, DurableDirectoryError> {
         Self::open_configured(directory, cluster, id, roster, Some(voters), clock, true)
     }
-    fn open_configured(
+    pub(super) fn open_configured(
         directory: impl AsRef<Path>,
         cluster: impl Into<String>,
         id: impl Into<String>,
@@ -189,17 +222,7 @@ impl DurableDirectory {
             peers,
             voters,
             clock,
-            crate::raft::Application {
-                validate_command: |bytes| {
-                    request::decode(bytes)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                },
-                validate_replay: checkpoint::validate_replay,
-                recovery_control: Some(|bytes| {
-                    bytes == request::READ_BARRIER || bytes.starts_with(super::history::MAGIC)
-                }),
-            },
+            Self::APPLICATION,
         )?;
         let mut this = Self {
             raft,
@@ -218,6 +241,28 @@ impl DurableDirectory {
         };
         this.apply_pending()?;
         Ok(this)
+    }
+    pub(super) fn replication_group(&self, group: &str) -> String {
+        // No configured group can contain NUL. Fixed replicas retain the
+        // original wire identity while opt-in replicas bind their bootstrap.
+        self.raft.bootstrap_binding().map_or_else(
+            || group.to_owned(),
+            |binding| format!("\0{}:{group}", hex::encode(binding)),
+        )
+    }
+    pub(super) fn membership_status(
+        &self,
+    ) -> Result<super::membership::MembershipStatus, DurableDirectoryError> {
+        Ok(super::membership::MembershipStatus {
+            version: super::membership::MembershipVersion {
+                term: self.current_term(),
+                index: self.raft.configuration_position(),
+            },
+            configuration: self.voter_configuration()?.cloned(),
+            leader: self.leader_hint().map(str::to_owned),
+            is_leader: self.role() == Role::Leader,
+            applied_index: self.applied_index(),
+        })
     }
     pub fn voter_configuration(
         &self,

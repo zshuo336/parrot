@@ -110,3 +110,19 @@ fn toml_schema_preserves_the_directory_and_rejects_unknown_keys() {
     );
     assert!(toml::from_str::<ParrotConfig>(&format!("{text}peerz=[]\n")).is_err());
 }
+
+#[test]
+fn bootstrap_voters_are_explicit_replica_identities() {
+    for voters in [vec![], vec!["a", "a"], vec!["unrouted"]] {
+        let mut c = config();
+        c.remote.directory.as_mut().unwrap().initial_voters =
+            Some(voters.into_iter().map(String::from).collect());
+        assert!(c.build().is_err());
+    }
+    let mut c = config();
+    let section = c.remote.directory.as_mut().unwrap();
+    section.peers = Some(vec!["mem://b".into()]);
+    section.initial_voters = Some(vec!["b".into()]);
+    let resolved = c.build().unwrap().remote.directory.unwrap();
+    assert_eq!(resolved.initial_voters.unwrap(), ["b"]);
+}

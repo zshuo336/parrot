@@ -796,6 +796,7 @@ impl Frame {
                             | crate::roles::directory::client::READ_KEY
                             | crate::roles::directory::client::CLIENT_KEY
                             | crate::roles::directory::ownership::KEY
+                            | crate::roles::directory::membership::KEY
                             | crate::roles::directory::network::RAFT_KEY
                     )))
             || (self.header.flags & flags::TRACE_CONTEXT != 0

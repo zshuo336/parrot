@@ -144,3 +144,104 @@ fn directory_receipts_and_quorum_reads_survive_joint_checkpoint_and_leader_remov
         2
     );
 }
+
+#[test]
+fn migrate_existing_electorate_preserves_checkpoint_and_uncommitted_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new());
+    let voters = ids(&["a", "b"]);
+    let roster = ids(&["a", "b", "c"]);
+    let mut nodes = Nodes::new();
+    for (id, peer) in [("a", "b"), ("b", "a")] {
+        let dir = root.path().join(id);
+        std::fs::create_dir(&dir).unwrap();
+        nodes.insert(
+            id.into(),
+            DurableDirectory::open(dir, "directory-membership", id, ids(&[peer]), clock.clone())
+                .unwrap(),
+        );
+    }
+    clock.advance(2000);
+    nodes.get_mut("a").unwrap().tick().unwrap();
+    pump(&mut nodes);
+    let write = DirCmd::Upsert {
+        node: "worker".into(),
+        endpoints: vec!["mem://one".into()],
+    };
+    nodes
+        .get_mut("a")
+        .unwrap()
+        .submit_request("client", "first", &write)
+        .unwrap();
+    pump(&mut nodes);
+    let original = nodes
+        .get_mut("a")
+        .unwrap()
+        .submit_request("client", "first", &write)
+        .unwrap();
+    for node in nodes.values_mut() {
+        assert_eq!(node.compact().unwrap(), 1);
+    }
+    let pending = nodes
+        .get_mut("a")
+        .unwrap()
+        .submit_request("client", "pending", &write)
+        .unwrap();
+    assert!(matches!(
+        pending,
+        DirectoryRequestStatus::Pending { index: 2, .. }
+    ));
+    drop(nodes);
+    let convert = |id: &str, old: Vec<String>| {
+        DurableDirectory::migrate_fixed(
+            &root.path().join(id),
+            "directory-membership",
+            id.into(),
+            old,
+            roster.clone(),
+        )
+    };
+    let path = root.path().join("a/raft.state");
+    let original_bytes = std::fs::read(&path).unwrap();
+    assert!(convert("a", ids(&["a"])).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+    for id in ["a", "b"] {
+        assert!(convert(id, voters.clone()).unwrap());
+    }
+    let mut nodes = open(root.path(), &clock);
+    for id in ["a", "b"] {
+        let node = nodes.get_mut(id).unwrap();
+        assert_eq!(node.snapshot_index(), 1);
+        assert_eq!(node.current_term(), 1);
+        assert_eq!(
+            node.submit_request("client", "first", &write).unwrap(),
+            original
+        );
+    }
+    let digest = parrot_remote::roles::directory::directory_command_digest(&write).unwrap();
+    assert_eq!(
+        nodes["a"]
+            .request_status("client", "pending", digest)
+            .unwrap(),
+        pending
+    );
+    clock.advance(2000);
+    nodes.get_mut("a").unwrap().tick().unwrap();
+    pump(&mut nodes);
+    nodes
+        .get_mut("a")
+        .unwrap()
+        .submit_request("client", "pending", &write)
+        .unwrap();
+    pump(&mut nodes);
+    for node in nodes.values() {
+        assert!(matches!(
+            node.request_status("client", "pending", digest).unwrap(),
+            DirectoryRequestStatus::Applied {
+                index: 2,
+                revision: 2,
+                ..
+            }
+        ));
+    }
+}

@@ -1138,7 +1138,11 @@ impl ParrotConfig {
         );
         m.insert(
             "remote.directory.peers",
-            "显式投票成员，与发现seeds独立；[]为单节点组",
+            "其他副本的显式复制地址；默认全部投票，[] 为单节点组",
+        );
+        m.insert(
+            "remote.directory.initial_voters",
+            "可选的初始投票节点 ID 集合；启用在线变更，重开时仍使用原始值",
         );
         m.insert(
             "remote.directory.election_ms",

@@ -170,7 +170,7 @@ impl DurableRaft {
     ) -> Result<Self, RaftStorageError> {
         let id = id.into();
         if let Some(voters) = initial_voters {
-            return Self::open_bound(directory, cluster, application, move || {
+            return Self::open_bound(directory, cluster, application, move |_| {
                 Ok(RaftNode::new_reconfigurable(id, voters, peers, clock)?)
             });
         }
@@ -179,7 +179,7 @@ impl DurableRaft {
                 "invalid cluster/member identifiers or too many peers",
             ));
         }
-        Self::open_bound(directory, cluster, application, move || {
+        Self::open_bound(directory, cluster, application, move |_| {
             Ok(RaftNode::new(id, peers, clock))
         })
     }
@@ -188,7 +188,7 @@ impl DurableRaft {
         directory: impl AsRef<Path>,
         cluster: impl Into<String>,
         application: Application,
-        build: impl FnOnce() -> Result<RaftNode, RaftStorageError>,
+        build: impl FnOnce(&Path) -> Result<RaftNode, RaftStorageError>,
     ) -> Result<Self, RaftStorageError> {
         let directory = directory.as_ref().to_path_buf();
         let cluster = cluster.into();
@@ -209,8 +209,8 @@ impl DurableRaft {
             file: owner,
             pid: std::process::id(),
         };
-        let mut node = build()?;
         let main = directory.join("raft.state");
+        let mut node = build(&main)?;
         let next = directory.join("raft.next");
         let exists = match std::fs::symlink_metadata(&main) {
             Ok(_) => true,
@@ -286,6 +286,53 @@ impl DurableRaft {
         .sync_all()
         .map_err(storage)?;
         Ok(this)
+    }
+
+    pub(crate) fn migrate_fixed(
+        directory: &Path,
+        cluster: String,
+        id: String,
+        voters: Vec<NodeId>,
+        roster: Vec<NodeId>,
+        application: Application,
+    ) -> Result<bool, RaftStorageError> {
+        if !voters.contains(&id) {
+            return Err(invalid("existing fixed replica must be an initial voter"));
+        }
+        let clock = Arc::new(super::RealClock::default());
+        let target = RaftNode::new_reconfigurable(
+            id.clone(),
+            voters.clone(),
+            roster.clone(),
+            clock.clone(),
+        )?;
+        // Decide the source format under the owner lock. Reading its magic
+        // also requires an existing state file on the very first conversion.
+        let mut owner = Self::open_bound(directory, cluster, application, |main| {
+            if journal::is_reconfigurable(main)? {
+                Ok(RaftNode::new_reconfigurable(id, voters, roster, clock)?)
+            } else {
+                Ok(RaftNode::new(id, voters, clock))
+            }
+        })?;
+        if owner.saved.version == 4 {
+            return Ok(false);
+        }
+        let saved = &mut owner.saved;
+        saved.version = 4;
+        saved.membership_header = target
+            .membership
+            .as_ref()
+            .expect("validated voters")
+            .snapshot_header(saved.base());
+        saved.peers.clone_from(&target.peers);
+        for entry in &mut saved.log {
+            entry.cmd = target.encode_data(std::mem::take(&mut entry.cmd));
+        }
+        preflight(saved, application, LogReserve::default(), true)?;
+        owner.check()?;
+        owner.journal.checkpoint(directory, &owner.saved)?;
+        Ok(true)
     }
 
     pub fn tick(&mut self) -> Result<(), RaftStorageError> {
@@ -417,6 +464,15 @@ impl DurableRaft {
     pub fn voter_configuration(&self) -> Result<Option<&VoterConfiguration>, RaftStorageError> {
         self.check()?;
         Ok(self.node.voter_configuration())
+    }
+    pub(crate) fn configuration_position(&self) -> LogIndex {
+        self.node
+            .membership
+            .as_ref()
+            .map_or(0, |m| m.position(self.saved.base()))
+    }
+    pub(crate) fn bootstrap_binding(&self) -> Option<&[u8; 32]> {
+        self.node.membership.as_ref().map(|m| &m.binding)
     }
     pub(crate) fn application_bytes<'a>(&self, cmd: &'a [u8]) -> Option<&'a [u8]> {
         super::membership::application_bytes(self.node.membership.is_some(), cmd)

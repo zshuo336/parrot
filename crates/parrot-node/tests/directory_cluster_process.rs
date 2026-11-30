@@ -32,6 +32,8 @@ use std::{
 };
 #[path = "directory_cluster_process/automatic.rs"]
 mod automatic;
+#[path = "directory_cluster_process/membership.rs"]
+mod membership;
 
 fn automatic_port_ranges() -> Vec<RangeInclusive<u16>> {
     #[cfg(target_os = "linux")]
@@ -126,13 +128,16 @@ use tokio::{
     process::{Child, Command},
 };
 fn certificates(root: &Path, voters: &[&str], writer: &str) {
+    certificates_for_clients(root, voters, &[writer]);
+}
+fn certificates_for_clients(root: &Path, voters: &[&str], clients: &[&str]) {
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let key = rcgen::KeyPair::generate().unwrap();
     let ca = params.self_signed(&key).unwrap().pem();
     std::fs::write(root.join("ca.pem"), ca).unwrap();
     let issuer = rcgen::Issuer::new(params, key);
-    for name in voters.iter().copied().chain(std::iter::once(writer)) {
+    for name in voters.iter().chain(clients).copied() {
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
         params

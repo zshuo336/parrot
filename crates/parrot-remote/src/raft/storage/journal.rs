@@ -4,6 +4,11 @@ use serde::de::DeserializeOwned;
 const MAGIC_V2: &[u8; 8] = b"PRAFT02\0";
 const MAGIC_V3: &[u8; 8] = b"PRAFT03\0";
 const MAGIC_V4: &[u8; 8] = b"PRAFT04\0";
+pub(super) fn is_reconfigurable(path: &Path) -> Result<bool, RaftStorageError> {
+    let mut magic = [0; 8];
+    regular(path, Kind::Read)?.read_exact(&mut magic)?;
+    Ok(&magic == MAGIC_V4)
+}
 const HEADER: usize = 72;
 const MAX_RECORD: usize = MAX_SNAPSHOT + RECOVERY_BYTES + 64;
 const MAX_FILE: usize = 2 * (MAX_SNAPSHOT + RECOVERY_BYTES) + 4 * HEADER;

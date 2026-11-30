@@ -15,6 +15,7 @@ mod history;
 mod request;
 pub use request::{directory_command_digest, DirectoryRequestStatus};
 pub mod client;
+pub mod membership;
 pub mod network;
 pub mod ownership;
 pub use command::DirectoryApplyError;

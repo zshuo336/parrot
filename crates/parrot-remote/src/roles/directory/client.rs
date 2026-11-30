@@ -101,6 +101,9 @@ pub struct DirectoryClient {
     group: String,
 }
 impl DirectoryClient {
+    pub(super) fn group(&self) -> &str {
+        &self.group
+    }
     /// Quorum-confirmed read, including absence. Each call obtains a fresh
     /// ReadIndex quorum; a log barrier is needed only to initialize a term
     /// without a current-term commit. QueryLocal and request status remain local.
