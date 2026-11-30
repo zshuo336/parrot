@@ -339,7 +339,13 @@ impl RemoteActorRef {
                     if actor.as_ref().is_some_and(|sender| sender.is_retired()) {
                         return Err(ActorError::Stopped);
                     }
-                    frame.header.seq = self.inner.next_seq(self.node_id.clone());
+                    let peer = sender.known_node_id().unwrap_or(&self.node_id);
+                    // Relayed Wire 1 TELL bypasses the direct receiver's
+                    // reorder stream at every hop. Keep that stream contiguous.
+                    if crate::ingress::target_node(&frame.path).is_none_or(|target| target == peer)
+                    {
+                        frame.header.seq = self.inner.next_seq(peer.to_owned());
+                    }
                     permit.send(frame);
                     Ok(())
                 };
@@ -919,6 +925,46 @@ mod tests {
             }),
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn legacy_relay_destination_churn_does_not_consume_direct_sequence_storage() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let inner = Arc::new(RemoteInner {
+            system: None,
+            nodes: Vec::new(),
+            callbacks: Arc::new(CallbackRegistry::new(1)),
+            self_node: "source".into(),
+            uplink: Some(FrameSender::new(tx, "hub")),
+            seq_counters: Default::default(),
+        });
+        let mut sequenced = 0;
+        for i in 0..4096 {
+            let node = format!("target-{i}");
+            let path = format!("parrot://{node}/actor");
+            let actor = RemoteActorRef::new(&path, node, inner.clone());
+            actor
+                .deliver(Box::new(SizedPayload(vec![1])))
+                .await
+                .unwrap();
+            let frame = rx.recv().await.unwrap();
+            assert_eq!(frame.path, path);
+            sequenced += usize::from(frame.header.seq != crate::frame::SEQ_NONE);
+        }
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
+        assert_eq!(sequenced, 0);
+        // A relative path is delivered to the physical peer itself.
+        for (number, (path, node)) in [("/local", "alias"), ("parrot://hub/local", "hub")]
+            .into_iter()
+            .enumerate()
+        {
+            RemoteActorRef::new(path, node, inner.clone())
+                .deliver(Box::new(SizedPayload(vec![1])))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.seq, number as u32 + 1);
+        }
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 1);
     }
 
     struct SlowEncoding;

@@ -147,7 +147,11 @@ impl FrameSender {
     }
 
     pub fn node_id(&self) -> &str {
-        self.peer_node.node.get().map(String::as_str).unwrap_or("?")
+        self.known_node_id().unwrap_or("?")
+    }
+
+    pub(crate) fn known_node_id(&self) -> Option<&str> {
+        self.peer_node.node.get().map(String::as_str)
     }
 
     /// Capabilities advertised by this exact connection's peer during HELLO.

@@ -873,7 +873,7 @@ fn local_path(path: &str) -> &str {
 }
 
 /// 路径 → 目标节点 id（parrot://{node}/...；其他形态返回 None——非路由路径）。
-fn target_node(path: &str) -> Option<&str> {
+pub(crate) fn target_node(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("parrot://")?;
     let idx = rest.find('/')?;
     Some(&rest[..idx])

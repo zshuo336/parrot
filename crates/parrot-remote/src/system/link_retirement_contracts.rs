@@ -114,6 +114,93 @@ async fn retired(system: &RemoteActorSystem, sender: &FrameSender) {
 }
 
 #[tokio::test]
+async fn legacy_direct_relay_and_reconnect_keep_the_direct_stream_contiguous() {
+    let mut cfg = config("legacy-source".into(), TopologyRole::Normal, None);
+    cfg.topology.mode = TopologyMode::Hybrid;
+    cfg.topology.relay_fallback = true;
+    let source = RemoteActorSystem::new(cfg, Arc::new(Empty)).unwrap();
+    let local_peer = |id: &str, role| {
+        RemoteConfig::tcp(id, Some("127.0.0.1:0".parse().unwrap())).with_role(role)
+    };
+    let hub = RemoteActorSystem::new(local_peer("legacy-hub", TopologyRole::Hub), Arc::new(Empty))
+        .unwrap();
+    let echo = Echo::default();
+    let target = RemoteActorSystem::new(
+        local_peer("legacy-target", TopologyRole::Normal),
+        Arc::new(echo.clone()),
+    )
+    .unwrap();
+    target
+        .ingress
+        .set_reorder_knobs(Duration::from_secs(60), 128);
+    for node in [&hub, &target, &source] {
+        node.start().await.unwrap();
+    }
+    let result = AssertUnwindSafe(async {
+        connect(&target, &hub).await;
+        connect(&source, &hub).await;
+        connect(&source, &target).await;
+        let direct = source.direct_sender_of("legacy-target").unwrap();
+        assert!(!direct.supports_ordered_tell());
+        assert!(!source.relay_sender().unwrap().supports_ordered_tell());
+        let actor = source.remote_ref("parrot://legacy-target/echo").unwrap();
+        let wait_for = |expected: Vec<u64>| {
+            let echo = echo.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while echo.0.lock().unwrap().len() < expected.len() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("actor did not receive admitted TELL before the gap timeout");
+                assert_eq!(*echo.0.lock().unwrap(), expected);
+            }
+        };
+        actor
+            .deliver(Box::new(crate::ingress::TestAsk(1)))
+            .await
+            .unwrap();
+        wait_for(vec![1]).await;
+        direct.close();
+        retired(&source, &direct).await;
+        assert_eq!(
+            source.sender_of("legacy-target").unwrap().node_id(),
+            "legacy-hub"
+        );
+        actor
+            .deliver(Box::new(crate::ingress::TestAsk(2)))
+            .await
+            .unwrap();
+        wait_for(vec![1, 2]).await;
+        connect(&source, &target).await;
+        assert!(!source
+            .direct_sender_of("legacy-target")
+            .unwrap()
+            .same_connection(&direct));
+        for value in [3, 4] {
+            actor
+                .deliver(Box::new(crate::ingress::TestAsk(value)))
+                .await
+                .unwrap();
+        }
+        wait_for(vec![1, 2, 3, 4]).await;
+        assert_eq!(
+            source.seq_counters.lock().unwrap().get("legacy-target"),
+            Some(&3)
+        );
+    })
+    .catch_unwind()
+    .await;
+    for node in [&source, &hub, &target] {
+        node.shutdown().await.unwrap();
+    }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
 async fn configured_cache_serves_large_directory_reply_then_reuses_space_over_tcp() {
     use crate::roles::directory::DirEntry;
     struct Directory(Mutex<DirEntry>);
