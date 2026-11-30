@@ -1,4 +1,5 @@
 //! Standard single-node process. See parrot_node for the configuration contract.
+mod credential_feed;
 use parrot_node::{
     configuration::NodeSettings,
     runtime::{self, NodeError, RunningNode, ShutdownSignal},
@@ -59,8 +60,18 @@ async fn run() -> Result<(), NodeError> {
     };
     #[cfg(not(feature = "wasm"))]
     debug_assert!(service_policy_path.is_none());
-    if std::env::var("PARROT_HEALTHCHECK").as_deref() == Ok("1") {
-        return runtime::healthcheck(&settings).await;
+    let healthcheck = std::env::var("PARROT_HEALTHCHECK").as_deref() == Ok("1");
+    let mut feed = credential_feed::Feed::load(&settings, healthcheck)?;
+    let initial = match &feed {
+        Some(feed) => Some(feed.fetch().await?.ok_or("missing initial credentials")?),
+        None => None,
+    };
+    let credentials = initial.as_ref().map(|update| &update.credentials);
+    if healthcheck {
+        return runtime::healthcheck_with_credentials(&settings, credentials).await;
+    }
+    if let (Some(feed), Some(update)) = (&mut feed, &initial) {
+        feed.record(update)?;
     }
     let mut signal = ShutdownSignal::install()?;
     #[cfg(unix)]
@@ -89,7 +100,10 @@ async fn run() -> Result<(), NodeError> {
     };
     #[cfg(not(feature = "dylib"))]
     debug_assert!(native_digests.is_empty());
-    let node = RunningNode::start_with_host_options(&settings, &options).await?;
+    let node = RunningNode::start_with_credentials(&settings, &options, credentials).await?;
+    if let (Some(feed), Some(update)) = (&mut feed, initial) {
+        feed.accept(&update);
+    }
     let result = async {
         let endpoint = node.endpoint()?;
         if let Some(path) = &settings.ready_file {
@@ -98,27 +112,49 @@ async fn run() -> Result<(), NodeError> {
         use std::io::Write;
         writeln!(std::io::stdout(), "PARROT_NODE_READY={endpoint}")?;
         std::io::stdout().flush()?;
-        loop {
-            let reload_requested = async {
-                #[cfg(unix)]
-                if let Some(signal) = &mut reload {
-                    if signal.recv().await.is_some() {
-                        return;
+        let maintain_credentials = async {
+            loop {
+                let reload_requested = async {
+                    #[cfg(unix)]
+                    if let Some(signal) = &mut reload {
+                        if signal.recv().await.is_some() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await
+                };
+                if let Some(feed) = &mut feed {
+                    tokio::select! {
+                        _ = tokio::time::sleep(feed.interval) => (),
+                        _ = reload_requested => (),
+                    }
+                    let result: Result<(), NodeError> = async {
+                        if let Some(update) = feed.fetch().await? {
+                            feed.record(&update)?;
+                            node.remote.reload_mtls(&update.credentials).await?;
+                            feed.accept(&update);
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        eprintln!("[parrot-node] credential feed update rejected: {error}");
+                    }
+                } else {
+                    reload_requested.await;
+                    match node.reload_mtls(&settings).await {
+                        Ok(()) => eprintln!("[parrot-node] mTLS credentials reloaded"),
+                        Err(error) => eprintln!("[parrot-node] mTLS reload rejected: {error}"),
                     }
                 }
-                std::future::pending::<()>().await
-            };
-            tokio::select! {
-                biased;
-                _ = signal.wait() => break,
-                error = node.wait_directory_failure() => return Err(error),
-                _ = reload_requested => match node.reload_mtls(&settings).await {
-                    Ok(()) => eprintln!("[parrot-node] mTLS credentials reloaded"),
-                    Err(error) => eprintln!("[parrot-node] mTLS reload rejected: {error}"),
-                }
             }
+        };
+        tokio::select! {
+            biased;
+            _ = signal.wait() => Ok::<(), NodeError>(()),
+            error = node.wait_directory_failure() => Err(error),
+            _ = maintain_credentials => unreachable!(),
         }
-        Ok::<(), NodeError>(())
     }
     .await;
     let cleanup = node.shutdown().await;

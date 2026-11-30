@@ -118,6 +118,18 @@ pub enum TopologyRole {
     Directory = 3,
 }
 
+impl From<parrot_config::TopologyRoleValue> for TopologyRole {
+    fn from(role: parrot_config::TopologyRoleValue) -> Self {
+        use parrot_config::TopologyRoleValue;
+        match role {
+            TopologyRoleValue::Normal => Self::Normal,
+            TopologyRoleValue::Hub => Self::Hub,
+            TopologyRoleValue::Border => Self::Border,
+            TopologyRoleValue::Directory => Self::Directory,
+        }
+    }
+}
+
 impl TopologyRole {
     fn from_u8(v: u8) -> Option<Self> {
         Some(match v {

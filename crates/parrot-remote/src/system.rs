@@ -277,7 +277,7 @@ impl RemoteConfig {
     /// Convert numeric or memory endpoints without performing DNS. Hostnames
     /// require `from_resolved_async`; no configured endpoint is silently dropped.
     pub fn from_resolved(r: &parrot_config::Resolved) -> Result<Self, parrot_config::ConfigError> {
-        let mut cfg = Self::resolved_base(r)?;
+        let mut cfg = Self::resolved_base(r, None)?;
         for (index, value) in r.remote.node.seeds.iter().enumerate() {
             let endpoint = Self::seed_endpoint(value, cfg.scheme, index)?;
             cfg.seeds.push(
@@ -295,6 +295,15 @@ impl RemoteConfig {
         r: &parrot_config::Resolved,
         timeout: Duration,
     ) -> Result<Self, parrot_config::ConfigError> {
+        Self::from_resolved_with_credentials_async(r, timeout, None).await
+    }
+
+    /// Use an already authenticated provisioning snapshot in place of PEM files.
+    pub async fn from_resolved_with_credentials_async(
+        r: &parrot_config::Resolved,
+        timeout: Duration,
+        credentials: Option<&crate::tls::TlsConfig>,
+    ) -> Result<Self, parrot_config::ConfigError> {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .filter(|_| !timeout.is_zero())
@@ -304,7 +313,7 @@ impl RemoteConfig {
                     "DNS deadline must be positive and representable",
                 )
             })?;
-        let mut cfg = Self::resolved_base(r)?;
+        let mut cfg = Self::resolved_base(r, credentials)?;
         let endpoints = r
             .remote
             .node
@@ -340,7 +349,21 @@ impl RemoteConfig {
         Ok(endpoint)
     }
 
-    fn resolved_base(r: &parrot_config::Resolved) -> Result<Self, parrot_config::ConfigError> {
+    fn resolved_base(
+        r: &parrot_config::Resolved,
+        credentials: Option<&crate::tls::TlsConfig>,
+    ) -> Result<Self, parrot_config::ConfigError> {
+        if credentials.is_some()
+            && !matches!(
+                r.remote.security,
+                parrot_config::RemoteSecurityResolved::MutualTls { .. }
+            )
+        {
+            return Err(config_error(
+                "remote.security",
+                "provisioned credentials require mtls mode",
+            ));
+        }
         let scheme = parrot_config::endpoint::transport_scheme(&r.remote.node.scheme)
             .map_err(|e| config_error("remote.node.scheme", e))?;
         let node_id = r
@@ -398,7 +421,12 @@ impl RemoteConfig {
                 cfg.actor_acl = actor_acl.clone();
                 cfg.actor_relays = actor_relays.clone();
                 crate::RemoteSecurity::MutualTls {
-                    credentials: crate::tls::TlsConfig::from_paths(cert_path, key_path, ca_path)
+                    credentials: credentials
+                        .cloned()
+                        .map_or_else(
+                            || crate::tls::TlsConfig::from_paths(cert_path, key_path, ca_path),
+                            Ok,
+                        )
                         .and_then(|tls| {
                             if *require_crl {
                                 tls.require_crls()
@@ -411,14 +439,7 @@ impl RemoteConfig {
                 }
             }
         };
-        cfg.topology_role = match r.remote.node.topology_role {
-            parrot_config::TopologyRoleValue::Normal => crate::handshake::TopologyRole::Normal,
-            parrot_config::TopologyRoleValue::Hub => crate::handshake::TopologyRole::Hub,
-            parrot_config::TopologyRoleValue::Border => crate::handshake::TopologyRole::Border,
-            parrot_config::TopologyRoleValue::Directory => {
-                crate::handshake::TopologyRole::Directory
-            }
-        };
+        cfg.topology_role = r.remote.node.topology_role.into();
         cfg.direct_addr = r.remote.node.direct_addr.clone();
         cfg.topology.mode = r.topology.mode;
         cfg.topology.relay_fallback = r.topology.relay_fallback;

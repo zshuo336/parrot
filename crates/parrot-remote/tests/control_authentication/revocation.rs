@@ -27,6 +27,46 @@ impl Pki {
 }
 
 #[test]
+fn replacements_preflight_the_local_key_chain_name_purposes_and_crl_signatures() {
+    use parrot_remote::{handshake::TopologyRole, tls::validate_replacement};
+    let ca = Pki::new();
+    let make = |san: &str, purposes| {
+        let mut params = rcgen::CertificateParams::new(vec![san.into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "node.test");
+        params.extended_key_usages = purposes;
+        let key = rcgen::KeyPair::generate().unwrap();
+        TlsConfig {
+            cert_pem: params
+                .signed_by(&key, &ca.issuer)
+                .unwrap()
+                .pem()
+                .into_bytes(),
+            key_pem: key.serialize_pem().into_bytes(),
+            ca_pem: ca.ca.clone(),
+        }
+    };
+    let check = |tls: &TlsConfig| validate_replacement(tls, "node.test", TopologyRole::Normal);
+    let good = make("node.test", vec![]);
+    check(&good).unwrap();
+    assert!(check(&make("different.test", vec![])).is_err());
+    for purpose in [
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+    ] {
+        assert!(check(&make("node.test", vec![purpose])).is_err());
+    }
+    let other = Pki::new();
+    let mut candidate = good.clone();
+    candidate.ca_pem = other.ca.clone();
+    assert!(check(&candidate).is_err());
+    let mut candidate = good;
+    candidate.ca_pem.extend(other.crl(2020, 2099));
+    assert!(check(&candidate).is_err());
+}
+
+#[test]
 fn required_crl_survives_file_loading_and_config_resolution() {
     let pki = Pki::new();
     let cert = pki.node("local.test");

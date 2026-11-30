@@ -5,7 +5,8 @@
 //! CA bundles may include signed CRLs for full-chain checks on new connections.
 
 use rustls_pki_types::pem::{Error as PemError, PemObject};
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, sync::Arc};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls::pki_types::{
@@ -25,7 +26,52 @@ pub(crate) struct LiveCredentials<T>(std::sync::RwLock<Arc<CredentialGeneration<
 pub(crate) struct CredentialGeneration<T> {
     pub(crate) crypto: T,
     pub(crate) retired: CancellationToken,
-    has_crls: bool,
+    crls: CrlVersions,
+}
+
+/// Public revocation watermarks, suitable for storing across process restarts.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CrlVersions(BTreeMap<String, CrlVersion>);
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CrlVersion {
+    issued: i64,
+    number: Option<Vec<u8>>,
+    content: [u8; 32],
+}
+
+impl CrlVersions {
+    pub fn check_successor(&self, next: &Self) -> Result<(), RemoteError> {
+        if self
+            .0
+            .iter()
+            .all(|(issuer, old)| next.0.get(issuer).is_some_and(|new| old.permits(new)))
+        {
+            Ok(())
+        } else {
+            Err(RemoteError::Transport(
+                "credential reload requires a current, consistent CRL for every previous issuer"
+                    .into(),
+            ))
+        }
+    }
+}
+
+impl CrlVersion {
+    fn permits(&self, next: &Self) -> bool {
+        if self.content == next.content {
+            return true;
+        }
+        if next.issued < self.issued {
+            return false;
+        }
+        match (&self.number, &next.number) {
+            // Unsigned big-endian magnitudes, including RFC 5280's 20-byte integers.
+            (Some(old), Some(new)) => (new.len(), new) > (old.len(), old),
+            (Some(_), None) => false,
+            (None, _) => next.issued > self.issued,
+        }
+    }
 }
 
 impl<T> CredentialGeneration<T> {
@@ -42,11 +88,11 @@ impl<T> CredentialGeneration<T> {
 }
 
 impl<T> LiveCredentials<T> {
-    pub(crate) fn new(crypto: T, has_crls: bool) -> Self {
+    pub(crate) fn new(crypto: T, crls: CrlVersions) -> Self {
         Self(std::sync::RwLock::new(Arc::new(CredentialGeneration {
             crypto,
             retired: CancellationToken::new(),
-            has_crls,
+            crls,
         })))
     }
 
@@ -54,20 +100,16 @@ impl<T> LiveCredentials<T> {
         self.0.read().unwrap().clone()
     }
 
-    pub(crate) fn replace(&self, crypto: T, has_crls: bool) -> Result<(), RemoteError> {
+    pub(crate) fn replace(&self, crypto: T, crls: CrlVersions) -> Result<(), RemoteError> {
         let old = {
             let mut current = self.0.write().unwrap();
-            if current.has_crls && !has_crls {
-                return Err(RemoteError::Transport(
-                    "credential reload requires an X509 CRL".into(),
-                ));
-            }
+            current.crls.check_successor(&crls)?;
             std::mem::replace(
                 &mut *current,
                 Arc::new(CredentialGeneration {
                     crypto,
                     retired: CancellationToken::new(),
-                    has_crls,
+                    crls,
                 }),
             )
         };
@@ -90,12 +132,12 @@ pub struct TlsConfig {
 }
 
 impl TlsConfig {
-    pub(crate) fn has_crls(&self) -> Result<bool, RemoteError> {
-        Ok(!load_crls(&self.ca_pem)?.is_empty())
+    pub fn crl_versions(&self) -> Result<CrlVersions, RemoteError> {
+        Ok(load_crls(&self.ca_pem)?.1)
     }
     /// Require a CRL in this credential snapshot before constructing a node.
     pub fn require_crls(self) -> Result<Self, RemoteError> {
-        if !self.has_crls()? {
+        if self.crl_versions()?.0.is_empty() {
             return Err(RemoteError::Transport(
                 "required X509 CRL missing from CA bundle".into(),
             ));
@@ -196,9 +238,11 @@ fn load_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, RemoteError> {
     })
 }
 
-fn load_crls(pem: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>, RemoteError> {
+fn load_crls(
+    pem: &[u8],
+) -> Result<(Vec<CertificateRevocationListDer<'static>>, CrlVersions), RemoteError> {
     check_material_size(pem.len() as u64)?;
-    let mut issuers = std::collections::HashSet::new();
+    let mut versions = CrlVersions::default();
     let mut crls = Vec::new();
     for item in CertificateRevocationListDer::pem_slice_iter(pem) {
         if crls.len() == MAX_TLS_CERTIFICATES {
@@ -220,14 +264,23 @@ fn load_crls(pem: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>, R
         }
         // WebPKI selects the first authoritative CRL. An older entry must
         // never shadow its replacement in the same credential snapshot.
-        if !issuers.insert(parsed.issuer().as_raw().to_vec()) {
+        let version = CrlVersion {
+            issued: parsed.last_update().timestamp(),
+            number: parsed.crl_number().map(|number| number.to_bytes_be()),
+            content: Sha256::digest(parsed.tbs_cert_list.as_ref()).into(),
+        };
+        if versions
+            .0
+            .insert(hex::encode(parsed.issuer().as_raw()), version)
+            .is_some()
+        {
             return Err(RemoteError::Transport(
                 "expected one current full CRL per issuer".into(),
             ));
         }
         crls.push(der);
     }
-    Ok(crls)
+    Ok((crls, versions))
 }
 
 fn trust_roots(pem: &[u8]) -> Result<Arc<rustls::RootCertStore>, RemoteError> {
@@ -255,7 +308,7 @@ pub fn server_config(cfg: &TlsConfig) -> Result<ServerConfig, RemoteError> {
     let certs = load_certs(&cfg.cert_pem)?;
     let key = load_key(&cfg.key_pem)?;
     let roots = trust_roots(&cfg.ca_pem)?;
-    let crls = load_crls(&cfg.ca_pem)?;
+    let (crls, _) = load_crls(&cfg.ca_pem)?;
     let check_revocation = !crls.is_empty();
     let provider = crypto_provider();
     let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
@@ -283,7 +336,7 @@ pub fn client_config(cfg: &TlsConfig) -> Result<ClientConfig, RemoteError> {
     let key = load_key(&cfg.key_pem)?;
     let provider = crypto_provider();
     let roots = trust_roots(&cfg.ca_pem)?;
-    let crls = load_crls(&cfg.ca_pem)?;
+    let (crls, _) = load_crls(&cfg.ca_pem)?;
     let check_revocation = !crls.is_empty();
     let verifier =
         rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
@@ -315,19 +368,86 @@ pub fn client_connector(cfg: &TlsConfig) -> Result<TlsConnector, RemoteError> {
 }
 /// Node IDs in mTLS mode must also be usable as the TLS server name/SAN.
 pub(crate) fn validate_local_identity(cfg: &TlsConfig, node: &str) -> Result<(), RemoteError> {
-    validate_local_role(cfg, node, crate::handshake::TopologyRole::Normal)
+    cfg.validate_size()?;
+    server_name(node)?;
+    verify_node_identity(&load_certs(&cfg.cert_pem)?, node)
 }
 
-pub(crate) fn validate_local_role(
+fn server_name(node: &str) -> Result<ServerName<'static>, RemoteError> {
+    ServerName::try_from(node.to_owned()).map_err(|e| {
+        RemoteError::Transport(format!("mTLS node ID must be a valid TLS server name: {e}"))
+    })
+}
+
+/// Preflight a replacement under the node's dual-purpose cluster PKI before
+/// retiring healthy connections. The peer handshake still verifies its own chain.
+pub fn validate_replacement(
     cfg: &TlsConfig,
     node: &str,
     role: crate::handshake::TopologyRole,
 ) -> Result<(), RemoteError> {
     cfg.validate_size()?;
-    ServerName::try_from(node.to_string()).map_err(|e| {
-        RemoteError::Transport(format!("mTLS node ID must be a valid TLS server name: {e}"))
-    })?;
-    verify_node_role(&load_certs(&cfg.cert_pem)?, node, role)
+    use rustls::client::danger::ServerCertVerifier;
+    let certs = load_certs(&cfg.cert_pem)?;
+    verify_node_role(&certs, node, role)?;
+    let name = server_name(node)?;
+    let roots = trust_roots(&cfg.ca_pem)?;
+    let (crls, _) = load_crls(&cfg.ca_pem)?;
+    let provider = crypto_provider();
+    let now = rustls::pki_types::UnixTime::now();
+    rustls::sign::CertifiedKey::from_der(certs.clone(), load_key(&cfg.key_pem)?, &provider)
+        .map_err(|e| RemoteError::Transport(format!("replacement key: {e}")))?;
+    // Local chain verification only consumes the CRLs on its selected path.
+    // Preflight the signatures on other supplied issuer lists as well.
+    if !crls.is_empty() {
+        let anchors = load_certs(&cfg.ca_pem)?;
+        let issuers = anchors
+            .iter()
+            .chain(&certs[1..])
+            .map(|cert| {
+                x509_parser::parse_x509_certificate(cert.as_ref())
+                    .map(|(_, issuer)| issuer)
+                    .map_err(|_| RemoteError::Transport("invalid CRL signer certificate".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for der in &crls {
+            let (_, crl) = x509_parser::parse_x509_crl(der.as_ref())
+                .map_err(|_| RemoteError::Transport("invalid replacement CRL".into()))?;
+            if !issuers.iter().any(|issuer| {
+                issuer.subject().as_raw() == crl.issuer().as_raw()
+                    && issuer.is_ca()
+                    && issuer
+                        .key_usage()
+                        .is_ok_and(|usage| usage.is_none_or(|u| u.value.crl_sign()))
+                    && crl.verify_signature(issuer.public_key()).is_ok()
+            }) {
+                return Err(RemoteError::Transport(
+                    "missing or invalid replacement CRL signer".into(),
+                ));
+            }
+        }
+    }
+    let error = |e: rustls::Error| RemoteError::Transport(format!("replacement leaf: {e}"));
+    let server = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        roots.clone(),
+        provider.clone(),
+    )
+    .with_crls(crls.clone())
+    .enforce_revocation_expiration()
+    .build()
+    .map_err(|e| RemoteError::Transport(format!("replacement server verifier: {e}")))?;
+    server
+        .verify_server_cert(&certs[0], &certs[1..], &name, &[], now)
+        .map_err(error)?;
+    let client = WebPkiClientVerifier::builder_with_provider(roots, provider)
+        .with_crls(crls)
+        .enforce_revocation_expiration()
+        .build()
+        .map_err(|e| RemoteError::Transport(format!("replacement client verifier: {e}")))?;
+    client
+        .verify_client_cert(&certs[0], &certs[1..], now)
+        .map_err(error)?;
+    Ok(())
 }
 
 /// TCP 流 → TLS 流（connect 侧）。

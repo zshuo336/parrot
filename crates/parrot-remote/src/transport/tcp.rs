@@ -100,7 +100,7 @@ impl TcpTransport {
                         crate::tls::server_acceptor(cfg)?,
                         crate::tls::client_connector(cfg)?,
                     ),
-                    cfg.has_crls()?,
+                    cfg.crl_versions()?,
                 ))
             })
             .transpose()?;
@@ -195,7 +195,7 @@ impl super::OwnedTransport for TcpTransport {
             .tls
             .as_ref()
             .ok_or_else(|| RemoteError::Transport("credential reload requires mTLS".into()))?;
-        crate::tls::validate_local_role(
+        crate::tls::validate_replacement(
             cfg,
             &self.handshake.node_id,
             self.handshake.topology_role,
@@ -205,7 +205,7 @@ impl super::OwnedTransport for TcpTransport {
                 crate::tls::server_acceptor(cfg)?,
                 crate::tls::client_connector(cfg)?,
             ),
-            cfg.has_crls()?,
+            cfg.crl_versions()?,
         )
     }
     fn close_admission(&self) {

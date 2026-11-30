@@ -105,19 +105,34 @@ impl RunningNode {
         settings: &NodeSettings,
         options: &crate::HostOptions,
     ) -> Result<Self, NodeError> {
+        Self::start_with_credentials(settings, options, None).await
+    }
+
+    /// Start from one provisioning snapshot, before publishing readiness.
+    pub async fn start_with_credentials(
+        settings: &NodeSettings,
+        options: &crate::HostOptions,
+        credentials: Option<&parrot_remote::tls::TlsConfig>,
+    ) -> Result<Self, NodeError> {
         settings.validate()?;
         // Resolve discovery and fixed voting routes independently, under one
         // startup deadline. Multi-address DNS does not add voting members.
         let (mut cfg, peers) = tokio::time::timeout(Duration::from_secs(5), async {
-            let ordinary =
-                RemoteConfig::from_resolved_async(&settings.resolved, Duration::from_secs(5));
+            let ordinary = RemoteConfig::from_resolved_with_credentials_async(
+                &settings.resolved,
+                Duration::from_secs(5),
+                credentials,
+            );
             let directory = async {
                 if let Some(directory) = &settings.resolved.remote.directory {
                     let mut resolved = settings.resolved.clone();
                     resolved.remote.node.seeds = directory.peers.clone();
-                    let config =
-                        RemoteConfig::from_resolved_async(&resolved, Duration::from_secs(5))
-                            .await?;
+                    let config = RemoteConfig::from_resolved_with_credentials_async(
+                        &resolved,
+                        Duration::from_secs(5),
+                        credentials,
+                    )
+                    .await?;
                     Ok::<_, parrot_config::ConfigError>(config.seeds)
                 } else {
                     Ok(Vec::new())
@@ -126,6 +141,9 @@ impl RunningNode {
             tokio::try_join!(ordinary, directory)
         })
         .await??;
+        if let Some(credentials) = credentials {
+            parrot_remote::tls::validate_replacement(credentials, &cfg.node_id, cfg.topology_role)?;
+        }
         cfg.extra_caps |= parrot_remote::handshake::caps::ARTIFACTS;
         #[cfg(feature = "dylib")]
         if !options.native.is_empty() {
@@ -341,6 +359,13 @@ impl LocalLookup for EmptyLookup {
 /// Prove a Parrot handshake with the configured identity, not just a TCP backlog.
 /// This does not assert application/actor health or cluster convergence.
 pub async fn healthcheck(settings: &NodeSettings) -> Result<(), NodeError> {
+    healthcheck_with_credentials(settings, None).await
+}
+
+pub async fn healthcheck_with_credentials(
+    settings: &NodeSettings,
+    credentials: Option<&parrot_remote::tls::TlsConfig>,
+) -> Result<(), NodeError> {
     let node = &settings.resolved.remote.node;
     if node.scheme == "mem" {
         return Err("mem transport cannot be probed across processes".into());
@@ -390,7 +415,12 @@ pub async fn healthcheck(settings: &NodeSettings) -> Result<(), NodeError> {
         None
     };
     probe_config.remote.node.seeds.clear();
-    let cfg = RemoteConfig::from_resolved(&probe_config)?;
+    let cfg = RemoteConfig::from_resolved_with_credentials_async(
+        &probe_config,
+        Duration::from_secs(2),
+        credentials,
+    )
+    .await?;
     let probe = RemoteActorSystem::new(cfg, Arc::new(EmptyLookup))?;
     let result: Result<(), NodeError> = async {
         tokio::time::timeout(

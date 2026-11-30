@@ -110,7 +110,7 @@ impl QuicTransport {
             address,
             runtime_tasks,
             clients: Arc::new(std::sync::Mutex::new(Some(Default::default()))),
-            crypto: crate::tls::LiveCredentials::new(crypto, false),
+            crypto: crate::tls::LiveCredentials::new(crypto, Default::default()),
         })
     }
 
@@ -143,7 +143,7 @@ impl QuicTransport {
         if let Some(cfg) = security.credentials() {
             transport.crypto = crate::tls::LiveCredentials::new(
                 transport.crypto.current().crypto.clone(),
-                cfg.has_crls()?,
+                cfg.crl_versions()?,
             );
         }
         Ok(transport)
@@ -187,12 +187,12 @@ impl super::OwnedTransport for QuicTransport {
                 "credential reload requires mTLS".into(),
             ));
         }
-        crate::tls::validate_local_role(
+        crate::tls::validate_replacement(
             cfg,
             &self.handshake.node_id,
             self.handshake.topology_role,
         )?;
-        self.crypto.replace(mtls_crypto(cfg)?, cfg.has_crls()?)
+        self.crypto.replace(mtls_crypto(cfg)?, cfg.crl_versions()?)
     }
     fn close_admission(&self) {
         self.tasks.close_admission();
