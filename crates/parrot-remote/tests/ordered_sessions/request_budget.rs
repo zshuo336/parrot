@@ -120,6 +120,54 @@ impl LocalLookup for RelayTo {
 }
 
 #[tokio::test]
+#[ignore = "waits for the production relay expiry interval"]
+async fn relay_expiry_returns_source_quota_while_target_is_still_waiting() {
+    let ca = pki::Pki::new();
+    let config =
+        |id| RemoteConfig::tcp(id, Some("127.0.0.1:0".parse().unwrap())).with_mtls(ca.node(id), []);
+    let mut hub_config = config("hub.test");
+    hub_config.knobs = Some(parrot_remote::transport::RuntimeKnobs {
+        relay_per_source: 1,
+        ..Default::default()
+    });
+    let hub = start(hub_config, Arc::new(RelayTo("server.test"))).await;
+    let client = start(config("client.test"), Arc::new(Empty)).await;
+    let (gate, mut received) = state();
+    let target = start(config("server.test"), Arc::new(Lookup(gate.clone()))).await;
+    for peer in [&client, &target] {
+        peer.connect(&NodeAddr::tcp("hub.test", hub.local_addr().unwrap()))
+            .await
+            .unwrap();
+    }
+    let held = client.remote_ref("parrot://hub.test/held").unwrap();
+    let held = tokio::spawn(async move {
+        held.send_with_timeout(Box::new(Echo(vec![1])), Some(Duration::from_secs(90)))
+            .await
+    });
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(wait, gate.entered.notified())
+        .await
+        .unwrap();
+    let next = client.remote_ref("parrot://hub.test/ack-work").unwrap();
+    assert!(
+        matches!(next.deliver_with_ack(Box::new(Work(2)), wait).await,
+        Err(ActorError::InternalError(detail)) if detail.starts_with("remote overloaded:"))
+    );
+    assert!(
+        matches!(held.await.unwrap(), Err(ActorError::TimeoutDetail(detail)) if detail == "relay expired")
+    );
+    assert!(hub.ingress.relay_table.is_empty());
+    next.deliver_with_ack(Box::new(Work(3)), wait)
+        .await
+        .unwrap();
+    seen(&mut received, 3).await;
+    gate.resume.notify_one();
+    for peer in [&client, &hub, &target] {
+        peer.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn pending_relay_quota_follows_the_source_across_a_shared_hop() {
     let ca = pki::Pki::new();
     let tcp =
