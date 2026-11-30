@@ -908,6 +908,63 @@ async fn legacy_completion_capability_cannot_be_mistaken_for_transactional_suppo
     peer.shutdown().await;
 }
 #[tokio::test]
+async fn local_admission_precedes_completion_and_storage_failure_prevents_the_callback() {
+    let dir = Scratch::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut owner = TransactionalInbox::open(
+        &dir.0,
+        "receiver",
+        "/state",
+        Bytes::copy_from_slice(&0u64.to_le_bytes()),
+        InboxLimits::default(),
+        move |prior, m| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            gate.recv_timeout(Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+            add(prior, m)
+        },
+    )
+    .await
+    .unwrap();
+    let handle = owner.handle();
+    let accepted = handle.accept(message(1)).await.unwrap();
+    assert_eq!(handle.snapshot().revision, 0);
+    let mut completed = Box::pin(accepted.completed());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut completed)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    completed.await.unwrap();
+    assert_eq!(value(&handle.snapshot().state), 7);
+    // A duplicate can complete using the committed snapshot without any write.
+    std::fs::write(dir.0.join("inbox.next"), b"prevent admission").unwrap();
+    handle
+        .accept(message(1))
+        .await
+        .unwrap()
+        .completed()
+        .await
+        .unwrap();
+    assert!(matches!(
+        handle.accept(message(3)).await,
+        Err(InboxError::Gap { .. })
+    ));
+    assert!(matches!(
+        handle.accept(message(2)).await,
+        Err(InboxError::Storage(_))
+    ));
+    assert!(matches!(owner.close().await, Err(InboxError::Storage(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut owner = inbox(&dir, "receiver").await;
+    assert_eq!(owner.handle().snapshot().revision, 1);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_waiter_does_not_interrupt_a_started_atomic_commit() {
     let dir = Scratch::new();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -1056,11 +1113,41 @@ fn partial_snapshot_write_never_publishes_half_a_business_dedup_transaction() {
         .build()
         .unwrap()
         .block_on(async {
-            let mut owner = inbox(&dir, "receiver").await;
-            assert_eq!(value(&owner.handle().snapshot().state), 7);
-            assert_eq!(owner.handle().snapshot().revision, 1);
+            let path = dir.0.join("inbox.state");
+            let pending = std::fs::read(&path).unwrap();
+            // The admitted "large" input survives both the failed write and an
+            // unsuccessful replay by a receiver with an incompatible transition.
+            assert!(matches!(
+                TransactionalInbox::open(
+                    &dir.0,
+                    "receiver",
+                    "/state",
+                    Bytes::new(),
+                    InboxLimits::default(),
+                    add
+                )
+                .await,
+                Err(InboxError::Business(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), pending);
+            let mut owner = TransactionalInbox::open(
+                &dir.0,
+                "receiver",
+                "/state",
+                Bytes::new(),
+                InboxLimits::default(),
+                |prior, m| {
+                    assert_eq!(value(prior), 7);
+                    assert_eq!((m.type_key.as_str(), m.sequence), ("large", 2));
+                    Ok(vec![0; 4096].into())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(owner.handle().snapshot().revision, 2);
+            assert_eq!(owner.handle().snapshot().state.as_ref(), &[0; 4096]);
             owner.handle().apply(message(2)).await.unwrap();
-            assert_eq!(value(&owner.handle().snapshot().state), 14);
+            assert_eq!(owner.handle().snapshot().revision, 2);
             owner.close().await.unwrap();
         });
 }

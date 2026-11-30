@@ -451,36 +451,60 @@ async fn failed_commit_records_error_without_claiming_durable_completion() {
     let events = Events::default();
     let recorder = TraceRecorder::new(8).unwrap();
     let root = recorder.root();
+    let next = directory.0.join("inbox.next");
+    let business = transition(events.clone());
     let mut inbox = bounded(TransactionalInbox::open(
         &directory.0,
         "receiver",
         "/state",
         initial(),
         InboxLimits::default(),
-        transition(events.clone()),
+        move |state, message| {
+            // Admission already owns the snapshot. Fail the subsequent commit.
+            std::fs::write(&next, b"preserved fault injection").unwrap();
+            business(state, message)
+        },
     ))
     .await
     .unwrap();
     let handle = inbox.handle();
-    // Force the real create_new storage boundary to reject its next snapshot.
-    let next = directory.0.join("inbox.next");
-    assert!(!next.exists());
-    std::fs::write(next, b"preserved fault injection").unwrap();
-    assert!(bounded(root.in_scope(|| handle.apply(message(1, "add"))))
+    let accepted = bounded(root.in_scope(|| handle.accept(message(1, "add"))))
         .await
-        .is_err());
+        .unwrap();
+    assert!(bounded(accepted.completed()).await.is_err());
     assert!(bounded(inbox.close()).await.is_err());
     assert_eq!(handle.snapshot().revision, 0);
     assert_eq!(&handle.snapshot().state[..], &0u64.to_le_bytes());
     assert!(handle.snapshot().closed);
-    let events = events.lock().unwrap();
-    assert_eq!(events.len(), 2);
-    assert_child(events[0].1.as_ref().unwrap(), &root);
+    {
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_child(events[0].1.as_ref().unwrap(), &root);
+    }
     recorder.close();
     let snapshot = recorder.drain();
     assert!(snapshot.terminal);
     assert_eq!(snapshot.records.len(), 1);
     assert_eq!(snapshot.records[0].status, SpanStatus::Error);
+
+    let recovered_events = Events::default();
+    let mut reopened = bounded(TransactionalInbox::open(
+        &directory.0,
+        "receiver",
+        "/state",
+        initial(),
+        InboxLimits::default(),
+        transition(recovered_events.clone()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(reopened.handle().snapshot().revision, 1);
+    assert_eq!(&reopened.handle().snapshot().state[..], &1u64.to_le_bytes());
+    bounded(reopened.close()).await.unwrap();
+    assert_child(
+        recovered_events.lock().unwrap()[0].1.as_ref().unwrap(),
+        &root,
+    );
 }
 
 struct NetworkLookup(Arc<dyn parrot_remote::durable::DurableReceiver>);

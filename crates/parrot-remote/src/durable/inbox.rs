@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+mod snapshot;
 mod unwind;
 use unwind::{drop_catching, Transition};
 
@@ -92,7 +93,16 @@ struct Command {
     context: Option<parrot_api::trace::TraceContext>,
     queued: Phase,
     _budget: OwnedSemaphorePermit,
+    accepted: oneshot::Sender<Result<(), InboxError>>,
     reply: oneshot::Sender<Result<(), InboxError>>,
+}
+/// A durable local admission. The business transition can still reject the input.
+pub struct InboxCompletion(oneshot::Receiver<Result<(), InboxError>>);
+impl InboxCompletion {
+    /// Dropping this waiter does not revoke admission.
+    pub async fn completed(self) -> Result<(), InboxError> {
+        self.0.await.map_err(|_| InboxError::Closed)?
+    }
 }
 #[derive(Clone)]
 pub struct InboxHandle {
@@ -114,6 +124,16 @@ impl InboxHandle {
         &self,
         message: DurableEnvelope,
     ) -> impl std::future::Future<Output = Result<(), InboxError>> + '_ {
+        let acceptance = self.accept(message);
+        async move { acceptance.await?.completed().await }
+    }
+
+    /// Wait until this inbox owns a recoverable copy or already has a committed
+    /// watermark for this sequence. Only completion authorizes a wire receipt.
+    pub fn accept(
+        &self,
+        message: DurableEnvelope,
+    ) -> impl std::future::Future<Output = Result<InboxCompletion, InboxError>> + '_ {
         parrot_api::trace::capture(async move {
             if self.pid != std::process::id() || self.stop.is_cancelled() {
                 return Err(InboxError::Closed);
@@ -134,6 +154,7 @@ impl InboxHandle {
                 payload: Bytes::copy_from_slice(&message.payload),
                 ..message
             };
+            let (accepted, admission) = oneshot::channel();
             let (tx, rx) = oneshot::channel();
             let span = tracing::trace_span!(target: TARGET, "inbox.request",
             source = %message.source, session = %message.session,
@@ -145,15 +166,17 @@ impl InboxHandle {
                 span,
                 queued,
                 _budget: budget,
+                accepted,
                 reply: tx,
             });
-            rx.await.map_err(|_| {
+            admission.await.map_err(|_| {
                 self.status
                     .borrow()
                     .terminal_error
                     .clone()
                     .unwrap_or(InboxError::Closed)
-            })?
+            })??;
+            Ok(InboxCompletion(rx))
         })
     }
 }
@@ -226,7 +249,16 @@ impl TransactionalInbox {
                 .name("parrot-inbox".into())
                 .spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut store = Store::open(directory, node, path, initial, limits)?;
+                        let (mut store, pending) =
+                            Store::open(directory, node, path, initial, limits)?;
+                        if let Some(pending) = pending {
+                            let saved = store.prepare(&pending.message)?.ok_or_else(|| {
+                                InboxError::Storage("pending sequence already committed".into())
+                            })?;
+                            parrot_api::trace::in_scope(pending.context, || {
+                                store.commit(saved, &pending.message, transition.value())
+                            })?;
+                        }
                         status_tx.send_replace(store.view());
                         let _ = ready_tx.send(());
                         loop {
@@ -240,17 +272,18 @@ impl TransactionalInbox {
                             let Some(cmd) = cmd else {
                                 break;
                             };
-                            if cmd.reply.is_closed() {
+                            if cmd.accepted.is_closed() {
                                 continue;
                             }
                             cmd.queued.finish(true);
                             let timing = Phase::new(cmd.span.clone(), "inbox.transaction");
-                            let result = parrot_api::trace::in_scope(cmd.context.clone(), || {
-                                cmd.span
-                                    .in_scope(|| store.apply(&cmd.message, transition.value()))
+                            let result = parrot_api::trace::in_scope(cmd.context, || {
+                                cmd.span.in_scope(|| {
+                                    store.process(&cmd.message, cmd.accepted, transition.value())
+                                })
                             });
                             timing.finish(result.is_ok());
-                            let fatal = store.failed;
+                            let fatal = matches!(&result, Err(InboxError::Storage(_)));
                             if result.is_ok() {
                                 status_tx.send_replace(store.view());
                             }
@@ -361,7 +394,6 @@ struct Store {
     directory: PathBuf,
     saved: Saved,
     limits: InboxLimits,
-    failed: bool,
     owner: WalOwner,
 }
 const INITIALIZING: &[u8] = b"PINBOX-INIT1";
@@ -408,7 +440,7 @@ impl Store {
         path: String,
         initial: Bytes,
         limits: InboxLimits,
-    ) -> Result<Self, InboxError> {
+    ) -> Result<(Self, Option<snapshot::Pending>), InboxError> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -430,22 +462,12 @@ impl Store {
             ));
         }
         let next = directory.join("inbox.next");
-        let (saved, recovered) = match std::fs::symlink_metadata(&main) {
+        let (saved, pending, recovered) = match std::fs::symlink_metadata(&main) {
             Ok(_) => {
                 let file = open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?;
-                let mut bytes = Vec::new();
-                file.take(limits.max_snapshot_bytes as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(storage)?;
-                if bytes.len() < 12
-                    || bytes.len() > limits.max_snapshot_bytes
-                    || &bytes[..8] != b"PINBOX1\0"
-                    || crc32(&bytes[12..]) != u32::from_le_bytes(bytes[8..12].try_into().unwrap())
-                {
-                    return Err(InboxError::Storage("corrupt inbox snapshot".into()));
-                }
+                let (bytes, pending) = snapshot::read(file, limits)?;
                 let saved: Saved = parrot_api::message::serde_remote_deserialize_with_limits(
-                    &bytes[12..],
+                    &bytes,
                     parrot_api::message::RemoteDecodeLimits {
                         max_payload_bytes: limits.max_snapshot_bytes,
                         // Saved and its six fields cost seven serde visits;
@@ -463,7 +485,7 @@ impl Store {
                         "saved receiver binding mismatch".into(),
                     ));
                 }
-                (saved, true)
+                (saved, pending, true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if marker != INITIALIZING {
@@ -489,16 +511,16 @@ impl Store {
                         state: initial,
                         streams: BTreeMap::new(),
                     },
+                    None,
                     false,
                 )
             }
             Err(e) => return Err(storage(e)),
         };
-        let mut store = Self {
+        let store = Self {
             directory,
             saved,
             limits,
-            failed: false,
             owner,
         };
         store.validate(&store.saved)?;
@@ -523,7 +545,7 @@ impl Store {
                 .map_err(storage)?;
             sync_dir(&store.directory).map_err(InboxError::Storage)?;
         } else {
-            store.write(&store.saved.clone())?;
+            store.write(&store.saved, snapshot::Write::Commit)?;
         }
         // Publish the committed lock format only after the snapshot and its
         // directory entry are durable. Re-sync on recovery after any sync error.
@@ -531,7 +553,7 @@ impl Store {
             store.owner.file.set_len(0).map_err(storage)?;
         }
         store.owner.file.sync_all().map_err(storage)?;
-        Ok(store)
+        Ok((store, pending))
     }
     fn validate(&self, saved: &Saved) -> Result<(), InboxError> {
         let mut size = 0usize;
@@ -565,17 +587,14 @@ impl Store {
             ..Default::default()
         }
     }
-    fn apply<F>(&mut self, message: &DurableEnvelope, transition: &F) -> Result<(), InboxError>
-    where
-        F: Fn(&[u8], &DurableEnvelope) -> Result<Bytes, String>,
-    {
+    fn prepare(&self, message: &DurableEnvelope) -> Result<Option<Saved>, InboxError> {
         if message.receiver != self.saved.node || message.path != self.saved.path {
             return Err(InboxError::Invalid("receiver binding mismatch".into()));
         }
         let key = (message.source.clone(), message.session.clone());
         let watermark = self.saved.streams.get(&key).copied().unwrap_or(0);
         if message.sequence <= watermark {
-            return Ok(());
+            return Ok(None);
         }
         let next = watermark
             .checked_add(1)
@@ -593,6 +612,45 @@ impl Store {
             .revision
             .checked_add(1)
             .ok_or_else(|| InboxError::Invalid("revision exhausted".into()))?;
+        Ok(Some(saved))
+    }
+
+    fn process<F>(
+        &mut self,
+        message: &DurableEnvelope,
+        accepted: oneshot::Sender<Result<(), InboxError>>,
+        transition: &F,
+    ) -> Result<(), InboxError>
+    where
+        F: Fn(&[u8], &DurableEnvelope) -> Result<Bytes, String>,
+    {
+        let admission = self.prepare(message).and_then(|prepared| {
+            if prepared.is_some() {
+                self.write(&self.saved, snapshot::Write::Accept(message))?;
+            }
+            Ok(prepared)
+        });
+        let _ = accepted.send(admission.as_ref().map(|_| ()).map_err(Clone::clone));
+        let Some(saved) = admission? else {
+            return Ok(());
+        };
+        let result = self.commit(saved, message, transition);
+        if matches!(&result, Err(InboxError::Business(_) | InboxError::Capacity)) {
+            // Publish a live rejection only after releasing the durable slot.
+            self.write(&self.saved, snapshot::Write::Reject)?;
+        }
+        result
+    }
+
+    fn commit<F>(
+        &mut self,
+        mut saved: Saved,
+        message: &DurableEnvelope,
+        transition: &F,
+    ) -> Result<(), InboxError>
+    where
+        F: Fn(&[u8], &DurableEnvelope) -> Result<Bytes, String>,
+    {
         // Only new, admissible transactions get a child record. Duplicates,
         // gaps and pre-transition budget rejection do not fabricate execution.
         let context = parrot_api::trace::TraceContext::current().map(|parent| parent.child());
@@ -616,7 +674,7 @@ impl Store {
                 self.validate(&saved)?;
                 // Tight-copy user output to avoid retaining a huge sliced allocation.
                 saved.state = Bytes::copy_from_slice(&saved.state);
-                self.write(&saved)?;
+                self.write(&saved, snapshot::Write::Commit)?;
                 self.saved = saved;
                 Ok(())
             })();
@@ -631,37 +689,33 @@ impl Store {
         })
     }
 
-    fn write(&mut self, saved: &Saved) -> Result<(), InboxError> {
+    fn write(&self, saved: &Saved, operation: snapshot::Write<'_>) -> Result<(), InboxError> {
         let mut counter = super::SizeCounter {
             size: 12,
             cap: self.limits.max_snapshot_bytes,
         };
         bincode::serde::encode_into_std_write(saved, &mut counter, bincode::config::standard())
             .map_err(|_| InboxError::Capacity)?;
-        let body = bincode::serde::encode_to_vec(saved, bincode::config::standard())
+        let state = bincode::serde::encode_to_vec(saved, bincode::config::standard())
             .map_err(|e| InboxError::Storage(e.to_string()))?;
-        let result = (|| {
-            let next = self.directory.join("inbox.next");
-            let mut file = open_regular(&next, OpenKind::New).map_err(InboxError::Storage)?;
-            file.write_all(b"PINBOX1\0")
-                .and_then(|_| file.write_all(&crc32(&body).to_le_bytes()))
-                .and_then(|_| file.write_all(&body))
-                .map_err(storage)?;
-            let timing = Phase::new(tracing::Span::current(), "inbox.file_sync");
-            let result = file.sync_all().map_err(storage);
-            timing.finish(result.is_ok());
-            result?;
-            std::fs::rename(next, self.directory.join("inbox.state")).map_err(storage)?;
-            let timing = Phase::new(tracing::Span::current(), "inbox.directory_sync");
-            let result = sync_dir(&self.directory).map_err(InboxError::Storage);
-            timing.finish(result.is_ok());
-            result?;
-            Ok(())
-        })();
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        let (magic, body) = operation.encode(state)?;
+        let (file_phase, dir_phase) = operation.phases();
+        let next = self.directory.join("inbox.next");
+        let mut file = open_regular(&next, OpenKind::New).map_err(InboxError::Storage)?;
+        file.write_all(magic)
+            .and_then(|_| file.write_all(&crc32(&body).to_le_bytes()))
+            .and_then(|_| file.write_all(&body))
+            .map_err(storage)?;
+        let timing = Phase::new(tracing::Span::current(), file_phase);
+        let result = file.sync_all().map_err(storage);
+        timing.finish(result.is_ok());
+        result?;
+        std::fs::rename(next, self.directory.join("inbox.state")).map_err(storage)?;
+        let timing = Phase::new(tracing::Span::current(), dir_phase);
+        let result = sync_dir(&self.directory).map_err(InboxError::Storage);
+        timing.finish(result.is_ok());
+        result?;
+        Ok(())
     }
 }
 fn storage(error: std::io::Error) -> InboxError {

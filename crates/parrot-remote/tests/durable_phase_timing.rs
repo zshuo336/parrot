@@ -369,6 +369,9 @@ fn healthy(rows: &[Fields], sessions: &[&str]) {
         }
         let file = single("inbox.file_sync");
         let directory = single("inbox.directory_sync");
+        let admitted_file = single("inbox.accept_file_sync");
+        let admitted_dir = single("inbox.accept_directory_sync");
+        assert!(admitted_file.finish < admitted_dir.start && admitted_dir.finish < file.start);
         let ack = single("outbox.ack_sync");
         assert_eq!(
             file.fields["diagnostic_span_id"],

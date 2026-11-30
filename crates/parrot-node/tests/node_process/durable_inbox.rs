@@ -119,12 +119,10 @@ async fn acknowledged(outbox: &DurableOutbox, last: u64) {
     assert_eq!(handle.status().pending, 0);
 }
 
-#[tokio::test]
-async fn packaged_inbox_replays_offline_wal_and_commits_each_sequence_once_after_restart() {
-    let f = Fixture::new();
-    let (ca, issuer) = certificate_authority(&f);
-    node_credentials(&f, &ca, &issuer, "store.test", 1);
-    let identity = node_credentials(&f, &ca, &issuer, "orders.test", 2);
+fn mtls(f: &Fixture) -> (PathBuf, parrot_remote::tls::TlsConfig) {
+    let (ca, issuer) = certificate_authority(f);
+    node_credentials(f, &ca, &issuer, "store.test", 1);
+    let identity = node_credentials(f, &ca, &issuer, "orders.test", 2);
     let file = f.config(
         r#"
 [remote.node]
@@ -138,6 +136,13 @@ ca_path = "ca.pem"
 "/user/durable-counter" = ["orders.test"]
 "#,
     );
+    (file, identity)
+}
+
+#[tokio::test]
+async fn packaged_inbox_replays_offline_wal_and_commits_each_sequence_once_after_restart() {
+    let f = Fixture::new();
+    let (file, identity) = mtls(&f);
     let state = f.0.join("inbox");
     let launch = |addr: &str| {
         f.command()
@@ -205,4 +210,99 @@ ca_path = "ca.pem"
     assert_eq!((view.revision, view.streams), (3, 1));
     assert_eq!(view.state.as_ref(), 22u64.to_le_bytes());
     recovered.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn packaged_node_finishes_a_killed_receivers_admission_with_the_sender_offline() {
+    use parrot_node::{configuration::NodeSettings, runtime::RunningNode, HostOptions};
+    use std::os::unix::process::ExitStatusExt;
+    const CHILD: &str = "PARROT_TEST_STALLED_INBOX";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let directory = PathBuf::from(directory);
+        let marker = directory.join("entered");
+        let inbox = TransactionalInbox::open(
+            directory.join("inbox"),
+            "store.test",
+            ROUTE,
+            0u64.to_le_bytes().to_vec().into(),
+            InboxLimits::default(),
+            move |_, _| {
+                std::fs::write(&marker, b"before commit").unwrap();
+                loop {
+                    std::thread::park();
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let node = RunningNode::start_with_inboxes(
+            &NodeSettings::load().unwrap(),
+            &HostOptions::default(),
+            None,
+            vec![inbox],
+        )
+        .await
+        .unwrap();
+        println!("PARROT_NODE_READY={}", node.remote.local_addr().unwrap());
+        std::future::pending::<()>().await;
+        return;
+    }
+    let f = Fixture::new();
+    let (file, identity) = mtls(&f);
+    let mut target = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "durable_inbox::packaged_node_finishes_a_killed_receivers_admission_with_the_sender_offline", "--nocapture"])
+        .env(CHILD, &f.0).env("PARROT_CONFIG", &file).env("PARROT_BIND", "127.0.0.1:0")
+        .env("PARROT_ACTORS", "").current_dir(&f.0).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let addr = exited_or_ready(&mut target).await.unwrap().parse().unwrap();
+    let source = RemoteActorSystem::new(
+        RemoteConfig::tcp("orders.test", None).with_mtls(identity, []),
+        Arc::new(EmptyLookup),
+    )
+    .unwrap();
+    source.start().await.unwrap();
+    let sender_dir = f.0.join("outbox");
+    let mut outbox = open_outbox(&sender_dir, &source, addr).await;
+    let delta = parrot_api::message::serde_remote_serialize(&NInc(37)).unwrap();
+    assert_eq!(outbox.handle().enqueue(KEY, &delta).await.unwrap(), 1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.0.join("entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(outbox.handle().status().last_acked, 0);
+    outbox.close().await.unwrap();
+    source.shutdown().await.unwrap();
+    std::fs::remove_dir_all(sender_dir).unwrap();
+    target.kill().await.unwrap();
+    assert_eq!(finish(&mut target).await.signal(), Some(9));
+
+    let state = f.0.join("inbox");
+    let mut restarted = f
+        .command()
+        .env("PARROT_CONFIG", file)
+        .env("PARROT_DURABLE_COUNTER_DIR", &state)
+        .spawn()
+        .unwrap();
+    exited_or_ready(&mut restarted)
+        .await
+        .expect("receiver replay before READY");
+    restarted.kill().await.unwrap();
+    assert_eq!(finish(&mut restarted).await.signal(), Some(9));
+    let mut owner = TransactionalInbox::open(
+        &state,
+        "store.test",
+        ROUTE,
+        bytes::Bytes::new(),
+        InboxLimits::default(),
+        |_, _| Err("already committed before READY".into()),
+    )
+    .await
+    .unwrap();
+    let view = owner.handle().snapshot();
+    assert_eq!((view.revision, view.streams), (1, 1));
+    assert_eq!(view.state.as_ref(), 37u64.to_le_bytes());
+    owner.close().await.unwrap();
 }

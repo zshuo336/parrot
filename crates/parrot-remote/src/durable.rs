@@ -814,7 +814,8 @@ mod submission;
 pub use envelope::{DurableEnvelope, DURABLE_KEY, DURABLE_RECEIPT_KEY};
 mod inbox;
 pub use inbox::{
-    DurableReceiver, InboxError, InboxHandle, InboxLimits, InboxSnapshot, TransactionalInbox,
+    DurableReceiver, InboxCompletion, InboxError, InboxHandle, InboxLimits, InboxSnapshot,
+    TransactionalInbox,
 };
 
 mod outbox;
