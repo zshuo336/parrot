@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::FrameSender;
+use super::{outbound_queue::Charge, FrameSender, Queued};
 use crate::frame::{flags, frame_type, BatchLayout, Frame};
 use std::time::Duration;
 use tokio::{sync::mpsc, time::Instant};
@@ -14,9 +14,10 @@ pub(super) struct TellBatcher {
     ordered: bool,
     max_body: u32,
     members: Vec<Frame>,
+    charge: Option<Charge>,
     layout: BatchLayout,
     deadline: Instant,
-    next: Option<Frame>,
+    next: Option<Queued>,
 }
 
 impl TellBatcher {
@@ -26,6 +27,7 @@ impl TellBatcher {
             ordered: link.supports_ordered_batch(),
             max_body: link.max_frame_len,
             members: Vec::new(),
+            charge: None,
             layout: BatchLayout::new(),
             deadline: Instant::now(),
             next: None,
@@ -46,7 +48,7 @@ impl TellBatcher {
         }
     }
 
-    pub(super) async fn recv(&mut self, rx: &mut mpsc::Receiver<Frame>) -> Option<Frame> {
+    pub(super) async fn recv(&mut self, rx: &mut mpsc::Receiver<Queued>) -> Option<Queued> {
         if !self.enabled {
             return rx.recv().await;
         }
@@ -55,11 +57,17 @@ impl TellBatcher {
                 Some(frame) => frame,
                 None => rx.recv().await?,
             };
-            if !self.eligible(&first) || self.layout.push(&first, &first, self.max_body).is_err() {
+            if !self.eligible(&first.frame)
+                || self
+                    .layout
+                    .push(&first.frame, &first.frame, self.max_body)
+                    .is_err()
+            {
                 return Some(first);
             }
             self.deadline = Instant::now() + WINDOW;
-            self.members.push(first);
+            self.charge = first.charge;
+            self.members.push(first.frame);
         }
         while self.members.len() < MAX_MEMBERS {
             // A synchronous admission must never incur a batching timer per hop.
@@ -76,15 +84,25 @@ impl TellBatcher {
                 }
             };
             let first = &self.members[0];
-            if !self.eligible(&frame)
-                || first.header.hop_count != frame.header.hop_count
-                || first.header.hop_limit != frame.header.hop_limit
-                || self.layout.push(first, &frame, self.max_body).is_err()
+            if !self.eligible(&frame.frame)
+                || first.header.hop_count != frame.frame.header.hop_count
+                || first.header.hop_limit != frame.frame.header.hop_limit
+                || self
+                    .layout
+                    .push(first, &frame.frame, self.max_body)
+                    .is_err()
             {
                 self.next = Some(frame);
                 break;
             }
-            self.members.push(frame);
+            if let Some(next) = frame.charge {
+                if let Some(current) = &mut self.charge {
+                    current.merge(next);
+                } else {
+                    self.charge = Some(next);
+                }
+            }
+            self.members.push(frame.frame);
         }
         let frame = if self.members.len() == 1 {
             self.members.pop().expect("one buffered frame")
@@ -94,7 +112,10 @@ impl TellBatcher {
             frame
         };
         self.layout = BatchLayout::new();
-        Some(frame)
+        Some(Queued {
+            frame,
+            charge: self.charge.take(),
+        })
     }
 }
 
@@ -108,36 +129,72 @@ mod tests {
     fn buffer(
         caps: u32,
         max_body: u32,
-    ) -> (TellBatcher, mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+    ) -> (TellBatcher, mpsc::Sender<Queued>, mpsc::Receiver<Queued>) {
         let (tx, rx) = mpsc::channel(128);
-        let mut link = FrameSender::capability_test_sender(tx.clone(), "peer", caps);
+        let mut link = FrameSender::capability_test_sender(mpsc::channel(1).0, "peer", caps);
         link.max_frame_len = max_body;
         (TellBatcher::new(&link), tx, rx)
     }
     fn sample(n: u8) -> Frame {
         Frame::tell("/a", "t", Bytes::from(vec![n]))
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_batch_and_incompatible_lookahead_keep_individual_charges() {
+        use super::super::{OutboundBudget, RemoteError, RuntimeKnobs, Writer};
+        let budget = OutboundBudget::new(RuntimeKnobs {
+            outbound_frames: 3,
+            ..Default::default()
+        });
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut link = FrameSender::with_writer(Writer::Managed(tx, budget), None);
+        link.negotiated_capabilities = caps::BATCH_FRAMES;
+        let mut batch = TellBatcher::new(&link);
+        link.send(sample(1)).await.unwrap();
+        assert!(batch.recv(&mut rx).now_or_never().is_none());
+        link.send(sample(2)).await.unwrap();
+        let urgent = Frame::heartbeat();
+        link.send_frame_sync(urgent.clone()).unwrap();
+        let group = batch.recv(&mut rx).await.unwrap();
+        assert_eq!(group.frame.iter_batch().unwrap(), [sample(1), sample(2)]);
+        assert!(matches!(
+            link.send(sample(3)).await,
+            Err(RemoteError::OutboundFull)
+        ));
+        drop(group);
+        let a = link.reserve(&sample(3)).await.unwrap();
+        let b = link.reserve(&sample(4)).await.unwrap();
+        assert!(matches!(
+            link.send_frame_sync(sample(5)),
+            Err(RemoteError::OutboundFull)
+        ));
+        let next = batch.recv(&mut rx).await.unwrap();
+        assert_eq!(next.frame, urgent);
+        drop(next);
+        link.send(sample(5)).await.unwrap();
+        drop((a, b));
+    }
     #[tokio::test(start_paused = true)]
     async fn cancelled_poll_keeps_first_deadline_and_sixty_four_flush_without_wait() {
         let (mut batch, tx, mut rx) = buffer(caps::BATCH_FRAMES, 2048);
-        tx.try_send(sample(1)).unwrap();
+        tx.try_send(sample(1).into()).unwrap();
         assert!(batch.recv(&mut rx).now_or_never().is_none());
         tokio::time::advance(Duration::from_millis(4)).await;
-        tx.try_send(sample(2)).unwrap();
+        tx.try_send(sample(2).into()).unwrap();
         assert!(batch.recv(&mut rx).now_or_never().is_none());
         tokio::time::advance(Duration::from_millis(1)).await;
         let frame = batch.recv(&mut rx).now_or_never().unwrap().unwrap();
-        assert_eq!(frame.iter_batch().unwrap(), [sample(1), sample(2)]);
+        assert_eq!(frame.frame.iter_batch().unwrap(), [sample(1), sample(2)]);
         for n in 0..65 {
-            tx.try_send(sample(n)).unwrap();
+            tx.try_send(sample(n).into()).unwrap();
         }
         let frame = batch.recv(&mut rx).now_or_never().unwrap().unwrap();
         assert_eq!(
-            frame.iter_batch().unwrap(),
+            frame.frame.iter_batch().unwrap(),
             (0..64).map(sample).collect::<Vec<_>>()
         );
         drop(tx);
-        assert_eq!(batch.recv(&mut rx).await, Some(sample(64)));
+        assert_eq!(batch.recv(&mut rx).await.unwrap().frame, sample(64));
         assert!(batch.recv(&mut rx).await.is_none());
     }
 
@@ -158,20 +215,32 @@ mod tests {
             sample(6),
             hopped.clone(),
         ] {
-            tx.try_send(f).unwrap();
+            tx.try_send(f.into()).unwrap();
         }
         drop(tx);
         assert_eq!(
-            batch.recv(&mut rx).await.unwrap().iter_batch().unwrap(),
+            batch
+                .recv(&mut rx)
+                .await
+                .unwrap()
+                .frame
+                .iter_batch()
+                .unwrap(),
             [sample(1), sample(2)]
         );
-        assert_eq!(batch.recv(&mut rx).await, Some(sample(3)));
-        assert_eq!(batch.recv(&mut rx).await, Some(urgent));
+        assert_eq!(batch.recv(&mut rx).await.unwrap().frame, sample(3));
+        assert_eq!(batch.recv(&mut rx).await.unwrap().frame, urgent);
         assert_eq!(
-            batch.recv(&mut rx).await.unwrap().iter_batch().unwrap(),
+            batch
+                .recv(&mut rx)
+                .await
+                .unwrap()
+                .frame
+                .iter_batch()
+                .unwrap(),
             [sample(5), sample(6)]
         );
-        assert_eq!(batch.recv(&mut rx).await, Some(hopped));
+        assert_eq!(batch.recv(&mut rx).await.unwrap().frame, hopped);
     }
 
     #[tokio::test]
@@ -196,11 +265,11 @@ mod tests {
             let link = FrameSender::capability_test_sender(tx.clone(), "peer", caps);
             let mut batch = TellBatcher::new(&link);
             let (queue, mut rx) = mpsc::channel(4);
-            queue.try_send(ordinary.clone()).unwrap();
-            queue.try_send(ordinary.clone()).unwrap();
+            queue.try_send(ordinary.clone().into()).unwrap();
+            queue.try_send(ordinary.clone().into()).unwrap();
             drop(queue);
             let first = batch.recv(&mut rx).await.unwrap();
-            assert_eq!(first.is_ordered_batch(), plain);
+            assert_eq!(first.frame.is_ordered_batch(), plain);
             assert_eq!(link.check_negotiated_features(&mixed).is_ok(), actors);
         }
     }

@@ -454,6 +454,8 @@ impl RemoteConfig {
             heartbeat_interval: Duration::from_millis(r.remote.transport.heartbeat_interval_ms),
             heartbeat_max_loss: r.remote.transport.heartbeat_max_loss,
             outbound_queue: r.remote.transport.outbound_queue,
+            outbound_frames: r.remote.transport.outbound_frames,
+            outbound_bytes: r.remote.transport.outbound_bytes,
             inbound_ask_capacity: r.remote.transport.inbound_ask_capacity,
             inbound_ask_bytes: r.remote.transport.inbound_ask_bytes,
             inbound_ask_per_source: r.remote.transport.inbound_ask_per_source,
@@ -710,6 +712,8 @@ impl RemoteConfig {
         for (name, limit) in [
             ("connection_capacity", k.connection_capacity),
             ("handshake_capacity", k.handshake_capacity),
+            ("outbound_frames", k.outbound_frames),
+            ("outbound_bytes", k.outbound_bytes),
             ("inbound_ask_per_source", k.inbound_ask_per_source),
             ("relay_capacity", k.relay_capacity),
             ("relay_per_source", k.relay_per_source),

@@ -2554,6 +2554,15 @@ impl Ingress {
         // fast replies and cancellation cannot race map insertion.
         let permit = match tokio::time::timeout(self.relay_table.ttl, sender.reserve(&fwd)).await {
             Ok(Ok(permit)) => permit,
+            Ok(Err(error @ crate::error::RemoteError::OutboundFull)) => {
+                back.send_reply(Frame::reply_err(
+                    orig_cid,
+                    &frame.path,
+                    ErrCode::Overloaded,
+                    &error.to_string(),
+                ));
+                return Some(ErrCode::Overloaded);
+            }
             Ok(Err(crate::error::RemoteError::Frame(error))) => {
                 let code = error.to_errcode();
                 back.send_reply(Frame::reply_err(

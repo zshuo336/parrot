@@ -768,7 +768,10 @@ mod tests {
                 inbound,
                 on_disconnect: Arc::new(|_| {}),
                 shutdown: shutdown.subscribe(),
-                knobs: None,
+                knobs: Some(crate::transport::RuntimeKnobs {
+                    outbound_queue: 1,
+                    ..Default::default()
+                }),
             };
             let (a, b) = tokio::try_join!(
                 run_connection(left, params(ConnSide::Connect, "a", in_a)),
@@ -789,12 +792,7 @@ mod tests {
             });
             let reference = RemoteActorRef::new("/target", "b", inner.clone());
             // Occupy the actual outbound queue; invalid work must not await it.
-            let reservations = a
-                .sender
-                .tx
-                .reserve_many(a.sender.tx.max_capacity())
-                .await
-                .unwrap();
+            let reservations = a.sender.reserve(&Frame::heartbeat()).await.unwrap();
             for operation in 0..3 {
                 let message = Box::new(SizedPayload(vec![0; 256])) as BoxedMessage;
                 let result = tokio::time::timeout(Duration::from_millis(100), async {
@@ -863,7 +861,10 @@ mod tests {
             inbound,
             on_disconnect: Arc::new(|_| {}),
             shutdown: shutdown.subscribe(),
-            knobs: None,
+            knobs: Some(crate::transport::RuntimeKnobs {
+                outbound_queue: 1,
+                ..Default::default()
+            }),
         };
         let (a, b) = tokio::try_join!(
             run_connection(left, params(ConnSide::Connect, "a", in_a)),
@@ -885,12 +886,7 @@ mod tests {
         });
         let reference = RemoteActorRef::new("/target", "b", inner);
         // Hold actual queue capacity without depending on socket speed or sleeps.
-        let reservations = a
-            .sender
-            .tx
-            .reserve_many(a.sender.tx.max_capacity())
-            .await
-            .unwrap();
+        let reservations = a.sender.reserve(&Frame::heartbeat()).await.unwrap();
         let message = Box::new(CompletionPayload(7)) as BoxedMessage;
         let error = reference
             .deliver_with_ack(message, Duration::from_millis(10))

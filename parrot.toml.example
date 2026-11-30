@@ -125,6 +125,9 @@
 #heartbeat_max_loss = 5
 # 出站帧队列容量（默认 1024——满则反压）
 #outbound_queue = 1024
+# 节点共享出站限额，含等待队列、凑批及写入中的帧。按单帧编码长度（含 4 字节前缀）计费。
+#outbound_frames = 8192
+#outbound_bytes = 134217728
 # Queue size must fit channel permits; interval * max_loss must fit the clock.
 # 系统级未完成入站 ASK 上限（含等待 lookup / actor / 回复队列）
 #inbound_ask_capacity = 1024

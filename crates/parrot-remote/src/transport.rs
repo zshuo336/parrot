@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 mod batching;
 mod lifecycle;
+mod outbound_queue;
+use outbound_queue::{Budget as OutboundBudget, Queued, Writer};
 #[cfg(test)]
 mod notification_contracts;
 pub(crate) use lifecycle::notify_safely;
@@ -37,7 +39,7 @@ pub const OUTBOUND_QUEUE: usize = 1024; // 出站队列容量（天然反压）
 /// 出站帧发送端（克隆共享；内部 mpsc 串行化写侧）。
 #[derive(Clone)]
 pub struct FrameSender {
-    pub(crate) tx: mpsc::Sender<Frame>,
+    tx: Writer,
     /// 归属对端 node_id（hub 转发 fail_target 定位用——run_connection 注入；
     /// 构造后不变）。
     peer_node: Arc<PeerState>,
@@ -89,27 +91,22 @@ impl FrameSender {
 
     /// 构造（peer_node 已知——转发失效定位用）。
     pub fn new(tx: mpsc::Sender<Frame>, peer_node: impl Into<String>) -> Self {
-        let cell = Arc::new(PeerState::default());
-        let _ = cell.node.set(peer_node.into());
-        Self {
-            tx,
-            peer_node: cell,
-            cancelled: tokio_util::sync::CancellationToken::new(),
-            authentication: crate::security::PeerAuthentication::Unauthenticated,
-            peer_role: crate::handshake::TopologyRole::Normal,
-            peer_capabilities: 0,
-            negotiated_capabilities: 0,
-            send_actor_origin: false,
-            receive_actor_origin: false,
-            max_frame_len: crate::frame::MAX_FRAME_LEN,
-        }
+        Self::with_writer(Writer::External(tx), Some(peer_node.into()))
     }
 
     /// 测试构造（无 peer 标注——node_id() 返回 "?"）。
     pub fn anon(tx: mpsc::Sender<Frame>) -> Self {
+        Self::with_writer(Writer::External(tx), None)
+    }
+
+    fn with_writer(tx: Writer, node: Option<String>) -> Self {
+        let peer_node = Arc::<PeerState>::default();
+        if let Some(node) = node {
+            let _ = peer_node.node.set(node);
+        }
         Self {
             tx,
-            peer_node: Arc::new(PeerState::default()),
+            peer_node,
             cancelled: tokio_util::sync::CancellationToken::new(),
             authentication: crate::security::PeerAuthentication::Unauthenticated,
             peer_role: crate::handshake::TopologyRole::Normal,
@@ -340,30 +337,39 @@ impl FrameSender {
     }
 
     pub async fn send(&self, f: Frame) -> Result<(), RemoteError> {
-        self.check_negotiated_features(&f)?;
-        f.validate_size(self.max_frame_len)?;
-        lifecycle::notify_safely(async {
-            tokio::select! {
-                biased;
-                _ = self.closed_inner() => Err(RemoteError::Transport("writer closed".into())),
-                result = self.tx.send(f) => result.map_err(|_| RemoteError::Transport("writer dropped".into())),
+        match self.reserve(&f).await {
+            Ok(slot) => {
+                slot.send(f);
+                Ok(())
             }
-        })
-        .await
+            Err(error) => {
+                // A request may already have executed. An unqueueable reply
+                // must resolve the peer's outstanding call via disconnect.
+                if matches!(error, RemoteError::OutboundFull)
+                    && matches!(
+                        f.header.frame_type,
+                        frame_type::REPLY | frame_type::REPLY_ERR
+                    )
+                {
+                    self.close();
+                }
+                Err(error)
+            }
+        }
     }
     /// Check size before reserving capacity. Callers may change fixed-width
     /// sequence/correlation fields after admission, but must not grow the body.
     pub(crate) async fn reserve(
         &self,
         frame: &Frame,
-    ) -> Result<mpsc::Permit<'_, Frame>, RemoteError> {
+    ) -> Result<outbound_queue::Permit<'_>, RemoteError> {
         self.check_negotiated_features(frame)?;
-        frame.validate_size(self.max_frame_len)?;
+        let body = frame.validate_size(self.max_frame_len)?;
         lifecycle::notify_safely(async {
             tokio::select! {
                 biased;
                 _ = self.closed_inner() => Err(RemoteError::Transport("writer closed".into())),
-                result = self.tx.reserve() => result.map_err(|_| RemoteError::Transport("writer dropped".into())),
+                result = self.tx.reserve(body) => result,
             }
         })
         .await
@@ -418,13 +424,11 @@ impl FrameSender {
     /// 同步转发（TELL 中转——队列满返回 Err，调用方记死信）。
     pub fn send_frame_sync(&self, f: Frame) -> Result<(), RemoteError> {
         self.check_negotiated_features(&f)?;
-        f.validate_size(self.max_frame_len)?;
+        let body = f.validate_size(self.max_frame_len)?;
         if self.is_closed() {
             return Err(RemoteError::Transport("writer closed".into()));
         }
-        self.tx
-            .try_send(f)
-            .map_err(|_| RemoteError::Transport("relay queue full".into()))
+        self.tx.try_send(f, body)
     }
 
     /// 无连接回程（重排任务投递用——TELL 无回程语义，relay miss 走死信）。
@@ -632,6 +636,10 @@ pub struct RuntimeKnobs {
     pub heartbeat_max_loss: u32,
     /// 出站帧队列容量（满=天然反压）。
     pub outbound_queue: usize,
+    /// Total outbound frames across a node's connection drivers through flush.
+    pub outbound_frames: usize,
+    /// Encoded bytes including the four-byte length prefix of each input frame.
+    pub outbound_bytes: usize,
     /// Maximum accepted inbound ASK futures per system.
     pub inbound_ask_capacity: usize,
     /// Sum of encoded ASK path, key and payload lengths retained by those futures.
@@ -673,6 +681,8 @@ impl Default for RuntimeKnobs {
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_max_loss: HEARTBEAT_MAX_LOSS,
             outbound_queue: OUTBOUND_QUEUE,
+            outbound_frames: parrot_config::Defaults::outbound_frames(),
+            outbound_bytes: parrot_config::Defaults::outbound_bytes(),
             inbound_ask_capacity: parrot_config::Defaults::inbound_ask_capacity(),
             inbound_ask_bytes: parrot_config::Defaults::inbound_ask_bytes(),
             inbound_ask_per_source: parrot_config::Defaults::inbound_ask_per_source(),
@@ -763,7 +773,19 @@ where
     let metrics = owner.map(|o| o.metrics.clone()).unwrap_or_default();
     let mut metric_lease = crate::metrics::ConnectionMetricLease::new(metrics.clone());
     let mut framed = tokio_util::codec::Framed::new(io, NegotiatedFrameCodec::default());
-    let (tx, rx) = mpsc::channel::<Frame>(knobs.outbound_queue);
+    let max = tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize);
+    if [knobs.outbound_frames, knobs.outbound_bytes]
+        .iter()
+        .any(|n| !(1..=max).contains(n))
+    {
+        return Err(RemoteError::Transport(
+            "invalid outbound frame or byte capacity".into(),
+        ));
+    }
+    let budget = owner
+        .map(|o| o.admission.outbound.clone())
+        .unwrap_or_else(|| OutboundBudget::new(knobs));
+    let (tx, rx) = mpsc::channel::<Queued>(knobs.outbound_queue);
 
     // ---- 握手阶段 ----
     let handshake = async {
@@ -915,7 +937,8 @@ where
     let dis = on_disconnect.clone();
 
     // ---- 驱动循环 ----
-    let mut back_sender = FrameSender::new(tx.clone(), remote_node_id.as_str());
+    let mut back_sender =
+        FrameSender::with_writer(Writer::Managed(tx, budget), Some(remote_node_id.clone()));
     back_sender.cancelled = connection_token;
     back_sender.authentication = peer.authentication();
     back_sender.send_actor_origin = send_origin;
@@ -1085,13 +1108,13 @@ where
                     let (frame, terminal) = tokio::select! {
                         biased;
                         result = &mut fatal_rx => match result {
-                            Ok(frame) => (frame, true),
+                            Ok(frame) => (Queued::from(frame), true),
                             Err(_) => return,
                         },
                         frame = async {
                             tokio::select! {
-                                _ = ack_needed.notified() => Some(Frame::heartbeat_ack()),
-                                _ = heartbeat_needed.notified() => Some(Frame::heartbeat()),
+                                _ = ack_needed.notified() => Some(Frame::heartbeat_ack().into()),
+                                _ = heartbeat_needed.notified() => Some(Frame::heartbeat().into()),
                                 frame = batch.recv(&mut rx) => frame,
                             }
                         } => match frame {
@@ -1099,6 +1122,7 @@ where
                             None => return,
                         },
                     };
+                    let Queued { frame, charge } = frame;
                     if tracing::enabled!(tracing::Level::TRACE) || crate::frame::trace_enabled() {
                         eprintln!("[parrot-trace] TX {}", frame.trace_line());
                     }
@@ -1116,6 +1140,7 @@ where
                         frame_type = frame.header.frame_type, path = %frame.path);
                     let timing = crate::durable::timing::Phase::new(span, "transport.write_flush");
                     let result = sink.send(frame).await;
+                    drop(charge);
                     timing.finish(result.is_ok());
                     if result.is_err() {
                         return;

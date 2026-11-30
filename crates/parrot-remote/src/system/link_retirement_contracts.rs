@@ -113,6 +113,133 @@ async fn retired(system: &RemoteActorSystem, sender: &FrameSender) {
     .expect("closed physical link did not retire");
 }
 
+#[tokio::test]
+async fn node_outbound_budget_covers_pending_write_until_flush_or_disconnect() {
+    use crate::transport::{run_connection_owned, ConnParams, ConnSide, FrameCodec};
+    use futures::{SinkExt, StreamExt};
+    use tokio::io::AsyncReadExt;
+
+    for finish_write in [true, false] {
+        let slow_frame = Frame::tell("/slow", "opaque", bytes::Bytes::from(vec![1; 4096]));
+        let wire_len = slow_frame
+            .validate_size(crate::frame::MAX_FRAME_LEN)
+            .unwrap()
+            + 4;
+        let (frames, bytes) = if finish_write {
+            (1, 2 * wire_len)
+        } else {
+            (4, wire_len)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("parrot.toml");
+        std::fs::write(&config_path, format!("[remote.node]\nnode_id='budget-source'\nbind='127.0.0.1:0'\n[remote.transport]\noutbound_frames={frames}\noutbound_bytes={bytes}\n")).unwrap();
+        let resolved = parrot_config::ParrotConfig::default()
+            .load_file(config_path)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut src_config = RemoteConfig::from_resolved(&resolved)
+            .unwrap()
+            .with_insecure_development();
+        src_config.heartbeat_enabled = false;
+        let source = RemoteActorSystem::new(src_config, Arc::new(Empty)).unwrap();
+        let echo = Echo::default();
+        let target = RemoteActorSystem::new(
+            config("budget-target".into(), TopologyRole::Normal, None),
+            Arc::new(echo.clone()),
+        )
+        .unwrap();
+        source.start().await.unwrap();
+        target.start().await.unwrap();
+        connect(&source, &target).await;
+        let healthy = source.direct_sender_of("budget-target").unwrap();
+
+        let (io, peer) = tokio::io::duplex(256);
+        let params = ConnParams {
+            side: ConnSide::Accept,
+            local_addr: None,
+            peer_addr: None,
+            scheme: "mem",
+            local_handshake: source.config.handshake(),
+            inbound: source.inbound_tx.clone(),
+            on_disconnect: Arc::new(|_| {}),
+            shutdown: source.shutdown_tx.subscribe(),
+            knobs: source.config.knobs,
+        };
+        let mut peer = tokio_util::codec::Framed::new(peer, FrameCodec);
+        let hello = async {
+            let mut body = bytes::BytesMut::new();
+            HandshakeBody {
+                node_id: "slow-writer".into(),
+                ..Default::default()
+            }
+            .encode_tlv(&mut body)
+            .unwrap();
+            peer.send(Frame::handshake(body.freeze())).await.unwrap();
+            assert_eq!(
+                peer.next().await.unwrap().unwrap().header.frame_type,
+                crate::frame::frame_type::HANDSHAKE_ACK
+            );
+        };
+        let (link, ()) = tokio::join!(
+            run_connection_owned(io, params, Some(&source.direct_connections)),
+            hello
+        );
+        let link = link.unwrap();
+        let mut peer = peer.into_inner();
+        link.sender.send(slow_frame).await.unwrap();
+        let mut prefix = [0; 4];
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, peer.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        // The writer has dequeued this frame but cannot finish on a 256-byte pipe.
+        let business = source.remote_ref("parrot://budget-target/echo").unwrap();
+        let ask = |value| Box::new(crate::ingress::TestAsk(value)) as BoxedMessage;
+        let denied = business.send_with_timeout(ask(10), Some(wait)).await;
+        assert!(
+            matches!(denied, Err(parrot_api::errors::ActorError::InternalError(detail)) if detail.starts_with("remote overloaded:"))
+        );
+        assert!(echo.0.lock().unwrap().is_empty());
+        if finish_write {
+            let mut body = vec![0; wire_len as usize - 4];
+            tokio::time::timeout(wait, peer.read_exact(&mut body))
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            drop(peer);
+            tokio::time::timeout(wait, link.closed)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let reply = tokio::time::timeout(wait, async {
+            loop {
+                match business.send_with_timeout(ask(11), Some(wait)).await {
+                    Err(parrot_api::errors::ActorError::InternalError(detail))
+                        if detail.starts_with("remote overloaded:") =>
+                    {
+                        tokio::task::yield_now().await
+                    }
+                    other => break other.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reply.downcast_ref::<crate::ingress::TestAsk>().unwrap().0,
+            11
+        );
+        assert_eq!(*echo.0.lock().unwrap(), vec![11]);
+        assert!(healthy.same_connection(&source.direct_sender_of("budget-target").unwrap()));
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
+    }
+}
+
 struct Network {
     source: Arc<RemoteActorSystem>,
     first: Arc<RemoteActorSystem>,

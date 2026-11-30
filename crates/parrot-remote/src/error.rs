@@ -159,6 +159,8 @@ pub enum RemoteError {
     Codec(String),
     #[error("callback table full (capacity {0})")]
     CallbacksFull(usize),
+    #[error("outbound frame or byte capacity exhausted")]
+    OutboundFull,
     #[error("system shutting down")]
     ShuttingDown,
 }
@@ -180,6 +182,7 @@ impl RemoteError {
                 ErrCode::Overloaded.to_actor_error(format!("callbacks capacity {n}"))
             }
             RemoteError::ShuttingDown => ActorError::InternalError("remote shutting down".into()),
+            RemoteError::OutboundFull => ErrCode::Overloaded.to_actor_error(self.to_string()),
         }
     }
 }
