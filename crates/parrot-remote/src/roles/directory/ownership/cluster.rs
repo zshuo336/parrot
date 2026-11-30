@@ -110,12 +110,43 @@ impl OwnershipClusterClient {
         timeout: Duration,
     ) -> Result<OwnershipStatus, NetworkDirectoryError> {
         let end = deadline(timeout)?;
-        super::control::encode(&self.direct.client, id, command)
+        super::control::encode(&self.direct.client, id, command, false)
             .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
         self.retry(
             Operation::ShardControl {
                 id: id.into(),
                 command: command.clone(),
+                timeout_ms: timeout.min(self.attempt_timeout).as_millis().max(1) as u64,
+            },
+            end,
+        )
+        .await
+    }
+    /// Compare-and-swap a currently held generation. Callers must install an
+    /// external receiver fence before starting work under the new generation.
+    pub async fn replace_shard_holder(
+        &self,
+        id: &str,
+        resource: &str,
+        expected: u64,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let end = deadline(timeout)?;
+        super::control::encode(
+            &self.direct.client,
+            id,
+            &OwnershipCommand::Claim {
+                resource: resource.into(),
+                expected: Some(expected),
+            },
+            true,
+        )
+        .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.retry(
+            Operation::ReplaceShardHolder {
+                id: id.into(),
+                resource: resource.into(),
+                expected,
                 timeout_ms: timeout.min(self.attempt_timeout).as_millis().max(1) as u64,
             },
             end,

@@ -211,6 +211,11 @@ struct PendingRead {
     _budget: OwnedSemaphorePermit,
 }
 
+enum ShardOperation {
+    Write(u64),
+    Control,
+    Replace,
+}
 enum ReadReply {
     Membership {
         expected: MembershipVersion,
@@ -219,7 +224,7 @@ enum ReadReply {
     },
     ShardRequest {
         client: String,
-        write_window: Option<u64>,
+        operation: ShardOperation,
         id: String,
         command: super::ownership::OwnershipCommand,
         reply: oneshot::Sender<Result<super::ownership::OwnershipStatus>>,
@@ -262,15 +267,22 @@ impl ReadReply {
             }
             Self::ShardRequest {
                 client,
-                write_window,
+                operation,
                 id,
                 command,
                 reply,
             } => {
                 let _ = reply.send(result.and_then(|_| {
-                    match write_window {
-                        Some(window) => owner.write_in_window(&client, window, &id, &command),
-                        None => owner.submit_shard_control(&client, &id, &command),
+                    match operation {
+                        ShardOperation::Write(window) => {
+                            owner.write_in_window(&client, window, &id, &command)
+                        }
+                        ShardOperation::Control => {
+                            owner.submit_shard_control(&client, &id, &command)
+                        }
+                        ShardOperation::Replace => {
+                            owner.submit_shard_transition(&client, &id, &command, true)
+                        }
                     }
                     .map_err(durable_error)
                 }));
@@ -1040,7 +1052,7 @@ fn apply(
                     }) => (
                         ReadReply::ShardRequest {
                             client,
-                            write_window: Some(window),
+                            operation: ShardOperation::Write(window),
                             id,
                             command,
                             reply,
@@ -1054,9 +1066,27 @@ fn apply(
                     }) => (
                         ReadReply::ShardRequest {
                             client,
-                            write_window: None,
+                            operation: ShardOperation::Control,
                             id,
                             command,
+                            reply,
+                        },
+                        timeout_ms,
+                    ),
+                    Ok(Operation::ReplaceShardHolder {
+                        id,
+                        resource,
+                        expected,
+                        timeout_ms,
+                    }) => (
+                        ReadReply::ShardRequest {
+                            client,
+                            id,
+                            command: super::ownership::OwnershipCommand::Claim {
+                                resource,
+                                expected: Some(expected),
+                            },
+                            operation: ShardOperation::Replace,
                             reply,
                         },
                         timeout_ms,

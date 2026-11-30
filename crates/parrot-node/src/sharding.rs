@@ -614,6 +614,7 @@ enum Entity {
     Claim {
         request: String,
         expected: Option<u64>,
+        replace: bool,
     },
     Owned(OwnershipRecord),
     Active {
@@ -659,14 +660,14 @@ impl EntityHost {
                 .read_value(&resource, self.timeout)
                 .await
                 .map_err(|e| error(e.to_string()))?;
-            let expected = match view {
+            let (expected, replace) = match view {
                 OwnershipStatus::Applied {
                     outcome: OwnershipOutcome::ValueObserved { ownership, .. },
                     ..
                 } => match ownership {
-                    None => None,
+                    None => (None, false),
                     Some(record) if record.holder.is_none() || self.fencing.allows_takeover() => {
-                        Some(record.generation)
+                        (Some(record.generation), record.holder.is_some())
                     }
                     Some(_) => {
                         return Err(error("shard generation still held; retirement unconfirmed"))
@@ -679,22 +680,38 @@ impl EntityHost {
                 Entity::Claim {
                     request: id(),
                     expected,
+                    replace,
                 },
             );
         }
-        if let Some(Entity::Claim { request, expected }) = self.entities.get(key) {
-            let result = self
-                .authority
-                .submit_shard_control(
-                    request,
-                    &OwnershipCommand::Claim {
-                        resource,
-                        expected: *expected,
-                    },
-                    self.timeout,
-                )
-                .await
-                .map_err(|e| error(e.to_string()))?;
+        if let Some(Entity::Claim {
+            request,
+            expected,
+            replace,
+        }) = self.entities.get(key)
+        {
+            let result = if *replace {
+                self.authority
+                    .replace_shard_holder(
+                        request,
+                        &resource,
+                        expected.expect("observed holder"),
+                        self.timeout,
+                    )
+                    .await
+            } else {
+                self.authority
+                    .submit_shard_control(
+                        request,
+                        &OwnershipCommand::Claim {
+                            resource,
+                            expected: *expected,
+                        },
+                        self.timeout,
+                    )
+                    .await
+            }
+            .map_err(|e| error(e.to_string()))?;
             match result {
                 OwnershipStatus::Applied {
                     outcome: OwnershipOutcome::Changed(record),

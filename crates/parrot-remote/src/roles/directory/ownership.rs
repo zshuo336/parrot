@@ -165,6 +165,8 @@ impl OwnershipStatus {
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Request {
+    #[serde(skip)]
+    takeover: bool,
     pub client: String,
     pub id: String,
     pub command: OwnershipCommand,
@@ -179,6 +181,7 @@ pub(super) fn encode(
     super::request::identity(client, id)?;
     let digest = command.digest()?;
     let request = Request {
+        takeover: false,
         client: client.into(),
         id: id.into(),
         command: command.clone(),
@@ -200,7 +203,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Request, DirectoryApplyError> {
         return window::decode(payload);
     }
     if let Some(payload) = bytes.strip_prefix(control::MAGIC) {
-        return control::decode(payload);
+        return control::decode(payload, false);
+    }
+    if let Some(payload) = bytes.strip_prefix(control::TAKEOVER_MAGIC) {
+        return control::decode(payload, true);
     }
     let payload = bytes
         .strip_prefix(MAGIC)
@@ -233,6 +239,7 @@ impl State {
         key: &str,
         digest: [u8; 32],
         command: &OwnershipCommand,
+        takeover: bool,
     ) -> Result<Option<OwnershipStatus>, DirectoryApplyError> {
         let expected = control::generation(command)?;
         let record = self.records.get(command.resource());
@@ -254,7 +261,7 @@ impl State {
         let holder = record.and_then(|r| r.holder.as_deref());
         if expected > current
             || match command {
-                OwnershipCommand::Claim { .. } => holder.is_some(),
+                OwnershipCommand::Claim { .. } => holder.is_some() != takeover,
                 OwnershipCommand::Release { .. } => holder != Some(client),
                 _ => true,
             }
@@ -296,7 +303,8 @@ impl State {
                     &request.client,
                     &request.id,
                     request.digest,
-                    &request.command
+                    &request.command,
+                    request.takeover,
                 ),
                 Ok(None)
             )
@@ -431,6 +439,12 @@ pub(super) enum Operation {
         command: OwnershipCommand,
         timeout_ms: u64,
     },
+    ReplaceShardHolder {
+        id: String,
+        resource: String,
+        expected: u64,
+        timeout_ms: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct WireRequest {
@@ -446,7 +460,8 @@ pub(super) fn wire_decode(bytes: &[u8], group: &str) -> Result<Operation, Networ
     }
     if let Operation::Current { timeout_ms, .. }
     | Operation::WindowWrite { timeout_ms, .. }
-    | Operation::ShardControl { timeout_ms, .. } = &request.operation
+    | Operation::ShardControl { timeout_ms, .. }
+    | Operation::ReplaceShardHolder { timeout_ms, .. } = &request.operation
     {
         if !(1..=60_000).contains(timeout_ms) {
             return Err(NetworkDirectoryError::Invalid(

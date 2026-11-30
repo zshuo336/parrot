@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 mod legacy_capacity;
 #[cfg(test)]
+mod shard_takeover;
+#[cfg(test)]
 mod window_capacity;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -592,14 +594,23 @@ impl DurableDirectory {
         nonce: &str,
         command: &super::ownership::OwnershipCommand,
     ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        self.submit_shard_transition(client, nonce, command, false)
+    }
+    pub(super) fn submit_shard_transition(
+        &mut self,
+        client: &str,
+        nonce: &str,
+        command: &super::ownership::OwnershipCommand,
+        takeover: bool,
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
         use super::ownership::control;
         self.check()?;
-        let bytes = control::encode(client, nonce, command)?;
+        let bytes = control::encode(client, nonce, command, takeover)?;
         let key = control::key(command.resource(), control::generation(command)?);
         let digest = Sha256::digest(&bytes).into();
         if let Some(status) = self
             .ownership
-            .shard_control_status(client, &key, digest, command)?
+            .shard_control_status(client, &key, digest, command, takeover)?
         {
             return Ok(status);
         }

@@ -86,6 +86,7 @@ pub(super) fn decode(payload: &[u8]) -> Result<Request, DirectoryApplyError> {
         ));
     }
     Ok(Request {
+        takeover: false,
         id: key(command.resource(), window, &id),
         client,
         digest: command.digest()?,

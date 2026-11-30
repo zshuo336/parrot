@@ -2,6 +2,7 @@
 use super::*;
 
 pub(in super::super) const MAGIC: &[u8] = b"\xffOWN\x03";
+pub(in super::super) const TAKEOVER_MAGIC: &[u8] = b"\xffOWN\x04";
 
 pub(in super::super) fn generation(command: &OwnershipCommand) -> Result<u64, DirectoryApplyError> {
     match command {
@@ -34,11 +35,25 @@ pub(in super::super) fn encode(
     client: &str,
     nonce: &str,
     command: &OwnershipCommand,
+    takeover: bool,
 ) -> Result<Vec<u8>, DirectoryApplyError> {
     super::super::request::identity(client, nonce)?;
     generation(command)?;
     command.validate()?;
-    let mut bytes = MAGIC.to_vec();
+    if takeover
+        && !matches!(
+            command,
+            OwnershipCommand::Claim {
+                expected: Some(_),
+                ..
+            }
+        )
+    {
+        return Err(DirectoryApplyError::Invalid(
+            "takeover requires a held generation".into(),
+        ));
+    }
+    let mut bytes = if takeover { TAKEOVER_MAGIC } else { MAGIC }.to_vec();
     bincode::serde::encode_into_std_write(
         (client, nonce, command),
         &mut bytes,
@@ -47,12 +62,13 @@ pub(in super::super) fn encode(
     .map_err(|e| DirectoryApplyError::Invalid(e.to_string()))?;
     Ok(bytes)
 }
-pub(super) fn decode(payload: &[u8]) -> Result<Request, DirectoryApplyError> {
+pub(super) fn decode(payload: &[u8], takeover: bool) -> Result<Request, DirectoryApplyError> {
     let (client, nonce, command): (String, String, OwnershipCommand) =
         parrot_api::message::serde_remote_deserialize_with_limits(payload, limits())
             .map_err(DirectoryApplyError::Invalid)?;
-    let bytes = encode(&client, &nonce, &command)?;
+    let bytes = encode(&client, &nonce, &command, takeover)?;
     Ok(Request {
+        takeover,
         id: key(command.resource(), generation(&command)?),
         client,
         digest: Sha256::digest(bytes).into(),
