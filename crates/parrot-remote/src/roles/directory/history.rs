@@ -4,11 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(super) const MAGIC: &[u8] = b"\xffDIR\x03";
+// Floors are permanent. Reserve a slot on the first write as well as an
+// explicit retirement, so a full group can always advance an existing floor.
+pub(super) const MAX_WINDOW_SCOPES: usize = 4096;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) enum Domain {
     Directory,
     Ownership,
+    ShardWrites([u8; 32]),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -18,8 +22,19 @@ pub(super) struct Retirement {
     pub through: String,
 }
 impl Retirement {
-    pub fn encode(&self) -> Result<Vec<u8>, DirectoryApplyError> {
+    pub fn validate(&self) -> Result<(), DirectoryApplyError> {
         request::identity(&self.client, &self.through)?;
+        if matches!(self.domain, Domain::ShardWrites(_))
+            && !super::ownership::window::is_epoch(&self.through)
+        {
+            return Err(DirectoryApplyError::Invalid(
+                "invalid shard write window".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub fn encode(&self) -> Result<Vec<u8>, DirectoryApplyError> {
+        self.validate()?;
         let mut bytes = MAGIC.to_vec();
         bincode::serde::encode_into_std_write(self, &mut bytes, bincode::config::standard())
             .map_err(|e| DirectoryApplyError::Invalid(e.to_string()))?;
@@ -31,52 +46,82 @@ impl Retirement {
             parrot_api::message::RemoteDecodeLimits {
                 max_payload_bytes: 2048,
                 max_depth: 8,
-                max_values: 16,
+                max_values: 64,
             },
         )
         .map_err(DirectoryApplyError::Invalid)?;
-        request::identity(&entry.client, &entry.through)?;
+        entry.validate()?;
         Ok(entry)
     }
 }
 
 #[derive(Default)]
 pub(super) struct Floors {
-    directory: BTreeMap<String, String>,
-    ownership: BTreeMap<String, String>,
+    bounds: BTreeMap<Domain, BTreeMap<String, String>>,
+    window_scopes: usize,
 }
 impl Floors {
-    pub fn retired(&self, domain: Domain, client: &str, id: &str) -> bool {
-        let floors = match domain {
-            Domain::Directory => &self.directory,
-            Domain::Ownership => &self.ownership,
-        };
-        floors.get(client).is_some_and(|floor| id <= floor.as_str())
+    pub fn free_window_slots(&self) -> usize {
+        MAX_WINDOW_SCOPES - self.window_scopes
     }
-    pub fn advance(&mut self, entry: Retirement) -> bool {
-        if self.retired(entry.domain, &entry.client, &entry.through) {
-            return false;
+    pub fn contains(&self, domain: Domain, client: &str) -> bool {
+        self.bounds
+            .get(&domain)
+            .is_some_and(|m| m.contains_key(client))
+    }
+    pub fn retired(&self, domain: Domain, client: &str, id: &str) -> bool {
+        self.bounds
+            .get(&domain)
+            .and_then(|clients| clients.get(client))
+            .is_some_and(|floor| id <= floor.as_str())
+    }
+    pub fn ownership_retired(&self, client: &str, id: &str) -> bool {
+        match super::ownership::window::parts(id) {
+            Some((scope, epoch, _)) => self.retired(Domain::ShardWrites(scope), client, epoch),
+            None => self.retired(Domain::Ownership, client, id),
         }
-        let floors = match entry.domain {
-            Domain::Directory => &mut self.directory,
-            Domain::Ownership => &mut self.ownership,
-        };
+    }
+    pub fn reserve_window(
+        &mut self,
+        scope: [u8; 32],
+        client: &str,
+    ) -> Result<(), DirectoryApplyError> {
+        let domain = Domain::ShardWrites(scope);
+        if !self.contains(domain, client) {
+            self.advance(Retirement {
+                domain,
+                client: client.into(),
+                through: "0000000000000000".into(),
+            })?;
+        }
+        Ok(())
+    }
+    pub fn advance(&mut self, entry: Retirement) -> Result<bool, DirectoryApplyError> {
+        if self.retired(entry.domain, &entry.client, &entry.through) {
+            return Ok(false);
+        }
+        if matches!(entry.domain, Domain::ShardWrites(_))
+            && !self.contains(entry.domain, &entry.client)
+        {
+            if self.free_window_slots() == 0 {
+                return Err(DirectoryApplyError::Capacity);
+            }
+            self.window_scopes += 1;
+        }
+        let floors = self.bounds.entry(entry.domain).or_default();
         floors.insert(entry.client, entry.through);
-        true
+        Ok(true)
     }
     pub fn capture(&self) -> Vec<Retirement> {
-        [
-            (Domain::Directory, &self.directory),
-            (Domain::Ownership, &self.ownership),
-        ]
-        .into_iter()
-        .flat_map(|(domain, map)| {
-            map.iter().map(move |(client, through)| Retirement {
-                domain,
-                client: client.clone(),
-                through: through.clone(),
+        self.bounds
+            .iter()
+            .flat_map(|(&domain, map)| {
+                map.iter().map(move |(client, through)| Retirement {
+                    domain,
+                    client: client.clone(),
+                    through: through.clone(),
+                })
             })
-        })
-        .collect()
+            .collect()
     }
 }

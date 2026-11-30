@@ -102,6 +102,42 @@ pub struct ShardEntity {
     authority: OwnershipClusterClient,
 }
 impl ShardEntity {
+    /// Commit a state write under an application-persisted window and opaque request ID.
+    /// Retry with the same window, ID, generation, expected revision and value.
+    pub async fn write_value_in_window(
+        &self,
+        window: u64,
+        request_id: &str,
+        expected_revision: Option<u64>,
+        value: Vec<u8>,
+        timeout: Duration,
+    ) -> ActorResult<OwnershipStatus> {
+        self.authority
+            .write_in_window(
+                window,
+                request_id,
+                &OwnershipCommand::WriteValue {
+                    resource: self.resource.clone(),
+                    generation: self.generation,
+                    expected_revision,
+                    value,
+                },
+                timeout,
+            )
+            .await
+            .map_err(|e| error(e.to_string()))
+    }
+    /// Permanently acknowledge all windows up to and including `through` on this host/resource.
+    pub async fn retire_write_windows(
+        &self,
+        through: u64,
+        timeout: Duration,
+    ) -> ActorResult<OwnershipStatus> {
+        self.authority
+            .retire_write_windows(&self.resource, through, timeout)
+            .await
+            .map_err(|e| error(e.to_string()))
+    }
     /// A fresh committed state observation. Inspect its ownership before using
     /// the value: an operator may have fenced this generation since activation.
     pub async fn read_value(&self, timeout: Duration) -> ActorResult<OwnershipStatus> {

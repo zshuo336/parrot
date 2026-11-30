@@ -26,6 +26,15 @@ enum Request {
         expected_revision: Option<u64>,
         value: Vec<u8>,
     },
+    WriteInWindow {
+        window: u64,
+        id: String,
+        expected_revision: Option<u64>,
+        value: Vec<u8>,
+    },
+    RetireWindows {
+        through: u64,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct Reply(Result<OwnershipStatus, String>);
@@ -64,6 +73,27 @@ impl Actor for Register {
             let result = match message.downcast::<Request>() {
                 Ok(request) => match *request {
                     Request::Read => self.0.read_value(Duration::from_secs(5)).await,
+                    Request::WriteInWindow {
+                        window,
+                        id,
+                        expected_revision,
+                        value,
+                    } => {
+                        self.0
+                            .write_value_in_window(
+                                window,
+                                &id,
+                                expected_revision,
+                                value,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                    }
+                    Request::RetireWindows { through } => {
+                        self.0
+                            .retire_write_windows(through, Duration::from_secs(5))
+                            .await
+                    }
                     Request::Write {
                         id,
                         expected_revision,
@@ -98,7 +128,7 @@ fn routes(variable: &str) -> Result<Vec<NodeAddr>, NodeError> {
 #[tokio::main]
 async fn main() -> Result<(), NodeError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let usage = "serve | read NODE KEY | write NODE KEY ID REVISION_OR_none VALUE";
+    let usage = "serve | read NODE KEY | write NODE KEY ID REVISION_OR_none VALUE | write-window NODE KEY WINDOW ID REVISION_OR_none VALUE | retire-windows NODE KEY THROUGH";
     let settings = NodeSettings::from_environment(|key| std::env::var_os(key))?;
     let members = routes("PARROT_SHARD_MEMBERS")?;
     match args.first().map(String::as_str) {
@@ -121,24 +151,41 @@ async fn main() -> Result<(), NodeError> {
             let stopped = node.shutdown().await;
             result.and(stopped)
         }
-        Some(mode @ ("read" | "write"))
-            if (mode == "read" && args.len() == 3) || (mode == "write" && args.len() == 6) =>
+        Some(mode)
+            if matches!(
+                (mode, args.len()),
+                ("read", 3) | ("write", 6) | ("write-window", 7) | ("retire-windows", 4)
+            ) =>
         {
             let peer = members
                 .iter()
                 .find(|m| m.node_id == args[1])
                 .ok_or("NODE is not configured in PARROT_SHARD_MEMBERS")?;
-            let request = if mode == "read" {
-                Request::Read
-            } else {
-                Request::Write {
-                    id: args[3].clone(),
-                    expected_revision: if args[4] == "none" {
-                        None
+            let request = match mode {
+                "read" => Request::Read,
+                "retire-windows" => Request::RetireWindows {
+                    through: args[3].parse()?,
+                },
+                _ => {
+                    let tail = &args[args.len() - 3..];
+                    let id = tail[0].clone();
+                    let expected_revision =
+                        (tail[1] != "none").then(|| tail[1].parse()).transpose()?;
+                    let value = tail[2].as_bytes().to_vec();
+                    if mode == "write-window" {
+                        Request::WriteInWindow {
+                            window: args[3].parse()?,
+                            id,
+                            expected_revision,
+                            value,
+                        }
                     } else {
-                        Some(args[4].parse()?)
-                    },
-                    value: args[5].as_bytes().to_vec(),
+                        Request::Write {
+                            id,
+                            expected_revision,
+                            value,
+                        }
+                    }
                 }
             };
             let config =

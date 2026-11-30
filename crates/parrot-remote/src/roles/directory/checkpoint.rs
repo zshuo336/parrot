@@ -103,8 +103,8 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
                 return Err(invalid());
             }
             for bound in bounds {
-                request::identity(&bound.client, &bound.through)?;
-                floors.advance(bound);
+                bound.validate()?;
+                floors.advance(bound)?;
             }
             image
         }
@@ -172,6 +172,7 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
         }
     }
     let ownership = image.ownership.restore(image.index, image.term)?;
+    ownership.check_window_scopes(&floors)?;
     ownership.check_positions(&mut positions)?;
     Ok(Recovered {
         floors,
@@ -200,14 +201,22 @@ pub(super) fn validate_replay(
         });
     for entry in entries {
         let changes = match request::decode(&entry.cmd).map_err(|error| error.to_string())? {
-            request::StoredCommand::ReadBarrier | request::StoredCommand::Ownership(_) => false,
+            request::StoredCommand::ReadBarrier => false,
+            request::StoredCommand::Ownership(r) => {
+                if let Some((scope, _, _)) = ownership::window::parts(&r.id) {
+                    floors
+                        .reserve_window(scope, &r.client)
+                        .map_err(|e| e.to_string())?;
+                }
+                false
+            }
             request::StoredCommand::Plain(_) => true,
             request::StoredCommand::Request(request) => {
                 !floors.retired(Domain::Directory, &request.client, &request.id)
                     && known.insert((request.client, request.id))
             }
             request::StoredCommand::Retire(retirement) => {
-                floors.advance(retirement);
+                floors.advance(retirement).map_err(|e| e.to_string())?;
                 false
             }
         };

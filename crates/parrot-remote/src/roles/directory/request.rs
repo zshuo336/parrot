@@ -80,7 +80,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StoredCommand, DirectoryApplyError>
     if let Some(payload) = bytes.strip_prefix(super::history::MAGIC) {
         return super::history::Retirement::decode(payload).map(StoredCommand::Retire);
     }
-    if bytes.starts_with(super::ownership::MAGIC) {
+    if bytes.starts_with(super::ownership::MAGIC)
+        || bytes.starts_with(super::ownership::window::MAGIC)
+    {
         return super::ownership::decode(bytes).map(StoredCommand::Ownership);
     }
     if bytes == READ_BARRIER {

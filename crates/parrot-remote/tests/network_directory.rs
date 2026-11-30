@@ -1819,6 +1819,26 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
     let ownership = OwnershipClient::new(source.clone(), "read-minority").unwrap();
     let route = NodeAddr::mem(names[selected]);
     let handle = nodes[selected].as_ref().unwrap().handle();
+    use parrot_remote::roles::directory::ownership::{OwnershipClusterClient, OwnershipCommand};
+    let windows =
+        OwnershipClusterClient::new(source.clone(), "read-minority", vec![route.clone()]).unwrap();
+    let write = OwnershipCommand::WriteValue {
+        resource: "unallocated".into(),
+        generation: 1,
+        expected_revision: None,
+        value: vec![42],
+    };
+    let prior = windows
+        .write_in_window(1, "retry", &write, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(matches!(
+        prior,
+        OwnershipStatus::Applied {
+            outcome: OwnershipOutcome::Rejected { .. },
+            ..
+        }
+    ));
     client
         .submit_and_wait(
             &route,
@@ -1861,6 +1881,15 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
         }
     }
     assert_eq!(handle.observation().role, Role::Leader);
+    assert!(
+        matches!(
+            windows
+                .write_in_window(1, "retry", &write, Duration::from_millis(200))
+                .await,
+            Err(NetworkDirectoryError::Timeout)
+        ),
+        "an isolated leader returned its cached window receipt"
+    );
     assert!(handle
         .query_local(&query("worker"))
         .await

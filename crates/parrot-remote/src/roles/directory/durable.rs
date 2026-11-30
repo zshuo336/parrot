@@ -12,6 +12,8 @@ use crate::raft::{
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 mod legacy_capacity;
+#[cfg(test)]
+mod window_capacity;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -290,8 +292,30 @@ impl DurableDirectory {
         client: &str,
         through: &str,
     ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        self.retire_ownership_domain(Domain::Ownership, client, through)
+    }
+    /// Advance the permanent inclusive floor for this resource and client.
+    pub fn retire_write_windows(
+        &mut self,
+        client: &str,
+        resource: &str,
+        through: u64,
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        super::ownership::validate_resource(resource)?;
+        self.retire_ownership_domain(
+            Domain::ShardWrites(super::ownership::window::scope(resource)),
+            client,
+            &format!("{through:016x}"),
+        )
+    }
+    fn retire_ownership_domain(
+        &mut self,
+        domain: Domain,
+        client: &str,
+        through: &str,
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
         use super::ownership::OwnershipStatus;
-        Ok(match self.retire(Domain::Ownership, client, through)? {
+        Ok(match self.retire(domain, client, through)? {
             Some((index, term)) => OwnershipStatus::Pending { index, term },
             None => OwnershipStatus::Retired,
         })
@@ -312,6 +336,9 @@ impl DurableDirectory {
             return Err(RaftStorageError::NotLeader(self.leader_hint().map(str::to_owned)).into());
         }
         let term = self.current_term();
+        if matches!(domain, Domain::ShardWrites(_)) {
+            self.check_window_room(domain, client)?;
+        }
         for entry in &self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..] {
             if entry.term == term {
                 if let Some(bytes) = entry.cmd.strip_prefix(super::history::MAGIC) {
@@ -430,11 +457,67 @@ impl DurableDirectory {
         id: &str,
         command: &super::ownership::OwnershipCommand,
     ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
-        use super::ownership::{self, OwnershipStatus};
         self.check()?;
-        let bytes = ownership::encode(client, id, command)?;
-        let digest = command.digest()?;
-        let status = self.ownership_status(client, id, digest)?;
+        let bytes = super::ownership::encode(client, id, command)?;
+        self.submit_ownership_bytes(client, id, command.digest()?, bytes)
+    }
+    /// Submit a fenced write. Cached results reflect this replica's applied
+    /// prefix. The network client obtains a quorum barrier before this lookup.
+    pub fn write_in_window(
+        &mut self,
+        client: &str,
+        window: u64,
+        id: &str,
+        command: &super::ownership::OwnershipCommand,
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        self.check()?;
+        let bytes = super::ownership::window::encode(client, window, id, command)?;
+        self.check_window_room(
+            Domain::ShardWrites(super::ownership::window::scope(command.resource())),
+            client,
+        )?;
+        let key = super::ownership::window::key(command.resource(), window, id);
+        self.submit_ownership_bytes(client, &key, command.digest()?, bytes)
+    }
+    fn check_window_room(&self, domain: Domain, client: &str) -> Result<(), DurableDirectoryError> {
+        let pending = &self.raft.log()[(self.applied - self.raft.snapshot_index()) as usize..];
+        let free = self.floors.free_window_slots();
+        if self.floors.contains(domain, client) || pending.len() < free {
+            return Ok(());
+        }
+        let mut reservations = HashSet::new();
+        for entry in pending {
+            let scope = match request::decode(&entry.cmd)? {
+                StoredCommand::Retire(r) if matches!(r.domain, Domain::ShardWrites(_)) => {
+                    (r.domain, r.client)
+                }
+                StoredCommand::Ownership(r) if r.id.starts_with('\0') => (
+                    Domain::ShardWrites(super::ownership::window::scope(r.command.resource())),
+                    r.client,
+                ),
+                _ => continue,
+            };
+            if scope.0 == domain && scope.1 == client {
+                return Ok(());
+            }
+            if !self.floors.contains(scope.0, &scope.1) {
+                reservations.insert(scope);
+            }
+        }
+        if reservations.len() >= free {
+            return Err(DirectoryApplyError::Capacity.into());
+        }
+        Ok(())
+    }
+    fn submit_ownership_bytes(
+        &mut self,
+        client: &str,
+        id: &str,
+        digest: [u8; 32],
+        bytes: Vec<u8>,
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        use super::ownership::OwnershipStatus;
+        let status = self.lookup_ownership_status(client, id, digest)?;
         match &status {
             OwnershipStatus::Applied { .. }
             | OwnershipStatus::Conflict
@@ -453,7 +536,7 @@ impl DurableDirectory {
         }
         self.raft.propose_with_reserve(bytes, MAINTENANCE_ROOM)?;
         self.apply_pending()?;
-        self.ownership_status(client, id, digest)
+        self.lookup_ownership_status(client, id, digest)
     }
     /// Positive Applied proves that invocation committed. Unknown/Pending are
     /// local observations and do not establish absence or current ownership.
@@ -463,10 +546,18 @@ impl DurableDirectory {
         id: &str,
         digest: [u8; 32],
     ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
-        use super::ownership::OwnershipStatus;
         self.check()?;
         request::identity(client, id)?;
-        if self.floors.retired(Domain::Ownership, client, id) {
+        self.lookup_ownership_status(client, id, digest)
+    }
+    fn lookup_ownership_status(
+        &self,
+        client: &str,
+        id: &str,
+        digest: [u8; 32],
+    ) -> Result<super::ownership::OwnershipStatus, DurableDirectoryError> {
+        use super::ownership::OwnershipStatus;
+        if self.floors.ownership_retired(client, id) {
             return Ok(OwnershipStatus::Retired);
         }
         if let Some(status) = self.ownership.status(client, id, digest) {
@@ -675,22 +766,24 @@ impl DurableDirectory {
             match cmd {
                 StoredCommand::Retire(retirement) => {
                     let domain = retirement.domain;
-                    if self.floors.advance(retirement) {
+                    if self.floors.advance(retirement)? {
                         retired = true;
                         match domain {
                             Domain::Directory => self
                                 .requests
                                 .retain(|(client, id), _| !self.floors.retired(domain, client, id)),
-                            Domain::Ownership => self.ownership.prune(&self.floors),
+                            Domain::Ownership | Domain::ShardWrites(_) => {
+                                self.ownership.prune(&self.floors)
+                            }
                         }
                     }
                 }
                 StoredCommand::ReadBarrier => {}
                 StoredCommand::Ownership(request) => {
-                    if !self
-                        .floors
-                        .retired(Domain::Ownership, &request.client, &request.id)
-                    {
+                    if let Some((scope, _, _)) = super::ownership::window::parts(&request.id) {
+                        self.floors.reserve_window(scope, &request.client)?;
+                    }
+                    if !self.floors.ownership_retired(&request.client, &request.id) {
                         self.ownership.apply(request, entry.index, entry.term);
                     }
                 }

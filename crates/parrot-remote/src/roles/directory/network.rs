@@ -188,6 +188,13 @@ struct PendingRead {
 }
 
 enum ReadReply {
+    WindowWrite {
+        client: String,
+        window: u64,
+        id: String,
+        command: super::ownership::OwnershipCommand,
+        reply: oneshot::Sender<Result<super::ownership::OwnershipStatus>>,
+    },
     Directory(DirQuery, oneshot::Sender<Result<super::DirectoryRead>>),
     Ownership(
         String,
@@ -200,10 +207,24 @@ impl ReadReply {
         match self {
             Self::Directory(_, reply) => reply.is_closed(),
             Self::Ownership(_, _, reply) => reply.is_closed(),
+            Self::WindowWrite { reply, .. } => reply.is_closed(),
         }
     }
-    fn finish(self, owner: &DurableDirectory, result: Result<(u64, u64)>) {
+    fn finish(self, owner: &mut DurableDirectory, result: Result<(u64, u64)>) {
         match self {
+            Self::WindowWrite {
+                client,
+                window,
+                id,
+                command,
+                reply,
+            } => {
+                let _ = reply.send(result.and_then(|_| {
+                    owner
+                        .write_in_window(&client, window, &id, &command)
+                        .map_err(durable_error)
+                }));
+            }
             Self::Directory(query, reply) => {
                 let _ = reply.send(
                     result.map(|(barrier, term)| owner.directory_view(&query, barrier, term)),
@@ -686,7 +707,7 @@ impl NetworkDirectory {
                         if owner.is_closed() {
                             return Err(operation("durable owner fenced after failure"));
                         }
-                        finish_reads(&owner, &mut reads.pending);
+                        finish_reads(&mut owner, &mut reads.pending);
                         publish(&owner, &status);
                         for (peer, rpc) in owner.outbox().map_err(operation)? {
                             if let Some(output) = outputs.get(&peer) {
@@ -876,6 +897,33 @@ fn apply(owner: &mut DurableDirectory, group: &str, command: Command, reads: &mu
                     Ok(Operation::RetireThrough { through }) => owner
                         .retire_ownership_through(&client, &through)
                         .map_err(durable_error),
+                    Ok(Operation::WindowWrite {
+                        window,
+                        id,
+                        command: write,
+                        timeout_ms,
+                    }) => match reads.slots.clone().try_acquire_owned() {
+                        Ok(slot) => {
+                            reads.begin(
+                                owner,
+                                ReadReply::WindowWrite {
+                                    client,
+                                    window,
+                                    id,
+                                    command: write,
+                                    reply,
+                                },
+                                received + Duration::from_millis(timeout_ms),
+                                slot,
+                                command._budget,
+                            );
+                            return;
+                        }
+                        Err(_) => Err(NetworkDirectoryError::Capacity),
+                    },
+                    Ok(Operation::RetireWriteWindows { resource, through }) => owner
+                        .retire_write_windows(&client, &resource, through)
+                        .map_err(durable_error),
                     Ok(Operation::Submit { id, command }) => owner
                         .submit_ownership(&client, &id, &command)
                         .map_err(durable_error),
@@ -915,7 +963,7 @@ fn apply(owner: &mut DurableDirectory, group: &str, command: Command, reads: &mu
         }
     }
 }
-fn finish_reads(owner: &DurableDirectory, reads: &mut Vec<PendingRead>) {
+fn finish_reads(owner: &mut DurableDirectory, reads: &mut Vec<PendingRead>) {
     let mut i = 0;
     while i < reads.len() {
         let pending = &mut reads[i];

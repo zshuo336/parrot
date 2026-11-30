@@ -100,6 +100,49 @@ impl OwnershipClusterClient {
         )
         .await
     }
+    /// Retry an immutable state write in the client's numbered window for this resource.
+    /// Retain the original window, ID and command until the application acknowledges it.
+    pub async fn write_in_window(
+        &self,
+        window: u64,
+        id: &str,
+        command: &OwnershipCommand,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let end = deadline(timeout)?;
+        super::window::encode(&self.direct.client, window, id, command)
+            .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.retry(
+            Operation::WindowWrite {
+                window,
+                id: id.into(),
+                command: command.clone(),
+                timeout_ms: timeout.min(self.attempt_timeout).as_millis().max(1) as u64,
+            },
+            end,
+        )
+        .await
+    }
+    /// Seal all windows through this number for this authenticated client and resource.
+    /// Late writes in a sealed window, including unseen IDs, return Retired.
+    pub async fn retire_write_windows(
+        &self,
+        resource: &str,
+        through: u64,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let end = deadline(timeout)?;
+        super::validate_resource(resource)
+            .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.retry(
+            Operation::RetireWriteWindows {
+                resource: resource.into(),
+                through,
+            },
+            end,
+        )
+        .await
+    }
     async fn retry(
         &self,
         operation: Operation,

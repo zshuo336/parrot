@@ -16,6 +16,7 @@ const MAX_WIRE: usize = 12 * 1024;
 const MAX_RESOURCES: usize = 4096;
 pub(super) mod checkpoint;
 mod cluster;
+pub(super) mod window;
 pub use cluster::OwnershipClusterClient;
 /// Maximum externalized state per resource. Empty state still has a revision.
 pub const MAX_VALUE_BYTES: usize = 4096;
@@ -44,7 +45,7 @@ pub enum OwnershipCommand {
     ReadValue { resource: String },
 }
 impl OwnershipCommand {
-    fn resource(&self) -> &str {
+    pub(super) fn resource(&self) -> &str {
         match self {
             Self::Claim { resource, .. }
             | Self::Release { resource, .. }
@@ -85,7 +86,7 @@ impl OwnershipCommand {
     }
 }
 
-fn validate_resource(resource: &str) -> Result<(), DirectoryApplyError> {
+pub(super) fn validate_resource(resource: &str) -> Result<(), DirectoryApplyError> {
     if resource.is_empty() || resource.len() > 4096 || resource.chars().any(char::is_control) {
         return Err(DirectoryApplyError::Invalid(
             "invalid ownership resource".into(),
@@ -193,6 +194,9 @@ pub(super) fn encode(
 pub(super) fn decode(bytes: &[u8]) -> Result<Request, DirectoryApplyError> {
     if bytes.len() > MAX_WIRE {
         return Err(DirectoryApplyError::Capacity);
+    }
+    if let Some(payload) = bytes.strip_prefix(window::MAGIC) {
+        return window::decode(payload);
     }
     let payload = bytes
         .strip_prefix(MAGIC)
@@ -354,6 +358,16 @@ pub(super) enum Operation {
         view: View,
         timeout_ms: u64,
     },
+    WindowWrite {
+        window: u64,
+        id: String,
+        command: OwnershipCommand,
+        timeout_ms: u64,
+    },
+    RetireWriteWindows {
+        resource: String,
+        through: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct WireRequest {
@@ -367,18 +381,17 @@ pub(super) fn wire_decode(bytes: &[u8], group: &str) -> Result<Operation, Networ
     if request.group != group {
         return Err(NetworkDirectoryError::Forbidden);
     }
-    if let Operation::Current {
-        resource,
-        timeout_ms,
-        ..
-    } = &request.operation
+    if let Operation::Current { timeout_ms, .. } | Operation::WindowWrite { timeout_ms, .. } =
+        &request.operation
     {
-        validate_resource(resource).map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
         if !(1..=60_000).contains(timeout_ms) {
             return Err(NetworkDirectoryError::Invalid(
                 "ownership read timeout must be 1..60000ms".into(),
             ));
         }
+    }
+    if let Operation::Current { resource, .. } = &request.operation {
+        validate_resource(resource).map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
     }
     Ok(request.operation)
 }

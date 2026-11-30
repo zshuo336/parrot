@@ -150,6 +150,22 @@ async fn register_example_cli() {
         "an identical same-generation write did not retain its original result"
     );
     let old = owner(&authority, "/shards/register/alice").await.unwrap();
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let mut window_args = ["write-window", names[0], "bob", "1", &uuid, "none", "first"];
+    let first_write = invoke(&binary, &configs[1], &member, &peer, &window_args).await;
+    assert!(first_write.contains("ValueChanged"), "{first_write}");
+    assert_eq!(
+        invoke(&binary, &configs[1], &member, &peer, &window_args).await,
+        first_write
+    );
+    window_args[6] = "altered";
+    assert!(invoke(&binary, &configs[1], &member, &peer, &window_args)
+        .await
+        .contains("Conflict"));
+    let close = ["retire-windows", names[0], "bob", "1"];
+    assert!(invoke(&binary, &configs[1], &member, &peer, &close)
+        .await
+        .contains("Retired"));
     stop(first).await;
     assert!(owner(&authority, "/shards/register/alice")
         .await
@@ -157,6 +173,25 @@ async fn register_example_cli() {
         .holder
         .is_none());
     let second = serve(&binary, &configs[0], &member, &peer).await;
+    assert!(invoke(&binary, &configs[1], &member, &peer, &window_args)
+        .await
+        .contains("Retired"));
+    window_args[4] = "never-seen";
+    assert!(invoke(&binary, &configs[1], &member, &peer, &window_args)
+        .await
+        .contains("Retired"));
+    let visible = invoke(
+        &binary,
+        &configs[1],
+        &member,
+        &peer,
+        &["read", names[0], "bob"],
+    )
+    .await;
+    assert!(
+        visible.contains("ValueObserved") && visible.contains("first"),
+        "{visible}"
+    );
     let read = invoke(
         &binary,
         &configs[1],
