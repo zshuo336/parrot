@@ -25,6 +25,8 @@ use std::{net::TcpListener, path::Path, sync::Arc, time::Duration};
 mod automatic;
 #[path = "directory_cluster_process/membership.rs"]
 mod membership;
+#[path = "directory_cluster_process/singleton.rs"]
+mod singleton;
 
 #[path = "support/cluster.rs"]
 mod cluster;
