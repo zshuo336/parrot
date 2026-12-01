@@ -101,8 +101,9 @@ async fn authenticated_process(scheme: &str) {
     let _controller = credentials("deploy.test");
     let operator = credentials("operator.test");
     let ordinary = credentials("ordinary.test");
-    let (mut child, address) = start_node(&temp, "wasm-node.test", scheme).await;
-    let (mut second_child, second_address) = start_node(&temp, "second-node.test", scheme).await;
+    let (mut child, address) = start_node(&temp, "wasm-node.test", scheme, None).await;
+    let (mut second_child, second_address) =
+        start_node(&temp, "second-node.test", scheme, Some(&address)).await;
     let config = |name| {
         if scheme == "tcp" {
             RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap()))
@@ -136,7 +137,7 @@ async fn authenticated_process(scheme: &str) {
     let stale = client.component_peer("second-node.test").unwrap();
     stop_node(&mut second_child).await;
     let (mut replacement, replacement_address) =
-        start_node(&temp, "second-node.test", scheme).await;
+        start_node(&temp, "second-node.test", scheme, Some(&address)).await;
     tokio::time::timeout(
         Duration::from_secs(10),
         client.connect(&replacement_address),
@@ -169,13 +170,19 @@ async fn authenticated_process(scheme: &str) {
     stop_node(&mut replacement).await;
 }
 
-async fn start_node(temp: &Temp, node: &str, scheme: &str) -> (tokio::process::Child, NodeAddr) {
+async fn start_node(
+    temp: &Temp,
+    node: &str,
+    scheme: &str,
+    seed: Option<&NodeAddr>,
+) -> (tokio::process::Child, NodeAddr) {
     let policy = temp.0.join("node-acl.toml");
     std::fs::write(
         &policy,
         r#"
 [remote.security.actor_acl]
-"/user/counter" = ["operator.test"]
+"/user/counter" = ["operator.test", "second-node.test"]
+"/wiring/reader/count" = ["ordinary.test"]
 "/user/reader" = ["operator.test"]
 "/user/wasm-service-2026-0" = ["operator.test"]
 "/user/wasm-service-2026-1" = ["operator.test", "ordinary.test"]
@@ -187,6 +194,12 @@ async fn start_node(temp: &Temp, node: &str, scheme: &str) -> (tokio::process::C
         std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("PARROT_"))
     {
         command.env_remove(key);
+    }
+    if let Some(seed) = seed {
+        command.env(
+            "PARROT_SEEDS",
+            format!("{}://{}@{}", seed.scheme, seed.node_id, seed.addr),
+        );
     }
     let mut child = command
         .current_dir(&temp.0)
@@ -722,6 +735,181 @@ ca_path = "{}"
         .downcast::<parrot_node::WasmReply>()
         .unwrap();
     assert_eq!(value.0, 4u64.to_le_bytes());
+    exercise_component_wire(
+        client,
+        unauthorized,
+        supervisor.deploy_payload(&manifest.components[1]).unwrap(),
+        supervisor.deploy_payload(&manifest.components[0]).unwrap(),
+    )
+    .await;
+}
+
+async fn exercise_component_wire(
+    controller: &Arc<RemoteActorSystem>,
+    business: &Arc<RemoteActorSystem>,
+    reader: ComponentDeploy,
+    counter: ComponentDeploy,
+) {
+    use parrot_remote::component_instance::{ComponentInstance, ComponentWire};
+    let deadline = Duration::from_secs(3);
+    let source = controller.component_peer("second-node.test").unwrap();
+    let destination = controller.component_peer("wasm-node.test").unwrap();
+    let mut wire = ComponentWire {
+        source: source
+            .resolve_instance(reader.clone(), "/user/reader")
+            .await
+            .unwrap(),
+        alias: "/user/count".into(),
+        target: destination
+            .resolve_instance(counter.clone(), "/user/counter")
+            .await
+            .unwrap(),
+    };
+    let read = || {
+        Box::new(WasmAsk {
+            type_key: "counter".into(),
+            payload: vec![],
+        }) as parrot_api::types::BoxedMessage
+    };
+    let bump = || {
+        Box::new(WasmTell {
+            type_key: "bump".into(),
+            payload: vec![3],
+        }) as parrot_api::types::BoxedMessage
+    };
+    async fn value(reference: &ComponentInstance) -> u64 {
+        let reply = reference
+            .ask(
+                Box::new(WasmAsk {
+                    type_key: "counter".into(),
+                    payload: vec![],
+                }),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap();
+        u64::from_le_bytes(reply.0.try_into().unwrap())
+    }
+    let direct = wire.target.connect(business).unwrap();
+    assert!(direct
+        .ask(read(), deadline)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("actor access denied"));
+    let denied = business
+        .component_peer("second-node.test")
+        .unwrap()
+        .bind_wire(wire.clone())
+        .await;
+    assert!(denied.is_err());
+    let mut ungranted = wire.clone();
+    ungranted.alias = "/user/ungranted".into();
+    assert!(
+        matches!(source.bind_wire(ungranted).await, Err(parrot_remote::RemoteError::AdminRejected { detail, .. }) if detail.contains("explicit actor ACL grant"))
+    );
+    let address = source.bind_wire(wire.clone()).await.unwrap();
+    assert_eq!(address, source.bind_wire(wire.clone()).await.unwrap());
+    let old = address.connect(business).unwrap();
+    assert!(address
+        .connect(controller)
+        .unwrap()
+        .ask(read(), deadline)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("actor access denied"));
+    assert_eq!(value(&old).await, 4);
+    old.tell(bump(), deadline).await.unwrap();
+    assert_eq!(value(&old).await, 7);
+
+    destination
+        .prepare_retirement(counter.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .retire(deadline)
+        .await
+        .unwrap();
+    destination.deploy(counter.clone()).await.unwrap();
+    assert!(matches!(
+        old.tell(bump(), deadline).await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
+    wire.target = destination
+        .resolve_instance(counter, "/user/counter")
+        .await
+        .unwrap();
+    let rebound = source.bind_wire(wire.clone()).await.unwrap();
+    assert_ne!(address.generation, rebound.generation);
+    let current = rebound.connect(business).unwrap();
+    assert_eq!(value(&current).await, 0);
+    assert!(matches!(
+        old.ask(read(), deadline).await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
+    current.tell(bump(), deadline).await.unwrap();
+    assert_eq!(value(&current).await, 3);
+
+    source
+        .prepare_retirement(reader.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .retire(deadline)
+        .await
+        .unwrap();
+    source.deploy(reader.clone()).await.unwrap();
+    assert!(matches!(
+        source.bind_wire(wire.clone()).await,
+        Err(parrot_remote::RemoteError::AdminRejected {
+            code: parrot_remote::admin_v2::v2_err::COMPONENT_CHANGED,
+            ..
+        })
+    ));
+    assert!(matches!(
+        current.tell(bump(), deadline).await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
+    wire.source = source
+        .resolve_instance(reader, "/user/reader")
+        .await
+        .unwrap();
+    let fresh = source
+        .bind_wire(wire)
+        .await
+        .unwrap()
+        .connect(business)
+        .unwrap();
+    assert_eq!(value(&fresh).await, 3);
+    fresh.tell(bump(), deadline).await.unwrap();
+    assert_eq!(value(&fresh).await, 6);
+    // Stop only the underlying actor. Its deployment record and wire still
+    // exist, so generation equality alone cannot fence a dead source.
+    use parrot_api::address::ActorRef as _;
+    controller
+        .remote_ref("parrot://second-node.test/user/reader")
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
+    tokio::time::timeout(deadline, async {
+        loop {
+            let states = source.status("/user/reader").await.unwrap();
+            if matches!(states.as_slice(), [s] if s.state == "unavailable") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        fresh.tell(bump(), deadline).await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
 }
 
 #[tokio::test]

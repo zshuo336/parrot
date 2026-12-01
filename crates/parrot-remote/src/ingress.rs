@@ -18,6 +18,7 @@ use crate::node::NodeState;
 use crate::registry::{CallbackRegistry, ReplyPayload};
 use crate::topology::hop_forward;
 use crate::transport::FrameSender;
+use parrot_api::address::ActorRef as _;
 use tracing::Instrument;
 
 #[cfg(test)]
@@ -49,6 +50,14 @@ pub static REORDER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 本地 actor 解析出口（trait 倒置：parrot facade 在应用层注入实现）。
 #[async_trait::async_trait]
 pub trait LocalLookup: Send + Sync + 'static {
+    async fn lookup_wire(
+        &self,
+        _component: &str,
+        _binding: [u8; 16],
+        _path: &str,
+    ) -> Option<crate::component_instance::ComponentInstance> {
+        None
+    }
     /// Resolve an exact owned instance. Implementations without deployment
     /// identity tracking cannot deliver generation-bound component messages.
     async fn lookup_component(
@@ -1940,7 +1949,8 @@ impl Ingress {
                 || back.authentication() != crate::PeerAuthentication::MutualTls
                 || frame.header.hop_count != 0
                 || !crate::actor_path::split(&frame.path).is_some_and(|(node, path)| {
-                    path.starts_with("/user/")
+                    (path.starts_with("/user/")
+                        || (path.starts_with("/wiring/") && self.actor_acl.is_some()))
                         && self
                             .relay
                             .read()
@@ -2052,9 +2062,26 @@ impl Ingress {
         };
         let mut decoded = cleanup.owned(decoded);
         let path = local_path(&frame.path);
-        let target = unwind::run(&cleanup, || match &binding {
-            Some(m) => self.local.lookup_component(m.component, m.generation, path),
-            None => self.local.lookup(path),
+        enum Destination {
+            Actor(parrot_api::types::BoxedActorRef),
+            Wire(crate::component_instance::ComponentInstance),
+        }
+        let target = unwind::run(&cleanup, || {
+            Box::pin(async {
+                match &binding {
+                    Some(m) if path.starts_with("/wiring/") => self
+                        .local
+                        .lookup_wire(m.component, m.generation, path)
+                        .await
+                        .map(Destination::Wire),
+                    Some(m) => self
+                        .local
+                        .lookup_component(m.component, m.generation, path)
+                        .await
+                        .map(Destination::Actor),
+                    None => self.local.lookup(path).await.map(Destination::Actor),
+                }
+            })
         })
         .await;
         let target = match target {
@@ -2117,8 +2144,35 @@ impl Ingress {
         // Construct, poll and retire the user future independently. Both owners
         // also remain guarded if connection or system cancellation drops us.
         let outcome = unwind::run(&cleanup, || {
+            let target = match target.value() {
+                Destination::Actor(actor) => actor,
+                Destination::Wire(instance) => {
+                    // Bound the second hop even if its peer stops responding.
+                    // A completion TELL must not require a serializable actor reply.
+                    let deadline = std::time::Duration::from_secs(5);
+                    let message = decoded.take();
+                    if completion {
+                        return Box::pin(async move {
+                            instance.tell(message, deadline).await?;
+                            Ok(Box::new(()) as parrot_api::types::BoxedMessage)
+                        }) as parrot_api::types::BoxedFuture<'_, _>;
+                    }
+                    return instance.0.send_with_options(
+                        message,
+                        parrot_api::message::MessageOptions {
+                            timeout: Some(deadline),
+                            priority: if frame.header.flags & crate::frame::flags::URGENT != 0 {
+                                parrot_api::message::MessagePriority::HIGH
+                            } else {
+                                Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+            };
             if shadow {
-                let admission = target.value().deliver(decoded.take());
+                let admission = target.deliver(decoded.take());
                 Box::pin(async move {
                     admission.await?;
                     Ok(Box::new(()) as parrot_api::types::BoxedMessage)
@@ -2128,7 +2182,7 @@ impl Ingress {
                         parrot_api::types::ActorResult<parrot_api::types::BoxedMessage>,
                     >
             } else if frame.header.flags & crate::frame::flags::URGENT != 0 {
-                target.value().send_with_options(
+                target.send_with_options(
                     decoded.take(),
                     parrot_api::message::MessageOptions {
                         priority: parrot_api::message::MessagePriority::HIGH,
@@ -2136,7 +2190,7 @@ impl Ingress {
                     },
                 )
             } else {
-                target.value().send(decoded.take())
+                target.send(decoded.take())
             }
         })
         .await;

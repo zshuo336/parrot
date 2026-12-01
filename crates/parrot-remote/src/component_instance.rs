@@ -44,6 +44,15 @@ pub struct ComponentAddress {
     pub path: String,
 }
 
+/// Operator request to install one alias on the node that owns the source.
+/// Both endpoints must identify concrete, previously resolved instances.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ComponentWire {
+    pub source: ComponentAddress,
+    pub alias: String,
+    pub target: ComponentAddress,
+}
+
 impl ComponentAddress {
     pub fn connect(
         &self,
@@ -55,8 +64,12 @@ impl ComponentAddress {
 
 /// Message-only reference. The physical connection and deployment generation
 /// are fixed at construction. A failed or timed-out send is never retried.
+#[derive(Clone)]
 pub struct ComponentInstance(pub(crate) RemoteActorRef);
 impl ComponentInstance {
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.0.same_component_connection(&other.0)
+    }
     pub fn ask(
         &self,
         message: BoxedMessage,

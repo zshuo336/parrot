@@ -19,13 +19,16 @@ impl ReferenceOwner {
     pub(super) fn record_drain_barrier(&self) {
         self.drain_barrier.store(true, Ordering::Release);
     }
+    pub(super) fn passed_drain_barrier(&self) -> bool {
+        self.drain_barrier.load(Ordering::Acquire)
+    }
     pub(super) fn shared(&self) -> parrot_api::types::BoxedActorRef {
         parrot_app::host::shared_actor_ref(
             self.value.as_ref().expect("owned Node reference").clone(),
         )
     }
     pub(super) fn retired_after_barrier(&self) -> bool {
-        self.drain_barrier.load(Ordering::Acquire)
+        self.passed_drain_barrier()
             && matches!(
                 self.retirement_status(),
                 parrot_api::address::RetirementStatus::Retired(_)

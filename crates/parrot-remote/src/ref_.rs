@@ -148,6 +148,10 @@ struct ReceiptExpectation<'a> {
     shadow: bool,
 }
 impl RemoteActorRef {
+    pub(crate) fn same_component_connection(&self, other: &Self) -> bool {
+        matches!((&self.inner.nodes[..], &other.inner.nodes[..]),
+            ([(_, a, _)], [(_, b, _)]) if a.same_connection(b))
+    }
     pub fn new(
         path: impl Into<String>,
         node_id: impl Into<String>,

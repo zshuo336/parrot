@@ -38,6 +38,14 @@ impl HostedLookup {
 
 #[async_trait::async_trait]
 impl LocalLookup for HostedLookup {
+    async fn lookup_wire(
+        &self,
+        component: &str,
+        binding: [u8; 16],
+        path: &str,
+    ) -> Option<parrot_remote::component_instance::ComponentInstance> {
+        crate::executor_v2::NodeComponentExecutor::node_wire(component, binding, path).await
+    }
     async fn lookup_component(
         &self,
         component: &str,

@@ -80,6 +80,52 @@ impl RemoteActorSystem {
 }
 
 impl ComponentPeer {
+    /// Install a component-qualified alias on its source and return the
+    /// business address. A replacement target or physical link fences the
+    /// previous binding. Repeating the same installation is idempotent.
+    pub async fn bind_wire(
+        &self,
+        wire: crate::component_instance::ComponentWire,
+    ) -> Result<crate::component_instance::ComponentAddress, RemoteError> {
+        if wire.source.node != self.node {
+            return Err(RemoteError::Transport(
+                "binding requires the source node".into(),
+            ));
+        }
+        let path = wire
+            .alias
+            .strip_prefix("/user/")
+            .map(|suffix| format!("/wiring/{}/{suffix}", wire.source.component))
+            .ok_or_else(|| RemoteError::Transport("invalid component alias".into()))?;
+        let component = wire.source.component.clone();
+        match self
+            .system
+            .admin_roundtrip_at(
+                AdminTarget::Pinned(self),
+                AdminCommandV2::BindComponentWire {
+                    req_id: 0,
+                    wire: Box::new(wire),
+                },
+            )
+            .await?
+        {
+            AdminReplyV2::WireBound { address, .. }
+                if address.node == self.node
+                    && address.component == component
+                    && address.path == path =>
+            {
+                Ok(address)
+            }
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "bind-wire",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport(
+                "unexpected wire binding reply".into(),
+            )),
+        }
+    }
     /// Compare the complete desired deployment and resolve one running root or pool member.
     pub async fn resolve_instance(
         &self,
@@ -124,7 +170,7 @@ impl ComponentPeer {
         address: &crate::component_instance::ComponentAddress,
     ) -> Result<crate::component_instance::ComponentInstance, RemoteError> {
         self.check_connection()?;
-        if !address.path.starts_with("/user/")
+        if !(address.path.starts_with("/user/") || address.path.starts_with("/wiring/"))
             || address.component.is_empty()
             || address.component.len() > 1024
         {

@@ -22,6 +22,7 @@ mod artifact;
 mod callback;
 mod operation;
 mod reference;
+mod wiring;
 pub use artifact::ArtifactChannel;
 use reference::{call_catching, drop_catching, ReferenceOwner};
 
@@ -61,6 +62,7 @@ impl Instance {
     }
 }
 struct Deployment {
+    wires: BTreeMap<String, wiring::Binding>,
     command: ComponentDeploy,
     // One reservation through commit/failed cleanup; a redeploy gets a new token.
     generation: uuid::Uuid,
@@ -112,6 +114,7 @@ impl Owner {
 pub struct NodeComponentExecutor {
     ts: Arc<ThreadActorSystem>,
     owner: Arc<Owner>,
+    pub(crate) remote: Weak<parrot_remote::RemoteActorSystem>,
 }
 impl NodeComponentExecutor {
     pub(crate) fn node_instance(
@@ -138,7 +141,11 @@ impl NodeComponentExecutor {
         } else {
             Arc::new(Owner::new(ts.clone()))
         };
-        Self { ts, owner }
+        Self {
+            ts,
+            owner,
+            remote: Weak::new(),
+        }
     }
 
     /// Install explicit process limits before any deployment owner is used.
@@ -235,7 +242,11 @@ impl NodeComponentExecutor {
                 "Node component owner was already initialized with a different host policy".into(),
             );
         }
-        Ok(Self { ts, owner })
+        Ok(Self {
+            ts,
+            owner,
+            remote: Weak::new(),
+        })
     }
 
     async fn owned(
@@ -470,6 +481,7 @@ impl NodeComponentExecutor {
             records.insert(
                 command.name.clone(),
                 Deployment {
+                    wires: BTreeMap::new(),
                     command: command.clone(),
                     generation,
                     committed: false,
@@ -493,6 +505,7 @@ impl NodeComponentExecutor {
                 self.owner.records.lock().unwrap().insert(
                     command.name.clone(),
                     Deployment {
+                        wires: BTreeMap::new(),
                         command,
                         generation,
                         committed: true,
@@ -511,6 +524,7 @@ impl NodeComponentExecutor {
                     records.insert(
                         command.name.clone(),
                         Deployment {
+                            wires: BTreeMap::new(),
                             command,
                             generation,
                             committed: false,
@@ -983,6 +997,13 @@ async fn rollback(instances: Vec<Instance>) -> (Vec<Instance>, String) {
 
 #[async_trait::async_trait]
 impl ComponentExecutor for NodeComponentExecutor {
+    async fn bind_wire(
+        &self,
+        req_id: u64,
+        wire: &parrot_remote::component_instance::ComponentWire,
+    ) -> R {
+        self.install_wire(req_id, wire)
+    }
     async fn resolve_instance(&self, req_id: u64, expected: &ComponentDeploy, path: &str) -> R {
         if let Err((code, detail)) = validate(expected) {
             return failed_v2(req_id, code, detail);
@@ -1195,6 +1216,9 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     }
     let executor = NodeComponentExecutor::new(ts.clone());
     match command {
+        AdminCommandV2::BindComponentWire { req_id, wire } => {
+            executor.bind_wire(req_id, &wire).await
+        }
         AdminCommandV2::ResolveComponentInstance {
             req_id,
             expected,

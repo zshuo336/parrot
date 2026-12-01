@@ -245,11 +245,12 @@ impl RunningNode {
                 ts: node.thread.clone(),
             })
             .map_err(|_| "only one node may be started in this process")?;
-            let executor = NodeComponentExecutor::for_running_node(
+            let mut executor = NodeComponentExecutor::for_running_node(
                 node.thread.clone(),
                 settings.wasm_epoch_ticks,
                 options,
             )?;
+            executor.remote = Arc::downgrade(&node.remote);
             let singleton_lookup = Arc::new(SingletonLookup(Arc::downgrade(&node.singletons)));
             for prefix in ["/singletons/", "/_singletons/"] {
                 facade.register_prefix_resolver(prefix, singleton_lookup.clone())?;
