@@ -11,7 +11,7 @@ const GROUP: &str = "singleton-process";
 const RESOURCE: &str = "/singletons/timer";
 const WAIT: Duration = Duration::from_secs(10);
 
-fn transport(root: &Path, name: &str) -> Arc<RemoteActorSystem> {
+pub(super) fn transport(root: &Path, name: &str) -> Arc<RemoteActorSystem> {
     RemoteActorSystem::new(
         RemoteConfig::tcp(name, None).with_mtls(
             TlsConfig {
@@ -130,6 +130,7 @@ impl Probe {
 pub(super) async fn directory_fixture(
     root: &Path,
     candidates: &[&str],
+    observers: &[&str],
 ) -> (
     Vec<String>,
     Vec<Child>,
@@ -139,7 +140,7 @@ pub(super) async fn directory_fixture(
     let voters = ["election-x.test", "election-y.test", "election-z.test"];
     let auditor = "election-reader.test";
     let admins = [candidates, &[auditor]].concat();
-    certificates_for_clients(root, &voters, &admins);
+    certificates_for_clients(root, &voters, &[admins.as_slice(), observers].concat());
     let mut reserved = cluster_ports();
     let peers: Vec<_> = voters
         .iter()
@@ -177,7 +178,7 @@ async fn quorum_renewal_owner_kill_and_stale_replay() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let candidates = ["candidate-a.test", "candidate-b.test"];
-    let (routes, mut nodes, remote, directory) = directory_fixture(root, &candidates).await;
+    let (routes, mut nodes, remote, directory) = directory_fixture(root, &candidates, &[]).await;
     assert!(matches!(
         directory.observe(RESOURCE, WAIT).await.unwrap(),
         OwnershipStatus::Applied {

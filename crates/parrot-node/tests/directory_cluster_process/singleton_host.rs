@@ -14,6 +14,7 @@ use parrot_node::{
     singleton::{SingletonConfig, SingletonEntity},
     NGet, NGot, NPut,
 };
+use parrot_remote::swim::MemberStatus;
 use std::{
     any::Any,
     sync::atomic::{AtomicUsize, Ordering},
@@ -26,6 +27,7 @@ use tokio::{
 
 const PATH: &str = "/singletons/counter";
 const WAIT: Duration = Duration::from_secs(5);
+const OBSERVER: &str = "business-observer.test";
 struct Account {
     entity: SingletonEntity,
     total: u64,
@@ -321,6 +323,38 @@ fn decode(msg: BoxedMessage) -> (u64, u64) {
     let (e, v) = r.split_once(':').unwrap();
     (e.parse().unwrap(), v.parse().unwrap())
 }
+fn host_config(root: &Path, member: &NodeAddr) -> std::path::PathBuf {
+    let name = &member.node_id;
+    let path = root.join(format!("{name}.toml"));
+    let bind = member.addr.to_string();
+    let cert = root.join(format!("{name}.pem"));
+    let key = root.join(format!("{name}.key"));
+    let ca = root.join("ca.pem");
+    std::fs::write(&path, format!("[remote.node]\nnode_id={name:?}\nbind={bind:?}\n[remote.security]\nmode='mtls'\ncert_path={cert:?}\nkey_path={key:?}\nca_path={ca:?}\n")).unwrap();
+    path
+}
+
+async fn advertised(observer: &RemoteActorSystem, target: &NodeAddr, after: u64) -> u64 {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let members = observer.membership.lock().await;
+            if let Some(peer) = members.members.get(&target.node_id) {
+                if peer.status == MemberStatus::Alive
+                    && peer.incarnation > after
+                    && peer.addr.host == target.addr.ip().to_string()
+                    && peer.addr.port == target.addr.port()
+                    && observer.nodes.endpoint(&target.node_id) == Some(target.clone().into())
+                {
+                    break peer.incarnation;
+                }
+            }
+            drop(members);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("observer did not project the owner's SWIM endpoint")
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stable_route_recovers_committed_business_state_after_owner_sigkill() {
     business_recovery(false).await;
@@ -334,8 +368,8 @@ async fn business_recovery(commands: bool) {
     let root = root.path();
     let names = ["business-a.test", "business-b.test"];
     let (directory, mut voters, remote, authority) =
-        singleton::directory_fixture(root, &names).await;
-    let mut ports = cluster::reserve_ports(2);
+        singleton::directory_fixture(root, &names, &[OBSERVER]).await;
+    let mut ports = cluster::reserve_ports(3);
     let members: Vec<_> = names
         .iter()
         .zip(&ports)
@@ -347,9 +381,8 @@ async fn business_recovery(commands: bool) {
         .collect();
     let mut processes = Vec::new();
     let mut partitions = Vec::new();
-    for (i, name) in names.iter().enumerate() {
-        let cfg = root.join(format!("{name}.toml"));
-        std::fs::write(&cfg,format!("[remote.node]\nnode_id={name:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n",members[i].addr.to_string(),root.join(format!("{name}.pem")),root.join(format!("{name}.key")),root.join("ca.pem"))).unwrap();
+    for (i, member) in members.iter().enumerate() {
+        let cfg = host_config(root, member);
         drop(ports[i].take());
         let (split, switch) = watch::channel(false);
         let mut routes = Vec::new();
@@ -443,13 +476,28 @@ async fn business_recovery(commands: bool) {
         remote.shutdown().await.unwrap();
         return;
     }
+    let observer = singleton::transport(root, OBSERVER);
+    observer.start().await.unwrap();
+    assert!(!observer.nodes.contains(names[owner]));
+    observer.connect(&members[standby]).await.unwrap();
+    let before = advertised(&observer, &members[owner], 0).await;
+    assert_eq!(
+        observer.missing_direct_connections(&[names[owner]]),
+        [names[owner]]
+    );
+    let observed_entry = observer
+        .remote_ref(&format!("parrot://{}{PATH}", names[owner]))
+        .unwrap();
     let old = decode(
-        entry
+        observed_entry
             .send(Box::new(NPut("initial".into(), "7".into())))
             .await
             .unwrap(),
     );
     assert_eq!(old.1, 7);
+    assert!(observer
+        .missing_direct_connections(&[names[owner]])
+        .is_empty());
     processes[standby].cmd("local").await;
     for _ in 0..2 {
         assert_eq!(
@@ -508,11 +556,33 @@ async fn business_recovery(commands: bool) {
         matches!(final_view,OwnershipStatus::Applied{outcome:OwnershipOutcome::ValueObserved{ownership:Some(r),value:Some(v)},..} if r.holder.as_deref()==Some(names[standby]) && r.generation>=next.0 && v.value.as_ref()==10_u64.to_be_bytes())
     );
     eprintln!("business owner={} epoch={} ingress={} successor_epoch={} sigkill_to_credit_ms={} restored=7 balance=10 stale=rejected",names[owner],old.0,names[standby],next.0,elapsed.as_millis());
-    // Restart the original identity with the same route, hold a real handler on
-    // the current owner and isolate just that owner's Directory connections.
-    let cfg = root.join(format!("{}.toml", names[owner]));
-    processes[owner] = Business::start(&cfg, &addresses, &directory, false).await;
-    remote.connect(&members[owner]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if observer
+                .membership
+                .lock()
+                .await
+                .members
+                .get(names[owner])
+                .is_some_and(|peer| peer.status == MemberStatus::Dead)
+                && observer.nodes.endpoint(names[owner]).is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("dead owner retained its discovered route");
+    assert!(read(&observed_entry).await.is_err());
+    let reserved = ports[2].take().unwrap();
+    let restarted = NodeAddr::tcp(names[owner], reserved.local_addr().unwrap());
+    assert_ne!(restarted.addr, members[owner].addr);
+    let cfg = host_config(root, &restarted);
+    let mut new_addresses = addresses.clone();
+    new_addresses[owner] = format!("tcp://{}@{}", restarted.node_id, restarted.addr);
+    drop(reserved);
+    processes[owner] = Business::start(&cfg, &new_addresses, &directory, false).await;
     processes[owner].cmd("local").await;
     for _ in 0..2 {
         assert_eq!(
@@ -520,14 +590,21 @@ async fn business_recovery(commands: bool) {
             format!("LOCAL {}:10", next.0)
         );
     }
+    let after = advertised(&observer, &restarted, before).await;
+    assert_eq!(
+        observer.missing_direct_connections(&[names[owner]]),
+        [names[owner]]
+    );
+    assert_eq!(read(&observed_entry).await.unwrap(), next);
+    assert!(observer
+        .missing_direct_connections(&[names[owner]])
+        .is_empty());
+    eprintln!("swim owner={} old={} incarnation={} dead=withdrawn new={} incarnation={} balance={} direct=restored", names[owner], members[owner].addr, before, restarted.addr, after, next.1);
     processes[owner].cmd("status").await;
     assert_eq!(processes[owner].line("COUNTS").await, "COUNTS 0 0");
     processes[standby].cmd("delay").await;
     processes[standby].line("HANDLER_WAITING").await;
     partitions[standby].send(true).unwrap();
-    let restored_entry = remote
-        .remote_ref(&format!("parrot://{}{PATH}", names[owner]))
-        .unwrap();
     let healed_epoch = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let OwnershipStatus::Applied {
@@ -536,7 +613,7 @@ async fn business_recovery(commands: bool) {
             } = authority.observe(PATH, WAIT).await.unwrap()
             {
                 if r.holder.as_deref() == Some(names[owner]) && r.generation > next.0 {
-                    if let Ok((e, value)) = read(&restored_entry).await {
+                    if let Ok((e, value)) = read(&observed_entry).await {
                         assert!(e > next.0);
                         assert_eq!(value, 10);
                         break e;
@@ -548,7 +625,7 @@ async fn business_recovery(commands: bool) {
     })
     .await
     .expect("healthy business candidate did not take over in partition");
-    let final_write = restored_entry
+    let final_write = observed_entry
         .send(Box::new(NPut("partition".into(), "2".into())))
         .await
         .unwrap();
@@ -577,6 +654,7 @@ async fn business_recovery(commands: bool) {
         outcome: OwnershipOutcome::ValueObserved { ownership: Some(r), value: Some(v) }, ..
     } if r.holder.as_deref() == Some(names[owner]) && v.value.as_ref() == 12_u64.to_be_bytes()));
     eprintln!("partition successor_epoch={healed_epoch} balance=12 delayed_write=rejected stale_reply=rejected retired=1");
+    observer.shutdown().await.unwrap();
     for process in &mut processes {
         process.cmd("stop").await;
         assert!(tokio::time::timeout(WAIT, process.child.wait())
