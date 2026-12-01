@@ -321,7 +321,24 @@ impl AppSupervisor {
         inventory: &BTreeMap<String, ObservedNode>,
         timeout: std::time::Duration,
     ) -> Result<Vec<(String, String, u32)>, String> {
+        self.retire_generations(remote, inventory, timeout, None)
+            .await
+    }
+
+    pub(crate) async fn retire_generations(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+        timeout: std::time::Duration,
+        generations: Option<&BTreeMap<String, [u8; 16]>>,
+    ) -> Result<Vec<(String, String, u32)>, String> {
         self.require_current()?;
+        let components = &self.desired().components;
+        if generations.is_some_and(|g| {
+            g.len() != components.len() || components.iter().any(|spec| !g.contains_key(&spec.name))
+        }) {
+            return Err("candidate journal component set differs from manifest".into());
+        }
         let peers = self.component_peers(remote, inventory)?;
         let mut prepared = Vec::new();
         for spec in crate::planner::dependency_order(self.desired())
@@ -335,6 +352,12 @@ impl AppSupervisor {
                     .await
                     .map_err(|e| format!("inspect {} on {node}: {e}", spec.name))?;
                 if let Some(receipt) = receipt {
+                    if generations.is_some_and(|g| g[&spec.name] != receipt.generation()) {
+                        return Err(format!(
+                            "{} on {node} has changed generation since staging",
+                            spec.name
+                        ));
+                    }
                     if selected.is_some() {
                         return Err(format!(
                             "{} has instances on multiple inventory nodes",
@@ -368,6 +391,23 @@ impl AppSupervisor {
                 ));
             }
             retired.push((spec.name.clone(), node.to_owned(), count));
+        }
+        if generations.is_some() {
+            for spec in components {
+                for (&node, peer) in &peers {
+                    if peer
+                        .prepare_retirement(self.deploy_payload(spec)?)
+                        .await
+                        .map_err(|e| format!("verify {} on {node}: {e}", spec.name))?
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "{} present during final retirement check on {node}",
+                            spec.name
+                        ));
+                    }
+                }
+            }
         }
         for peer in peers.values() {
             peer.check_connection().map_err(|e| e.to_string())?;

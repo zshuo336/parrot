@@ -20,7 +20,7 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (stage also accepts --journal <existing-directory> on Unix)";
+const USAGE: &str = "usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (stage and retire accept --journal <existing-directory> on Unix)";
 
 pub(super) enum Command {
     Deploy,
@@ -38,7 +38,7 @@ pub(super) async fn execute(
     while let Some(flag) = args.next() {
         match flag.to_str() {
             #[cfg(unix)]
-            Some("--journal") if matches!(command, Command::Stage) && journal_dir.is_none() => {
+            Some("--journal") if !matches!(command, Command::Deploy) && journal_dir.is_none() => {
                 journal_dir = Some(next_path(&mut args, "--journal")?)
             }
             Some("--manifest") if manifest.is_none() => {
@@ -101,7 +101,11 @@ pub(super) async fn execute(
             Sha256::digest(&credentials.ca_pem).to_vec(),
         ))?;
         let plan = Sha256::digest(input).into();
-        Some(tokio::task::spawn_blocking(move || journal::Journal::open(dir, plan)).await??)
+        let staging = matches!(command, Command::Stage);
+        Some(
+            tokio::task::spawn_blocking(move || journal::Journal::open(dir, plan, staging))
+                .await??,
+        )
     } else {
         None
     };
@@ -150,8 +154,15 @@ pub(super) async fn execute(
             return Ok(());
         }
         if matches!(command, Command::Retire) {
+            #[cfg(unix)]
+            let generations = journal
+                .as_ref()
+                .map(journal::Journal::confirmed_generations)
+                .transpose()?;
+            #[cfg(not(unix))]
+            let generations = None;
             let retired = supervisor
-                .retire_remote_components(&remote, &inventory, Duration::from_secs(5))
+                .retire_generations(&remote, &inventory, Duration::from_secs(5), generations)
                 .await?;
             for (component, node, count) in retired {
                 println!("retired {component} on {node} ({count} instances)");

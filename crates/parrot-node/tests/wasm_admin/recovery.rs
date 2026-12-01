@@ -136,19 +136,41 @@ artifact = { Props = { factory = "deploy.echo" } }
     std::fs::write(&manifest, spec).unwrap();
     let mut retire = args[..7].to_vec();
     retire[0] = "retire".into();
+    let mut pinned = args.clone();
+    pinned[0] = "retire".into();
+    let mut invalid = pinned.clone();
+    invalid[8] = foreign[8].clone();
+    assert!(run(&invalid)
+        .await
+        .unwrap_err()
+        .contains("not been confirmed"));
+    let missing = dir.join("empty-journal");
+    std::fs::create_dir(&missing).unwrap();
+    invalid[8] = missing.clone().into_os_string();
+    assert!(run(&invalid)
+        .await
+        .unwrap_err()
+        .contains("missing candidate journal"));
+    assert!(!missing.join("stage.json").exists());
     let mut tail_only = parrot_app::AppManifest::from_toml(spec).unwrap();
     tail_only.components.remove(0);
     tail_only.components[0].deps.clear();
     std::fs::write(&manifest, tail_only.to_toml().unwrap()).unwrap();
+    assert!(run(&pinned)
+        .await
+        .unwrap_err()
+        .contains("different deployment plan"));
     run(&retire).await.unwrap();
     std::fs::write(&manifest, spec).unwrap();
     assert!(run(&args).await.unwrap_err().contains("recovery-tail"));
     assert_eq!(value().await, 37);
     assert!(node.thread.get_actor_ref("/user/recovery-tail").is_none());
-    run(&retire).await.unwrap();
+    run(&pinned).await.unwrap();
+    run(&pinned).await.unwrap();
     assert!(run(&args).await.unwrap_err().contains("recovering"));
     assert!(node.thread.get_actor_ref("/user/recovering").is_none());
     assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+    check_replaced_dependency(&args, &manifest, dir, node, spec).await;
     // Withhold the receipt through the real admin deadline, while ordinary
     // membership and service-route updates keep crossing this connection.
     let mut late = parrot_app::AppManifest::from_toml(spec).unwrap();
@@ -192,4 +214,74 @@ artifact = { Props = { factory = "deploy.echo" } }
     ));
     assert_eq!(STARTS.load(Ordering::SeqCst), 2);
     run(&retire).await.unwrap();
+}
+
+async fn check_replaced_dependency(
+    stage: &[OsString],
+    manifest: &Path,
+    dir: &Path,
+    node: &RunningNode,
+    spec: &str,
+) {
+    let spec = spec
+        .replace("contract.gated-candidate", "deploy.counter")
+        .replace("deploy.echo", "deploy.counter");
+    std::fs::write(manifest, &spec).unwrap();
+    let journal = dir.join("retirement-journal");
+    std::fs::create_dir(&journal).unwrap();
+    let mut stage = stage.to_vec();
+    stage[8] = journal.clone().into_os_string();
+    run(&stage).await.unwrap();
+    let mut pinned = stage.clone();
+    pinned[0] = "retire".into();
+    let receipt = std::fs::read(journal.join("stage.json")).unwrap();
+    let mut incomplete: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+    incomplete["generations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recovering")
+        .unwrap();
+    let invalid = dir.join("incomplete-journal");
+    std::fs::create_dir(&invalid).unwrap();
+    std::fs::write(
+        invalid.join("stage.json"),
+        serde_json::to_vec(&incomplete).unwrap(),
+    )
+    .unwrap();
+    let mut invalid_args = pinned.clone();
+    invalid_args[8] = invalid.into_os_string();
+    assert!(run(&invalid_args)
+        .await
+        .unwrap_err()
+        .contains("component set differs"));
+
+    let bump = |name: &'static str, amount| async move {
+        node.thread
+            .get_actor_ref(name)
+            .unwrap()
+            .send(Box::new(NInc(amount)))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0
+    };
+    assert_eq!(bump("/user/recovery-tail", 19).await, 19);
+    let mut dependency = parrot_app::AppManifest::from_toml(&spec).unwrap();
+    dependency.components.truncate(1);
+    std::fs::write(manifest, dependency.to_toml().unwrap()).unwrap();
+    let retire = &pinned[..7];
+    run(retire).await.unwrap();
+    run(&stage[..7]).await.unwrap();
+    assert_eq!(bump("/user/recovering", 23).await, 23);
+    std::fs::write(manifest, &spec).unwrap();
+    let error = run(&pinned).await.unwrap_err();
+    assert!(
+        error.contains("recovering") && error.contains("changed generation"),
+        "{error}"
+    );
+    assert_eq!(bump("/user/recovering", 3).await, 26);
+    assert_eq!(bump("/user/recovery-tail", 5).await, 24);
+    assert_eq!(std::fs::read(journal.join("stage.json")).unwrap(), receipt);
+    run(retire).await.unwrap();
 }

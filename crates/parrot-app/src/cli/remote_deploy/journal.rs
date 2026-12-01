@@ -21,7 +21,7 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub fn open(directory: PathBuf, plan: [u8; 32]) -> Result<Self, Error> {
+    pub fn open(directory: PathBuf, plan: [u8; 32], staging: bool) -> Result<Self, Error> {
         let directory = directory.canonicalize()?;
         let lock = regular(&directory.join("stage.lock"), Access::Lock)?;
         lock.try_lock()
@@ -36,11 +36,14 @@ impl Journal {
                 }
                 serde_json::from_reader(file.take(MAX_BYTES))?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Record {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && staging => Record {
                 plan,
                 attempt: *uuid::Uuid::new_v4().as_bytes(),
                 generations: None,
             },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("missing candidate journal".into());
+            }
             Err(e) => return Err(e.into()),
         };
         if record.plan != plan {
@@ -51,6 +54,10 @@ impl Journal {
             record,
             _lock: lock,
         };
+        if !staging {
+            journal.confirmed_generations()?;
+            return Ok(journal);
+        }
         // Also establishes durability if an earlier process exited after rename.
         journal.persist()?;
         File::open(
@@ -65,6 +72,13 @@ impl Journal {
 
     pub fn attempt(&self) -> ([u8; 16], bool) {
         (self.record.attempt, self.record.generations.is_some())
+    }
+
+    pub fn confirmed_generations(&self) -> Result<&Generations, Error> {
+        self.record
+            .generations
+            .as_ref()
+            .ok_or_else(|| "candidate journal has not been confirmed".into())
     }
 
     pub fn confirm(&mut self, actual: Generations) -> Result<(), Error> {
