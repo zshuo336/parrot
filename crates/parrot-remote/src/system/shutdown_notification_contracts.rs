@@ -10,14 +10,14 @@ fn committed(system: &Arc<RemoteActorSystem>) -> bool {
     let Ok(links) = system.links.try_read() else {
         return false;
     };
-    let Ok(uplink) = system.uplink.try_read() else {
+    let Ok(uplink) = system.uplinks.try_read() else {
         return false;
     };
     let Ok(addresses) = system.dial_addrs.try_lock() else {
         return false;
     };
     if !links.is_empty()
-        || uplink.is_some()
+        || !uplink.is_empty()
         || !addresses.is_empty()
         || system.receptionist.try_lock().is_err()
         || system.receptionist_assemblies.try_lock().is_err()
@@ -86,7 +86,7 @@ fn cohort(source: u8, throwing: u8) {
             role: crate::handshake::TopologyRole::Hub,
             dial_addr: Some("tcp://127.0.0.1:9".into()),
         });
-        *system.uplink.write().unwrap() = Some(sender.clone());
+        system.uplinks.write().unwrap().push(sender.clone());
         system
             .dial_addrs
             .lock()

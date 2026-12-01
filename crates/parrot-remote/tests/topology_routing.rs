@@ -1,4 +1,8 @@
 //! Assert actual TCP next hops and destination execution, not configuration values.
+#[path = "topology_routing/multi_hub.rs"]
+mod multi_hub;
+#[path = "ordered_sessions/pki.rs"]
+mod pki;
 use futures::FutureExt;
 use parrot_api::{
     address::ActorRef,

@@ -466,7 +466,10 @@ async fn legacy_direct_relay_and_reconnect_keep_the_direct_stream_contiguous() {
         connect(&source, &target).await;
         let direct = source.direct_sender_of("legacy-target").unwrap();
         assert!(!direct.supports_ordered_tell());
-        assert!(!source.relay_sender().unwrap().supports_ordered_tell());
+        assert!(!source
+            .relay_sender("legacy-target")
+            .unwrap()
+            .supports_ordered_tell());
         let actor = source.remote_ref("parrot://legacy-target/echo").unwrap();
         let wait_for = |expected: Vec<u64>| {
             let echo = echo.clone();
@@ -945,7 +948,7 @@ impl Network {
     fn selected(&self, sender: &FrameSender) {
         assert!(
             self.source
-                .relay_sender()
+                .relay_sender(&self.target.config.node_id)
                 .is_some_and(|actual| actual.same_connection(sender)),
             "live authenticated relay alternative was not selected"
         );
@@ -988,13 +991,29 @@ async fn failover(same_node: bool, role: TopologyRole) {
                 .source
                 .remote_ref(&format!("parrot://{}/echo", network.target.config.node_id))
                 .unwrap();
-            network.selected(&network.latest);
+            if same_node {
+                network.selected(&network.latest);
+            } else {
+                // Addressing this hub selects its own physical link.
+                let selected = network
+                    .source
+                    .relay_sender(&network.second.config.node_id)
+                    .unwrap();
+                assert!(selected.same_connection(&network.latest));
+            }
             network.exchange_with(&actor, 11).await;
             network.close_latest().await;
             assert!(!network.old.is_closed());
             network.selected(&network.old);
             network.address(&network.first, Some("127.0.0.1:40001"));
-            let cached = network.source.uplink.read().unwrap().clone().unwrap();
+            let cached = network
+                .source
+                .uplinks
+                .read()
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone();
             assert!(cached.same_connection(&network.old));
             network.exchange_with(&actor, 12).await;
             assert_eq!(*network.echo.0.lock().unwrap(), [11, 1011, 12, 1012]);
@@ -1064,10 +1083,10 @@ async fn ordinary_same_identity_link_is_not_a_replacement_uplink() {
         network.old.close();
         retired(&network.source, &network.old).await;
         assert!(
-            network.source.uplink.read().unwrap().is_none(),
+            network.source.uplinks.read().unwrap().is_empty(),
             "retired uplink remained retained behind an ordinary link"
         );
-        assert!(network.source.relay_sender().is_none());
+        assert!(!network.source.has_live_uplink());
         assert!(network
             .source
             .remote_ref(&format!("parrot://{}/echo", network.target.config.node_id))
@@ -1141,7 +1160,7 @@ async fn retiring_both_generations_releases_the_cached_uplink() {
         retired(&network.source, &network.old).await;
         assert!(network.source.links_snapshot().await.is_empty());
         assert!(
-            network.source.uplink.read().unwrap().is_none(),
+            network.source.uplinks.read().unwrap().is_empty(),
             "cached uplink outlived both physical connections"
         );
         assert!(network.source.dial_addrs.lock().unwrap().is_empty());
@@ -1203,7 +1222,7 @@ async fn simultaneously_closed_generations_do_not_preserve_connection_ownership(
         network.latest.close();
         network.old.close();
         assert_eq!(network.source.links.read().unwrap().len(), 2);
-        assert!(network.source.relay_sender().is_none());
+        assert!(!network.source.has_live_uplink());
         retired(&network.source, &network.latest).await;
         retired(&network.source, &network.old).await;
         assert_eq!(status.get(), NodeState::Disconnected);
@@ -1213,7 +1232,7 @@ async fn simultaneously_closed_generations_do_not_preserve_connection_ownership(
             .get(&network.first.config.node_id)
             .is_none());
         assert!(network.source.dial_addrs.lock().unwrap().is_empty());
-        assert!(network.source.uplink.read().unwrap().is_none());
+        assert!(network.source.uplinks.read().unwrap().is_empty());
     })
     .catch_unwind()
     .await;
@@ -1251,7 +1270,7 @@ async fn retiring_all_connections_preserves_configured_seed_ownership() {
         assert_eq!(retained, seed);
         assert_eq!(status.get(), NodeState::Disconnected);
         assert!(network.source.dial_addrs.lock().unwrap().is_empty());
-        assert!(network.source.uplink.read().unwrap().is_none());
+        assert!(network.source.uplinks.read().unwrap().is_empty());
         assert_eq!(*network.echo.0.lock().unwrap(), [71, 1071]);
     })
     .catch_unwind()
@@ -1277,8 +1296,8 @@ async fn untrusted_tcp_hub_role_does_not_create_an_uplink() {
     peer.start().await.unwrap();
     let result = AssertUnwindSafe(async {
         connect(&source, &peer).await;
-        assert!(source.relay_sender().is_none());
-        assert!(source.uplink.read().unwrap().is_none());
+        assert!(!source.has_live_uplink());
+        assert!(source.uplinks.read().unwrap().is_empty());
         assert!(source.remote_ref("parrot://untrusted-target/echo").is_err());
     })
     .catch_unwind()

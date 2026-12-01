@@ -80,7 +80,7 @@ impl Probe {
         if let Some(system) = subject.upgrade() {
             let unlocked = system.link_gate.try_lock().is_ok()
                 && system.links.try_write().is_ok()
-                && system.uplink.try_write().is_ok()
+                && system.uplinks.try_write().is_ok()
                 && system.dial_addrs.try_lock().is_ok();
             self.locked.fetch_or(!unlocked, Ordering::SeqCst);
             if unlocked
@@ -249,7 +249,7 @@ async fn registration(probe: Arc<Probe>, reenter: bool) {
         "registration diagnostic poisoned connection gate"
     );
     assert!(
-        !client.uplink.is_poisoned(),
+        !client.uplinks.is_poisoned(),
         "registration diagnostic poisoned uplink"
     );
     result
@@ -259,14 +259,14 @@ async fn registration(probe: Arc<Probe>, reenter: bool) {
     if reenter {
         assert!(*client.shutdown_tx.borrow());
         assert!(client.links.read().unwrap().is_empty());
-        assert!(client.uplink.read().unwrap().is_none());
+        assert!(client.uplinks.read().unwrap().is_empty());
     } else {
         let sender = client.direct_sender_of("diagnostic-hub").unwrap();
         assert!(client
-            .uplink
+            .uplinks
             .read()
             .unwrap()
-            .as_ref()
+            .last()
             .unwrap()
             .same_connection(&sender));
         assert_eq!(
@@ -341,7 +341,7 @@ async fn retirement(probe: Arc<Probe>, uplink: bool, reenter: bool) {
     probe.check(reenter);
     assert_eq!(status.get(), NodeState::Disconnected);
     assert_eq!(node_status.get(), NodeState::Disconnected);
-    assert!(client.uplink.read().unwrap().is_none());
+    assert!(client.uplinks.read().unwrap().is_empty());
     assert!(!client
         .dial_addrs
         .lock()
@@ -468,10 +468,10 @@ async fn replacement(probe: Arc<Probe>) {
         .unwrap()
         .same_connection(&current));
     assert!(client
-        .uplink
+        .uplinks
         .read()
         .unwrap()
-        .as_ref()
+        .last()
         .unwrap()
         .same_connection(&current));
     assert_eq!(

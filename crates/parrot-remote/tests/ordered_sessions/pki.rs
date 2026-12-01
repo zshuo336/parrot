@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 pub(crate) struct Pki {
-    hub: Option<&'static str>,
+    hubs: Vec<&'static str>,
     issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
     ca: Vec<u8>,
 }
@@ -11,18 +11,18 @@ impl Pki {
         let key = rcgen::KeyPair::generate().unwrap();
         let ca = params.self_signed(&key).unwrap().pem().into_bytes();
         Self {
-            hub: None,
+            hubs: Vec::new(),
             issuer: rcgen::Issuer::new(params, key),
             ca,
         }
     }
     pub(crate) fn with_hub(mut self, name: &'static str) -> Self {
-        self.hub = Some(name);
+        self.hubs.push(name);
         self
     }
     pub(crate) fn node(&self, name: &str) -> parrot_remote::tls::TlsConfig {
         let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
-        if self.hub == Some(name) {
+        if self.hubs.contains(&name) {
             params
                 .distinguished_name
                 .push(rcgen::DnType::OrganizationalUnitName, "parrot-role:hub");

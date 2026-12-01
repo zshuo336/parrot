@@ -854,9 +854,8 @@ pub struct RemoteActorSystem {
     inbound_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<(Frame, FrameSender, String)>>>,
     /// Established physical connections, in registration order.
     links: std::sync::RwLock<Vec<Link>>,
-    /// 星型 uplink（07 §6）：hub/border 链路的 sender——目标不在直连表
-    /// 时的默认路由出口。
-    uplink: std::sync::RwLock<Option<FrameSender>>,
+    /// Authorized hub/border connections, in registration order.
+    uplinks: std::sync::RwLock<Vec<FrameSender>>,
     /// 对端直拨地址表（方案 A：hub 注入 ROUTE_HINT 的数据源；握手
     /// DIRECT_ADDR 声明维护）。
     dial_addrs: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -1095,7 +1094,7 @@ impl RemoteActorSystem {
             inbound_tx: in_tx,
             inbound_rx: Arc::new(tokio::sync::Mutex::new(in_rx)),
             links: std::sync::RwLock::new(Vec::new()),
-            uplink: std::sync::RwLock::new(None),
+            uplinks: std::sync::RwLock::new(Vec::new()),
             dial_addrs: std::sync::Mutex::new(Default::default()),
             shutdown_tx,
             closing: false.into(),
@@ -1497,12 +1496,9 @@ impl RemoteActorSystem {
             role: conn.peer_role,
             dial_addr: conn.peer_dial_addr.clone(),
         };
-        // 星型 uplink 记录（07 §6）：对端角色是 hub/border → 此链路可做
-        // 默认路由（目标不在直连表时经它中转）。多个 hub 取最新存活链路。
         let is_uplink = link.is_uplink(&self.config.security.control_policy());
         if is_uplink {
-            let mut g = self.uplink.write().unwrap();
-            *g = Some(conn.sender.clone());
+            self.uplinks.write().unwrap().push(conn.sender.clone());
         }
         // 方案 A：对端声明的直拨地址入表（hub 中转时作为 ROUTE_HINT 数据源）
         self.set_link_address(&conn.node_id, Some(&link));
@@ -1579,15 +1575,10 @@ impl RemoteActorSystem {
                 } else {
                     this.nodes.disconnected(&node_id);
                 }
-                let mut uplink = this.uplink.write().unwrap();
-                let policy = this.config.security.control_policy();
-                let selected = links
-                    .iter()
-                    .rev()
-                    .find(|link| link.is_uplink(&policy))
-                    .map(|link| link.sender.clone());
-                let cleared_uplink = uplink.is_some() && selected.is_none();
-                *uplink = selected;
+                let mut uplinks = this.uplinks.write().unwrap();
+                let had_uplink = !uplinks.is_empty();
+                uplinks.retain(|s| !s.same_connection(&closed_sender) && !s.is_closed());
+                let cleared_uplink = had_uplink && uplinks.is_empty();
                 (replacement.is_some(), cleared_uplink)
             };
             diagnostic(|| tracing::debug!(node = %node_id, "connection closed (register_link watcher)"));
@@ -1761,7 +1752,7 @@ impl RemoteActorSystem {
     pub fn remote_ref(self: &Arc<Self>, path: &str) -> Result<RemoteActorRef, RemoteError> {
         let node = crate::node::node_of_path(path)
             .ok_or_else(|| RemoteError::Transport(format!("not a parrot:// path: {path}")))?;
-        let has_uplink = self.relay_sender().is_some()
+        let has_uplink = self.has_live_uplink()
             && self.config.topology.mode != crate::topology::TopologyMode::Mesh
             && (self.config.topology.mode == crate::topology::TopologyMode::Hub
                 || self.config.topology.relay_fallback);
@@ -1794,7 +1785,7 @@ impl RemoteActorSystem {
             system: Some(Arc::downgrade(self)),
             callbacks: self.callbacks.clone(),
             self_node: self.config.node_id.clone(),
-            uplink: self.uplink.read().ok().and_then(|g| g.clone()),
+            uplink: None, // System-backed refs resolve the current route at send time.
             seq_counters: self.seq_counters.clone(),
         });
         Ok(RemoteActorRef::new(path, node, inner))
@@ -1817,42 +1808,56 @@ impl RemoteActorSystem {
         use crate::topology::TopologyMode;
         let fallback = self.config.topology.relay_fallback;
         match self.config.topology.mode {
-            TopologyMode::Hub if self.is_relay_endpoint() => {
-                self.direct_sender_of(node).or_else(|| self.relay_sender())
-            }
+            TopologyMode::Hub if self.is_relay_endpoint() => self
+                .direct_sender_of(node)
+                .or_else(|| self.relay_sender(node)),
             TopologyMode::Hub => self
-                .relay_sender()
+                .relay_sender(node)
                 .or_else(|| fallback.then(|| self.direct_sender_of(node)).flatten()),
             TopologyMode::Mesh => self.direct_sender_of(node),
             TopologyMode::Hybrid => self
                 .direct_sender_of(node)
-                .or_else(|| fallback.then(|| self.relay_sender()).flatten()),
+                .or_else(|| fallback.then(|| self.relay_sender(node)).flatten()),
         }
     }
 
-    fn relay_sender(&self) -> Option<FrameSender> {
-        let cached = self
-            .uplink
-            .read()
-            .unwrap()
-            .clone()
-            .filter(|s| !s.is_closed());
-        cached.or_else(|| {
-            let policy = self.config.security.control_policy();
-            self.links
-                .read()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|link| link.is_uplink(&policy))
-                .map(|link| link.sender.clone())
-        })
+    fn has_live_uplink(&self) -> bool {
+        self.uplinks.read().unwrap().iter().any(|s| !s.is_closed())
+    }
+
+    fn relay_sender(&self, destination: &str) -> Option<FrameSender> {
+        use sha2::{Digest, Sha256};
+        let uplinks = self.uplinks.read().unwrap();
+        if let [only] = uplinks.as_slice() {
+            return (!only.is_closed()).then(|| only.clone());
+        }
+        if let Some(endpoint) = uplinks
+            .iter()
+            .rev()
+            .find(|peer| peer.node_id() == destination && !peer.is_closed())
+        {
+            return Some(endpoint.clone());
+        }
+        // Rendezvous hashing keeps each destination on a stable relay when
+        // connections are reordered. max_by_key selects the last equal key,
+        // so duplicate physical links prefer the newest live generation.
+        let prefix = Sha256::new().chain_update(destination).chain_update([0]);
+        uplinks
+            .iter()
+            .filter(|peer| !peer.is_closed())
+            .max_by_key(|peer| {
+                (
+                    prefix.clone().chain_update(peer.node_id()).finalize(),
+                    peer.node_id(),
+                )
+            })
+            .cloned()
     }
 
     fn may_dial_business(&self) -> bool {
         self.is_relay_endpoint()
             || self.config.topology.mode != crate::topology::TopologyMode::Hub
-            || (self.config.topology.relay_fallback && self.relay_sender().is_none())
+            || (self.config.topology.relay_fallback && !self.has_live_uplink())
     }
 
     fn is_relay_endpoint(&self) -> bool {
@@ -1919,7 +1924,7 @@ impl RemoteActorSystem {
                 && system.config.topology.mode == crate::topology::TopologyMode::Hub
                 && !system.is_relay_endpoint()
             {
-                if let Some(sender) = system.relay_sender() {
+                if let Some(sender) = system.relay_sender(node) {
                     return Some(sender);
                 }
                 if !system.config.topology.relay_fallback {
@@ -2487,7 +2492,7 @@ impl RemoteActorSystem {
             link.status.set(NodeState::Disconnected);
             self.nodes.disconnected(link.node_id());
         }
-        let retired_uplink = self.uplink.write().unwrap().take();
+        let retired_uplink = std::mem::take(&mut *self.uplinks.write().unwrap());
         self.dial_addrs.lock().unwrap().clear();
         drop(_gate);
 
