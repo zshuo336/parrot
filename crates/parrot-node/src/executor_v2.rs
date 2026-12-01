@@ -91,7 +91,8 @@ impl DeployMode {
 impl Deployment {
     fn root_for(&self, path: &str) -> Option<&Instance> {
         self.instances.iter().find(|i| {
-            i.admits_business()
+            i.cleanup_error.is_none()
+                && !i.actor.targets_closed()
                 && (i.path == path
                     || path
                         .strip_prefix(&i.path)
@@ -790,7 +791,7 @@ impl NodeComponentExecutor {
         }
         let mut errors = Vec::new();
         for (_, instance) in &selected {
-            instance.actor.forwarding.close();
+            instance.actor.close_admission();
         }
         for (component, instance) in selected.into_iter().rev() {
             let error = stop_instance(&instance).await.err();
@@ -824,7 +825,7 @@ impl NodeComponentExecutor {
             return not_found(req_id, &prefix);
         }
         for (_, instance) in &selected {
-            instance.actor.forwarding.close();
+            instance.actor.close_admission();
         }
         self.drain_instances(req_id, selected, deadline).await
     }
@@ -942,7 +943,8 @@ impl NodeComponentExecutor {
             let state = match instance {
                 None => "deploying",
                 Some(instance) if instance.cleanup_error.is_some() => "cleanup_failed",
-                Some(instance) if instance.actor.forwarding.is_closed() => "draining",
+                Some(instance) if instance.actor.targets_closed() => "draining",
+                Some(instance) if instance.actor.forwarding.is_closed() => "forwarding_sealed",
                 Some(instance) if instance_alive(&instance, Some(cleanup)).await => "running",
                 Some(_) => "unavailable",
             };
@@ -1107,6 +1109,108 @@ async fn rollback(instances: Vec<Instance>) -> (Vec<Instance>, String) {
     }
     retained.reverse();
     (retained, errors)
+}
+
+impl NodeComponentExecutor {
+    async fn retirement_phase(
+        &self,
+        req_id: u64,
+        name: &str,
+        generation: [u8; 16],
+        timeout_ms: u64,
+        phase: Option<parrot_remote::admin_v2::ForwardingBarrier>,
+    ) -> R {
+        use parrot_remote::admin_v2::ForwardingBarrier;
+        if name.is_empty() || name.len() > 1024 {
+            return failed_v2(req_id, v2_err::COMPONENT_CHANGED, "invalid component name");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(60_000));
+        let name = name.to_owned();
+        let owner = self.clone();
+        self.owned(req_id, "node/retire", async move {
+            let lock = owner.operation_locks(vec![name.clone()]).remove(0);
+            let Ok(_guard) = tokio::time::timeout_at(deadline, lock.lock_owned()).await else {
+                return failed_v2(
+                    req_id,
+                    v2_err::DRAIN_TIMEOUT,
+                    "component mutation lock timeout",
+                );
+            };
+            let selected: Vec<_> = {
+                let records = owner.owner.records.lock().unwrap();
+                let Some(entry) = records.get(&name) else {
+                    return not_found(req_id, &name);
+                };
+                if !entry.committed || *entry.generation.as_bytes() != generation {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "deployment generation changed",
+                    );
+                }
+                if entry.wiring_barrier.held {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "wiring is held for activation",
+                    );
+                }
+                // Serialize retirement admission with Hold's source-ready check.
+                for instance in &entry.instances {
+                    match phase {
+                        Some(ForwardingBarrier::Seal) => instance.actor.forwarding.close(),
+                        Some(ForwardingBarrier::Wait) if !instance.actor.forwarding.is_closed() => {
+                            return failed_v2(
+                                req_id,
+                                v2_err::COMPONENT_CHANGED,
+                                "forwarding admission is open",
+                            )
+                        }
+                        Some(ForwardingBarrier::Wait) => (),
+                        None => instance.actor.close_admission(),
+                    }
+                }
+                entry
+                    .instances
+                    .iter()
+                    .cloned()
+                    .map(|instance| (name.clone(), instance))
+                    .collect()
+            };
+            if let Some(phase) = phase {
+                if phase == ForwardingBarrier::Wait {
+                    for (_, instance) in &selected {
+                        match tokio::time::timeout_at(deadline, instance.actor.forwarding.wait())
+                            .await
+                        {
+                            Ok(true) => (),
+                            Ok(false) => {
+                                return failed_v2(
+                                    req_id,
+                                    v2_err::DRAIN_TIMEOUT,
+                                    "target completion of a forwarded call is unknown",
+                                )
+                            }
+                            Err(_) => {
+                                return failed_v2(
+                                    req_id,
+                                    v2_err::DRAIN_TIMEOUT,
+                                    "forwarding retirement deadline expired",
+                                )
+                            }
+                        }
+                    }
+                }
+                return R::ComponentGeneration {
+                    req_id,
+                    generation,
+                    remaining: selected.len() as u32,
+                };
+            }
+            owner.drain_instances(req_id, selected, deadline).await
+        })
+        .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -1293,54 +1397,19 @@ impl ComponentExecutor for NodeComponentExecutor {
     }
 
     async fn retire(&self, req_id: u64, name: &str, generation: [u8; 16], timeout_ms: u64) -> R {
-        if name.is_empty() || name.len() > 1024 {
-            return failed_v2(req_id, v2_err::COMPONENT_CHANGED, "invalid component name");
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(60_000));
-        let name = name.to_owned();
-        let owner = self.clone();
-        self.owned(req_id, "node/retire", async move {
-            let lock = owner.operation_locks(vec![name.clone()]).remove(0);
-            let Ok(_guard) = tokio::time::timeout_at(deadline, lock.lock_owned()).await else {
-                return failed_v2(
-                    req_id,
-                    v2_err::DRAIN_TIMEOUT,
-                    "component mutation lock timeout",
-                );
-            };
-            let selected = {
-                let records = owner.owner.records.lock().unwrap();
-                let Some(entry) = records.get(&name) else {
-                    return not_found(req_id, &name);
-                };
-                if !entry.committed || *entry.generation.as_bytes() != generation {
-                    return failed_v2(
-                        req_id,
-                        v2_err::COMPONENT_CHANGED,
-                        "deployment generation changed",
-                    );
-                }
-                if entry.wiring_barrier.held {
-                    return failed_v2(
-                        req_id,
-                        v2_err::COMPONENT_CHANGED,
-                        "wiring is held for activation",
-                    );
-                }
-                // Serialize retirement admission with Hold's source-ready check.
-                for instance in &entry.instances {
-                    instance.actor.forwarding.close();
-                }
-                entry
-                    .instances
-                    .iter()
-                    .cloned()
-                    .map(|instance| (name.clone(), instance))
-                    .collect()
-            };
-            owner.drain_instances(req_id, selected, deadline).await
-        })
-        .await
+        self.retirement_phase(req_id, name, generation, timeout_ms, None)
+            .await
+    }
+    async fn prepare_component_retirement(
+        &self,
+        req_id: u64,
+        name: &str,
+        generation: [u8; 16],
+        phase: parrot_remote::admin_v2::ForwardingBarrier,
+        timeout_ms: u64,
+    ) -> R {
+        self.retirement_phase(req_id, name, generation, timeout_ms, Some(phase))
+            .await
     }
     async fn deploy(&self, req_id: u64, command: &ComponentDeploy) -> R {
         self.start_deployment(req_id, command, DeployMode::Deploy)
@@ -1470,6 +1539,17 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     }
     let executor = NodeComponentExecutor::new(ts.clone());
     match command {
+        AdminCommandV2::PrepareComponentRetirement {
+            req_id,
+            name,
+            generation,
+            phase,
+            timeout_ms,
+        } => {
+            executor
+                .prepare_component_retirement(req_id, &name, generation, phase, timeout_ms)
+                .await
+        }
         AdminCommandV2::RequestWiringPermit { req_id, fence } => {
             executor.request_wiring_permit(req_id, fence).await
         }

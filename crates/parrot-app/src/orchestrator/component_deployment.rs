@@ -630,6 +630,20 @@ impl AppSupervisor {
             }
             prepared.extend(selected);
         }
+        if components.len() > 1 {
+            use parrot_remote::admin_v2::ForwardingBarrier::{Seal, Wait};
+            for phase in [Seal, Wait] {
+                for (spec, node, receipt) in &prepared {
+                    self.require_current()?;
+                    receipt
+                        .forwarding_barrier(phase, timeout)
+                        .await
+                        .map_err(|e| {
+                            format!("retirement {phase:?} for {} on {node}: {e}", spec.name)
+                        })?;
+                }
+            }
+        }
         let mut retired = Vec::new();
         for (spec, node, receipt) in prepared {
             self.require_current()?;

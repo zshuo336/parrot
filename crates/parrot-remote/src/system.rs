@@ -2308,7 +2308,8 @@ impl RemoteActorSystem {
         let req_id = self.callbacks.next_cid();
         cmd.set_req_id(req_id);
         let timeout = match &cmd {
-            crate::admin_v2::AdminCommandV2::RetireComponent { timeout_ms, .. } => {
+            crate::admin_v2::AdminCommandV2::RetireComponent { timeout_ms, .. }
+            | crate::admin_v2::AdminCommandV2::PrepareComponentRetirement { timeout_ms, .. } => {
                 Duration::from_secs(30).max(Duration::from_millis((*timeout_ms).min(60_000) + 1000))
             }
             _ => Duration::from_secs(30),

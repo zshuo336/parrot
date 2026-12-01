@@ -21,6 +21,11 @@ pub(super) struct Delay {
 
 impl Delay {
     pub(super) async fn connect(remote: &Arc<RemoteActorSystem>, host: &NodeAddr) -> Self {
+        let (proxy, delay) = Self::listen(host).await;
+        remote.connect(&proxy).await.unwrap();
+        delay
+    }
+    pub(super) async fn listen(host: &NodeAddr) -> (NodeAddr, Self) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = NodeAddr::tcp(&host.node_id, listener.local_addr().unwrap());
         let addr = host.addr;
@@ -55,8 +60,11 @@ impl Delay {
                 _ = tokio::io::copy(&mut downlink, &mut downstream) => {},
             }
         });
-        remote.connect(&proxy).await.unwrap();
-        Self { pause, buffered }
+        (proxy, Self { pause, buffered })
+    }
+    pub(super) fn pause(self) -> (watch::Sender<bool>, oneshot::Receiver<()>) {
+        self.pause.send(true).unwrap();
+        (self.pause, self.buffered)
     }
 }
 

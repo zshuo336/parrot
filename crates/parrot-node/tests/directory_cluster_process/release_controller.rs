@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, fs, os::unix::process::ExitStatusExt, process::Output};
 #[path = "release_controller/partition.rs"]
 mod partition;
+#[path = "release_controller/retirement.rs"]
+mod retirement;
 
 #[derive(PartialEq)]
 enum Failure {
@@ -12,6 +14,7 @@ enum Failure {
     KillWithExternalRoutes,
     Partition,
     PartitionBeforeHold,
+    RetireWithPendingForward,
 }
 
 const RESOURCE: &str = "/singletons/release-orders";
@@ -89,6 +92,12 @@ async fn delayed_publish_expires_before_host_observes_successor() {
     exercise(Failure::PartitionBeforeHold).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
+async fn retirement_preserves_forwarded_call_and_resumes_after_controller_exit() {
+    exercise(Failure::RetireWithPendingForward).await;
+}
+
 async fn exercise(failure: Failure) {
     let routed = failure == Failure::KillWithExternalRoutes;
     let before_hold = failure == Failure::PartitionBeforeHold;
@@ -112,6 +121,7 @@ async fn exercise(failure: Failure) {
         }
     }
     let mut delay = None;
+    let mut forwarding = None;
     let mut ports = cluster::reserve_ports(hosts.len());
     let addresses: Vec<_> = hosts
         .iter()
@@ -132,7 +142,12 @@ async fn exercise(failure: Failure) {
     for (i, component) in ["alpha", "beta"].iter().enumerate() {
         let name = WORKERS[i];
         let other = ["beta", "alpha"][i];
-        let seeds = &routes[..i];
+        let mut seeds = routes[..i].to_vec();
+        if failure == Failure::RetireWithPendingForward && i == 1 {
+            let (proxy, gate) = partition::Delay::listen(&addresses[0]).await;
+            seeds[0] = format!("tcp://{}@{}", proxy.node_id, proxy.addr);
+            forwarding = Some(gate);
+        }
         let admins = [CONTROLLERS[0], CONTROLLERS[1], AUDITOR];
         let mut policy = format!(
             "[remote.node]\nnode_id={name:?}\nbind={:?}\nseeds={seeds:?}\n{}admin_nodes={admins:?}\n[remote.security.actor_acl]\n'/user/{component}'=[{AUDITOR:?},{:?}]\n'/wiring/{component}/entry'=[{AUDITOR:?}]\n",
@@ -237,6 +252,36 @@ async fn exercise(failure: Failure) {
     let [first, next] = CONTROLLERS;
     invoke(command(first, "stage"), None).await;
     let mut initial = command(first, "activate");
+    if let Some(forwarding) = forwarding {
+        let output = invoke(initial, None).await;
+        let entries = String::from_utf8(output.stdout).unwrap();
+        let entries = serde_json::from_str(
+            entries
+                .lines()
+                .find_map(|line| line.strip_prefix("entrypoints "))
+                .unwrap(),
+        )
+        .unwrap();
+        let (proxy, start) = partition::Delay::listen(&addresses[0]).await;
+        let config = root.join(next).join("controller.toml");
+        let text = fs::read_to_string(&config).unwrap().replace(
+            &routes[0],
+            &format!("tcp://{}@{}", proxy.node_id, proxy.addr),
+        );
+        fs::write(config, text).unwrap();
+        retirement::interrupt(
+            &remote,
+            &directory,
+            entries,
+            forwarding,
+            start,
+            command(next, "retire"),
+            command(first, "retire"),
+        )
+        .await;
+        remote.shutdown().await.unwrap();
+        return;
+    }
     if routed {
         let target = root.join(first).join("native");
         fs::create_dir(&target).unwrap();

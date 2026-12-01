@@ -118,6 +118,12 @@ pub enum WiringPhase {
     Publish,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ForwardingBarrier {
+    Seal,
+    Wait,
+}
+
 /// Directory acquisition epoch for one staged release. Renewals retain this epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WiringFence {
@@ -247,6 +253,13 @@ pub enum AdminCommandV2 {
         phase: WiringPhase,
         permit: WiringPermit,
     },
+    PrepareComponentRetirement {
+        req_id: u64,
+        name: String,
+        generation: [u8; 16],
+        phase: ForwardingBarrier,
+        timeout_ms: u64,
+    },
 }
 
 impl AdminCommandV2 {
@@ -270,6 +283,7 @@ impl AdminCommandV2 {
             | Self::ActivateElectedNodeWiring { req_id, .. }
             | Self::RequestWiringPermit { req_id, .. }
             | Self::ActivatePermittedNodeWiring { req_id, .. }
+            | Self::PrepareComponentRetirement { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
@@ -295,6 +309,7 @@ impl AdminCommandV2 {
             | Self::ActivateElectedNodeWiring { req_id, .. }
             | Self::RequestWiringPermit { req_id, .. }
             | Self::ActivatePermittedNodeWiring { req_id, .. }
+            | Self::PrepareComponentRetirement { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
@@ -536,6 +551,20 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn prepare_component_retirement(
+        &self,
+        req_id: u64,
+        _name: &str,
+        _generation: [u8; 16],
+        _phase: ForwardingBarrier,
+        _timeout_ms: u64,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "component forwarding retirement barrier is unsupported",
+        )
+    }
     async fn request_wiring_permit(&self, req_id: u64, _fence: WiringFence) -> AdminReplyV2 {
         failed_v2(
             req_id,
@@ -835,6 +864,21 @@ pub(crate) async fn execute_admin_command_v2(
         ) => {
             unwind::run(cleanup, || {
                 ex.activate_permitted_node_wiring(req_id, &sources, decision, phase, permit)
+            })
+            .await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::PrepareComponentRetirement {
+                req_id,
+                name,
+                generation,
+                phase,
+                timeout_ms,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.prepare_component_retirement(req_id, &name, generation, phase, timeout_ms)
             })
             .await
         }

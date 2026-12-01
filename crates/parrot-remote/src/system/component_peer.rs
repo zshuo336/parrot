@@ -44,6 +44,39 @@ impl ComponentRetirement<'_> {
         Ok(())
     }
 
+    pub async fn forwarding_barrier(
+        &self,
+        phase: crate::admin_v2::ForwardingBarrier,
+        timeout: std::time::Duration,
+    ) -> Result<(), RemoteError> {
+        let cmd = AdminCommandV2::PrepareComponentRetirement {
+            req_id: 0,
+            name: self.name.clone(),
+            generation: self.generation,
+            phase,
+            timeout_ms: timeout.as_millis().min(60_000) as u64,
+        };
+        match self
+            .peer
+            .system
+            .admin_roundtrip_at(AdminTarget::Pinned(self.peer), cmd)
+            .await?
+        {
+            AdminReplyV2::ComponentGeneration {
+                generation,
+                remaining,
+                ..
+            } if generation == self.generation && remaining == self.remaining => Ok(()),
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "retirement-barrier",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport(
+                "retirement barrier did not confirm the observed cohort".into(),
+            )),
+        }
+    }
     pub async fn retire(&self, timeout: std::time::Duration) -> Result<u32, RemoteError> {
         let cmd = AdminCommandV2::RetireComponent {
             req_id: 0,

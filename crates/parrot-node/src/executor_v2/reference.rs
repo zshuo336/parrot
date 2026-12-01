@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 pub(super) struct ReferenceOwner {
     pub(super) forwarding: parrot_remote::component_instance::WireDrain,
+    targets_closed: AtomicBool,
     pub(super) root_watch: Option<uuid::Uuid>,
     path: String,
     value: Option<Arc<dyn ActorRef>>,
@@ -20,6 +21,7 @@ impl ReferenceOwner {
         Arc::new(Self {
             root_watch,
             forwarding: Default::default(),
+            targets_closed: AtomicBool::new(false),
             path,
             value: Some(value),
             drain_barrier: AtomicBool::new(false),
@@ -27,6 +29,13 @@ impl ReferenceOwner {
     }
     pub(super) fn record_drain_barrier(&self) {
         self.drain_barrier.store(true, Ordering::Release);
+    }
+    pub(super) fn close_admission(&self) {
+        self.targets_closed.store(true, Ordering::Release);
+        self.forwarding.close();
+    }
+    pub(super) fn targets_closed(&self) -> bool {
+        self.targets_closed.load(Ordering::Acquire)
     }
     pub(super) fn passed_drain_barrier(&self) -> bool {
         self.drain_barrier.load(Ordering::Acquire)
