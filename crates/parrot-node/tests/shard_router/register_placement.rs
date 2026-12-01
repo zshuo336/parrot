@@ -2,11 +2,12 @@
 use super::*;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdout};
+use tokio::process::{Child, ChildStderr, ChildStdout};
 
 struct Host {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
+    errors: Lines<BufReader<ChildStderr>>,
     file: PathBuf,
 }
 impl Host {
@@ -17,7 +18,7 @@ impl Host {
         directory: &NodeAddr,
     ) -> Self {
         let file = config.with_extension("placement.toml");
-        write_placement(&file, &members[0].node_id);
+        write_placement(&file, &[&members[0].node_id]);
         let inventory = members
             .map(|m| format!("tcp://{}@{}", m.node_id, m.addr))
             .join(",");
@@ -26,11 +27,17 @@ impl Host {
             .args(["serve", "--placement"])
             .arg(&file)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut host = Self { child, lines, file };
+        let errors = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut host = Self {
+            child,
+            lines,
+            errors,
+            file,
+        };
         host.wait_for("SHARDED_REGISTER_READY=").await;
         host
     }
@@ -46,10 +53,24 @@ impl Host {
         .await
         .expect("register host did not acknowledge control");
     }
-    async fn place(&mut self, id: &str) {
-        write_placement(&self.file, id);
+    async fn place(&mut self, ids: &[&str]) {
+        write_placement(&self.file, ids);
         self.signal(libc::SIGHUP);
         self.wait_for("SHARDED_REGISTER_PLACEMENT_APPLIED").await;
+    }
+    async fn reject_unknown_member(&mut self) {
+        write_placement(&self.file, &["unlisted.test"]);
+        self.signal(libc::SIGHUP);
+        tokio::time::timeout(WAIT, async {
+            while let Some(line) = self.errors.next_line().await.unwrap() {
+                if line.contains("unknown shard member unlisted.test") {
+                    return;
+                }
+            }
+            panic!("missing invalid placement diagnostic");
+        })
+        .await
+        .unwrap();
     }
     fn signal(&self, signal: libc::c_int) {
         assert_eq!(
@@ -71,9 +92,9 @@ impl Host {
             .success());
     }
 }
-fn write_placement(path: &Path, id: &str) {
+fn write_placement(path: &Path, ids: &[&str]) {
     let next = path.with_extension("next");
-    std::fs::write(&next, format!("members=[{id:?}]\n")).unwrap();
+    std::fs::write(&next, format!("members={ids:?}\n")).unwrap();
     std::fs::rename(next, path).unwrap();
 }
 async fn observed(authority: &OwnershipClusterClient, node: &str, value: &[u8]) -> (u64, u64) {
@@ -118,8 +139,13 @@ pub(super) async fn round_trip(
     )
     .await;
     let (first, rev1) = observed(authority, entry, b"before").await;
-    old.place(&b.node_id).await;
-    new.place(&b.node_id).await;
+    old.reject_unknown_member().await;
+    assert!(invoke(binary, client, a, directory, &read)
+        .await
+        .contains("before"));
+    assert_eq!(observed(authority, entry, b"before").await, (first, rev1));
+    old.place(&[&b.node_id]).await;
+    new.place(&[&b.node_id]).await;
     assert!(invoke(binary, client, a, directory, &read)
         .await
         .contains("before"));
@@ -144,8 +170,8 @@ pub(super) async fn round_trip(
     let (_, rev2) = observed(authority, &b.node_id, b"after-switch").await;
     assert!(rev2 > rev1);
 
-    new.place(entry).await;
-    old.place(entry).await;
+    new.place(&[entry]).await;
+    old.place(&[entry]).await;
     assert!(invoke(binary, client, a, directory, &read)
         .await
         .contains("after-switch"));
@@ -192,6 +218,25 @@ pub(super) async fn round_trip(
     eprintln!(
         "register round trip: {first}/{rev1} -> {second}/{rev2} -> {third}/{rev3}; after-rollback"
     );
+    old.place(&[]).await;
+    new.place(&[]).await;
+    assert!(owner(authority, "/shards/register/account")
+        .await
+        .unwrap()
+        .holder
+        .is_none());
+    assert!(!invoke_output(binary, client, a, directory, &read)
+        .await
+        .status
+        .success());
+    old.place(&[entry]).await;
+    new.place(&[entry]).await;
+    assert!(invoke(binary, client, a, directory, &read)
+        .await
+        .contains("after-rollback"));
+    let (reopened, revision) = observed(authority, entry, b"after-rollback").await;
+    assert!(reopened > third);
+    assert_eq!(revision, rev3);
     old.stop().await;
     new.stop().await;
 }
