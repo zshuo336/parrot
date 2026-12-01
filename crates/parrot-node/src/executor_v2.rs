@@ -72,6 +72,33 @@ struct Deployment {
     committed: bool,
     instances: Vec<Instance>,
 }
+impl Deployment {
+    fn root_for(&self, path: &str) -> Option<&Instance> {
+        self.instances.iter().find(|i| {
+            i.admits_business()
+                && (i.path == path
+                    || path
+                        .strip_prefix(&i.path)
+                        .is_some_and(|tail| tail.starts_with('/')))
+        })
+    }
+
+    fn target(
+        &self,
+        engine: &ThreadActorSystem,
+        path: &str,
+    ) -> Option<(uuid::Uuid, parrot_api::types::BoxedActorRef)> {
+        if !self.committed {
+            return None;
+        }
+        let root = self.root_for(path)?;
+        if root.path == path {
+            return Some((self.generation, root.actor.shared()));
+        }
+        let (id, child) = engine.owned_descendant(&root.path, root.actor.root_watch?, path)?;
+        Some((id, parrot_app::host::shared_actor_ref(child)))
+    }
+}
 type Selection = BTreeMap<String, uuid::Uuid>;
 struct Owner {
     records: Mutex<BTreeMap<String, Deployment>>,
@@ -127,14 +154,8 @@ impl NodeComponentExecutor {
     ) -> Option<parrot_api::types::BoxedActorRef> {
         let records = NODE_OWNER.get()?.records.lock().unwrap();
         let entry = records.get(component)?;
-        if !entry.committed || entry.generation.as_bytes() != &generation {
-            return None;
-        }
-        let instance = entry
-            .instances
-            .iter()
-            .find(|i| i.path == path && i.admits_business())?;
-        Some(instance.actor.shared())
+        let (id, reference) = entry.target(&crate::NODE.get()?.ts, path)?;
+        (id.as_bytes() == &generation).then_some(reference)
     }
     pub fn new(ts: Arc<ThreadActorSystem>) -> Self {
         let owner = if is_node_engine(&ts) {
@@ -1064,7 +1085,7 @@ impl ComponentExecutor for NodeComponentExecutor {
             return failed_v2(req_id, code, detail);
         }
         self.query(req_id, "node/resolve-instance", |cleanup| async move {
-            let (generation, instance) = {
+            let (generation, instance, target_id) = {
                 let records = self.owner.records.lock().unwrap();
                 let Some(entry) = records.get(&expected.name) else {
                     return not_found(req_id, &expected.name);
@@ -1076,14 +1097,13 @@ impl ComponentExecutor for NodeComponentExecutor {
                         "component specification differs or deployment has not committed",
                     );
                 }
-                let Some(instance) = entry
-                    .instances
-                    .iter()
-                    .find(|i| i.path == path && i.admits_business())
-                else {
+                let Some(instance) = entry.root_for(path) else {
                     return not_found(req_id, path);
                 };
-                (entry.generation, instance.clone())
+                let Some((id, _)) = entry.target(&self.ts, path) else {
+                    return not_found(req_id, path);
+                };
+                (entry.generation, instance.clone(), id)
             };
             if !instance_alive(&instance, Some(&cleanup)).await {
                 return not_found(req_id, path);
@@ -1091,13 +1111,12 @@ impl ComponentExecutor for NodeComponentExecutor {
             let records = self.owner.records.lock().unwrap();
             if records.get(&expected.name).is_some_and(|e| {
                 e.generation == generation
-                    && e.instances
-                        .iter()
-                        .any(|i| Arc::ptr_eq(&i.actor, &instance.actor) && i.admits_business())
+                    && e.target(&self.ts, path)
+                        .is_some_and(|(id, _)| id == target_id)
             }) {
                 R::InstanceResolved {
                     req_id,
-                    generation: *generation.as_bytes(),
+                    generation: *target_id.as_bytes(),
                 }
             } else {
                 failed_v2(

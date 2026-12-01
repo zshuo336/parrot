@@ -1569,6 +1569,62 @@ impl ThreadActorSystem {
             .map(ActorRegistryEntry::actor_ref)
     }
 
+    /// Resolve a live child through its actual ownership chain. The root
+    /// identity comes from the deployment's original death-watch handle.
+    /// The returned identity is stable for the logical actor's lifetime.
+    pub fn owned_descendant(
+        &self,
+        root: &str,
+        root_id: uuid::Uuid,
+        path: &str,
+    ) -> Option<(uuid::Uuid, Arc<dyn ActorRef>)> {
+        let tail = path.strip_prefix(root)?.strip_prefix('/')?;
+        if tail.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        let mut current = path;
+        let mut child: Option<Arc<crate::children::ChildLifetime>> = None;
+        let mut target = None;
+        loop {
+            let registry = self.registry.read().unwrap();
+            let entry = registry.get(current)?;
+            let (life, scope, watch) = match entry {
+                ActorRegistryEntry::Dynamic(actor) => {
+                    if target.is_none() {
+                        target = Some((actor.lifetime.id, actor.actor_ref.clone()));
+                    }
+                    (
+                        actor.lifetime.clone(),
+                        actor.children.clone(),
+                        actor.watches.common.id(),
+                    )
+                }
+                ActorRegistryEntry::Typed(actor) => {
+                    let control = actor.control.clone();
+                    let reference = actor.actor_ref.clone();
+                    // A typed generation owns its own context lock. Release the
+                    // registry before consulting it or retiring any snapshots.
+                    drop(registry);
+                    let ownership = control.ownership();
+                    target.get_or_insert_with(|| (ownership.0.id, reference));
+                    ownership
+                }
+                _ => return None,
+            };
+            if life.is_stopping()
+                || scope.is_closed()
+                || child.as_ref().is_some_and(|c| !c.belongs_to(&scope))
+            {
+                return None;
+            }
+            if current == root {
+                return (watch == root_id).then_some(target).flatten();
+            }
+            child = Some(life);
+            current = current.rsplit_once('/')?.0;
+        }
+    }
+
     /// Look up an actor's mailbox by path.
     pub fn get_mailbox(&self, path: &str) -> Option<Arc<dyn Mailbox>> {
         self.registry

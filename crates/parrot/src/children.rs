@@ -367,6 +367,9 @@ impl ChildLifetime {
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
+    pub(crate) fn belongs_to(&self, scope: &Arc<ChildScope>) -> bool {
+        self.parent.ptr_eq(&Arc::downgrade(scope)) && !scope.is_closed()
+    }
     pub(crate) fn cancel_recovery(&self) -> bool {
         self.stopping.store(true, Ordering::Release);
         let assigned = self.recovery.lock().unwrap().clone();

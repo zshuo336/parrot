@@ -5,13 +5,20 @@ use std::sync::Arc;
 
 pub(super) struct ReferenceOwner {
     pub(super) forwarding: parrot_remote::component_instance::WireDrain,
+    pub(super) root_watch: Option<uuid::Uuid>,
     path: String,
     value: Option<Arc<dyn ActorRef>>,
     drain_barrier: AtomicBool,
 }
 impl ReferenceOwner {
     pub(super) fn new(path: String, value: Arc<dyn ActorRef>) -> Arc<Self> {
+        // Application references may implement this callback. Obtain the
+        // capability before publishing the owner or taking its records lock.
+        let root_watch = call_catching(|| value.death_watch().map(|watch| watch.id()))
+            .ok()
+            .flatten();
         Arc::new(Self {
+            root_watch,
             forwarding: Default::default(),
             path,
             value: Some(value),

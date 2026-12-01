@@ -17,18 +17,14 @@ pub(super) struct Binding {
     remote: Option<ComponentInstance>,
 }
 
-fn local_instance<'a>(
-    records: &'a BTreeMap<String, super::Deployment>,
+fn local_instance(
+    engine: &super::ThreadActorSystem,
+    records: &BTreeMap<String, super::Deployment>,
     target: &ComponentAddress,
-) -> Option<&'a super::Instance> {
+) -> Option<parrot_api::types::BoxedActorRef> {
     let entry = records.get(&target.component)?;
-    if !entry.committed || entry.generation.as_bytes() != &target.generation {
-        return None;
-    }
-    entry
-        .instances
-        .iter()
-        .find(|i| i.path == target.path && i.admits_business())
+    let (id, actor) = entry.target(engine, &target.path)?;
+    (id.as_bytes() == &target.generation).then_some(actor)
 }
 
 impl NodeComponentExecutor {
@@ -97,7 +93,7 @@ impl NodeComponentExecutor {
             return Some(match &wire.remote {
                 Some(target) => WireTarget::Remote(target.clone().with_source_drain(drain)),
                 None => WireTarget::Local {
-                    actor: local_instance(&records, &wire.target)?.actor.shared(),
+                    actor: local_instance(&crate::NODE.get()?.ts, &records, &wire.target)?,
                     source: drain,
                 },
             });
@@ -145,10 +141,11 @@ impl NodeComponentExecutor {
                 || source.component.len() > 1024
                 || parrot_app::manifest::wire_endpoint(&format!("{}:{}", source.component, alias))
                     .is_err()
-                || !target
-                    .path
-                    .strip_prefix("/user/")
-                    .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+                || parrot_app::manifest::wire_endpoint(&format!(
+                    "{}:{}",
+                    target.component, target.path
+                ))
+                .is_err()
             {
                 return Err("invalid source alias or target instance");
             }
@@ -189,7 +186,7 @@ impl NodeComponentExecutor {
         }
         let mut records = self.owner.records.lock().unwrap();
         if prepared.iter().any(|(_, _, target, instance)| {
-            instance.is_none() && local_instance(&records, target).is_none()
+            instance.is_none() && local_instance(&self.ts, &records, target).is_none()
         }) {
             return Err("local target instance changed");
         }

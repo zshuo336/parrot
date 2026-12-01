@@ -260,7 +260,7 @@ impl<A: Actor + Send + Sync + 'static> ThreadContext<A> {
         self.tasks.clone()
     }
 
-    fn own_schedule_input<T: Send + 'static>(
+    pub(super) fn own_schedule_input<T: Send + 'static>(
         &self,
         value: T,
     ) -> crate::owned_payload::OwnedPayload<T> {

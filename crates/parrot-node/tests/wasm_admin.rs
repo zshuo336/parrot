@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+#[path = "wasm_admin/descendants.rs"]
+mod descendants;
 #[path = "wasm_admin/manifest_wiring.rs"]
 mod manifest_wiring;
 
@@ -75,15 +77,14 @@ async fn ask(actor: &BoxedActorRef, key: &str, payload: &[u8]) -> Vec<u8> {
         .0
 }
 
-async fn authenticated_process(scheme: &str) {
-    let temp = Temp::new();
+fn issue_credentials(temp: &Temp) -> impl Fn(&str) -> parrot_remote::tls::TlsConfig + '_ {
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let key = rcgen::KeyPair::generate().unwrap();
     let ca = params.self_signed(&key).unwrap().pem();
     let issuer = rcgen::Issuer::new(params, key);
     std::fs::write(temp.0.join("ca.pem"), &ca).unwrap();
-    let credentials = |name: &str| {
+    move |name: &str| {
         let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
         params
             .distinguished_name
@@ -97,7 +98,12 @@ async fn authenticated_process(scheme: &str) {
             key_pem: key.serialize_pem().into_bytes(),
             ca_pem: ca.as_bytes().into(),
         }
-    };
+    }
+}
+
+async fn authenticated_process(scheme: &str) {
+    let temp = Temp::new();
+    let credentials = issue_credentials(&temp);
     let _server = credentials("wasm-node.test");
     let _second = credentials("second-node.test");
     let _controller = credentials("deploy.test");

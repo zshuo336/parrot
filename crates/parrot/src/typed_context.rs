@@ -275,6 +275,9 @@ impl TypedTree {
     pub(crate) fn context(&self) -> TypedContext {
         TypedContext::from_services(self.current.lock().unwrap().clone())
     }
+    pub(crate) fn child_scope(&self) -> Arc<ChildScope> {
+        self.current.lock().unwrap().scope.clone()
+    }
     pub(crate) fn stop_generation(&self, scope: &Arc<ChildScope>) -> bool {
         let current = self.current.lock().unwrap();
         if !Arc::ptr_eq(&current.scope, scope) || scope.is_closed() {

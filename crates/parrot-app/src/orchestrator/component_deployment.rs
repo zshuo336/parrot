@@ -266,12 +266,8 @@ impl AppSupervisor {
     ) -> Result<BTreeMap<&'a str, ComponentPeer>, String> {
         let manifest = self.desired();
         for wire in &manifest.wiring {
-            let (_, target) = crate::manifest::wire_endpoint(&wire.to)?;
-            if wire.qos == "wan" || target["/user/".len()..].contains('/') {
-                return Err(format!(
-                    "{} requires a concrete target instance and direct LAN delivery",
-                    wire.from
-                ));
+            if wire.qos == "wan" {
+                return Err(format!("{} requires direct LAN delivery", wire.from));
             }
         }
         if !manifest.mirrors.is_empty()

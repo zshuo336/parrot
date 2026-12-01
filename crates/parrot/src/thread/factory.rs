@@ -513,7 +513,10 @@ trait ChildFactory: Send {
     ) -> BoxedFuture<'static, ActorResult<BoxedActorRef>>;
 }
 pub(crate) struct ErasedChildFactory(Box<dyn ChildFactory>);
-struct TypedChildFactory<A>(Box<dyn Fn() -> A + Send + Sync>);
+struct TypedChildFactory<A> {
+    create: Box<dyn Fn() -> A + Send + Sync>,
+    name: Option<String>,
+}
 impl<A> ChildFactory for TypedChildFactory<A>
 where
     A: Actor<Context = ThreadContext<A>> + Send + Sync + 'static,
@@ -528,7 +531,7 @@ where
     ) -> BoxedFuture<'static, ActorResult<BoxedActorRef>> {
         Box::pin(async move {
             let factory = Factory::with_admission(
-                self.0,
+                self.create,
                 system.factory_slots.clone(),
                 system.cleanup_slots.clone(),
                 system.factory_admission.clone(),
@@ -538,7 +541,8 @@ where
             let path = format!(
                 "{}/{}",
                 parent.path().trim_end_matches('/'),
-                uuid::Uuid::new_v4().simple()
+                self.name
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
             );
             let mut ticket = None;
             let mut strategy = Some(strategy);
@@ -616,9 +620,44 @@ where
     A: Actor<Context = ThreadContext<A>> + Send + Sync + 'static,
 {
     fn wrap_factory<F: Fn() -> A + Send + Sync + 'static>(factory: F) -> BoxedMessage {
-        Box::new(ErasedChildFactory(Box::new(TypedChildFactory(Box::new(
-            factory,
-        )))))
+        Box::new(ErasedChildFactory(Box::new(TypedChildFactory {
+            create: Box::new(factory),
+            name: None,
+        })))
+    }
+}
+impl<P: Actor + Send + Sync + 'static> ThreadContext<P> {
+    /// Create a supervised child at one explicit path segment under this parent.
+    /// Reusing a retired child's name creates an independent lifetime.
+    pub fn spawn_named_child_factory<A, F>(
+        &self,
+        name: &str,
+        factory: F,
+    ) -> BoxedFuture<'_, ActorResult<BoxedActorRef>>
+    where
+        A: Actor<Context = ThreadContext<A>> + Send + Sync + 'static,
+        F: Fn() -> A + Send + Sync + 'static,
+    {
+        if name.is_empty()
+            || name.len() > 255
+            || matches!(name, "." | "..")
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        {
+            let factory = self.own_schedule_input(factory);
+            return Box::pin(async move {
+                factory.retire().await?;
+                Err(parrot_api::errors::ActorError::InitializationError(
+                    "invalid child name".into(),
+                ))
+            });
+        }
+        let factory = ErasedChildFactory(Box::new(TypedChildFactory {
+            create: Box::new(factory),
+            name: Some(name.to_owned()),
+        }));
+        parrot_api::context::ActorSpawner::spawn_factory_erased(self, Box::new(factory), None)
     }
 }
 impl ErasedChildFactory {

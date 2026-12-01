@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::Path};
 
 type Addresses = BTreeMap<String, ComponentAddress>;
 
-async fn deploy(args: &[OsString; 7]) -> Result<Option<Addresses>, String> {
+pub(super) async fn deploy(args: &[OsString; 7]) -> Result<Option<Addresses>, String> {
     let Some(program) = std::env::var_os("PARROT_TEST_APP_BINARY") else {
         return parrot_app::cli::execute(args.clone())
             .await

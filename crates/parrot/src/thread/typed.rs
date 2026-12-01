@@ -143,6 +143,19 @@ pub(crate) struct TypedControl {
     pub(crate) legacy_watch: parrot_api::death_watch::DeathWatch,
 }
 impl TypedControl {
+    pub(super) fn ownership(
+        &self,
+    ) -> (
+        Arc<crate::children::ChildLifetime>,
+        Arc<crate::children::ChildScope>,
+        uuid::Uuid,
+    ) {
+        (
+            self.lifetime.clone(),
+            self.tree.child_scope(),
+            self.death_watch.id(),
+        )
+    }
     fn initialization_deadline(&self) -> Option<tokio::time::Instant> {
         *self.initialization_deadline.lock().unwrap()
     }
