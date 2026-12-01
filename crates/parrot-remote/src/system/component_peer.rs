@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{FrameSender, RemoteActorSystem};
-use crate::admin_v2::{ComponentDeploy, ComponentStateReport};
+use crate::admin_v2::{
+    v2_err, AdminCommandV2, AdminReplyV2, ComponentDeploy, ComponentStateReport,
+};
 use crate::{security::PeerAuthentication, RemoteError};
 use std::sync::Arc;
 
@@ -14,6 +16,49 @@ pub struct ComponentPeer {
     system: Arc<RemoteActorSystem>,
     node: String,
     pub(super) sender: FrameSender,
+}
+
+/// An exact generation observed on this physical connection.
+pub struct ComponentRetirement<'a> {
+    peer: &'a ComponentPeer,
+    name: String,
+    generation: [u8; 16],
+    remaining: u32,
+}
+
+impl ComponentRetirement<'_> {
+    pub async fn retire(&self, timeout: std::time::Duration) -> Result<u32, RemoteError> {
+        let cmd = AdminCommandV2::RetireComponent {
+            req_id: 0,
+            name: self.name.clone(),
+            generation: self.generation,
+            timeout_ms: timeout.as_millis().min(60_000) as u64,
+        };
+        match self
+            .peer
+            .system
+            .admin_roundtrip_at(AdminTarget::Pinned(self.peer), cmd)
+            .await?
+        {
+            AdminReplyV2::Drained {
+                drained,
+                aborted: 0,
+                ..
+            } if drained == self.remaining as usize => Ok(self.remaining),
+            AdminReplyV2::Drained {
+                drained, aborted, ..
+            } => Err(RemoteError::Transport(format!(
+                "incomplete retirement: expected {}, drained {drained}, aborted {aborted}",
+                self.remaining
+            ))),
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "retire",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport("unexpected retirement reply".into())),
+        }
+    }
 }
 
 impl RemoteActorSystem {
@@ -35,6 +80,47 @@ impl RemoteActorSystem {
 }
 
 impl ComponentPeer {
+    /// A missing exact component is idempotent absence. Any spec mismatch, timeout
+    /// or unsupported executor fails preflight. Never fall back to a path drain.
+    pub async fn prepare_retirement(
+        &self,
+        expected: ComponentDeploy,
+    ) -> Result<Option<ComponentRetirement<'_>>, RemoteError> {
+        let name = expected.name.clone();
+        let count = expected.instances.instance_count();
+        let cmd = AdminCommandV2::InspectComponent {
+            req_id: 0,
+            expected,
+        };
+        match self
+            .system
+            .admin_roundtrip_at(AdminTarget::Pinned(self), cmd)
+            .await?
+        {
+            AdminReplyV2::ComponentGeneration {
+                generation,
+                remaining,
+                ..
+            } if remaining > 0 && remaining as usize <= count => Ok(Some(ComponentRetirement {
+                peer: self,
+                name,
+                generation,
+                remaining,
+            })),
+            AdminReplyV2::Failed {
+                code: v2_err::COMPONENT_NOT_FOUND,
+                ..
+            } => Ok(None),
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "inspect",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport(
+                "unexpected component generation reply".into(),
+            )),
+        }
+    }
     pub fn check_connection(&self) -> Result<(), RemoteError> {
         if self
             .system

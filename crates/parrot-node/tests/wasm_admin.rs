@@ -562,8 +562,54 @@ ca_path = "{}"
         })
         .await
         .unwrap();
-    parrot_app::cli::execute(args).await.unwrap();
+    parrot_app::cli::execute(args.clone()).await.unwrap();
     assert_eq!(ask(&counter, "counter", &[]).await, 7u64.to_le_bytes());
+    let peer = client.component_peer("wasm-node.test").unwrap();
+    let stale = peer
+        .prepare_retirement(supervisor.deploy_payload(&manifest.components[0]).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    // The reverse dependency walk sees reader first. A later mismatch on counter
+    // must fail preflight before reader or any other component is stopped.
+    assert!(other
+        .retire_remote_components(client, &inventory, Duration::from_secs(5))
+        .await
+        .is_err());
+    assert_eq!(ask(&reader, "echo", b"still here").await, b"still here");
+    assert_eq!(ask(&counter, "counter", &[]).await, 7u64.to_le_bytes());
+    let mut retire = args.clone();
+    retire[0] = "retire".into();
+    parrot_app::cli::execute(retire.clone()).await.unwrap();
+    assert!(counter
+        .ask(WasmAsk {
+            type_key: "counter".into(),
+            payload: vec![]
+        })
+        .await
+        .is_err());
+    assert!(reader
+        .ask(WasmAsk {
+            type_key: "echo".into(),
+            payload: vec![]
+        })
+        .await
+        .is_err());
+    parrot_app::cli::execute(retire).await.unwrap();
+    parrot_app::cli::execute(args).await.unwrap();
+    let stale_result = stale.retire(Duration::from_secs(5)).await;
+    assert!(
+        matches!(
+            stale_result,
+            Err(parrot_remote::RemoteError::AdminRejected {
+                operation: "retire",
+                code: parrot_remote::admin_v2::v2_err::COMPONENT_CHANGED,
+                ..
+            })
+        ),
+        "stale receipt affected replacement: {stale_result:?}"
+    );
+    assert_eq!(ask(&counter, "counter", &[]).await, 0u64.to_le_bytes());
 }
 
 #[tokio::test]

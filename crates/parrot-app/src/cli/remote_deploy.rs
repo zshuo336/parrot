@@ -18,9 +18,12 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy --manifest <path> --config <controller-toml> --inventory <nodes-toml>";
+const USAGE: &str = "usage: parrot-app deploy|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>";
 
-pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
+pub(super) async fn execute(
+    mut args: impl Iterator<Item = OsString>,
+    retire: bool,
+) -> Result<(), Error> {
     let (mut manifest, mut config, mut inventory) = (None, None, None);
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -94,6 +97,20 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
             if let Some(error) = last_error {
                 return Err(format!("connect to {node}: {error}").into());
             }
+        }
+        if retire {
+            let retired = supervisor
+                .retire_remote_components(&remote, &inventory, Duration::from_secs(5))
+                .await?;
+            for (component, node, count) in retired {
+                println!("retired {component} on {node} ({count} instances)");
+            }
+            println!(
+                "confirmed retirement for {} {}",
+                supervisor.desired().name,
+                supervisor.desired().version
+            );
+            return Ok(());
         }
         for _ in 0..=supervisor.desired().components.len() {
             let pass = supervisor

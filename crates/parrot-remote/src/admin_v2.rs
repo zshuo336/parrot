@@ -138,6 +138,18 @@ pub enum AdminCommandV2 {
         req_id: u64,
         command: crate::mirror_control::MirrorControl,
     },
+    /// Read-only comparison of the full deployment. Returns its current generation.
+    InspectComponent {
+        req_id: u64,
+        expected: ComponentDeploy,
+    },
+    /// Drain only this exact deployment generation. Never interpret name as a selector.
+    RetireComponent {
+        req_id: u64,
+        name: String,
+        generation: [u8; 16],
+        timeout_ms: u64,
+    },
 }
 
 impl AdminCommandV2 {
@@ -149,6 +161,8 @@ impl AdminCommandV2 {
             | Self::ComponentStatus { req_id, .. }
             | Self::MetricsReport { req_id }
             | Self::MetricsReportV2 { req_id }
+            | Self::InspectComponent { req_id, .. }
+            | Self::RetireComponent { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
     }
@@ -161,6 +175,8 @@ impl AdminCommandV2 {
             | Self::ComponentStatus { req_id, .. }
             | Self::MetricsReport { req_id }
             | Self::MetricsReportV2 { req_id }
+            | Self::InspectComponent { req_id, .. }
+            | Self::RetireComponent { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
     }
@@ -216,6 +232,11 @@ pub enum AdminReplyV2 {
     MirrorControl {
         req_id: u64,
         result: crate::mirror_control::MirrorControlReply,
+    },
+    ComponentGeneration {
+        req_id: u64,
+        generation: [u8; 16],
+        remaining: u32,
     },
 }
 
@@ -285,6 +306,7 @@ impl AdminReplyV2 {
             | Self::Metrics { req_id, .. }
             | Self::MeasuredMetrics { req_id, .. }
             | Self::MirrorControl { req_id, .. }
+            | Self::ComponentGeneration { req_id, .. }
             | Self::Failed { req_id, .. } => *req_id,
         }
     }
@@ -307,6 +329,7 @@ pub mod v2_err {
     /// B2：实例 spawn 失败（路径冲突 / 调度器拒绝等）。
     pub const SPAWN_FAILED: u16 = 0x0A06;
     pub const MIRROR_CONTROL: u16 = 0x0A07;
+    pub const COMPONENT_CHANGED: u16 = 0x0A08;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -378,6 +401,26 @@ pub trait ComponentExecutor: Send + Sync {
     async fn drain(&self, req_id: u64, prefix: &str, timeout_ms: u64) -> AdminReplyV2;
     async fn stop(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
     async fn status(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
+    async fn inspect(&self, req_id: u64, _expected: &ComponentDeploy) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "component generations are unsupported",
+        )
+    }
+    async fn retire(
+        &self,
+        req_id: u64,
+        _name: &str,
+        _generation: [u8; 16],
+        _timeout_ms: u64,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "generation-bound retirement is unsupported",
+        )
+    }
     /// Legacy snapshot. An unimplemented producer must not invent zero values.
     async fn metrics(&self, req_id: u64) -> AdminReplyV2 {
         failed_v2(
@@ -442,6 +485,18 @@ pub(crate) async fn execute_admin_command_v2(
                 path_prefix,
             },
         ) => unwind::run(cleanup, || ex.status(req_id, &path_prefix)).await,
+        (Some(ex), AdminCommandV2::InspectComponent { req_id, expected }) => {
+            unwind::run(cleanup, || ex.inspect(req_id, &expected)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::RetireComponent {
+                req_id,
+                name,
+                generation,
+                timeout_ms,
+            },
+        ) => unwind::run(cleanup, || ex.retire(req_id, &name, generation, timeout_ms)).await,
         (Some(ex), AdminCommandV2::MetricsReport { req_id }) => {
             unwind::run(cleanup, || ex.metrics(req_id)).await
         }

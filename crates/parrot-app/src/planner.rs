@@ -172,7 +172,16 @@ pub fn plan_with_limits(
     }
 
     let mut out = Plan::default();
+    for component in dependency_order(m) {
+        out.order
+            .push(plan_component(component, topology, limits, &mut expanded)?);
+    }
+    limits.check_plan(&out)?;
+    Ok(out)
+}
 
+/// Topological order of an already validated manifest.
+pub(crate) fn dependency_order(m: &AppManifest) -> Vec<&ComponentSpec> {
     // Kahn：入度表 + 邻接表（确定性——BTreeMap 键序）
     let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -196,14 +205,12 @@ pub fn plan_with_limits(
         .filter(|(_, &d)| d == 0)
         .map(|(&k, _)| k)
         .collect();
-    let mut emitted = 0usize;
+    let mut order = Vec::with_capacity(m.components.len());
 
     while let Some(&name) = ready.iter().next() {
         ready.remove(&name);
         let c = by_name[name];
-        out.order
-            .push(plan_component(c, topology, limits, &mut expanded)?);
-        emitted += 1;
+        order.push(c);
         for &dep in dependents.get(name).into_iter().flatten() {
             let e = indegree.get_mut(dep).expect("indegree entry exists");
             *e -= 1;
@@ -215,12 +222,11 @@ pub fn plan_with_limits(
 
     // validate 已确保无环——此处为不变式防御
     debug_assert_eq!(
-        emitted,
+        order.len(),
         m.components.len(),
         "Kahn emitted all (no cycle — validate pre-checked)"
     );
-    limits.check_plan(&out)?;
-    Ok(out)
+    order
 }
 
 /// 单组件规划：placement 过滤 + 实例路径分配。

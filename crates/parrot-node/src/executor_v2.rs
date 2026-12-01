@@ -63,11 +63,11 @@ impl Instance {
 struct Deployment {
     command: ComponentDeploy,
     // One reservation through commit/failed cleanup; a redeploy gets a new token.
-    generation: Arc<()>,
+    generation: uuid::Uuid,
     committed: bool,
     instances: Vec<Instance>,
 }
-type Selection = BTreeMap<String, Arc<()>>;
+type Selection = BTreeMap<String, uuid::Uuid>;
 struct Owner {
     records: Mutex<BTreeMap<String, Deployment>>,
     mutations: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>,
@@ -312,7 +312,7 @@ impl NodeComponentExecutor {
                         |selected| selected == name.as_str(),
                     )
                 })
-                .map(|(name, entry)| (name.clone(), entry.generation.clone()))
+                .map(|(name, entry)| (name.clone(), entry.generation))
                 .collect()
         };
         let locks = self.operation_locks(selection.keys().cloned().collect());
@@ -334,7 +334,7 @@ impl NodeComponentExecutor {
             .filter(|(name, entry)| {
                 selection
                     .get(*name)
-                    .is_some_and(|generation| Arc::ptr_eq(generation, &entry.generation))
+                    .is_some_and(|generation| generation == &entry.generation)
             })
             .flat_map(|(name, entry)| {
                 entry
@@ -418,7 +418,7 @@ impl NodeComponentExecutor {
             };
         }
         let paths = instance_paths(&command.name, command.instances);
-        let generation = Arc::new(());
+        let generation = uuid::Uuid::new_v4();
         {
             let mut records = self.owner.records.lock().unwrap();
             let root = format!("/user/{}", command.name);
@@ -455,7 +455,7 @@ impl NodeComponentExecutor {
                 command.name.clone(),
                 Deployment {
                     command: command.clone(),
-                    generation: generation.clone(),
+                    generation,
                     committed: false,
                     instances: vec![],
                 },
@@ -686,6 +686,15 @@ impl NodeComponentExecutor {
         if selected.is_empty() {
             return not_found(req_id, &prefix);
         }
+        self.drain_instances(req_id, selected, deadline).await
+    }
+
+    async fn drain_instances(
+        &self,
+        req_id: u64,
+        selected: Vec<(String, Instance)>,
+        deadline: tokio::time::Instant,
+    ) -> R {
         let (mut drained, mut aborted) = (0, 0);
         let mut disposal_errors = Vec::new();
         for (component, instance) in selected.into_iter().rev() {
@@ -955,6 +964,67 @@ async fn rollback(instances: Vec<Instance>) -> (Vec<Instance>, String) {
 
 #[async_trait::async_trait]
 impl ComponentExecutor for NodeComponentExecutor {
+    async fn inspect(&self, req_id: u64, expected: &ComponentDeploy) -> R {
+        if let Err((code, detail)) = validate(expected) {
+            return failed_v2(req_id, code, detail);
+        }
+        let records = self.owner.records.lock().unwrap();
+        match records.get(&expected.name) {
+            None => not_found(req_id, &expected.name),
+            Some(entry) if entry.committed && entry.command == *expected => {
+                R::ComponentGeneration {
+                    req_id,
+                    generation: *entry.generation.as_bytes(),
+                    remaining: entry.instances.len() as u32,
+                }
+            }
+            Some(_) => failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "component specification differs or deployment has not committed",
+            ),
+        }
+    }
+
+    async fn retire(&self, req_id: u64, name: &str, generation: [u8; 16], timeout_ms: u64) -> R {
+        if name.is_empty() || name.len() > 1024 {
+            return failed_v2(req_id, v2_err::COMPONENT_CHANGED, "invalid component name");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(60_000));
+        let name = name.to_owned();
+        let owner = self.clone();
+        self.owned(req_id, "node/retire", async move {
+            let lock = owner.operation_locks(vec![name.clone()]).remove(0);
+            let Ok(_guard) = tokio::time::timeout_at(deadline, lock.lock_owned()).await else {
+                return failed_v2(
+                    req_id,
+                    v2_err::DRAIN_TIMEOUT,
+                    "component mutation lock timeout",
+                );
+            };
+            let selected = {
+                let records = owner.owner.records.lock().unwrap();
+                let Some(entry) = records.get(&name) else {
+                    return not_found(req_id, &name);
+                };
+                if !entry.committed || *entry.generation.as_bytes() != generation {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "deployment generation changed",
+                    );
+                }
+                entry
+                    .instances
+                    .iter()
+                    .cloned()
+                    .map(|instance| (name.clone(), instance))
+                    .collect()
+            };
+            owner.drain_instances(req_id, selected, deadline).await
+        })
+        .await
+    }
     async fn deploy(&self, req_id: u64, command: &ComponentDeploy) -> R {
         // Reject oversized requests before duplicating their storage into a task.
         if let Err((code, detail)) = validate(command) {
@@ -1056,6 +1126,15 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     }
     let executor = NodeComponentExecutor::new(ts.clone());
     match command {
+        AdminCommandV2::InspectComponent { req_id, expected } => {
+            executor.inspect(req_id, &expected).await
+        }
+        AdminCommandV2::RetireComponent {
+            req_id,
+            name,
+            generation,
+            timeout_ms,
+        } => executor.retire(req_id, &name, generation, timeout_ms).await,
         AdminCommandV2::DeployComponent { req_id, component } => {
             executor.deploy(req_id, &component).await
         }

@@ -7,7 +7,7 @@
 mod component_peer;
 mod directory_routes;
 use component_peer::AdminTarget;
-pub use component_peer::ComponentPeer;
+pub use component_peer::{ComponentPeer, ComponentRetirement};
 mod discovery;
 mod dispatch;
 pub(crate) mod prefix_routes;

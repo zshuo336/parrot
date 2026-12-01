@@ -22,36 +22,8 @@ impl AppSupervisor {
         inventory: &BTreeMap<String, ObservedNode>,
     ) -> Result<ReconcileReport, String> {
         self.require_current()?;
+        let peers = self.component_peers(remote, inventory)?;
         let manifest = self.desired();
-        if !manifest.wiring.is_empty()
-            || !manifest.mirrors.is_empty()
-            || manifest.config_overlay.is_some()
-            || manifest.components.iter().any(|spec| {
-                spec.hooks != Default::default()
-                    || spec.engine != crate::EngineKind::Parrot
-                    || spec.alt_artifact.is_some()
-                    || matches!(spec.instances, crate::manifest::InstancePolicy::Ephemeral)
-            })
-        {
-            return Err("remote component deployment supports stock Parrot components without wiring, mirrors, host overlays, alternate artifacts, ephemeral lifetime or explicit application hooks".into());
-        }
-        if inventory.is_empty() || inventory.len() as u64 > self.limits.max_candidates {
-            return Err(
-                "remote deployment inventory is empty or exceeds the host candidate limit".into(),
-            );
-        }
-        self.limits
-            .check_metadata(inventory)
-            .map_err(|e| e.to_string())?;
-        let peers: BTreeMap<_, _> = inventory
-            .keys()
-            .map(|node| {
-                remote
-                    .component_peer(node)
-                    .map(|peer| (node.as_str(), peer))
-                    .map_err(|e| e.to_string())
-            })
-            .collect::<Result<_, _>>()?;
         let mut observed = ObservedState {
             links_known: true,
             live_nodes: inventory.keys().cloned().collect(),
@@ -137,6 +109,108 @@ impl AppSupervisor {
         }
         self.require_current()?;
         Ok(report)
+    }
+
+    /// Explicitly retire matching components in reverse dependency order.
+    /// Preflight checks all inventory nodes before the first mutation. Partial
+    /// failure leaves unretired dependencies running. A subsequent invocation
+    /// targets the then-current generations matching the supplied manifest.
+    pub async fn retire_remote_components(
+        &mut self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<(String, String, u32)>, String> {
+        self.require_current()?;
+        let peers = self.component_peers(remote, inventory)?;
+        let mut prepared = Vec::new();
+        for spec in crate::planner::dependency_order(self.desired())
+            .into_iter()
+            .rev()
+        {
+            let mut selected = None;
+            for (&node, peer) in &peers {
+                let receipt = peer
+                    .prepare_retirement(self.deploy_payload(spec)?)
+                    .await
+                    .map_err(|e| format!("inspect {} on {node}: {e}", spec.name))?;
+                if let Some(receipt) = receipt {
+                    if selected.is_some() {
+                        return Err(format!(
+                            "{} has instances on multiple inventory nodes",
+                            spec.name
+                        ));
+                    }
+                    selected = Some((spec, node, receipt));
+                }
+            }
+            prepared.extend(selected);
+        }
+        let mut retired = Vec::new();
+        for (spec, node, receipt) in prepared {
+            self.require_current()?;
+            for peer in peers.values() {
+                peer.check_connection().map_err(|e| e.to_string())?;
+            }
+            let count = receipt
+                .retire(timeout)
+                .await
+                .map_err(|e| format!("retire {} on {node}: {e}", spec.name))?;
+            if peers[node]
+                .prepare_retirement(self.deploy_payload(spec)?)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err(format!(
+                    "{} still present after retirement on {node}",
+                    spec.name
+                ));
+            }
+            retired.push((spec.name.clone(), node.to_owned(), count));
+        }
+        for peer in peers.values() {
+            peer.check_connection().map_err(|e| e.to_string())?;
+        }
+        self.require_current()?;
+        Ok(retired)
+    }
+
+    fn component_peers<'a>(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &'a BTreeMap<String, ObservedNode>,
+    ) -> Result<BTreeMap<&'a str, ComponentPeer>, String> {
+        let manifest = self.desired();
+        if !manifest.wiring.is_empty()
+            || !manifest.mirrors.is_empty()
+            || manifest.config_overlay.is_some()
+            || manifest.components.iter().any(|spec| {
+                spec.hooks != Default::default()
+                    || spec.engine != crate::EngineKind::Parrot
+                    || spec.alt_artifact.is_some()
+                    || matches!(spec.instances, crate::manifest::InstancePolicy::Ephemeral)
+            })
+        {
+            return Err("remote component deployment supports stock Parrot components without wiring, mirrors, host overlays, alternate artifacts, ephemeral lifetime or explicit application hooks".into());
+        }
+        if inventory.is_empty() || inventory.len() as u64 > self.limits.max_candidates {
+            return Err(
+                "remote deployment inventory is empty or exceeds the host candidate limit".into(),
+            );
+        }
+        self.limits
+            .check_metadata(inventory)
+            .map_err(|e| e.to_string())?;
+        inventory
+            .keys()
+            .map(|node| {
+                remote
+                    .component_peer(node)
+                    .map(|peer| (node.as_str(), peer))
+                    .map_err(|e| e.to_string())
+            })
+            .collect()
     }
 
     async fn ensure_remote(

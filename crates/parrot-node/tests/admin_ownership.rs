@@ -1246,6 +1246,59 @@ async fn stop_failure_is_reported_and_remains_inspectable() {
 }
 
 #[tokio::test]
+async fn generation_retirement_retries_only_the_pool_member_with_inflight_work() {
+    let setup = Setup::new(Probe::default(), 2);
+    let paths = setup.deploy().await;
+    let R::ComponentGeneration {
+        generation,
+        remaining: 2,
+        ..
+    } = setup.executor.inspect(1, &setup.command).await
+    else {
+        panic!("missing pool generation");
+    };
+    let actor = setup.engine.get_actor_ref(&paths[0]).unwrap();
+    let running = tokio::spawn(async move { actor.send(Box::new(Block)).await });
+    wait(&setup.probe.handler_started).await;
+    let partial = setup
+        .executor
+        .retire(2, &setup.command.name, generation, 300)
+        .await;
+    let pending = setup.executor.inspect(3, &setup.command).await;
+    setup.probe.handler_release.notify_one();
+    running.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            partial,
+            R::Drained {
+                drained: 1,
+                aborted: 1,
+                ..
+            }
+        ),
+        "{partial:?}"
+    );
+    assert!(
+        matches!(pending, R::ComponentGeneration{generation:current,remaining:1,..} if current == generation),
+        "{pending:?}"
+    );
+    assert!(setup.engine.get_actor_ref(&paths[1]).is_none());
+    assert!(matches!(
+        setup
+            .executor
+            .retire(4, &setup.command.name, generation, 5000)
+            .await,
+        R::Drained {
+            drained: 1,
+            aborted: 0,
+            ..
+        }
+    ));
+    assert!(setup.engine.get_actor_ref(&paths[0]).is_none());
+    setup.shutdown().await;
+}
+
+#[tokio::test]
 async fn drain_budget_includes_the_current_handler_even_when_queue_is_empty() {
     let setup = Setup::new(Probe::default(), 1);
     setup.deploy().await;
