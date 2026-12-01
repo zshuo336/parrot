@@ -396,7 +396,7 @@ async fn business_recovery(commands: bool) {
     .expect("committed owner did not admit the initial read");
     if commands {
         let config = root.join(format!("{}.toml", names[owner]));
-        commands::replay(
+        let last_epoch = commands::replay(
             &entry,
             &mut processes,
             owner,
@@ -406,6 +406,37 @@ async fn business_recovery(commands: bool) {
             &members[owner],
         )
         .await;
+        for voter in &mut voters {
+            voter.kill().await.unwrap();
+        }
+        for (voter, address) in voters.iter_mut().zip(&directory) {
+            let name = address.parse::<NodeAddr>().unwrap().node_id;
+            *voter = start(&root.join(format!("{name}.toml")));
+            ready(voter).await;
+        }
+        let mut cold = Business::start(&config, &addresses, &directory, true).await;
+        remote.connect(&members[owner]).await.unwrap();
+        let entry = remote
+            .remote_ref(&format!("parrot://{}{PATH}", names[owner]))
+            .unwrap();
+        let cold_epoch = commands::restored(&entry, last_epoch, 17).await;
+        assert_eq!(
+            commands::credit(&entry, "later", "5").await.unwrap(),
+            (last_epoch, 17)
+        );
+        let retired = commands::credit(&entry, "initial", "7").await.unwrap_err();
+        assert!(
+            retired.to_string().contains("business window retired"),
+            "{retired}"
+        );
+        assert_eq!(read(&entry).await.unwrap(), (cold_epoch, 17));
+        eprintln!("cold_directory voters=3 original_reply_epoch={last_epoch} recovered_epoch={cold_epoch} retired=rejected balance=17");
+        cold.cmd("stop").await;
+        assert!(tokio::time::timeout(WAIT, cold.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
         for voter in &mut voters {
             voter.kill().await.unwrap();
         }

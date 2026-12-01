@@ -78,7 +78,7 @@ impl Actor for Account {
                 let window = if id == "later" { 2 } else { 1 };
                 let apply = || {
                     self.entity
-                        .apply_command(window, id, amount.as_bytes(), WAIT, &op)
+                        .apply_command(window, id, amount.as_bytes(), WAIT, op)
                 };
                 let reply = if id == "concurrent" {
                     let (a, b, c) = tokio::try_join!(apply(), apply(), apply())?;
@@ -108,14 +108,18 @@ impl Actor for Account {
         })
     }
 }
-async fn credit(entry: &dyn ActorRef, id: &str, amount: &str) -> ActorResult<(u64, u64)> {
+pub(super) async fn credit(
+    entry: &dyn ActorRef,
+    id: &str,
+    amount: &str,
+) -> ActorResult<(u64, u64)> {
     Ok(decode(
         entry
             .send_with_timeout(Box::new(NPut(id.into(), amount.into())), Some(WAIT))
             .await?,
     ))
 }
-async fn restored(entry: &dyn ActorRef, previous: u64, expected: u64) -> u64 {
+pub(super) async fn restored(entry: &dyn ActorRef, previous: u64, expected: u64) -> u64 {
     tokio::time::timeout(Duration::from_secs(13), async {
         loop {
             if let Ok((e, n)) = read(entry).await {
@@ -137,7 +141,7 @@ pub(super) async fn replay(
     restart: impl std::future::Future<Output = Business>,
     remote: &Arc<RemoteActorSystem>,
     original: &NodeAddr,
-) {
+) -> u64 {
     let standby = 1 - owner;
     processes[owner].cmd("hold").await;
     processes[owner].line("HOLD_ARMED").await;
@@ -211,4 +215,5 @@ pub(super) async fn replay(
         .unwrap()
         .success());
     eprintln!("lost_reply balance=7 original_epoch={} successor_epoch={next} concurrent=10 capacity_balance=12 restart_epoch={third} retired=rejected final=17",old.0);
+    third
 }
