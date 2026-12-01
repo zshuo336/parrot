@@ -7,7 +7,7 @@ async fn migrate(binary: &Path, dir: &Scratch, manifest: &AppManifest) -> std::p
     transfer_command(binary, dir, manifest, &[]).await
 }
 
-async fn transfer_command(
+pub(super) async fn transfer_command(
     binary: &Path,
     dir: &Scratch,
     manifest: &AppManifest,
@@ -39,7 +39,7 @@ async fn transfer_command(
     .unwrap()
 }
 
-fn success(output: std::process::Output) -> String {
+pub(super) fn success(output: std::process::Output) -> String {
     assert!(
         output.status.success(),
         "{}",
@@ -189,7 +189,7 @@ async fn sealed_state_moves_to_new_storage_and_back_to_the_previous_binary() {
     sender.shutdown().await.unwrap();
 }
 
-async fn send(out: &DurableOutbox, delta: u64, sequence: u64) {
+pub(super) async fn send(out: &DurableOutbox, delta: u64, sequence: u64) {
     let handle = out.handle();
     assert_eq!(
         handle

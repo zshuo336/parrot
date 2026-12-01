@@ -2,6 +2,9 @@
 use super::*;
 use parrot_app::durable::inbox::InboxHandler;
 use parrot_app::host::{ApplicationLookup, GatewayRoutes};
+use parrot_remote::durable::DurableOutbox;
+#[path = "inbox_cross_host.rs"]
+mod cross_host;
 #[path = "../../../parrot-remote/tests/ordered_sessions/pki.rs"]
 #[allow(dead_code)]
 mod pki;
@@ -227,9 +230,24 @@ async fn stop(child: &mut tokio::process::Child) {
         .success());
 }
 
+async fn enqueue(out: &DurableOutbox, n: u64) -> u64 {
+    let bytes = parrot_api::message::serde_remote_serialize(&n).unwrap();
+    out.handle()
+        .enqueue("bin:deploy::NInc#v1", &bytes)
+        .await
+        .unwrap()
+}
+
+async fn wait_ack(out: &DurableOutbox, seq: u64) {
+    tokio::time::timeout(Duration::from_secs(10), out.handle().wait_acked(seq))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn retired_stream_replays_only_committed_wal_then_new_session_commits_after_restart() {
-    use parrot_remote::durable::{DurableOutbox, OutboxConfig};
+    use parrot_remote::durable::OutboxConfig;
     use std::path::Path;
 
     async fn outbox(
@@ -253,19 +271,6 @@ async fn retired_stream_replays_only_committed_wal_then_new_session_commits_afte
         )
         .await
         .unwrap()
-    }
-    async fn enqueue(out: &DurableOutbox, n: u64) -> u64 {
-        let bytes = parrot_api::message::serde_remote_serialize(&n).unwrap();
-        out.handle()
-            .enqueue("bin:deploy::NInc#v1", &bytes)
-            .await
-            .unwrap()
-    }
-    async fn wait_ack(out: &DurableOutbox, seq: u64) {
-        tokio::time::timeout(Duration::from_secs(10), out.handle().wait_acked(seq))
-            .await
-            .unwrap()
-            .unwrap();
     }
     let receiver_dir = Scratch::new();
     let wal_dir = Scratch::new();
