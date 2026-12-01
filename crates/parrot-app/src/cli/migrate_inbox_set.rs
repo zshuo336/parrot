@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare [--cohort <id>] | --tickets --cohort <id> | --receive <transfers.json> | --fence-for <tickets.json|-> | --seal-for <tickets.json|-> | --stage <transfers.json> --cohort <id> | --stage-proof --cohort <id> | --publish <proof> --cohort <id>)";
+const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare | --tickets | --receive <transfers.json> | --fence-for <tickets.json|-> | --seal-for <tickets.json|-> | --sealed-transfers | --remember-transfers | --stage <transfers.json> | --stage-sealed <transfers.json> | --stage-proof | --publish <proof> | --claim-target | --claim-source) [--cohort <id>] [--epoch <term>]";
 const LOCK: &str = "group.lock";
 const STAGED: &str = "members";
 const LIVE: &str = "live";
@@ -38,6 +38,7 @@ enum Action {
     Fence(PathBuf),
     Seal(PathBuf),
     Stage(PathBuf),
+    StageSealed(PathBuf),
     Publish(String),
 }
 
@@ -187,9 +188,6 @@ fn seal_group(
         let (snapshot, receipt) = guard.finish().map_err(|e| format!("{name}: {e}"))?;
         transfers.insert(name, Transfer { snapshot, receipt });
         eprintln!("sealed {name}");
-    }
-    if group.source_control.is_some() {
-        save_document(root, SEALED_TRANSFERS, &transfers)?;
     }
     println!("transfers {}", serde_json::to_string(&transfers)?);
     Ok(())
@@ -473,10 +471,10 @@ fn run(
         return Ok(());
     }
     let input = match &action {
-        Action::Stage(input) if link == Path::new(STAGED) => {
+        Action::Stage(input) | Action::StageSealed(input) if link == Path::new(STAGED) => {
             return Err(format!("inbox set already published for {}", input.display()).into())
         }
-        Action::Stage(input) | Action::Receive(input) => input,
+        Action::Stage(input) | Action::StageSealed(input) | Action::Receive(input) => input,
         _ => unreachable!(),
     };
     let transfers: BTreeMap<String, Transfer> = read_json(input)?;
@@ -492,6 +490,12 @@ fn run(
             return Err(format!("{name}: wrong inbox set ticket").into());
         }
         receipts.insert(name.clone(), transfer.receipt.clone());
+    }
+    if matches!(action, Action::StageSealed(_)) {
+        let expected: BTreeMap<String, String> = decode_json(std::io::stdin().lock())?;
+        if expected != receipts {
+            return Err("target transfers do not match committed source receipts".into());
+        }
     }
     if group
         .received
@@ -518,7 +522,7 @@ fn run(
     if link == Path::new(LOCK) {
         group.received = Some(receipts);
         save(&root, &group)?;
-        if matches!(action, Action::Stage(_)) {
+        if matches!(action, Action::Stage(_) | Action::StageSealed(_)) {
             println!("staged {}", group.stage_proof()?);
             return Ok(());
         }
@@ -578,6 +582,9 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
             Some("--stage") if action.is_none() => {
                 action = Some(Action::Stage(next_path(&mut args, "--stage")?))
             }
+            Some("--stage-sealed") if action.is_none() => {
+                action = Some(Action::StageSealed(next_path(&mut args, "--stage-sealed")?))
+            }
             Some("--publish") if action.is_none() => {
                 action = Some(Action::Publish(
                     args.next().ok_or(USAGE)?.into_string().map_err(|_| USAGE)?,
@@ -588,7 +595,14 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
     }
     let action = action.ok_or(USAGE)?;
     match (&action, cohort.is_some()) {
-        (Action::Stage(_) | Action::Publish(_) | Action::Tickets | Action::StageProof, false)
+        (
+            Action::Stage(_)
+            | Action::StageSealed(_)
+            | Action::Publish(_)
+            | Action::Tickets
+            | Action::StageProof,
+            false,
+        )
         | (Action::Receive(_), true) => return Err(USAGE.into()),
         _ => {}
     }

@@ -15,6 +15,26 @@ async fn large_managed_cohort_recovers_from_committed_receipt_digests() {
     exercise("check_inbox_election_capacity.py", 10).await;
 }
 
+async fn seed(store: &Path, node: &str, path: &str, amount: u64) {
+    let mut inbox = COUNTER.open(store, node, path).await.unwrap();
+    inbox
+        .handle()
+        .apply(DurableEnvelope {
+            source: "writer".into(),
+            session: "session".into(),
+            sequence: 1,
+            receiver: node.into(),
+            path: path.into(),
+            type_key: "bin:deploy::NInc#v1".into(),
+            payload: parrot_api::message::serde_remote_serialize(&amount)
+                .unwrap()
+                .into(),
+        })
+        .await
+        .unwrap();
+    inbox.close().await.unwrap();
+}
+
 async fn exercise(script: &str, count: u64) {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -37,27 +57,11 @@ async fn exercise(script: &str, count: u64) {
             } else {
                 format!("source{i}")
             };
-            let mut inbox = COUNTER
-                .open(&root.join(name).join(store), name, &path)
-                .await
-                .unwrap();
-            inbox
-                .handle()
-                .apply(DurableEnvelope {
-                    source: "writer".into(),
-                    session: "session".into(),
-                    sequence: 1,
-                    receiver: name.into(),
-                    path: path.into(),
-                    type_key: "bin:deploy::NInc#v1".into(),
-                    payload: parrot_api::message::serde_remote_serialize(&(n + i))
-                        .unwrap()
-                        .into(),
-                })
-                .await
-                .unwrap();
-            inbox.close().await.unwrap();
+            seed(&root.join(name).join(store), name, &path, n + i).await;
         }
+    }
+    if count > 1 {
+        seed(&root.join("first/alternate"), "first", "/user/orders", 999).await;
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts")

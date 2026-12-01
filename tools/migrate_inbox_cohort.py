@@ -121,6 +121,28 @@ def verify_receipts(saved, actual, kind):
         raise ValueError(f"{kind} do not match the replicated journal")
 
 
+def confirm_compact_receipts(state, header, previous, plan, args):
+    # A successful Raft commit must never refer to data a successor cannot
+    # read. Only newly committed digests need participant round trips.
+    changed = {key for key in ("tickets", "exports", "decision")
+               if header[key] is not None and header[key] != previous.get(key)}
+    for name, peer in plan.items():
+        member = str(uuid.uuid5(uuid.UUID(state["attempt"]), name))
+        if "tickets" in changed:
+            reply = request(peer, member, ["--tickets"], "tickets", args)
+            if json.loads(reply, object_pairs_hook=unique_fields) != state["tickets"][name]:
+                raise ValueError(f"{name}: target tickets changed before journal commit")
+        if "exports" in changed:
+            # An older source may only have the inline Raft copy after upload.
+            files = state["exports"][name]
+            reply = request(peer["source"], member, ["--remember-transfers"], "remembered", args, files)
+            if json.loads(reply, object_pairs_hook=unique_fields) != files:
+                raise ValueError(f"{name}: source export acknowledgement mismatch")
+        if "decision" in changed:
+            if request(peer, member, ["--stage-proof"], "staged", args) != state["decision"][name]:
+                raise ValueError(f"{name}: target stage proof changed before journal commit")
+
+
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -218,25 +240,18 @@ def journal_session(args, plan):
             args.epoch = hello["epoch"]
             if type(args.epoch) is not int or args.epoch <= 0:
                 raise ValueError("invalid election epoch")
-            compact = isinstance(hello["journal"], dict) and "format" in hello["journal"]
+            previous = hello["journal"] if isinstance(hello["journal"], dict) and "format" in hello["journal"] else {}
             capacity = hello.get("max_value_bytes", 4096)
             if type(capacity) is not int or capacity <= 0:
                 raise ValueError("invalid Directory register capacity")
             def commit(state):
-                nonlocal compact
-                line = None if compact else json.dumps(state, separators=(",", ":"))
+                nonlocal previous
+                line = None if previous else json.dumps(state, separators=(",", ":"))
                 if line is None or len(line.encode()) > capacity:
-                    previous = hello["journal"]
-                    if not compact and previous is not None and isinstance(previous.get("exports"), dict):
-                        # Older source runners did not keep a local export
-                        # index. Preserve the committed copy before replacing it.
-                        for name, files in previous["exports"].items():
-                            member = str(uuid.uuid5(uuid.UUID(state["attempt"]), name))
-                            reply = request(plan[name]["source"], member, ["--remember-transfers"], "remembered", args, files)
-                            if json.loads(reply, object_pairs_hook=unique_fields) != files:
-                                raise ValueError(f"{name}: source export acknowledgement mismatch")
-                    compact = True
-                    line = json.dumps(compact_journal(state), separators=(",", ":"))
+                    header = compact_journal(state)
+                    confirm_compact_receipts(state, header, previous, plan, args)
+                    line = json.dumps(header, separators=(",", ":"))
+                    previous = header
                 if len(line.encode()) > capacity:
                     raise ValueError("compact journal exceeds Directory register capacity")
                 child.stdin.write(line + "\n")
@@ -273,8 +288,10 @@ def coordinate(args, plan, state, commit):
                 if request(endpoint, member_ids[name], [flag], "claimed", args) != str(args.epoch):
                     raise ValueError(f"{name}: missing controller fence acknowledgement")
     saved_tickets = state["tickets"]
+    needs_exports = args.action == "seal" or (args.action == "publish" and state["decision"] is None)
     prepare = args.action == "prepare" and saved_tickets is None
-    recover_tickets = args.action in ("prepare", "seal") and isinstance(saved_tickets, str)
+    recover_tickets = isinstance(saved_tickets, str) and (args.action == "prepare" or
+        (needs_exports and (args.action == "seal" or state.get("exports") is not None)))
     if prepare or recover_tickets:
         tickets = {}
         for name, peer in plan.items():
@@ -292,21 +309,21 @@ def coordinate(args, plan, state, commit):
     if state["tickets"] is None:
         raise ValueError("finish preparing all participants first")
     managed = all("source" in peer for peer in plan.values())
+    exports = state.get("exports")
+    if needs_exports and isinstance(exports, str):
+        records = {}
+        for name, peer in plan.items():
+            reply = request(peer["source"], member_ids[name], ["--sealed-transfers"], "transfers", args)
+            records[name] = json.loads(reply, object_pairs_hook=unique_fields)
+            validate_export(name, records[name], state["tickets"][name])
+        verify_receipts(exports, records, "source exports")
+        state["exports"] = records
     if args.action == "seal":
         if not managed:
             raise ValueError("seal requires a source group for every destination")
-        exports = state.get("exports")
         if exports is None:
             state["exports"] = seal_sources(plan, state, args, member_ids)
             commit(state)
-        elif isinstance(exports, str):
-            records = {}
-            for name, peer in plan.items():
-                reply = request(peer["source"], member_ids[name], ["--sealed-transfers"], "transfers", args)
-                records[name] = json.loads(reply, object_pairs_hook=unique_fields)
-                validate_export(name, records[name], state["tickets"][name])
-            verify_receipts(exports, records, "source exports")
-            state["exports"] = records
         print(json.dumps(state["exports"], sort_keys=True))
         return
     if managed and state.get("exports") is None:
@@ -316,7 +333,11 @@ def coordinate(args, plan, state, commit):
         decision = {}
         for name, peer in plan.items():
             flags = ["--stage", peer["transfers"]] if saved_decision is None else ["--stage-proof"]
-            proof = request(peer, member_ids[name], flags, "staged", args)
+            expected = None
+            if managed and saved_decision is None:
+                flags = ["--stage-sealed", peer["transfers"]]
+                expected = {key: item["receipt"] for key, item in state["exports"][name].items()}
+            proof = request(peer, member_ids[name], flags, "staged", args, expected)
             if not re.fullmatch("[0-9a-f]{64}", proof):
                 raise ValueError(f"{name}: invalid stage proof")
             decision[name] = proof

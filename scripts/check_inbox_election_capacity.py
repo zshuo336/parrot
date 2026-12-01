@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Process fixture for large_managed_cohort_recovers_from_committed_receipt_digests."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -111,10 +112,31 @@ def exercise(root, binary):
             local[member] = {**item,"snapshot":str(dest)}
         Path(plan[node]["transfers"]).write_text(json.dumps(local))
     assert json.loads(operate("seal", who="a")) == exports
+    alternate = root/"first/alternate.toml"
+    write_manifest(alternate, "first", {"orders":root/"first/alternate"})
+    snapshot, seal = command([binary, "migrate-inbox", "--manifest", alternate, "--component", "orders",
+                              "--seal-for", tickets["first"]["orders"]]).splitlines()
+    swapped = dict(snapshot=snapshot.split(" ",1)[1],receipt=seal.split(" ",1)[1])
+    assert swapped["receipt"] != exports["first"]["orders"]["receipt"]
+    file = Path(plan["first"]["transfers"])
+    good = file.read_bytes()
+    file.write_text(json.dumps({**json.loads(good),"orders":swapped}))
+    operate("publish", failure="target transfers do not match committed source receipts")
+    assert not list((root/"first/target/members").glob("*/inbox.state"))
+    assert not (root/"first/target/live/orders").exists()
+    file.write_bytes(good)
+    print("alternate state 999 with same destination ticket refused before first member installation", flush=True)
     (root/"interrupt").touch()
     operate("publish", failure="interrupted before second publication")
     assert (root/"first/target/live/orders/inbox.state").is_file()
     assert not (root/"second/target/live/orders").exists()
+    observed = json.loads(command([binary,"inbox-authority","--name","large","--group","singleton-process",
+                                   "--config",root/"controller-a.test.toml"], data=""))["journal"]
+    digest = lambda obj: hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",",":")).encode()).hexdigest()
+    assert observed["format"] == 2 and observed["published"] == 1
+    assert observed["tickets"] == digest(tickets) and observed["exports"] == digest(exports)
+    header_size = len(json.dumps(observed,separators=(",",":")).encode())
+    assert header_size < 4096
     for node in plan:
         Path(plan[node]["transfers"]).unlink()
         for file in (root/node).glob("upload-*"):
@@ -133,7 +155,7 @@ def exercise(root, binary):
     state_file.write_text(json.dumps(repaired))
     assert operate("publish").splitlines() == ["published second", "cohort published"]
     assert json.loads(operate("prepare", who="a")) == tickets
-    print(f"20 inboxes; ticket/export JSON {size} bytes; sealed receipts recovered without snapshots; "
+    print(f"20 inboxes; ticket/export JSON {size} bytes; committed header {header_size} bytes; sealed receipts recovered without snapshots; "
           "altered published member refused; second target resumed without transfer files", flush=True)
 
 
