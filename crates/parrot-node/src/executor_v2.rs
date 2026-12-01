@@ -850,7 +850,7 @@ impl NodeComponentExecutor {
                             return Err("target completion of a forwarded call is unknown".into());
                         }
                         if !instance.actor.retired_after_barrier() {
-                            health_check(&instance).await?;
+                            health_check(&self.ts, &instance).await?;
                             instance.actor.record_drain_barrier();
                         }
                         stop_instance(&instance).await
@@ -1083,7 +1083,12 @@ async fn stop_instance(instance: &Instance) -> Result<(), String> {
     )
     .await
 }
-async fn health_check(instance: &Instance) -> Result<(), String> {
+async fn health_check(engine: &ThreadActorSystem, instance: &Instance) -> Result<(), String> {
+    if let Some(watch) = instance.actor.root_watch {
+        if let Some(result) = engine.drain_dynamic_generation(&instance.path, watch).await {
+            return result.map_err(|error| error.to_string());
+        }
+    }
     callback::discard(
         || {
             instance.actor.send(Box::new(

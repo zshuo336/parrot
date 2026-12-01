@@ -37,6 +37,7 @@ pub struct SpscRingbufMailbox {
     capacity_notify: Notify,
     /// Flag indicating if this mailbox has been closed
     is_closed: Arc<AtomicBool>,
+    business_sealed: AtomicBool,
     /// Associated processor (interior mutability)
     processor: StdMutex<Option<Arc<dyn ProcessorInterface>>>,
     /// Wake hook fired after a successful push (re-enqueue scheduling).
@@ -74,6 +75,7 @@ impl SpscRingbufMailbox {
             notify: Arc::new(Notify::new()),
             capacity_notify: Notify::new(),
             is_closed: Arc::new(AtomicBool::new(false)),
+            business_sealed: AtomicBool::new(false),
             processor: StdMutex::new(None),
             wake_hook: StdMutex::new(None),
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
@@ -123,12 +125,12 @@ impl Drop for SpscRingbufMailbox {
     }
 }
 
-#[async_trait]
-impl Mailbox for SpscRingbufMailbox {
-    async fn push(
+impl SpscRingbufMailbox {
+    async fn enqueue(
         &self,
         msg: BoxedMessage,
         strategy: BackpressureStrategy,
+        drain_probe: bool,
     ) -> Result<(), MailboxError> {
         let mut msg = Some(super::Input::unbound(msg));
         let mut evicted = None;
@@ -141,8 +143,7 @@ impl Mailbox for SpscRingbufMailbox {
                     return Err(MailboxError::Closed);
                 }
                 let mut producer = notification::lock(&self.producer).await;
-                // Close also owns this lock, so no producer can publish after drain.
-                if self.closed() {
+                if self.closed() || (!drain_probe && self.business_sealed.load(Ordering::Relaxed)) {
                     return Err(MailboxError::Closed);
                 }
                 if producer.is_full() {
@@ -183,6 +184,34 @@ impl Mailbox for SpscRingbufMailbox {
             self.notify_ready();
         }
         super::finish_push(result, msg, evicted).await
+    }
+}
+
+#[async_trait]
+impl Mailbox for SpscRingbufMailbox {
+    async fn push(
+        &self,
+        msg: BoxedMessage,
+        strategy: BackpressureStrategy,
+    ) -> Result<(), MailboxError> {
+        self.enqueue(msg, strategy, false).await
+    }
+
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        {
+            let _producer = notification::lock(&self.producer).await;
+            self.business_sealed.store(true, Ordering::Relaxed);
+        }
+        notification::all(&self.capacity_notify);
+        let (probe, reply) = super::drain_probe();
+        Some(
+            async {
+                self.enqueue(Box::new(probe), BackpressureStrategy::Block, true)
+                    .await?;
+                super::drain_receipt(reply).await
+            }
+            .await,
+        )
     }
 
     async fn pop(&self) -> Option<BoxedMessage> {

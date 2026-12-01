@@ -1386,6 +1386,63 @@ async fn generation_retirement_retries_only_the_pool_member_with_inflight_work()
 }
 
 #[tokio::test]
+async fn draining_root_rejects_business_from_an_already_resolved_reference() {
+    // Use the factory's real Thread reference. Release its optional Drop fixture up front.
+    let setup = Setup::new(
+        Probe {
+            block_drop: true,
+            ..Default::default()
+        },
+        1,
+    );
+    setup.release_drop();
+    setup.deploy().await;
+    let retained = setup.engine.get_actor_ref(&setup.path).unwrap();
+    let handler = retained.clone();
+    let pending = tokio::spawn(async move { handler.send(Box::new(Block)).await });
+    wait(&setup.probe.handler_started).await;
+    let drain = setup.executor.drain(2, &setup.path, 100).await;
+    let state = setup.executor.status(3, &setup.path).await;
+    let late =
+        tokio::time::timeout(Duration::from_secs(2), retained.deliver(Box::new(13u64))).await;
+    setup.probe.handler_release.notify_one();
+    let original = pending.await.unwrap().unwrap().downcast::<u64>().unwrap();
+    let final_drain = setup.executor.drain(4, &setup.path, 5000).await;
+    setup.shutdown().await;
+    assert_eq!(*original, 0);
+    assert!(
+        matches!(
+            drain,
+            R::Drained {
+                drained: 0,
+                aborted: 1,
+                ..
+            }
+        ),
+        "{drain:?}"
+    );
+    assert!(
+        matches!(state, R::Status { ref states, .. } if states.len() == 1 && states[0].state == "draining"),
+        "{state:?}"
+    );
+    assert!(
+        matches!(
+            final_drain,
+            R::Drained {
+                drained: 1,
+                aborted: 0,
+                ..
+            }
+        ),
+        "{final_drain:?}"
+    );
+    assert!(
+        matches!(late, Ok(Err(ActorError::Stopped))),
+        "retained reference during draining: {late:?}"
+    );
+}
+
+#[tokio::test]
 async fn drain_budget_includes_the_current_handler_even_when_queue_is_empty() {
     let setup = Setup::new(Probe::default(), 1);
     setup.deploy().await;

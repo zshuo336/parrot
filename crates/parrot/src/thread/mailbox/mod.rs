@@ -214,6 +214,59 @@ impl MailboxItem {
     }
 }
 
+fn drain_probe() -> (
+    crate::thread::envelope::AskEnvelope,
+    crate::thread::reply::ReplyReceiver,
+) {
+    crate::thread::envelope::AskEnvelope::new_typed(
+        crate::thread::envelope::ControlMessage::HealthCheck,
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn business_drain_wakes_blocked_producers_and_waits_for_the_worker_receipt() {
+    use crate::thread::envelope::{AskEnvelope, AskPayload, ControlMessage};
+    let path = ActorPath::for_test("/draining");
+    let mailboxes: [Arc<dyn Mailbox>; 2] = [
+        Arc::new(mpsc::MpscMailbox::new(2, path.clone())),
+        Arc::new(spsc_ringbuf::SpscRingbufMailbox::new(2, path)),
+    ];
+    for mailbox in mailboxes {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let strategy = BackpressureStrategy::Block;
+            mailbox.push(Box::new(1u64), strategy.clone()).await.unwrap();
+            let priority = mailbox.push_with_priority(Box::new(2u64), strategy.clone(), true).await.unwrap();
+            let producer = mailbox.push(Box::new(3u64), strategy);
+            tokio::pin!(producer);
+            assert!(futures::poll!(&mut producer).is_pending());
+            let drain = mailbox.drain_business();
+            tokio::pin!(drain);
+            assert!(futures::poll!(&mut drain).is_pending());
+            assert!(matches!(producer.await, Err(MailboxError::Closed)));
+            assert!(matches!(mailbox.push_with_priority(Box::new(4u64), BackpressureStrategy::DropOldest, true).await, Err(MailboxError::Closed)));
+            let first = mailbox.pop().await.unwrap().downcast::<u64>().unwrap();
+            assert!(futures::poll!(&mut drain).is_pending());
+            let second = mailbox.pop().await.unwrap().downcast::<u64>().unwrap();
+            assert_eq!((*first, *second), if priority { (2, 1) } else { (1, 2) });
+            let probe = mailbox.pop().await.unwrap().downcast::<AskEnvelope>().unwrap();
+            assert!(matches!(&probe.payload, AskPayload::Boxed(value) if matches!(value.downcast_ref::<ControlMessage>(), Some(ControlMessage::HealthCheck))));
+            assert!(futures::poll!(&mut drain).is_pending());
+            probe.reply_sync(Ok(Box::new(())));
+            drain.await.unwrap().unwrap();
+            assert!(mailbox.is_empty().await);
+        }).await.expect("mailbox drain deadline");
+    }
+}
+
+async fn drain_receipt(reply: crate::thread::reply::ReplyReceiver) -> Result<(), MailboxError> {
+    reply
+        .await
+        .map_err(|_| MailboxError::Closed)?
+        .map(|_| ())
+        .map_err(|error| MailboxError::PushError(error.to_string()))
+}
+
 /// Weak reference to a mailbox.
 pub type WeakMailboxRef = std::sync::Weak<dyn Mailbox + Send + Sync>;
 
@@ -444,6 +497,13 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
     /// Reject new mailbox delivery without running message destructors.
     /// This must be synchronous and must wake producers waiting for capacity.
     fn seal(&self);
+
+    /// Seal ordinary producers while keeping the worker live. A successful
+    /// receipt means the worker processed a normal-lane probe after earlier
+    /// work. Custom mailboxes can leave this capability unsupported.
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        None
+    }
 
     /// Seal and drain the mailbox. Dropping user messages can execute user code;
     /// lifecycle callers isolate this operation from their deadline timers.

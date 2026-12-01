@@ -54,7 +54,7 @@ pub struct MpscMailbox {
     /// Normal-lane removals, used to compare arrival order across lanes.
     normal_removed: AtomicU64,
     /// Serializes enqueue/close and capacity decisions across both lanes.
-    enqueue_gate: Mutex<()>,
+    enqueue_gate: Mutex<bool>, // true once business admission is sealed
     capacity_notify: Notify,
     close_state: Arc<crate::thread::mailbox::CloseState>,
 }
@@ -98,7 +98,7 @@ impl MpscMailbox {
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
             high_lane: std::sync::Mutex::new(std::collections::VecDeque::new()),
             normal_removed: AtomicU64::new(0),
-            enqueue_gate: Mutex::new(()),
+            enqueue_gate: Mutex::new(false),
             capacity_notify: Notify::new(),
             close_state: Arc::new(crate::thread::mailbox::CloseState::new()),
         }
@@ -147,6 +147,7 @@ impl MpscMailbox {
         item: MailboxItem,
         strategy: BackpressureStrategy,
         high_priority: bool,
+        drain_probe: bool,
     ) -> Result<(), MailboxError> {
         let mut item = Some(super::Input::unbound(item));
         loop {
@@ -159,8 +160,8 @@ impl MpscMailbox {
             tokio::pin!(available);
             available.as_mut().enable();
             let outcome = {
-                let _gate = self.enqueue_gate.lock().unwrap();
-                if self.closed() {
+                let sealed = self.enqueue_gate.lock().unwrap();
+                if self.closed() || (*sealed && !drain_probe) {
                     Some(Err(MailboxError::Closed))
                 } else {
                     let mut high = self.high_lane.lock().unwrap();
@@ -333,7 +334,7 @@ impl Mailbox for MpscMailbox {
                 .downcast_ref::<crate::thread::envelope::AskEnvelope>()
                 .is_some_and(|envelope| envelope.options.priority.value() >= 70),
         };
-        self.enqueue(item, strategy, high).await
+        self.enqueue(item, strategy, high, false).await
     }
 
     /// Both priority lanes share one capacity and one close boundary.
@@ -343,7 +344,7 @@ impl Mailbox for MpscMailbox {
         strategy: BackpressureStrategy,
         high_priority: bool,
     ) -> Result<bool, MailboxError> {
-        self.enqueue(MailboxItem::Plain(msg), strategy, high_priority)
+        self.enqueue(MailboxItem::Plain(msg), strategy, high_priority, false)
             .await?;
         Ok(high_priority)
     }
@@ -403,6 +404,25 @@ impl Mailbox for MpscMailbox {
         self.is_closed.store(true, Ordering::SeqCst);
         notification::all(&self.capacity_notify);
         notification::all(&self.notify);
+    }
+
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        *self.enqueue_gate.lock().unwrap() = true;
+        notification::all(&self.capacity_notify);
+        let (probe, reply) = super::drain_probe();
+        Some(
+            async {
+                self.enqueue(
+                    MailboxItem::Ask(probe),
+                    BackpressureStrategy::Block,
+                    false,
+                    true,
+                )
+                .await?;
+                super::drain_receipt(reply).await
+            }
+            .await,
+        )
     }
 
     async fn close(&self) {

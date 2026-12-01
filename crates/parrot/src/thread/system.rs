@@ -1634,6 +1634,25 @@ impl ThreadActorSystem {
             .and_then(|e| e.dynamic().map(|e| e.mailbox.clone()))
     }
 
+    /// Fence retained references to this dynamic generation and wait for its
+    /// worker's receipt. Looking up the mailbox and checking identity together
+    /// protects a replacement that has already reused the same path.
+    pub async fn drain_dynamic_generation(
+        &self,
+        path: &str,
+        watch_id: uuid::Uuid,
+    ) -> Option<Result<(), crate::thread::error::MailboxError>> {
+        let mailbox = {
+            let registry = self.registry.read().unwrap();
+            let actor = registry.get(path)?.dynamic()?;
+            if actor.watches.common.id() != watch_id {
+                return None;
+            }
+            actor.mailbox.clone()
+        };
+        mailbox.drain_business().await
+    }
+
     /// Stop an actor with the system's configured deadline. Concurrent callers
     /// await the same operation; cancelling a caller does not abandon cleanup.
     /// A notification error does not undo termination of the actor itself.
