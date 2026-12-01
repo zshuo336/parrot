@@ -18,17 +18,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare [--cohort <id>] | --receive <transfers.json> | --fence-for <tickets.json|-> | --seal-for <tickets.json|-> | --stage <transfers.json> --cohort <id> | --publish <proof> --cohort <id>)";
+const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare [--cohort <id>] | --tickets --cohort <id> | --receive <transfers.json> | --fence-for <tickets.json|-> | --seal-for <tickets.json|-> | --stage <transfers.json> --cohort <id> | --stage-proof --cohort <id> | --publish <proof> --cohort <id>)";
 const LOCK: &str = "group.lock";
 const STAGED: &str = "members";
 const LIVE: &str = "live";
 const RECORD: &str = "group.json";
+const SEALED_TRANSFERS: &str = "sealed-transfers.json";
 const LIMIT: u64 = 8 * 1024 * 1024;
 
 enum Action {
     ClaimTarget,
     ClaimSource,
     Prepare,
+    Tickets,
+    StageProof,
+    SealedTransfers,
+    RememberTransfers,
     Receive(PathBuf),
     Fence(PathBuf),
     Seal(PathBuf),
@@ -59,7 +64,7 @@ struct Control {
     epoch: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Transfer {
     snapshot: PathBuf,
@@ -80,13 +85,17 @@ fn decode_json<T: DeserializeOwned>(reader: impl Read) -> Result<T, Error> {
 }
 
 fn save(root: &Path, record: &Group) -> Result<(), Error> {
+    save_document(root, RECORD, record)
+}
+
+fn save_document(root: &Path, name: &str, document: &impl Serialize) -> Result<(), Error> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut tmp, record)?;
+    serde_json::to_writer(&mut tmp, document)?;
     if tmp.as_file().metadata()?.len() > LIMIT {
         return Err("inbox set document too large".into());
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(root.join(RECORD))?;
+    tmp.persist(root.join(name))?;
     File::open(root)?.sync_all()?;
     Ok(())
 }
@@ -179,6 +188,9 @@ fn seal_group(
         transfers.insert(name, Transfer { snapshot, receipt });
         eprintln!("sealed {name}");
     }
+    if group.source_control.is_some() {
+        save_document(root, SEALED_TRANSFERS, &transfers)?;
+    }
     println!("transfers {}", serde_json::to_string(&transfers)?);
     Ok(())
 }
@@ -265,7 +277,11 @@ fn run(
     }
     let source = matches!(
         action,
-        Action::ClaimSource | Action::Fence(_) | Action::Seal(_)
+        Action::ClaimSource
+            | Action::Fence(_)
+            | Action::Seal(_)
+            | Action::SealedTransfers
+            | Action::RememberTransfers
     );
     if !source && group.cohort != cohort {
         return Err("inbox set belongs to a different migration cohort".into());
@@ -352,6 +368,71 @@ fn run(
     }
     if group.tickets.keys().ne(members.keys()) {
         return Err("inbox set member list changed".into());
+    }
+    match action {
+        Action::Tickets => {
+            println!("tickets {}", serde_json::to_string(&group.tickets)?);
+            return Ok(());
+        }
+        Action::StageProof => {
+            println!("staged {}", group.stage_proof()?);
+            return Ok(());
+        }
+        Action::SealedTransfers => {
+            if group.outgoing.is_none() || link != Path::new(RECORD) {
+                return Err("source has no sealed transfer receipts".into());
+            }
+            let transfers: BTreeMap<String, Transfer> = read_json(&root.join(SEALED_TRANSFERS))?;
+            println!("transfers {}", serde_json::to_string(&transfers)?);
+            return Ok(());
+        }
+        Action::RememberTransfers => {
+            // An inline Raft journal from an earlier runner may already have
+            // the only remaining copy of these receipts after snapshot upload.
+            let tickets = group
+                .outgoing
+                .as_ref()
+                .ok_or("source has no outgoing tickets")?;
+            let transfers: BTreeMap<String, Transfer> = decode_json(std::io::stdin().lock())?;
+            if link != Path::new(RECORD) || transfers.keys().ne(tickets.keys()) {
+                return Err("source exports do not cover this sealed group".into());
+            }
+            for (name, transfer) in &transfers {
+                let ticket = tickets[name];
+                let digest = transfer
+                    .receipt
+                    .strip_prefix(&format!("{ticket}:"))
+                    .unwrap_or("");
+                if digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    || transfer.snapshot
+                        != root
+                            .join(STAGED)
+                            .join(name)
+                            .join(format!("inbox.sealed-{ticket}"))
+                {
+                    return Err("source export does not match the sealed member".into());
+                }
+            }
+            match fs::symlink_metadata(root.join(SEALED_TRANSFERS)) {
+                Ok(_)
+                    if read_json::<BTreeMap<String, Transfer>>(&root.join(SEALED_TRANSFERS))?
+                        != transfers =>
+                {
+                    return Err("source already has different sealed receipts".into())
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    save_document(&root, SEALED_TRANSFERS, &transfers)?
+                }
+                Err(e) => return Err(e.into()),
+            }
+            println!("remembered {}", serde_json::to_string(&transfers)?);
+            return Ok(());
+        }
+        _ => {}
     }
     if let Action::Fence(input) | Action::Seal(input) = &action {
         return seal_group(
@@ -471,6 +552,14 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
                 action = Some(Action::Fence(next_path(&mut args, "--fence-for")?))
             }
             Some("--prepare") if action.is_none() => action = Some(Action::Prepare),
+            Some("--tickets") if action.is_none() => action = Some(Action::Tickets),
+            Some("--stage-proof") if action.is_none() => action = Some(Action::StageProof),
+            Some("--sealed-transfers") if action.is_none() => {
+                action = Some(Action::SealedTransfers)
+            }
+            Some("--remember-transfers") if action.is_none() => {
+                action = Some(Action::RememberTransfers)
+            }
             Some("--claim-target") if action.is_none() => action = Some(Action::ClaimTarget),
             Some("--claim-source") if action.is_none() => action = Some(Action::ClaimSource),
             Some("--epoch") if epoch.is_none() => {
@@ -499,17 +588,21 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
     }
     let action = action.ok_or(USAGE)?;
     match (&action, cohort.is_some()) {
-        (Action::Stage(_) | Action::Publish(_), false) | (Action::Receive(_), true) => {
-            return Err(USAGE.into())
-        }
+        (Action::Stage(_) | Action::Publish(_) | Action::Tickets | Action::StageProof, false)
+        | (Action::Receive(_), true) => return Err(USAGE.into()),
         _ => {}
     }
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
     let root = root.ok_or(USAGE)?;
     if epoch.is_some() && cohort.is_none()
         || epoch.is_none()
-            && (matches!(action, Action::ClaimSource | Action::ClaimTarget)
-                || cohort.is_some() && matches!(action, Action::Fence(_) | Action::Seal(_)))
+            && (matches!(
+                action,
+                Action::ClaimSource
+                    | Action::ClaimTarget
+                    | Action::SealedTransfers
+                    | Action::RememberTransfers
+            ) || cohort.is_some() && matches!(action, Action::Fence(_) | Action::Seal(_)))
     {
         return Err(USAGE.into());
     }

@@ -86,6 +86,41 @@ def validate_state(state, plan, digest):
         raise ValueError("invalid publication acknowledgements")
 
 
+def receipt_digest(value):
+    if value is None or isinstance(value, str):
+        return value
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def compact_journal(state):
+    return dict(format=2, plan=state["plan"], attempt=state["attempt"], published=len(state["published"]),
+                **{key: receipt_digest(state.get(key)) for key in ("tickets", "exports", "decision")})
+
+
+def restore_header(header, plan, digest):
+    if (set(header) != {"format", "plan", "attempt", "published", "tickets", "exports", "decision"}
+            or type(header["format"]) is not int or header["format"] != 2 or header["plan"] != digest):
+        raise ValueError("invalid compact journal version or target plan")
+    uuid.UUID(header["attempt"])
+    for key in ("tickets", "exports", "decision"):
+        value = header[key]
+        if value is not None and (not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)):
+            raise ValueError(f"invalid {key} digest")
+    managed = all("source" in peer for peer in plan.values())
+    if ((header["exports"] and (not managed or not header["tickets"]))
+            or (header["decision"] and (not header["tickets"] or (managed and not header["exports"])))):
+        raise ValueError("incomplete compact journal decision")
+    count = header["published"]
+    if type(count) is not int or not 0 <= count <= len(plan) or (count and not header["decision"]):
+        raise ValueError("invalid publication acknowledgements")
+    return {**header, "published": list(plan)[:count]}
+
+
+def verify_receipts(saved, actual, kind):
+    if receipt_digest(actual) != saved:
+        raise ValueError(f"{kind} do not match the replicated journal")
+
+
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -165,7 +200,7 @@ def seal_sources(plan, state, args, member_ids):
 
 
 @contextmanager
-def journal_session(args):
+def journal_session(args, plan):
     if args.journal:
         path = args.journal.resolve() / "cohort.json"
         with (path.parent / "cohort.lock").open("a+b") as lock:
@@ -183,8 +218,28 @@ def journal_session(args):
             args.epoch = hello["epoch"]
             if type(args.epoch) is not int or args.epoch <= 0:
                 raise ValueError("invalid election epoch")
+            compact = isinstance(hello["journal"], dict) and "format" in hello["journal"]
+            capacity = hello.get("max_value_bytes", 4096)
+            if type(capacity) is not int or capacity <= 0:
+                raise ValueError("invalid Directory register capacity")
             def commit(state):
-                child.stdin.write(json.dumps(state, separators=(",", ":")) + "\n")
+                nonlocal compact
+                line = None if compact else json.dumps(state, separators=(",", ":"))
+                if line is None or len(line.encode()) > capacity:
+                    previous = hello["journal"]
+                    if not compact and previous is not None and isinstance(previous.get("exports"), dict):
+                        # Older source runners did not keep a local export
+                        # index. Preserve the committed copy before replacing it.
+                        for name, files in previous["exports"].items():
+                            member = str(uuid.uuid5(uuid.UUID(state["attempt"]), name))
+                            reply = request(plan[name]["source"], member, ["--remember-transfers"], "remembered", args, files)
+                            if json.loads(reply, object_pairs_hook=unique_fields) != files:
+                                raise ValueError(f"{name}: source export acknowledgement mismatch")
+                    compact = True
+                    line = json.dumps(compact_journal(state), separators=(",", ":"))
+                if len(line.encode()) > capacity:
+                    raise ValueError("compact journal exceeds Directory register capacity")
+                child.stdin.write(line + "\n")
                 child.stdin.flush()
                 ack = json.loads(child.stdout.readline())
                 if type(ack.get("saved")) != int or ack["saved"] <= 0:
@@ -198,7 +253,9 @@ def journal_session(args):
 
 def coordinate(args, plan, state, commit):
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-    if state is not None:
+    if args.epoch and state is not None and "format" in state:
+        state = restore_header(state, plan, digest)
+    elif state is not None:
         validate_state(state, plan, digest)
     elif args.action == "prepare":
         state = dict(plan=digest, attempt=str(uuid.uuid4()), tickets=None, decision=None, published=[])
@@ -215,15 +272,21 @@ def coordinate(args, plan, state, commit):
             for endpoint, flag in claims:
                 if request(endpoint, member_ids[name], [flag], "claimed", args) != str(args.epoch):
                     raise ValueError(f"{name}: missing controller fence acknowledgement")
-    if args.action == "prepare":
-        if state["tickets"] is None:
-            tickets = {}
-            for name, peer in plan.items():
-                reply = request(peer, member_ids[name], ["--prepare"], "tickets", args)
-                tickets[name] = json.loads(reply, object_pairs_hook=unique_fields)
-                validate_tickets(tickets[name])
-            state["tickets"] = tickets
+    saved_tickets = state["tickets"]
+    prepare = args.action == "prepare" and saved_tickets is None
+    recover_tickets = args.action in ("prepare", "seal") and isinstance(saved_tickets, str)
+    if prepare or recover_tickets:
+        tickets = {}
+        for name, peer in plan.items():
+            reply = request(peer, member_ids[name], ["--prepare" if prepare else "--tickets"], "tickets", args)
+            tickets[name] = json.loads(reply, object_pairs_hook=unique_fields)
+            validate_tickets(tickets[name])
+        if recover_tickets:
+            verify_receipts(saved_tickets, tickets, "participant tickets")
+        state["tickets"] = tickets
+        if prepare:
             commit(state)
+    if args.action == "prepare":
         print(json.dumps(state["tickets"], sort_keys=True))
         return
     if state["tickets"] is None:
@@ -232,22 +295,36 @@ def coordinate(args, plan, state, commit):
     if args.action == "seal":
         if not managed:
             raise ValueError("seal requires a source group for every destination")
-        if state.get("exports") is None:
+        exports = state.get("exports")
+        if exports is None:
             state["exports"] = seal_sources(plan, state, args, member_ids)
             commit(state)
+        elif isinstance(exports, str):
+            records = {}
+            for name, peer in plan.items():
+                reply = request(peer["source"], member_ids[name], ["--sealed-transfers"], "transfers", args)
+                records[name] = json.loads(reply, object_pairs_hook=unique_fields)
+                validate_export(name, records[name], state["tickets"][name])
+            verify_receipts(exports, records, "source exports")
+            state["exports"] = records
         print(json.dumps(state["exports"], sort_keys=True))
         return
     if managed and state.get("exports") is None:
         raise ValueError("finish sealing all source groups first")
-    if state["decision"] is None:
+    saved_decision = state["decision"]
+    if saved_decision is None or (isinstance(saved_decision, str) and len(state["published"]) < len(plan)):
         decision = {}
         for name, peer in plan.items():
-            proof = request(peer, member_ids[name], ["--stage", peer["transfers"]], "staged", args)
+            flags = ["--stage", peer["transfers"]] if saved_decision is None else ["--stage-proof"]
+            proof = request(peer, member_ids[name], flags, "staged", args)
             if not re.fullmatch("[0-9a-f]{64}", proof):
                 raise ValueError(f"{name}: invalid stage proof")
             decision[name] = proof
         state["decision"] = decision
-        commit(state)
+        if saved_decision is None:
+            commit(state)
+        else:
+            verify_receipts(saved_decision, decision, "participant stage proofs")
     for name, peer in plan.items():
         if name in state["published"]:
             continue
@@ -277,7 +354,7 @@ def main():
     if args.controller_config and not (args.directory_group and args.election_name):
         parser.error("elected operation requires --directory-group and --election-name")
     plan = read_plan(args.plan)
-    with journal_session(args) as (state, commit):
+    with journal_session(args, plan) as (state, commit):
         coordinate(args, plan, state, commit)
 
 

@@ -138,7 +138,7 @@ async fn serve_journal(
     let journal: Option<Value> = value
         .map(|v| serde_json::from_slice(&v.value))
         .transpose()?;
-    reply(json!({"epoch":epoch,"journal":journal}))?;
+    reply(json!({"epoch":epoch,"journal":journal,"max_value_bytes":MAX_VALUE_BYTES}))?;
     let mut reader = BufReader::new(journal_input()?);
     loop {
         let mut line = Vec::new();
