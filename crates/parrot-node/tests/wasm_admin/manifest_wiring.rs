@@ -224,5 +224,81 @@ pub(super) async fn exercise(
     );
     let mut retire = args.clone();
     retire[0] = "retire".into();
+    parrot_app::cli::execute(retire.clone()).await.unwrap();
+
+    let mut local = original.clone();
+    local.components[1].placement = local.components[0].placement.clone();
+    local.wiring = vec![wire("reader:/user/count", "counter:/user/counter")];
+    write(&local);
+    let cli = deploy(args).await.unwrap();
+    let mut supervisor = receipt(&local);
+    let (_, addresses) = supervisor
+        .reconcile_remote_with_wiring(controller, inventory)
+        .await
+        .unwrap();
+    if let Some(cli) = cli {
+        assert_eq!(cli, addresses);
+    }
+    let local_address = &addresses["reader:/user/count"];
+    assert_eq!(local_address.node, "wasm-node.test");
+    let alias = local_address.connect(business).unwrap();
+    let bump = || {
+        Box::new(WasmTell {
+            type_key: "bump".into(),
+            payload: vec![17],
+        }) as parrot_api::types::BoxedMessage
+    };
+    alias.tell(bump(), deadline).await.unwrap();
+    assert_eq!(
+        alias
+            .ask(read(), deadline)
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap()
+            .0,
+        17u64.to_le_bytes()
+    );
+    let target = supervisor.deploy_payload(&local.components[0]).unwrap();
+    first
+        .prepare_retirement(target.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .retire(deadline)
+        .await
+        .unwrap();
+    first.deploy(target).await.unwrap();
+    assert!(matches!(
+        alias.ask(read(), deadline).await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
+    assert!(matches!(
+        alias.tell(bump(), deadline).await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
+    let cli = deploy(args).await.unwrap();
+    let (_, fresh) = supervisor
+        .reconcile_remote_with_wiring(controller, inventory)
+        .await
+        .unwrap();
+    if let Some(cli) = cli {
+        assert_eq!(cli, fresh);
+    }
+    let fresh = &fresh["reader:/user/count"];
+    assert_ne!(local_address, fresh);
+    assert_eq!(
+        fresh
+            .connect(business)
+            .unwrap()
+            .ask(read(), deadline)
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap()
+            .0,
+        0u64.to_le_bytes()
+    );
     parrot_app::cli::execute(retire).await.unwrap();
+    write(original);
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{failed_v2, v2_err, NodeComponentExecutor, NODE_OWNER, R};
 use parrot_remote::component_instance::{
-    ComponentAddress, ComponentInstance, ComponentWire, ComponentWiring,
+    ComponentAddress, ComponentInstance, ComponentWire, ComponentWiring, WireTarget,
 };
 use std::collections::BTreeMap;
 
@@ -10,7 +10,22 @@ pub(super) struct Binding {
     id: uuid::Uuid,
     source_path: String,
     target: ComponentAddress,
-    instance: ComponentInstance,
+    // A local target is resolved by generation on each call, under the owner lock.
+    remote: Option<ComponentInstance>,
+}
+
+fn local_instance<'a>(
+    records: &'a BTreeMap<String, super::Deployment>,
+    target: &ComponentAddress,
+) -> Option<&'a super::Instance> {
+    let entry = records.get(&target.component)?;
+    if !entry.committed || entry.generation.as_bytes() != &target.generation {
+        return None;
+    }
+    entry
+        .instances
+        .iter()
+        .find(|i| i.path == target.path && i.admits_business())
 }
 
 impl NodeComponentExecutor {
@@ -18,20 +33,25 @@ impl NodeComponentExecutor {
         component: &str,
         binding: [u8; 16],
         path: &str,
-    ) -> Option<ComponentInstance> {
+    ) -> Option<WireTarget> {
         let owner = NODE_OWNER.get()?;
-        let lookup = || {
-            let records = owner.records.lock().unwrap();
+        fn source_binding<'a>(
+            records: &'a BTreeMap<String, super::Deployment>,
+            component: &str,
+            binding: [u8; 16],
+            path: &str,
+        ) -> Option<(&'a super::Instance, &'a Binding)> {
             let entry = records.get(component)?;
             let wire = entry.wires.get(path)?;
             let source = entry
                 .instances
                 .iter()
                 .find(|i| i.path == wire.source_path && i.admits_business())?;
-            (entry.committed && wire.id.as_bytes() == &binding)
-                .then(|| (source.clone(), wire.instance.clone()))
-        };
-        let (source, _) = lookup()?;
+            (entry.committed && wire.id.as_bytes() == &binding).then_some((source, wire))
+        }
+        let source = source_binding(&owner.records.lock().unwrap(), component, binding, path)?
+            .0
+            .clone();
         if !tokio::time::timeout(
             std::time::Duration::from_secs(5),
             super::instance_alive(&source, None),
@@ -43,7 +63,16 @@ impl NodeComponentExecutor {
         }
         // The probe ran outside the owner lock. Retirement or a rebind during
         // the probe must win before a new forwarding request is admitted.
-        lookup().map(|(source, target)| target.with_source_drain(source.actor.forwarding.clone()))
+        let records = owner.records.lock().unwrap();
+        let (source, wire) = source_binding(&records, component, binding, path)?;
+        let drain = source.actor.forwarding.clone();
+        Some(match &wire.remote {
+            Some(target) => WireTarget::Remote(target.clone().with_source_drain(drain)),
+            None => WireTarget::Local {
+                actor: local_instance(&records, &wire.target)?.actor.shared(),
+                source: drain,
+            },
+        })
     }
 
     pub(super) fn install_wire(&self, req_id: u64, wire: &ComponentWire) -> R {
@@ -86,13 +115,12 @@ impl NodeComponentExecutor {
                 || source.component.len() > 1024
                 || parrot_app::manifest::wire_endpoint(&format!("{}:{}", source.component, alias))
                     .is_err()
-                || source.node == target.node
                 || !target
                     .path
                     .strip_prefix("/user/")
                     .is_some_and(|name| !name.is_empty() && !name.contains('/'))
             {
-                return Err("invalid source alias or cross-node instance");
+                return Err("invalid source alias or target instance");
             }
             let path = format!("/wiring/{}/{}", source.component, &alias["/user/".len()..]);
             if remote
@@ -110,12 +138,31 @@ impl NodeComponentExecutor {
             {
                 return Err("source alias requires an explicit actor ACL grant");
             }
-            let Ok(instance) = target.connect(&remote) else {
-                return Err("target node requires a direct mTLS connection");
+            let instance = if source.node == target.node {
+                if !remote
+                    .config
+                    .actor_acl
+                    .as_ref()
+                    .is_some_and(|acl| acl.permits(&target.path, &source.node))
+                {
+                    return Err("target actor ACL denies the source node");
+                }
+                None
+            } else {
+                Some(
+                    target
+                        .connect(&remote)
+                        .map_err(|_| "target node requires a direct mTLS connection")?,
+                )
             };
             prepared.push((alias, path, target, instance));
         }
         let mut records = self.owner.records.lock().unwrap();
+        if prepared.iter().any(|(_, _, target, instance)| {
+            instance.is_none() && local_instance(&records, target).is_none()
+        }) {
+            return Err("local target instance changed");
+        }
         let count: usize = records.values().map(|r| r.wires.len()).sum();
         let Some(entry) = records.get_mut(&source.component) else {
             return Err("source component absent");
@@ -152,7 +199,11 @@ impl NodeComponentExecutor {
             let id = if let Some(existing) = entry.wires.get(&path).filter(|b| {
                 b.source_path == source.path
                     && b.target == *target
-                    && b.instance.same_connection(&instance)
+                    && match (&b.remote, &instance) {
+                        (Some(old), Some(new)) => old.same_connection(new),
+                        (None, None) => true,
+                        _ => false,
+                    }
             }) {
                 existing.id
             } else {
@@ -165,7 +216,7 @@ impl NodeComponentExecutor {
                     id,
                     source_path: source.path.clone(),
                     target: target.clone(),
-                    instance,
+                    remote: instance,
                 },
             );
             result.insert(

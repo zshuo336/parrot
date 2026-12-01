@@ -75,6 +75,9 @@ impl WireCall {
     pub(crate) fn mark_queued(&self) {
         self.queued.store(true, Ordering::Release);
     }
+    pub(crate) fn local_completed(&self) {
+        self.received.store(true, Ordering::Release);
+    }
     pub(crate) fn observe_reply(&self, reply: &crate::registry::ReplyPayload) {
         use crate::{registry::ReplyPayload, ErrCode};
         let terminal = match reply {

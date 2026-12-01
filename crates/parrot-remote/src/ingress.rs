@@ -50,6 +50,16 @@ pub static REORDER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 本地 actor 解析出口（trait 倒置：parrot facade 在应用层注入实现）。
 #[async_trait::async_trait]
 pub trait LocalLookup: Send + Sync + 'static {
+    async fn lookup_wire_target(
+        &self,
+        component: &str,
+        binding: [u8; 16],
+        path: &str,
+    ) -> Option<crate::component_instance::WireTarget> {
+        self.lookup_wire(component, binding, path)
+            .await
+            .map(crate::component_instance::WireTarget::Remote)
+    }
     async fn lookup_wire(
         &self,
         _component: &str,
@@ -1818,21 +1828,44 @@ impl Ingress {
         let this = self.clone();
         self.ask_tasks.spawn(async move {
             let _permits = permits;
+            let local_delivery = std::sync::atomic::AtomicBool::new(false);
+            let request = async {
+                // Cover lookup, synchronous ActorRef::send construction,
+                // codecs and reply encoding as well as polling the actor.
+                let cid = frame.header.correlation_id;
+                let path = frame.path.clone();
+                let cleanup = Cleanup::default();
+                if unwind::run(&cleanup, || {
+                    Box::pin(this.handle_request(frame, &back, &local_delivery))
+                })
+                .await
+                .is_err()
+                {
+                    let _ = back
+                        .send(Frame::reply_err(
+                            cid,
+                            &path,
+                            ErrCode::ProtocolViolation,
+                            "inbound request handler panicked",
+                        ))
+                        .await;
+                }
+            };
+            tokio::pin!(request);
             tokio::select! {
                 biased;
                 _ = this.ask_cancel.cancelled() => {},
-                _ = back.closed() => {},
-                _ = async {
-                    // Cover lookup, synchronous ActorRef::send construction,
-                    // codecs and reply encoding as well as polling the actor.
-                    let cid = frame.header.correlation_id;
-                    let path = frame.path.clone();
-                    let cleanup = Cleanup::default();
-                    if unwind::run(&cleanup, || Box::pin(this.on_request(frame, &back))).await.is_err() {
-                        let _ = back.send(Frame::reply_err(cid, &path,
-                            ErrCode::ProtocolViolation, "inbound request handler panicked")).await;
+                _ = back.closed() => {
+                    // A local actor may still be processing. Keep the original
+                    // budget and receipt until completion or system shutdown.
+                    if local_delivery.load(Ordering::Relaxed) {
+                        tokio::select! {
+                            _ = this.ask_cancel.cancelled() => {},
+                            _ = request => {},
+                        }
                     }
-                } => {},
+                },
+                _ = &mut request => {},
             }
         });
     }
@@ -1860,7 +1893,18 @@ impl Ingress {
         Ok(self.trace_recorder.context(parent))
     }
 
-    async fn on_request(self: &Arc<Self>, mut frame: Frame, back: &FrameSender) {
+    #[cfg(test)]
+    async fn on_request(self: &Arc<Self>, frame: Frame, back: &FrameSender) {
+        self.handle_request(frame, back, &std::sync::atomic::AtomicBool::new(false))
+            .await;
+    }
+
+    async fn handle_request(
+        self: &Arc<Self>,
+        mut frame: Frame,
+        back: &FrameSender,
+        local_delivery: &std::sync::atomic::AtomicBool,
+    ) {
         if frame.type_key == crate::ordered::ADMIT_KEY {
             self.on_ordered_tell(frame, back).await;
             return;
@@ -1888,7 +1932,7 @@ impl Ingress {
             parrot_api::trace::scope(context, async {
                 if tokio::time::timeout(
                     std::time::Duration::from_millis(millis.into()),
-                    self.on_request_scoped(frame, back),
+                    self.on_request_scoped(frame, back, local_delivery),
                 )
                 .await
                 .is_err()
@@ -1903,11 +1947,17 @@ impl Ingress {
             })
             .await;
         } else {
-            parrot_api::trace::scope(context, self.on_request_scoped(frame, back)).await;
+            parrot_api::trace::scope(context, self.on_request_scoped(frame, back, local_delivery))
+                .await;
         }
     }
 
-    async fn on_request_scoped(&self, mut frame: Frame, back: &FrameSender) {
+    async fn on_request_scoped(
+        &self,
+        mut frame: Frame,
+        back: &FrameSender,
+        local_delivery: &std::sync::atomic::AtomicBool,
+    ) {
         if frame.type_key == crate::roles::directory::membership::KEY {
             self.on_directory_membership(frame, back).await;
             return;
@@ -2064,14 +2114,14 @@ impl Ingress {
         let path = local_path(&frame.path);
         enum Destination {
             Actor(parrot_api::types::BoxedActorRef),
-            Wire(crate::component_instance::ComponentInstance),
+            Wire(crate::component_instance::WireTarget),
         }
         let target = unwind::run(&cleanup, || {
             Box::pin(async {
                 match &binding {
                     Some(m) if path.starts_with("/wiring/") => self
                         .local
-                        .lookup_wire(m.component, m.generation, path)
+                        .lookup_wire_target(m.component, m.generation, path)
                         .await
                         .map(Destination::Wire),
                     Some(m) => self
@@ -2146,7 +2196,40 @@ impl Ingress {
         let outcome = unwind::run(&cleanup, || {
             let target = match target.value() {
                 Destination::Actor(actor) => actor,
-                Destination::Wire(instance) => {
+                Destination::Wire(crate::component_instance::WireTarget::Local {
+                    actor,
+                    source,
+                }) => {
+                    let message = decoded.take();
+                    return Box::pin(async move {
+                        let call = source.admit(completion).map_err(|e| e.to_actor_error())?;
+                        local_delivery.store(true, Ordering::Relaxed);
+                        call.mark_queued();
+                        let result = if frame.header.flags & crate::frame::flags::URGENT != 0 {
+                            actor
+                                .send_with_options(
+                                    message,
+                                    parrot_api::message::MessageOptions {
+                                        priority: parrot_api::message::MessagePriority::HIGH,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                        } else {
+                            actor.send(message).await
+                        };
+                        if result.is_ok()
+                            || matches!(
+                                &result,
+                                Err(parrot_api::errors::ActorError::ActorNotFound(_))
+                            )
+                        {
+                            call.local_completed();
+                        }
+                        result
+                    }) as parrot_api::types::BoxedFuture<'_, _>;
+                }
+                Destination::Wire(crate::component_instance::WireTarget::Remote(instance)) => {
                     // Bound the second hop even if its peer stops responding.
                     // A completion TELL must not require a serializable actor reply.
                     let deadline = std::time::Duration::from_secs(5);

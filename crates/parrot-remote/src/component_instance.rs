@@ -76,6 +76,15 @@ impl ComponentAddress {
 /// are fixed at construction. A failed or timed-out send is never retried.
 #[derive(Clone)]
 pub struct ComponentInstance(pub(crate) RemoteActorRef);
+
+/// Destination selected by the owner of a generation-bound source alias.
+pub enum WireTarget {
+    Remote(ComponentInstance),
+    Local {
+        actor: parrot_api::types::BoxedActorRef,
+        source: WireDrain,
+    },
+}
 impl ComponentInstance {
     /// Attach the forwarding source's retirement barrier to this outbound handle.
     pub fn with_source_drain(mut self, drain: WireDrain) -> Self {

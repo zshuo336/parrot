@@ -65,20 +65,6 @@ impl AppSupervisor {
             }
             check_observed(&observed, &self.limits)?;
         }
-        for wire in &manifest.wiring {
-            let (source, _) = crate::manifest::wire_endpoint(&wire.from)?;
-            let (target, _) = crate::manifest::wire_endpoint(&wire.to)?;
-            if observed
-                .component_nodes
-                .get(source)
-                .is_some_and(|node| Some(node) == observed.component_nodes.get(target))
-            {
-                return Err(format!(
-                    "{} requires distinct source and target nodes",
-                    wire.from
-                ));
-            }
-        }
         for peer in peers.values() {
             peer.check_connection().map_err(|e| e.to_string())?;
         }
