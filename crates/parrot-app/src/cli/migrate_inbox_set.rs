@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare [--cohort <id>] | --receive <transfers.json> | --seal-for <tickets.json> | --stage <transfers.json> --cohort <id> | --publish <proof> --cohort <id>)";
+const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare [--cohort <id>] | --receive <transfers.json> | --fence-for <tickets.json|-> | --seal-for <tickets.json|-> | --stage <transfers.json> --cohort <id> | --publish <proof> --cohort <id>)";
 const LOCK: &str = "group.lock";
 const STAGED: &str = "members";
 const LIVE: &str = "live";
@@ -28,6 +28,7 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 enum Action {
     Prepare,
     Receive(PathBuf),
+    Fence(PathBuf),
     Seal(PathBuf),
     Stage(PathBuf),
     Publish(String),
@@ -53,10 +54,12 @@ struct Transfer {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    decode_json(regular(path, Access::Read)?)
+}
+
+fn decode_json<T: DeserializeOwned>(reader: impl Read) -> Result<T, Error> {
     let mut bytes = Vec::new();
-    regular(path, Access::Read)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > LIMIT {
         return Err("inbox set document too large".into());
     }
@@ -102,11 +105,16 @@ fn seal_group(
     node: &str,
     members: &BTreeMap<String, (String, InboxStateMigration)>,
     input: &Path,
+    fence_only: bool,
 ) -> Result<(), Error> {
     if group.received.is_none() || link == Path::new(LOCK) {
         return Err("only a published inbox set can be sealed".into());
     }
-    let tickets: BTreeMap<String, uuid::Uuid> = read_json(input)?;
+    let tickets: BTreeMap<String, uuid::Uuid> = if input == Path::new("-") {
+        decode_json(std::io::stdin().lock())?
+    } else {
+        read_json(input)?
+    };
     let distinct: BTreeSet<_> = tickets.values().collect();
     if tickets.keys().ne(members.keys()) || distinct.len() != members.len() {
         return Err("expected one distinct destination ticket per inbox".into());
@@ -147,6 +155,10 @@ fn seal_group(
         switch_live(root, RECORD)?;
     } else {
         File::open(root)?.sync_all()?;
+    }
+    if fence_only {
+        println!("fenced {}", serde_json::to_string(&group.outgoing)?);
+        return Ok(());
     }
     let mut transfers = BTreeMap::new();
     for (name, guard) in guards {
@@ -232,7 +244,7 @@ fn run(
     if group.plan != plan {
         return Err("inbox set belongs to another manifest or receiver".into());
     }
-    if !matches!(action, Action::Seal(_)) && group.cohort != cohort {
+    if !matches!(action, Action::Fence(_) | Action::Seal(_)) && group.cohort != cohort {
         return Err("inbox set belongs to a different migration cohort".into());
     }
     let live = root.join(LIVE);
@@ -276,8 +288,16 @@ fn run(
     if group.tickets.keys().ne(members.keys()) {
         return Err("inbox set member list changed".into());
     }
-    if let Action::Seal(input) = &action {
-        return seal_group(&root, &mut group, &link, &node, &members, input);
+    if let Action::Fence(input) | Action::Seal(input) = &action {
+        return seal_group(
+            &root,
+            &mut group,
+            &link,
+            &node,
+            &members,
+            input,
+            matches!(action, Action::Fence(_)),
+        );
     }
     if group.outgoing.is_some() {
         return Err("source inbox set is reserved for outgoing transfer".into());
@@ -381,6 +401,9 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
             Some("--seal-for") if action.is_none() => {
                 action = Some(Action::Seal(next_path(&mut args, "--seal-for")?))
             }
+            Some("--fence-for") if action.is_none() => {
+                action = Some(Action::Fence(next_path(&mut args, "--fence-for")?))
+            }
             Some("--prepare") if action.is_none() => action = Some(Action::Prepare),
             Some("--cohort") if cohort.is_none() => {
                 cohort = Some(args.next().ok_or(USAGE)?.to_str().ok_or(USAGE)?.parse()?);
@@ -399,7 +422,9 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
     let action = action.ok_or(USAGE)?;
     match (&action, cohort.is_some()) {
         (Action::Stage(_) | Action::Publish(_), false)
-        | (Action::Seal(_) | Action::Receive(_), true) => return Err(USAGE.into()),
+        | (Action::Fence(_) | Action::Seal(_) | Action::Receive(_), true) => {
+            return Err(USAGE.into())
+        }
         _ => {}
     }
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;

@@ -29,19 +29,32 @@ def read_plan(path):
     plan = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
     if not isinstance(plan, dict) or len(plan) < 2:
         raise ValueError("expected at least two named participants")
-    required = {"runner", "manifest", "directory", "transfers"}
+    if any("source" in p for p in plan.values()) and not all("source" in p for p in plan.values()):
+        raise ValueError("source groups must cover the whole cohort")
     for name, peer in plan.items():
-        if not name or not isinstance(peer, dict) or not required <= peer.keys():
-            raise ValueError(f"{name}: missing participant configuration")
-        if peer.keys() - required - {"host", "port"}:
-            raise ValueError(f"{name}: unexpected participant field")
-        if any(not isinstance(peer[k], str) or not os.path.isabs(peer[k]) for k in required):
-            raise ValueError(f"{name}: runner and file paths must be absolute")
-        if "host" in peer and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:\[\]-]*", peer["host"]):
-            raise ValueError(f"{name}: invalid SSH destination")
-        if "port" in peer and ("host" not in peer or type(peer["port"]) != int or not 1 <= peer["port"] <= 65535):
-            raise ValueError(f"{name}: invalid SSH port")
+        validate_peer(name, peer, target=True)
+        if "source" in peer:
+            validate_peer(name, peer["source"], target=False)
     return dict(sorted(plan.items()))
+
+
+def validate_peer(name, peer, target):
+    required = {"runner", "manifest", "directory"}
+    if target:
+        required.add("transfers")
+    if not name or not isinstance(peer, dict) or not required <= peer.keys():
+        raise ValueError(f"{name}: missing participant configuration")
+    allowed = required | {"host", "port"}
+    if target:
+        allowed.add("source")
+    if peer.keys() - allowed:
+        raise ValueError(f"{name}: unexpected participant field")
+    if any(not isinstance(peer[k], str) or not os.path.isabs(peer[k]) for k in required):
+        raise ValueError(f"{name}: runner and file paths must be absolute")
+    if "host" in peer and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:\[\]-]*", peer["host"]):
+        raise ValueError(f"{name}: invalid SSH destination")
+    if "port" in peer and ("host" not in peer or type(peer["port"]) != int or not 1 <= peer["port"] <= 65535):
+        raise ValueError(f"{name}: invalid SSH port")
 
 
 def validate_state(state, plan, digest):
@@ -80,9 +93,12 @@ def save(path, state):
             Path(tmp.name).unlink(missing_ok=True)
 
 
-def request(peer, member_id, flags, prefix, args):
+def request(peer, member_id, flags, prefix, args, tickets=None):
     cmd = [peer["runner"], "migrate-inbox-set", "--manifest", peer["manifest"],
-           "--directory", peer["directory"], "--cohort", member_id, *flags]
+           "--directory", peer["directory"]]
+    if member_id is not None:
+        cmd.extend(["--cohort", member_id])
+    cmd.extend(flags)
     if "host" in peer:
         ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
         if args.ssh_config:
@@ -90,11 +106,33 @@ def request(peer, member_id, flags, prefix, args):
         if "port" in peer:
             ssh += ["-p", str(peer["port"])]
         cmd = [*ssh, "--", peer["host"], shlex.join(cmd)]
-    out = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    out = subprocess.run(cmd, input=json.dumps(tickets) if tickets is not None else "",
+                         stdout=subprocess.PIPE,
                          check=True, text=True, timeout=args.timeout).stdout.splitlines()
     if len(out) != 1 or not out[0].startswith(prefix + " "):
         raise ValueError(f"expected {prefix} from {peer['directory']}")
     return out[0][len(prefix) + 1:]
+
+
+def seal_sources(plan, state, args):
+    for name, peer in plan.items():
+        tickets = state["tickets"][name]
+        reply = request(peer["source"], None, ["--fence-for", "-"], "fenced", args, tickets)
+        if json.loads(reply, object_pairs_hook=unique_fields) != tickets:
+            raise ValueError(f"{name}: source fence receipt mismatch")
+    exports = {}
+    for name, peer in plan.items():
+        tickets = state["tickets"][name]
+        reply = request(peer["source"], None, ["--seal-for", "-"], "transfers", args, tickets)
+        files = json.loads(reply, object_pairs_hook=unique_fields)
+        if files.keys() != tickets.keys():
+            raise ValueError(f"{name}: incomplete source transfer")
+        for member, ticket in tickets.items():
+            file = files[member]
+            if not os.path.isabs(file["snapshot"]) or not re.fullmatch(re.escape(ticket) + ":[0-9a-f]{64}", file["receipt"]):
+                raise ValueError(f"{name}/{member}: invalid source transfer")
+        exports[name] = files
+    return exports
 
 
 def coordinate(args, plan):
@@ -127,6 +165,17 @@ def coordinate(args, plan):
         return
     if state["tickets"] is None:
         raise ValueError("finish preparing all participants first")
+    managed = all("source" in peer for peer in plan.values())
+    if args.action == "seal":
+        if not managed:
+            raise ValueError("seal requires a source group for every destination")
+        if state.get("exports") is None:
+            state["exports"] = seal_sources(plan, state, args)
+            save(path, state)
+        print(json.dumps(state["exports"], sort_keys=True))
+        return
+    if managed and state.get("exports") is None:
+        raise ValueError("finish sealing all source groups first")
     if state["decision"] is None:
         decision = {}
         for name, peer in plan.items():
@@ -150,7 +199,7 @@ def coordinate(args, plan):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "publish"))
+    parser.add_argument("action", choices=("prepare", "seal", "publish"))
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--journal", type=Path, required=True, help="existing private directory")
     parser.add_argument("--ssh-config", type=Path, help="SSH configuration for remote participants")

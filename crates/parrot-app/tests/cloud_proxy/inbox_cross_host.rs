@@ -71,7 +71,9 @@ async fn interrupted_upload_and_return() {
     )
     .await
     .unwrap();
-    send(&out, 11, 1).await;
+    let first: u64 =
+        std::env::var("PARROT_TEST_CROSSHOST_INITIAL").map_or(11, |v| v.parse().unwrap());
+    send(&out, first, 1).await;
     stop(&mut running).await;
     let sealed = success(transfer_command(&bin, &dir, &source, &["--seal-for", &ticket]).await);
     let mut lines = sealed.lines();
@@ -88,45 +90,80 @@ async fn interrupted_upload_and_return() {
         }),
     )
     .await;
-    assert_eq!(installed, "ready");
+    assert!(installed == "ready" || installed == "cohort");
     wait_ack(&out, 2).await;
 
     let returned = dir.0.join("returned");
     std::fs::create_dir(&returned).unwrap();
-    let mut rollback = source;
-    rollback.components[0]
-        .config
-        .as_mut()
-        .unwrap()
-        .insert("directory".into(), returned.to_str().unwrap().into());
-    rollback.config_overlay.as_mut().unwrap()["remote"]["node"]
-        .as_table_mut()
-        .unwrap()
-        .insert("bind".into(), endpoint.to_string().into());
-    let prepared = success(transfer_command(&bin, &dir, &rollback, &["--prepare"]).await);
-    let input = dir.0.join("return.snapshot");
-    let receipt = exchange(
-        &mut channel,
-        json!({
-            "stage":"return", "ticket":prepared.trim().strip_prefix("ticket ").unwrap(),
-            "file":input, "acked":out.handle().status().last_acked
-        }),
-    )
-    .await;
-    let received = success(
-        transfer_command(
-            &bin,
-            &dir,
-            &rollback,
-            &["--receive", input.to_str().unwrap(), "--receipt", &receipt],
+    if installed == "cohort" {
+        let mut template = source;
+        template.components[0]
+            .config
+            .as_mut()
+            .unwrap()
+            .insert("directory".into(), "/rollback/live/orders".into());
+        std::fs::write(
+            dir.0.join("rollback-template.toml"),
+            template.to_toml().unwrap(),
         )
-        .await,
-    );
-    assert!(received.contains("delivery revision 2"));
-    let (mut running, back) = launch_binary(&dir, &rollback, &bin).await;
-    assert_eq!(back, endpoint);
-    send(&out, 5, 3).await;
-    stop(&mut running).await;
+        .unwrap();
+        assert_eq!(
+            exchange(
+                &mut channel,
+                json!({"stage":"return","acked":out.handle().status().last_acked})
+            )
+            .await,
+            "queue"
+        );
+        assert_eq!(enqueue(&out, 5).await, 3);
+        let status = out.handle().status();
+        assert_eq!((status.pending, status.last_acked), (1, 2));
+        assert_eq!(
+            exchange(
+                &mut channel,
+                json!({"stage":"pending","acked":status.last_acked,"pending":status.pending})
+            )
+            .await,
+            "ready"
+        );
+        wait_ack(&out, 3).await;
+        assert_eq!(exchange(&mut channel, json!({"stage":"readback","file":returned.join("inbox.state"),"acked":out.handle().status().last_acked})).await, "copied");
+    } else {
+        let mut rollback = source;
+        rollback.components[0]
+            .config
+            .as_mut()
+            .unwrap()
+            .insert("directory".into(), returned.to_str().unwrap().into());
+        rollback.config_overlay.as_mut().unwrap()["remote"]["node"]
+            .as_table_mut()
+            .unwrap()
+            .insert("bind".into(), endpoint.to_string().into());
+        let prepared = success(transfer_command(&bin, &dir, &rollback, &["--prepare"]).await);
+        let input = dir.0.join("return.snapshot");
+        let receipt = exchange(
+            &mut channel,
+            json!({
+                "stage":"return", "ticket":prepared.trim().strip_prefix("ticket ").unwrap(),
+                "file":input, "acked":out.handle().status().last_acked
+            }),
+        )
+        .await;
+        let received = success(
+            transfer_command(
+                &bin,
+                &dir,
+                &rollback,
+                &["--receive", input.to_str().unwrap(), "--receipt", &receipt],
+            )
+            .await,
+        );
+        assert!(received.contains("delivery revision 2"));
+        let (mut running, back) = launch_binary(&dir, &rollback, &bin).await;
+        assert_eq!(back, endpoint);
+        send(&out, 5, 3).await;
+        stop(&mut running).await;
+    }
     let mut inbox = InboxHandler::named("parrot.counter.v1")
         .unwrap()
         .open(&returned, node, path)
@@ -137,7 +174,7 @@ async fn interrupted_upload_and_return() {
     let acked = out.handle().status().last_acked;
     assert_eq!(
         (balance, state.revision, state.streams, acked),
-        (47, 3, 1, 3)
+        (first + 36, 3, 1, 3)
     );
     inbox.close().await.unwrap();
     out.close().await.unwrap();

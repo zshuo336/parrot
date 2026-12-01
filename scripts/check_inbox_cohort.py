@@ -34,6 +34,7 @@ class Sender:
             "application_inbox::cross_host::interrupted_upload_and_return", "--nocapture"],
             stdout=sys.stderr, env={**os.environ, "TMPDIR": str(self.root),
                 "VERSIONED_INBOX_EXAMPLE": str(args.local), "PARROT_TEST_CROSSHOST_SOCKET": address,
+                "PARROT_TEST_CROSSHOST_INITIAL": "19" if args.old_runner and name == "remote" else "11",
                 "PARROT_TEST_CROSSHOST_NODE": f"{name}.test"})
         stack.callback(terminate, self.proc)
         sock, _ = listener.accept()
@@ -53,6 +54,113 @@ class Sender:
         self.channel.write(value.encode() + b"\n")
 
 
+def stop_linux(inside):
+    run(inside("sh", "-ec", 'p=$(cat pid); kill -TERM "$p"; timeout 10 sh -c '
+        + shlex.quote('while kill -0 "$1" 2>/dev/null; do sleep .05; done') + ' stop "$p"'))
+
+
+def joint_return(args, root, stack, plan, base, senders, inside, upload, remote, name, ssh):
+    back_dir = root / "back"
+    back_dir.mkdir()
+    run(inside("mkdir", "/lab/back"))
+    wrapper = root / "back-runner"
+    marker = root / "no-converter"
+    wrapper.write_text('#!/bin/sh\nset -e\ncd ' + shlex.quote(str(root)) + '\nif test -f no-converter; then exec '
+        + shlex.quote(str(args.stock_local)) + ' "$@"; fi\nexec ' + shlex.quote(str(args.local)) + ' "$@"\n')
+    wrapper.chmod(0o700)
+    reverse = {}
+    for key, s in senders.items():
+        dest = "remote" if key == "local" else "local"
+        peer = dict(plan[dest])
+        group = "/lab/back" if dest == "remote" else str(back_dir)
+        m = (s.source / "rollback-template.toml").read_text()
+        require(m.count('"/rollback/live/orders"') == 1, m)
+        m = m.replace('"/rollback/live/orders"', json.dumps(group + "/live/orders"))
+        if dest == "remote":
+            upload("/lab/back.toml", m.encode())
+            peer.update(manifest="/lab/back.toml", transfers="/lab/return.json")
+        else:
+            (root / "back.toml").write_text(m)
+            peer.update(manifest=str(root / "back.toml"), runner=str(wrapper), transfers=str(root / "return.json"))
+        peer.update(directory=group, source={k:v for k,v in plan[key].items() if k != "transfers"})
+        reverse[key] = peer
+    rev_plan = root / "reverse.json"
+    rev_plan.write_text(json.dumps(reverse))
+    journal = root / "reverse-journal"
+    journal.mkdir()
+    reverse_cli = [*base, "--plan", rev_plan, "--journal", journal]
+    tickets = json.loads(run([*reverse_cli, "prepare"]))
+    run([*reverse_cli, "seal"], refusal=b"owner lock")
+    first = Path(plan["local"]["directory"])
+    require(not (first / "live/orders").exists() and (first / "members/orders/inbox.state").is_file(), "partial seal")
+    require(not list((first / "members/orders").glob("inbox.sealed-*")), "sealed before all fences")
+    require(json.loads((journal / "cohort.json").read_text()).get("exports") is None, "premature exports")
+    run([*reverse_cli, "publish"], refusal=b"finish sealing all source groups first")
+    stop_linux(inside)
+    exports = json.loads(run([*reverse_cli, "seal"]))
+    require(exports == json.loads(run([*reverse_cli, "seal"])), "unstable seals")
+    for s in senders.values():
+        s.reply("queue")
+        pending = s.event("pending")
+        require((pending["acked"], pending["pending"]) == (2, 1), pending)
+    for key, target in reverse.items():
+        item = dict(exports[key]["orders"])
+        require(item["receipt"].startswith(tickets[key]["orders"] + ":"), item)
+        if key == "local":
+            upload("/lab/return.snapshot", Path(item["snapshot"]).read_bytes())
+            item["snapshot"] = "/lab/return.snapshot"
+            upload(target["transfers"], json.dumps({"orders":item}).encode())
+        else:
+            snap = root / "return.snapshot"
+            snap.write_bytes(run(inside("cat", item["snapshot"])))
+            item["snapshot"] = str(snap)
+            Path(target["transfers"]).write_text(json.dumps({"orders":item}))
+    marker.touch()
+    denied = run([*reverse_cli, "publish"], refusal=b"no state migration linked")
+    run(inside("test", "-f", "/lab/back/members/orders/inbox.state"))
+    run(inside("test", "!", "-d", "/lab/back/live/orders"))
+    require(not (back_dir / "live/orders").exists(), "old format partially published")
+    require(json.loads((journal / "cohort.json").read_text())["decision"] is None, "decided before conversion")
+    marker.unlink()
+    require(run([*reverse_cli, "publish"]).strip().endswith(b"cohort published"), "reverse publication failed")
+    for f in ("cert.pem", "key.pem", "ca.pem"):
+        upload("/lab/" + f, (senders["local"].source / f).read_bytes())
+        (root / f).write_bytes((senders["remote"].source / f).read_bytes())
+    mac = subprocess.Popen([args.old_local, "run", "--manifest", "back.toml", "--bind",
+        f"127.0.0.1:{senders['remote'].port}"], cwd=root, stdout=subprocess.PIPE)
+    stack.callback(terminate, mac)
+    require(mac.stdout.readline().startswith(b"PARROT_APP_READY="), "old Mac runner failed")
+    run(remote("docker", "exec", "-d", name, "sh", "-ec",
+        'echo $$ > pid; exec /old run --manifest back.toml --bind 127.0.0.1:0 >back.log 2>&1'))
+    line = run(inside("timeout", "10", "sh", "-c", "until grep '^PARROT_APP_READY=' back.log; do sleep .05; done"))
+    port = int(line.decode().strip().rsplit(":", 1)[1])
+    forward = f"127.0.0.1:{senders['local'].port}:127.0.0.1:{port}"
+    with ExitStack() as routes:
+        run([*ssh, "-O", "forward", "-L", forward, "--", args.host])
+        routes.callback(run, [*ssh, "-O", "cancel", "-L", forward, "--", args.host])
+        for s in senders.values():
+            s.reply("ready")
+        readback = {k:s.event("readback") for k,s in senders.items()}
+        require(all(v["acked"] == 3 for v in readback.values()), readback)
+    mac.terminate()
+    require(mac.wait(timeout=10) == 0, "old Mac stop failed")
+    stop_linux(inside)
+    final = {}
+    for key, s in senders.items():
+        data = (run(inside("cat", "/lab/back/live/orders/inbox.state")) if key == "local"
+                else (back_dir / "live/orders/inbox.state").read_bytes())
+        Path(readback[key]["file"]).write_bytes(data)
+        s.reply("copied")
+        final[key] = s.event("verified")
+        require(final[key] == dict(stage="verified", balance=47 if key=="local" else 55,
+            revision=3, streams=1, acked=3), final)
+        s.reply("done")
+        require(s.proc.wait(timeout=15) == 0, key)
+    return final, dict(decision=json.loads((journal/"cohort.json").read_text())["decision"],
+        downgrade_refusal=denied, pending_per_wal=1, old_local=hashlib.sha256(args.old_local.read_bytes()).hexdigest(),
+        old_linux=run(inside("sha256sum", "/old")).decode().split()[0])
+
+
 def check(args, root, stack):
     root = root.resolve()
     ssh = ["ssh", "-S", args.control, "-o", "BatchMode=yes", "-p", str(args.port)]
@@ -62,6 +170,7 @@ def check(args, root, stack):
     run(remote("docker", "run", "-d", "--rm", "--name", name, "--network", "host",
         "--read-only", "--tmpfs", "/lab:mode=0700", "-w", "/lab",
         "--mount", f"type=bind,source={args.runner},target=/runner,readonly",
+        *(["--mount", f"type=bind,source={args.old_runner},target=/old,readonly"] if args.old_runner else []),
         "--entrypoint", "sleep", args.image, "300"))
     stack.callback(run, remote("docker", "rm", "-f", name))
     remote_wrapper = run(remote("mktemp", "-d", args.remote_parent + "/parrot-cohort-XXXXXXXX")).decode().strip()
@@ -69,7 +178,7 @@ def check(args, root, stack):
     stack.callback(run, remote("rmdir", remote_wrapper))
     stack.callback(run, remote("rm", "-f", wrapper))
     run(remote("sh", "-ec", 'cat > "$1"; chmod 700 "$1"', "install", wrapper),
-        f'#!/bin/sh\nexec docker exec {name} /runner "$@"\n'.encode())
+        f'#!/bin/sh\nexec docker exec -i {name} /runner "$@"\n'.encode())
     upload = lambda path, data: run(inside("sh", "-ec", 'umask 077; cat > "$1"', "upload", path), data)
     run(inside("mkdir", "/lab/target"))
 
@@ -164,7 +273,8 @@ def check(args, root, stack):
         f"127.0.0.1:{senders['local'].port}"], cwd=root, stdout=subprocess.PIPE)
     stack.callback(terminate, local_app)
     require(local_app.stdout.readline().startswith(b"PARROT_APP_READY="), "local startup failed")
-    senders["local"].reply("ready")
+    ready = "cohort" if args.old_runner else "ready"
+    senders["local"].reply(ready)
     local_back = senders["local"].event("return")
     require(local_back["acked"] == 2, local_back)
     # Recovery must use the durable decision even if source files have gone
@@ -183,13 +293,20 @@ def check(args, root, stack):
     with ExitStack() as routes:
         tunnel("forward")
         routes.callback(tunnel, "cancel")
-        senders["remote"].reply("ready")
+        senders["remote"].reply(ready)
         remote_back = senders["remote"].event("return")
     require(remote_back["acked"] == 2, remote_back)
     local_app.terminate()
     require(local_app.wait(timeout=10) == 0, "local stop failed")
-    run(inside("sh", "-ec", 'p=$(cat pid); kill -TERM "$p"; timeout 10 sh -c '
-        + shlex.quote('while kill -0 "$1" 2>/dev/null; do sleep .05; done') + ' stop "$p"'))
+    report = dict(local=platform.uname()._asdict(), remote=run(remote("uname", "-snrm")).decode().strip(),
+        local_runner=hashlib.sha256(args.local.read_bytes()).hexdigest(),
+        remote_runner=run(inside("sha256sum", "/runner")).decode().split()[0],
+        refused=refused, decision_before_recovery=decision, controller_exit=controller.returncode)
+    if args.old_runner:
+        report["final"], report["rollback"] = joint_return(args, root, stack, plan, base, senders,
+            inside, upload, remote, name, ssh)
+        return report
+    stop_linux(inside)
     final = {}
     for key, back in (("local", local_back), ("remote", remote_back)):
         cmd = ["migrate-inbox", "--manifest", plan[key]["manifest"], "--component", "orders", "--seal-for", back["ticket"]]
@@ -202,10 +319,7 @@ def check(args, root, stack):
         require(final[key] == dict(stage="verified", balance=47, revision=3, streams=1, acked=3), final)
         s.reply("done")
         require(s.proc.wait(timeout=15) == 0, key)
-    return dict(local=platform.uname()._asdict(), remote=run(remote("uname", "-snrm")).decode().strip(),
-        local_runner=hashlib.sha256(args.local.read_bytes()).hexdigest(),
-        remote_runner=run(inside("sha256sum", "/runner")).decode().split()[0],
-        refused=refused, decision_before_recovery=decision, controller_exit=controller.returncode, final=final)
+    return dict(report, final=final)
 
 
 if __name__ == "__main__":
@@ -216,5 +330,11 @@ if __name__ == "__main__":
         parser.add_argument("--" + field, type=lambda s: Path(s).resolve(strict=True), required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-parent", default="/tmp")
+    parser.add_argument("--old-runner", help="archived old binary on the SSH host for joint rollback")
+    parser.add_argument("--old-local", type=Path, help="archived old binary on the local host")
+    parser.add_argument("--stock-local", type=Path, help="current stock CLI without a downgrade converter")
+    args = parser.parse_args()
+    if any((args.old_runner,args.old_local,args.stock_local)) and not all((args.old_runner,args.old_local,args.stock_local)):
+        parser.error("joint rollback requires --old-runner, --old-local and --stock-local")
     with tempfile.TemporaryDirectory(prefix="parrot-cohort-", dir="/tmp") as scratch, ExitStack() as stack:
-        print(json.dumps(check(parser.parse_args(), Path(scratch), stack), indent=2))
+        print(json.dumps(check(args, Path(scratch), stack), indent=2))
