@@ -8,6 +8,8 @@ mod pki;
 #[cfg(feature = "postgres")]
 #[path = "postgres_inbox.rs"]
 mod postgres;
+#[path = "inbox_rollback.rs"]
+mod rollback;
 
 fn inbox_manifest(s: &Scratch, handler: &str) -> AppManifest {
     let mut m: AppManifest =

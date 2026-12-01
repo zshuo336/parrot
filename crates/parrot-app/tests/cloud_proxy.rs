@@ -595,10 +595,18 @@ async fn factory_requires_remote_and_rolls_back_started_proxy_on_later_failure()
 
 #[cfg(unix)]
 async fn launch_cli(s: &Scratch, m: &AppManifest) -> (tokio::process::Child, std::net::SocketAddr) {
+    launch_binary(s, m, std::path::Path::new(env!("CARGO_BIN_EXE_parrot-app"))).await
+}
+#[cfg(unix)]
+async fn launch_binary(
+    s: &Scratch,
+    m: &AppManifest,
+    binary: &std::path::Path,
+) -> (tokio::process::Child, std::net::SocketAddr) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let manifest_path = s.0.join("app.toml");
     std::fs::write(&manifest_path, toml::to_string(m).unwrap()).unwrap();
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_parrot-app"));
+    let mut command = tokio::process::Command::new(binary);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("PARROT_") {
             command.env_remove(key);

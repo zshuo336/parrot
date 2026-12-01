@@ -99,6 +99,37 @@ pub struct InboxStateMigration {
     pub validate: fn(&[u8]) -> Result<(), String>,
     pub convert: fn(&[u8]) -> Result<Bytes, String>,
 }
+impl InboxStateMigration {
+    /// Convert an existing idle inbox without serving it or executing a queued
+    /// business transition. Returns the durable delivery revision, unchanged by
+    /// conversion. This performs blocking file I/O and runs the supplied codec.
+    pub fn migrate_existing(
+        self,
+        directory: &Path,
+        node: &str,
+        path: &str,
+        limits: InboxLimits,
+    ) -> Result<u64, InboxError> {
+        limits.validate()?;
+        let (mut store, pending) =
+            Store::open(directory.into(), node.into(), path.into(), None, limits)?;
+        if pending.is_some() {
+            return Err(InboxError::Invalid(
+                "settle the admitted message before offline migration".into(),
+            ));
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.migrate_state(self, false)
+        })) {
+            Ok(result) => result?,
+            Err(payload) => {
+                drop_catching(payload);
+                return Err(InboxError::Panicked);
+            }
+        }
+        Ok(store.saved.revision)
+    }
+}
 struct Delivery {
     message: DurableEnvelope,
     span: tracing::Span,
@@ -354,7 +385,7 @@ impl TransactionalInbox {
                             (schema.validate)(&initial).map_err(InboxError::Invalid)?;
                         }
                         let (mut store, pending) =
-                            Store::open(directory, node, path, initial, limits)?;
+                            Store::open(directory, node, path, Some(initial), limits)?;
                         if let Some(schema) = migration {
                             store.migrate_state(schema, pending.is_some())?;
                         }
@@ -590,18 +621,23 @@ impl Store {
         directory: PathBuf,
         node: String,
         path: String,
-        initial: Bytes,
+        initial: Option<Bytes>,
         limits: InboxLimits,
     ) -> Result<(Self, Option<snapshot::Pending>), InboxError> {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&directory).map_err(storage)?;
         let main = directory.join("inbox.state");
+        if initial.is_some() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&directory).map_err(storage)?;
+        } else {
+            // Do not create a lock/initialization marker for an absent inbox.
+            std::fs::symlink_metadata(&main).map_err(storage)?;
+        }
         let owner = inbox_owner(&directory, &main)?;
         let mut marker = Vec::new();
         (&owner.file)
@@ -627,6 +663,8 @@ impl Store {
                 (saved, pending, true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let initial = initial
+                    .ok_or_else(|| InboxError::Storage("missing existing inbox snapshot".into()))?;
                 if marker != INITIALIZING {
                     return Err(InboxError::Storage(
                         "missing committed snapshot; restore inbox.state".into(),

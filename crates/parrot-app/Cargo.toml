@@ -78,3 +78,7 @@ required-features = ["dylib"]
 [[example]]
 name = "replay_cli"
 required-features = ["host"]
+
+[[example]]
+name = "versioned_inbox"
+required-features = ["host"]

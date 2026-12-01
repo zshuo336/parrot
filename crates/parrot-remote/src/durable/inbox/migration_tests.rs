@@ -36,7 +36,7 @@ async fn incompatible_pending_message_must_finish_under_its_old_handler() {
         dir.path().into(),
         "node".into(),
         msg.path.clone(),
-        Bytes::from_static(b"v1:"),
+        Some(Bytes::from_static(b"v1:")),
         limits,
     )
     .unwrap();
@@ -47,6 +47,10 @@ async fn incompatible_pending_message_must_finish_under_its_old_handler() {
     drop(store);
     let path = dir.path().join("inbox.state");
     let before = std::fs::read(&path).unwrap();
+    assert!(
+        matches!(schema().migrate_existing(dir.path(),"node",&msg.path,limits), Err(InboxError::Invalid(e)) if e.contains("admitted message"))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     let err = TransactionalInbox::open_with_migration(
         dir.path(),
         "node",
@@ -101,7 +105,7 @@ fn rejected_invalid_or_oversized_conversion_preserves_the_committed_file() {
         dir.path().into(),
         "node".into(),
         "/orders".into(),
-        Bytes::from_static(b"v1:old"),
+        Some(Bytes::from_static(b"v1:old")),
         limits,
     )
     .unwrap();

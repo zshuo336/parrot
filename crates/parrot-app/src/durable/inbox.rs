@@ -124,13 +124,7 @@ impl InboxHandler {
         Ok(entry)
     }
 
-    pub async fn open(
-        &'static self,
-        directory: &Path,
-        node: &str,
-        path: &str,
-    ) -> Result<TransactionalInbox, InboxError> {
-        (self.validate_state)(self.initial).map_err(InboxError::Invalid)?;
+    pub(crate) fn migration(&self) -> Result<Option<InboxStateMigration>, InboxError> {
         let mut migrations = parrot_api::message::inventory::iter::<InboxHandlerMigration>()
             .filter(|migration| migration.handler == self.name);
         let migration = migrations.next().map(|entry| InboxStateMigration {
@@ -143,13 +137,23 @@ impl InboxHandler {
                 self.name
             )));
         }
+        Ok(migration)
+    }
+
+    pub async fn open(
+        &'static self,
+        directory: &Path,
+        node: &str,
+        path: &str,
+    ) -> Result<TransactionalInbox, InboxError> {
+        (self.validate_state)(self.initial).map_err(InboxError::Invalid)?;
         let inbox = TransactionalInbox::open_with_migration(
             directory,
             node,
             path,
             Bytes::from_static(self.initial),
             InboxLimits::default(),
-            migration,
+            self.migration()?,
             move |prior, message| {
                 (self.validate_state)(prior)?;
                 let next = (self.apply)(prior, message)?;
