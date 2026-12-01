@@ -628,6 +628,11 @@ impl Ingress {
         self
     }
 
+    pub(crate) fn with_resolve_cache_stale_window(mut self, window: std::time::Duration) -> Self {
+        self.resolve_cache.get_mut().unwrap().stale_window = window;
+        self
+    }
+
     pub(crate) fn with_actor_acl(
         mut self,
         acl: Option<parrot_config::actor_acl::ActorAcl>,

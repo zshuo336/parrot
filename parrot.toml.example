@@ -138,6 +138,9 @@
 # 目录缓存中路由和失效版本记录共享条数与字节限额。超限的单条回复仍可供本次查询使用。
 #resolve_cache_capacity = 65536
 #resolve_cache_bytes = 67108864
+# Maximum age from lookup for stale reuse during a Directory outage.
+# Fresh entries retain their advertised TTL. Zero disables stale reuse.
+#resolve_cache_stale_window_s = 300
 # 节点保留的旧协议直连目标精确序号条数
 #direct_sequence_capacity = 1024
 # Queue size must fit channel permits; interval * max_loss must fit the clock.

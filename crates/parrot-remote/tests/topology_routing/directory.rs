@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use parrot_remote::capture::{CaptureDirection, CaptureLimits, FrameCapture};
 use parrot_remote::roles::directory::DirEntry;
 
 #[derive(Default)]
@@ -7,6 +8,175 @@ struct Directory {
     first: Mutex<Option<DirEntry>>,
     entry: Mutex<Option<DirEntry>>,
     queries: AtomicUsize,
+}
+
+async fn directory_outage(mode: TopologyMode, configured: Option<u64>) {
+    use std::time::Instant;
+    let window = Duration::from_secs(configured.unwrap_or(300));
+    let ca = pki::Pki::new().with_hub("relay.test");
+    let node = |id: &str, role, local: Arc<dyn LocalLookup>| {
+        let tls = if role == TopologyRole::Directory {
+            ca.node_with_grant(id, Some("parrot-role:directory"))
+        } else {
+            ca.node(id)
+        };
+        let mut cfg = RemoteConfig::tcp(id, Some("127.0.0.1:0".parse().unwrap()))
+            .with_mtls(tls, [])
+            .with_role(role);
+        cfg.heartbeat_enabled = false;
+        RemoteActorSystem::new(cfg, local).unwrap()
+    };
+    let directory = Arc::new(Directory::default());
+    let authority = node("directory.test", TopologyRole::Directory, directory.clone());
+    let calls = Arc::new(Echo::default());
+    let worker = node("worker.test", TopologyRole::Normal, calls.clone());
+    let hub = node("relay.test", TopologyRole::Hub, Arc::new(Echo::default()));
+    let (capture, mut stream) = FrameCapture::channel(CaptureLimits::default()).unwrap();
+    let recorder = std::thread::spawn(move || {
+        let mut peers = Vec::new();
+        while let Some(event) = stream.blocking_recv() {
+            if event.direction == CaptureDirection::Tx
+                && event.frame.header.frame_type == frame_type::ASK
+                && event.frame.path == "parrot://worker.test/echo"
+                && event.frame.type_key == "bin:parrot.topology.routing.Ping#v1"
+            {
+                peers.push(event.wire.peer_node.unwrap());
+            }
+        }
+        peers
+    });
+    let mut settings = ParrotConfig::builder()
+        .remote_node_id("source.test")
+        .topology_mode(mode);
+    settings.remote.transport.resolve_cache_stale_window_s = configured;
+    let mut cfg = RemoteConfig::from_resolved(&settings.build().unwrap())
+        .unwrap()
+        .with_mtls(ca.node("source.test"), [])
+        .with_capture(capture.clone());
+    cfg.heartbeat_enabled = false;
+    let source = RemoteActorSystem::new(cfg, Arc::new(Echo::default())).unwrap();
+    for sys in [&source, &worker, &hub, &authority] {
+        sys.start().await.unwrap();
+    }
+    multi_hub::connect(&worker, &hub).await;
+    multi_hub::connect(&source, &hub).await;
+    multi_hub::connect(&source, &authority).await;
+    *directory.entry.lock().unwrap() = Some(DirEntry {
+        endpoints: vec![format!("tcp://{}", worker.local_addr().unwrap())],
+        version: 1,
+        ttl_s: 1,
+    });
+    let actor = source.remote_ref("parrot://worker.test/echo").unwrap();
+    let send =
+        |number| actor.send_with_timeout(Box::new(Ping(number)), Some(Duration::from_secs(3)));
+    let start = Instant::now();
+    assert_eq!(
+        send(10).await.unwrap().downcast_ref::<Ping>().unwrap().0,
+        10
+    );
+    let fetched_by = Instant::now();
+    let direct = source
+        .links_snapshot()
+        .await
+        .into_iter()
+        .find(|(id, _, _)| id == "worker.test")
+        .unwrap()
+        .1;
+    let issuer = source
+        .links_snapshot()
+        .await
+        .into_iter()
+        .find(|(id, _, _)| id == "directory.test")
+        .unwrap()
+        .1;
+    authority.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), issuer.closed())
+        .await
+        .unwrap();
+    let before = start + window - Duration::from_secs(2);
+    tokio::time::sleep_until(before.into()).await;
+    assert_eq!(
+        source
+            .ingress
+            .cached_resolve(&issuer, "worker.test", Instant::now())
+            .unwrap()
+            .1,
+        parrot_remote::cache::CacheState::Stale
+    );
+    assert_eq!(
+        send(20).await.unwrap().downcast_ref::<Ping>().unwrap().0,
+        20
+    );
+    let last_stale = start.elapsed();
+    assert!(last_stale < window);
+    tokio::time::sleep_until((fetched_by + window + Duration::from_millis(100)).into()).await;
+    assert!(!direct.is_closed());
+    assert!(source
+        .ingress
+        .cached_resolve(&issuer, "worker.test", Instant::now())
+        .is_none());
+    let result = send(30).await;
+    let relayed = mode == TopologyMode::Hybrid;
+    if relayed {
+        assert_eq!(result.unwrap().downcast_ref::<Ping>().unwrap().0, 30);
+    } else {
+        assert!(result.is_err());
+    }
+    assert_eq!(actor.is_alive().await, relayed);
+    assert_eq!(directory.queries.load(Ordering::SeqCst), 1);
+    let after = start.elapsed();
+    let restored = node("directory.test", TopologyRole::Directory, directory.clone());
+    restored.start().await.unwrap();
+    multi_hub::connect(&source, &restored).await;
+    assert_eq!(
+        send(40).await.unwrap().downcast_ref::<Ping>().unwrap().0,
+        40
+    );
+    assert_eq!(directory.queries.load(Ordering::SeqCst), 2);
+    for sys in [&source, &restored, &worker, &hub] {
+        sys.shutdown().await.unwrap();
+    }
+    capture.close();
+    let peers = recorder.join().unwrap();
+    assert_eq!(capture.stats().lost, 0);
+    let expected = if relayed {
+        vec!["worker.test", "worker.test", "relay.test", "worker.test"]
+    } else {
+        vec!["worker.test"; 3]
+    };
+    assert_eq!(peers, expected);
+    let received = calls.1.lock().unwrap().clone();
+    assert_eq!(
+        received,
+        if relayed {
+            vec![10, 20, 30, 40]
+        } else {
+            vec![10, 20, 40]
+        }
+    );
+    eprintln!(
+        "{mode:?} window_s={} stale_ms={} expired_ms={} peers={peers:?} received={received:?}",
+        window.as_secs(),
+        last_stale.as_millis(),
+        after.as_millis()
+    );
+}
+
+#[tokio::test]
+async fn configured_directory_outage_window_controls_business_routes() {
+    tokio::join!(
+        directory_outage(TopologyMode::Mesh, Some(4)),
+        directory_outage(TopologyMode::Hybrid, Some(4))
+    );
+}
+
+#[tokio::test]
+#[ignore = "real 300-second Directory outage; run explicitly in federation validation"]
+async fn default_directory_outage_window_controls_business_routes() {
+    tokio::join!(
+        directory_outage(TopologyMode::Mesh, None),
+        directory_outage(TopologyMode::Hybrid, None)
+    );
 }
 #[async_trait::async_trait]
 impl LocalLookup for Directory {

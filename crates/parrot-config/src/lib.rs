@@ -220,6 +220,7 @@ pub struct TransportSection {
     pub resolve_cache_capacity: Option<usize>,
     pub direct_sequence_capacity: Option<usize>,
     pub resolve_cache_bytes: Option<usize>,
+    pub resolve_cache_stale_window_s: Option<u64>,
     pub inbound_ask_capacity: Option<usize>,
     pub inbound_ask_bytes: Option<usize>,
     pub inbound_ask_per_source: Option<usize>,
@@ -305,6 +306,9 @@ impl Defaults {
     }
     pub fn resolve_cache_capacity() -> usize {
         65_536
+    }
+    pub fn resolve_cache_stale_window_s() -> u64 {
+        300
     }
     pub fn direct_sequence_capacity() -> usize {
         1024
@@ -583,6 +587,7 @@ pub struct TransportResolved {
     pub resolve_cache_capacity: usize,
     pub direct_sequence_capacity: usize,
     pub resolve_cache_bytes: usize,
+    pub resolve_cache_stale_window_s: u64,
     pub inbound_ask_capacity: usize,
     pub inbound_ask_bytes: usize,
     pub inbound_ask_per_source: usize,
@@ -679,7 +684,7 @@ impl ParrotConfig {
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
             max_context_tasks, default_ask_timeout_ms, shutdown_timeout_ms);
         merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme);
-        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, outbound_frames, outbound_bytes, decode_bytes, resolve_cache_capacity, resolve_cache_bytes, direct_sequence_capacity, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, relay_capacity, relay_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
+        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, outbound_frames, outbound_bytes, decode_bytes, resolve_cache_capacity, resolve_cache_bytes, resolve_cache_stale_window_s, direct_sequence_capacity, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, relay_capacity, relay_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
         merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap, stream_capacity, frame_capacity, byte_capacity, ordered_relays, receiver_state, persist_sender_sessions);
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
         merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl, actor_relays);
@@ -1010,6 +1015,9 @@ impl ParrotConfig {
                     resolve_cache_bytes: tr
                         .resolve_cache_bytes
                         .unwrap_or_else(Defaults::resolve_cache_bytes),
+                    resolve_cache_stale_window_s: tr
+                        .resolve_cache_stale_window_s
+                        .unwrap_or_else(Defaults::resolve_cache_stale_window_s),
                     inbound_ask_capacity: tr
                         .inbound_ask_capacity
                         .unwrap_or_else(Defaults::inbound_ask_capacity),
@@ -1295,6 +1303,7 @@ impl ParrotConfig {
             "remote.transport.resolve_cache_capacity",
             "节点目录路由及失效版本记录总数上限（默认 65536）",
         );
+        m.insert("remote.transport.resolve_cache_stale_window_s", "Maximum age since last successful Directory lookup for reuse after TTL expiry, in seconds (default 300, zero disables stale reuse)");
         m.insert(
             "remote.transport.direct_sequence_capacity",
             "节点保留的旧协议直连目标精确序号条数（默认 1024）",
@@ -1813,6 +1822,7 @@ decode_bytes = 720000
 resolve_cache_capacity = 73
 direct_sequence_capacity = 71
 resolve_cache_bytes = 84000
+resolve_cache_stale_window_s = 19
 inbound_ask_capacity = 19
 inbound_ask_bytes = 98304
 inbound_ask_per_source = 7
@@ -1964,6 +1974,7 @@ rpc_timeout_ms = 2400
         assert_eq!(r.remote.transport.resolve_cache_capacity, 73);
         assert_eq!(r.remote.transport.direct_sequence_capacity, 71);
         assert_eq!(r.remote.transport.resolve_cache_bytes, 84000);
+        assert_eq!(r.remote.transport.resolve_cache_stale_window_s, 19);
         assert_eq!(r.remote.transport.inbound_ask_capacity, 19);
         assert_eq!(r.remote.transport.inbound_ask_bytes, 98304);
         assert_eq!(r.remote.transport.inbound_ask_per_source, 7);

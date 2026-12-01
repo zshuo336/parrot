@@ -77,7 +77,9 @@ impl Default for ResolveCache {
             used_bytes: 0,
             values: 0,
             ttl: Duration::from_secs(60),
-            stale_window: Duration::from_secs(300),
+            stale_window: Duration::from_secs(
+                parrot_config::Defaults::resolve_cache_stale_window_s(),
+            ),
             capacity: parrot_config::Defaults::resolve_cache_capacity(),
             lru_clock: 0,
             hits: 0,

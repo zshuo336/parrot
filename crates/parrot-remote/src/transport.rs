@@ -658,6 +658,7 @@ pub struct RuntimeKnobs {
     pub direct_sequence_capacity: usize,
     /// Maximum charged bytes across retained directory records.
     pub resolve_cache_bytes: usize,
+    pub resolve_cache_stale_window: Duration,
     /// Maximum accepted inbound ASK futures per system.
     pub inbound_ask_capacity: usize,
     /// Sum of encoded ASK path, key and payload lengths retained by those futures.
@@ -705,6 +706,9 @@ impl Default for RuntimeKnobs {
             resolve_cache_capacity: parrot_config::Defaults::resolve_cache_capacity(),
             direct_sequence_capacity: parrot_config::Defaults::direct_sequence_capacity(),
             resolve_cache_bytes: parrot_config::Defaults::resolve_cache_bytes(),
+            resolve_cache_stale_window: Duration::from_secs(
+                parrot_config::Defaults::resolve_cache_stale_window_s(),
+            ),
             inbound_ask_capacity: parrot_config::Defaults::inbound_ask_capacity(),
             inbound_ask_bytes: parrot_config::Defaults::inbound_ask_bytes(),
             inbound_ask_per_source: parrot_config::Defaults::inbound_ask_per_source(),

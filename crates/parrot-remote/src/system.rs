@@ -462,6 +462,9 @@ impl RemoteConfig {
             resolve_cache_capacity: r.remote.transport.resolve_cache_capacity,
             direct_sequence_capacity: r.remote.transport.direct_sequence_capacity,
             resolve_cache_bytes: r.remote.transport.resolve_cache_bytes,
+            resolve_cache_stale_window: Duration::from_secs(
+                r.remote.transport.resolve_cache_stale_window_s,
+            ),
             inbound_ask_capacity: r.remote.transport.inbound_ask_capacity,
             inbound_ask_bytes: r.remote.transport.inbound_ask_bytes,
             inbound_ask_per_source: r.remote.transport.inbound_ask_per_source,
@@ -965,6 +968,7 @@ impl RemoteActorSystem {
             )?
             .with_relay_limits(knobs.relay_capacity, knobs.relay_per_source)
             .with_resolve_cache_limits(knobs.resolve_cache_capacity, knobs.resolve_cache_bytes)
+            .with_resolve_cache_stale_window(knobs.resolve_cache_stale_window)
             .with_control_policy(config.security.control_policy())
             .with_actor_acl(config.actor_acl.clone())
             .with_reorder_limits(
