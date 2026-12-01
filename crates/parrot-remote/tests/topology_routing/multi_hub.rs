@@ -6,7 +6,7 @@ const NORTH: &str = "north.test";
 const SOUTH: &str = "south.test";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-async fn connect(from: &Arc<RemoteActorSystem>, to: &RemoteActorSystem) {
+pub(super) async fn connect(from: &Arc<RemoteActorSystem>, to: &RemoteActorSystem) {
     from.connect(&NodeAddr::tcp(&to.config.node_id, to.local_addr().unwrap()))
         .await
         .unwrap();
@@ -26,7 +26,7 @@ async fn connect(from: &Arc<RemoteActorSystem>, to: &RemoteActorSystem) {
     .unwrap();
 }
 
-async fn exchange(actor: &RemoteActorRef, calls: &Echo, first: u64) {
+pub(super) async fn exchange(actor: &RemoteActorRef, calls: &Echo, first: u64) {
     let reply = actor
         .send_with_timeout(Box::new(Ping(first)), Some(TIMEOUT))
         .await

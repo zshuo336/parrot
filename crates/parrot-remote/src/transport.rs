@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 mod batching;
 mod frame_reader;
 use frame_reader::FrameReader;
+mod heartbeat_rtt;
 mod lifecycle;
 mod outbound_queue;
 use outbound_queue::{Budget as OutboundBudget, Queued, Writer};
@@ -61,6 +62,7 @@ pub struct FrameSender {
 struct PeerState {
     node: std::sync::OnceLock<String>,
     closed: std::sync::atomic::AtomicBool,
+    rtt: std::sync::Mutex<heartbeat_rtt::Probe>,
 }
 
 /// Retain a physical identity without retaining IO, cancellation or notifying senders.
@@ -140,6 +142,12 @@ impl FrameSender {
     /// Authentication established by the owning transport, never by HELLO fields.
     pub fn authentication(&self) -> crate::security::PeerAuthentication {
         self.authentication
+    }
+
+    /// Last fresh round trip on this physical connection. Only an echo of
+    /// our timed heartbeat counts. Old peers returning zero yield no sample.
+    pub fn heartbeat_rtt(&self) -> Option<Duration> {
+        self.peer_node.rtt.lock().unwrap().sample(Instant::now())
     }
 
     pub(crate) fn may_advertise_route(&self) -> bool {
@@ -1008,9 +1016,9 @@ where
         let drive = async move {
             let mut rx = rx;
             let ack_needed = tokio::sync::Notify::new();
+            let ack_cid = AtomicU64::new(0);
             let heartbeat_needed = tokio::sync::Notify::new();
-            // Heartbeats carry no unique payload: coalesce each kind to one
-            // notification instead of allowing a control-frame queue to grow.
+            // Bound pending control work to the newest request per connection.
             let (fatal_tx, mut fatal_rx) = oneshot::channel::<Frame>();
             let (last_seen, mut activity) =
                 tokio::sync::watch::channel(tokio::time::Instant::now());
@@ -1062,10 +1070,21 @@ where
                     } else {
                         match frame.header.frame_type {
                             frame_type::HEARTBEAT => {
+                                ack_cid.store(
+                                    frame.header.correlation_id,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 ack_needed.notify_one();
                                 continue;
                             }
-                            frame_type::HEARTBEAT_ACK => continue,
+                            frame_type::HEARTBEAT_ACK => {
+                                back_sender.peer_node.rtt.lock().unwrap().ack(
+                                    frame.header.correlation_id,
+                                    Instant::now(),
+                                    heartbeat_budget,
+                                );
+                                continue;
+                            }
                             frame_type::HANDSHAKE | frame_type::HANDSHAKE_ACK => {
                                 Some("handshake frame after established")
                             }
@@ -1150,8 +1169,17 @@ where
                         },
                         frame = async {
                             tokio::select! {
-                                _ = ack_needed.notified() => Some(Frame::heartbeat_ack().into()),
-                                _ = heartbeat_needed.notified() => Some(Frame::heartbeat().into()),
+                                _ = ack_needed.notified() => {
+                                    let mut frame = Frame::heartbeat_ack();
+                                    frame.header.correlation_id = ack_cid.load(std::sync::atomic::Ordering::Relaxed);
+                                    Some(frame.into())
+                                }
+                                _ = heartbeat_needed.notified() => {
+                                    let mut frame = Frame::heartbeat();
+                                    frame.header.correlation_id = back_sender.peer_node.rtt.lock().unwrap()
+                                        .begin(Instant::now(), heartbeat_budget);
+                                    Some(frame.into())
+                                }
                                 frame = batch.recv(&mut rx) => frame,
                             }
                         } => match frame {

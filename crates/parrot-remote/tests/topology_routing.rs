@@ -3,6 +3,8 @@
 mod multi_hub;
 #[path = "ordered_sessions/pki.rs"]
 mod pki;
+#[path = "topology_routing/qos.rs"]
+mod qos;
 use futures::FutureExt;
 use parrot_api::{
     address::ActorRef,

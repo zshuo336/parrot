@@ -443,6 +443,7 @@ impl RemoteConfig {
         cfg.direct_addr = r.remote.node.direct_addr.clone();
         cfg.topology.mode = r.topology.mode;
         cfg.topology.relay_fallback = r.topology.relay_fallback;
+        cfg.topology.mesh_direct_min_qos = r.topology.mesh_direct_min_qos;
         cfg.extra_caps = r.remote.extra_caps;
         cfg.ordered_relays = r.remote.reorder.ordered_relays.iter().cloned().collect();
         cfg.ordered_receiver_state = r.remote.reorder.receiver_state.clone();
@@ -1801,6 +1802,20 @@ impl RemoteActorSystem {
             .map(|link| link.sender.clone())
     }
 
+    fn business_direct(&self, node: &str, direct: FrameSender) -> FrameSender {
+        let topology = &self.config.topology;
+        if topology.mode == crate::topology::TopologyMode::Hybrid
+            && topology.relay_fallback
+            && topology.mesh_direct_min_qos == crate::topology::QoS::Lan
+            && direct
+                .heartbeat_rtt()
+                .is_some_and(|rtt| rtt >= Duration::from_millis(1))
+        {
+            return self.relay_sender(node).unwrap_or(direct);
+        }
+        direct
+    }
+
     pub(crate) fn sender_of(&self, node: &str) -> Option<FrameSender> {
         if self.is_closing() {
             return None;
@@ -1817,6 +1832,7 @@ impl RemoteActorSystem {
             TopologyMode::Mesh => self.direct_sender_of(node),
             TopologyMode::Hybrid => self
                 .direct_sender_of(node)
+                .map(|direct| self.business_direct(node, direct))
                 .or_else(|| fallback.then(|| self.relay_sender(node)).flatten()),
         }
     }
@@ -1932,7 +1948,11 @@ impl RemoteActorSystem {
                 }
             }
             if let Some(sender) = existing(&system) {
-                return Some(sender);
+                return Some(if allow_uplink {
+                    system.business_direct(node, sender)
+                } else {
+                    sender
+                });
             }
             if system.nodes.discovered(node).is_none() {
                 return allow_uplink.then(|| system.sender_of(node)).flatten();

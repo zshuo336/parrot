@@ -67,6 +67,7 @@ pub mod tracing;
 pub struct ParrotConfig {
     pub tracing: tracing::TracingSection,
     pub topology: topology::TopologySection,
+    pub mesh: topology::MeshSection,
     /// `[thread]` 共享调度池。
     pub thread: ThreadSection,
     /// `[remote.*]` 远程层全域。
@@ -685,6 +686,7 @@ impl ParrotConfig {
         merge!(self.remote.receptionist, fallback.remote.receptionist; default_deny, roles, relays, max_subscriptions, max_subscription_bytes, max_registrations, max_registration_bytes);
         merge!(self.tracing, fallback.tracing; enabled, otlp_endpoint, allow_insecure_http, capacity, socket, interval_ms, request_timeout_ms, max_attempts);
         self.topology = self.topology.with_fallback(fallback.topology);
+        merge!(self.mesh, fallback.mesh; direct_min_qos);
         self.remote.directory = match (self.remote.directory, fallback.remote.directory) {
             (Some(primary), Some(fallback)) => Some(primary.with_fallback(fallback)),
             (primary, fallback) => primary.or(fallback),
@@ -926,7 +928,7 @@ impl ParrotConfig {
             .unwrap_or_default();
         let resolved = Resolved {
             tracing,
-            topology: self.topology.resolve(),
+            topology: self.topology.resolve(self.mesh),
             thread: ThreadResolved {
                 shared_pool_size: self
                     .thread
@@ -1126,6 +1128,10 @@ impl ParrotConfig {
         m.insert(
             "topology.relay_fallback",
             "Hub: direct fallback; hybrid: relay fallback; mesh: no relay",
+        );
+        m.insert(
+            "mesh.direct_min_qos",
+            "Hybrid direct link preference: lan (<1 ms heartbeat RTT, default) or wan (any RTT)",
         );
         m.insert(
             "remote.directory.storage_dir",
@@ -1407,6 +1413,10 @@ impl ParrotConfig {
     }
     pub fn topology_relay_fallback(mut self, enabled: bool) -> Self {
         self.topology.relay_fallback = Some(enabled);
+        self
+    }
+    pub fn mesh_direct_min_qos(mut self, qos: topology::QoS) -> Self {
+        self.mesh.direct_min_qos = Some(qos);
         self
     }
     pub fn remote_bind(mut self, v: impl Into<String>) -> Self {
@@ -1767,6 +1777,9 @@ max_attempts = 3
 mode = "hub"
 relay_fallback = false
 
+[mesh]
+direct_min_qos = "wan"
+
 [thread]
 shared_pool_size = 3
 shared_burst_workers_max = 2
@@ -1920,6 +1933,7 @@ rpc_timeout_ms = 2400
         assert_eq!(r.tracing.max_attempts, 3);
         assert_eq!(r.topology.mode, topology::TopologyMode::Hub);
         assert!(!r.topology.relay_fallback);
+        assert_eq!(r.topology.mesh_direct_min_qos, topology::QoS::Wan);
         std::fs::remove_file(&tmp).ok();
         assert_eq!(r.thread.shared_pool_size, 3);
         assert_eq!(r.thread.shared_burst_workers_max, 2);

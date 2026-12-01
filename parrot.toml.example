@@ -18,6 +18,11 @@
 #relay_fallback = true
 # Administrative and mirror traffic always uses the named direct destination.
 
+[mesh]
+# Hybrid prefers an authorized relay when a fresh direct heartbeat RTT is at
+# least 1 ms. Use "wan" to keep using a live direct link at any measured RTT.
+#direct_min_qos = "lan"
+
 # ---------------------------------------------------------------------------
 # [thread] —— ThreadActorSystem 调度域
 # ---------------------------------------------------------------------------

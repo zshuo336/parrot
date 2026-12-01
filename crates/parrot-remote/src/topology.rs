@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 
 /// 拓扑模式（07 §5.1）。
-pub use parrot_config::topology::TopologyMode;
+pub use parrot_config::topology::{QoS, TopologyMode};
 
 /// Originating mode/fallback policy plus legacy helper configuration fields.
-/// Only `mode` and `relay_fallback` are consumed by RemoteActorSystem.
+/// The hub listener and advertisement fields are standalone helper settings.
 #[derive(Debug, Clone)]
 pub struct TopologyConfig {
     pub mode: TopologyMode,
@@ -23,18 +23,8 @@ pub struct TopologyConfig {
     pub hub_bind: Option<String>,
     /// Helper-only advertisement; the runtime uses remote.node.direct_addr.
     pub hub_advertise: Option<String>,
-    /// Helper-only threshold; the runtime has no measured QoS classification yet.
+    /// Preferred direct-link quality in Hybrid when another route is available.
     pub mesh_direct_min_qos: QoS,
-}
-
-/// QoS classification values for standalone helpers, not a runtime measurement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum QoS {
-    /// WAN classification (the default helper value).
-    #[default]
-    Wan,
-    /// LAN 亚毫秒（直连绿色）。
-    Lan,
 }
 
 impl Default for TopologyConfig {
