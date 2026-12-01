@@ -8,6 +8,11 @@ use parrot_remote::component_instance::{ComponentAddress, ComponentWiring};
 use parrot_remote::{system::ComponentPeer, RemoteActorSystem};
 use std::{collections::BTreeMap, sync::Arc};
 
+pub(crate) struct StagedComponents {
+    pub(crate) generations: BTreeMap<String, [u8; 16]>,
+    observed: ObservedState,
+}
+
 impl AppSupervisor {
     /// Start a candidate in a separate inventory before publishing application
     /// wiring. A failed pass retires only generations created by this call.
@@ -26,7 +31,7 @@ impl AppSupervisor {
         remote: &Arc<RemoteActorSystem>,
         inventory: &BTreeMap<String, ObservedNode>,
         attempt: Option<([u8; 16], bool)>,
-    ) -> Result<BTreeMap<String, [u8; 16]>, String> {
+    ) -> Result<StagedComponents, String> {
         self.require_current()?;
         let peers = self.component_peers(remote, inventory)?;
         let mut observed = ObservedState {
@@ -120,10 +125,45 @@ impl AppSupervisor {
             }
             return Err(error);
         }
-        Ok(created
+        let generations = created
             .into_iter()
             .map(|(spec, _, receipt)| (spec.name.clone(), receipt.generation()))
-            .collect())
+            .collect();
+        Ok(StagedComponents {
+            generations,
+            observed,
+        })
+    }
+
+    /// Install the manifest's aliases on exactly the confirmed candidate. The
+    /// inspect-only stage requests never (re)create a component. Alias updates
+    /// are atomic per source; retry the same publication if a later source fails.
+    pub async fn activate_staged_components(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+        attempt: [u8; 16],
+        generations: &BTreeMap<String, [u8; 16]>,
+    ) -> Result<BTreeMap<String, ComponentAddress>, String> {
+        let inspect = || async {
+            let staged = self
+                .stage_attempt(remote, inventory, Some((attempt, true)))
+                .await?;
+            if &staged.generations != generations {
+                return Err("confirmed candidate generations have changed".to_owned());
+            }
+            Ok(staged.observed)
+        };
+        let observed = inspect().await?;
+        let peers = self.component_peers(remote, inventory)?;
+        let addresses = self
+            .reconcile_wiring(&peers, &observed, Some(generations))
+            .await?;
+        inspect().await?;
+        for peer in peers.values() {
+            peer.check_connection().map_err(|e| e.to_string())?;
+        }
+        Ok(addresses)
     }
 
     /// Run one deployment pass using a complete, operator-owned node inventory.
@@ -234,7 +274,7 @@ impl AppSupervisor {
         }
         report.actions = actions;
         let addresses = if report.converged {
-            self.reconcile_wiring(&peers, &observed).await?
+            self.reconcile_wiring(&peers, &observed, None).await?
         } else {
             BTreeMap::new()
         };
@@ -249,6 +289,7 @@ impl AppSupervisor {
         &self,
         peers: &BTreeMap<&str, ComponentPeer>,
         observed: &ObservedState,
+        generations: Option<&BTreeMap<String, [u8; 16]>>,
     ) -> Result<BTreeMap<String, ComponentAddress>, String> {
         let manifest = self.desired();
         let mut grouped = BTreeMap::<&str, BTreeMap<String, ComponentAddress>>::new();
@@ -293,6 +334,20 @@ impl AppSupervisor {
                 .await
                 .map_err(|e| format!("resolve source {}: {e}", spec.name))?;
             prepared.push((peer, ComponentWiring { source, aliases }));
+        }
+        if let Some(generations) = generations {
+            // Address resolution ran after the stage check. A descendant has
+            // its own generation; bracket resolution with deployment receipts.
+            for spec in &manifest.components {
+                let peer = &peers[observed.component_nodes[&spec.name].as_str()];
+                let current = peer
+                    .prepare_retirement(self.deploy_payload(spec)?)
+                    .await
+                    .map_err(|e| format!("verify {} before activation: {e}", spec.name))?;
+                if !current.is_some_and(|r| generations.get(&spec.name) == Some(&r.generation())) {
+                    return Err(format!("{} changed during candidate activation", spec.name));
+                }
+            }
         }
         let mut addresses = BTreeMap::new();
         for (peer, wiring) in prepared {

@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+#[cfg(unix)]
+#[path = "wasm_admin/activation.rs"]
+mod activation;
 #[path = "wasm_admin/descendants.rs"]
 mod descendants;
 #[path = "wasm_admin/manifest_wiring.rs"]
@@ -646,6 +649,8 @@ ca_path = "{}"
         "--manifest".into(),
         manifest_path.clone().into_os_string(),
     ];
+    #[cfg(unix)]
+    activation::exercise(&args, &temp.0, &manifest, client, unauthorized).await;
     manifest_wiring::exercise(
         &args,
         &manifest_path,

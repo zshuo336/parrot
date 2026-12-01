@@ -156,7 +156,26 @@ artifact = { Props = { factory = "deploy.echo" } }
         "--manifest".into(),
         manifest.clone().into_os_string(),
     ];
-    manifest_wiring::deploy(&args).await.unwrap();
+    let wired = format!(
+        "{initial}\n[[wiring]]\nfrom = 'reader:/user/count'\nto = 'tree:{LEAF}'\nqos = 'lan'\n[[wiring]]\nfrom = 'home:/user/count'\nto = 'tree:{LEAF}'\nqos = 'lan'\n"
+    );
+    #[cfg(unix)]
+    let publish = {
+        let mut stage = args.to_vec();
+        let journal = temp.0.join("descendant-journal");
+        std::fs::create_dir(&journal).unwrap();
+        std::fs::write(&manifest, &wired).unwrap();
+        stage.extend(["--journal".into(), journal.into_os_string()]);
+        stage[0] = "stage".into();
+        manifest_wiring::deploy(&stage).await.unwrap();
+        stage[0] = "activate".into();
+        stage
+    };
+    #[cfg(not(unix))]
+    let publish = {
+        manifest_wiring::deploy(&args).await.unwrap();
+        args.to_vec()
+    };
     #[cfg(unix)]
     super::recovery::exercise(&args, &temp.0, &node).await;
     node.thread
@@ -167,18 +186,12 @@ artifact = { Props = { factory = "deploy.echo" } }
         .unwrap();
     let branch = node.thread.get_actor_ref("/user/tree/branch").unwrap();
     branch.send(Box::new(NInc(1))).await.unwrap();
-    std::fs::write(
-        &manifest,
-        format!(
-            "{initial}\n[[wiring]]\nfrom = 'reader:/user/count'\nto = 'tree:{LEAF}'\nqos = 'lan'\n[[wiring]]\nfrom = 'home:/user/count'\nto = 'tree:{LEAF}'\nqos = 'lan'\n"
-        ),
-    )
-    .unwrap();
+    std::fs::write(&manifest, &wired).unwrap();
 
     // The library CLI fallback returns no printed receipt. Resolve the installed
     // binding with the same controller through the public SDK in that mode.
     let bindings = || async {
-        if let Some(receipts) = manifest_wiring::deploy(&args).await.unwrap() {
+        if let Some(receipts) = manifest_wiring::deploy(&publish).await.unwrap() {
             return receipts;
         }
         let admin = RemoteActorSystem::new(

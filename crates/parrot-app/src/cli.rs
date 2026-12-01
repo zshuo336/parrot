@@ -39,6 +39,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("trace") => return trace_query::execute(args).await,
             Some("deploy") => return remote_deploy::execute(args, remote_deploy::Command::Deploy).await,
             Some("stage") => return remote_deploy::execute(args, remote_deploy::Command::Stage).await,
+            #[cfg(unix)]
+            Some("activate") => return remote_deploy::execute(args, remote_deploy::Command::Activate).await,
             Some("retire") => return remote_deploy::execute(args, remote_deploy::Command::Retire).await,
             Some("migrate-inbox") => return migrate_inbox::execute(args).await,
             Some("run") => false,

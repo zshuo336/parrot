@@ -20,11 +20,13 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (stage and retire accept --journal <existing-directory> on Unix)";
+const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <confirmed-stage-directory>; journal is optional for stage and retire)";
 
 pub(super) enum Command {
     Deploy,
     Stage,
+    #[cfg(unix)]
+    Activate,
     Retire,
 }
 
@@ -52,6 +54,10 @@ pub(super) async fn execute(
             }
             _ => return Err(USAGE.into()),
         }
+    }
+    #[cfg(unix)]
+    if matches!(command, Command::Activate) && journal_dir.is_none() {
+        return Err("activate requires --journal <confirmed-stage-directory>".into());
     }
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
     let config = parrot_config::ParrotConfig::builder()
@@ -139,15 +145,34 @@ pub(super) async fn execute(
             let attempt = journal.as_ref().map(journal::Journal::attempt);
             #[cfg(not(unix))]
             let attempt = None;
-            let _generations = supervisor
+            let _staged = supervisor
                 .stage_attempt(&remote, &inventory, attempt)
                 .await?;
             #[cfg(unix)]
             if let Some(mut journal) = journal.take() {
-                tokio::task::spawn_blocking(move || journal.confirm(_generations)).await??;
+                tokio::task::spawn_blocking(move || journal.confirm(_staged.generations)).await??;
             }
             println!(
                 "staged candidate {} {}",
+                supervisor.desired().name,
+                supervisor.desired().version
+            );
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if matches!(command, Command::Activate) {
+            let journal = journal.as_ref().ok_or("missing activation journal")?;
+            let addresses = supervisor
+                .activate_staged_components(
+                    &remote,
+                    &inventory,
+                    journal.attempt().0,
+                    journal.confirmed_generations()?,
+                )
+                .await?;
+            println!("wiring {}", serde_json::to_string(&addresses)?);
+            println!(
+                "activated candidate {} {}",
                 supervisor.desired().name,
                 supervisor.desired().version
             );
