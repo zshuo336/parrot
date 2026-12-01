@@ -97,6 +97,10 @@ impl Journal {
             .ok_or_else(|| "candidate journal has not been confirmed".into())
     }
 
+    pub fn has_pending_activation(&self) -> bool {
+        self.record.activation.is_some()
+    }
+
     pub fn confirm(&mut self, actual: Generations) -> Result<(), Error> {
         if let Some(expected) = &self.record.generations {
             if expected != &actual {

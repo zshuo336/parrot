@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, io::Write, os::fd::OwnedFd, os::unix::net::Unix
 
 // Keep the controller blocked when it reports the first remote publication.
 // No production delay, signal handler or test-specific environment is used.
-fn full_output() -> (UnixStream, std::process::Stdio) {
+pub(super) fn full_output() -> (UnixStream, std::process::Stdio) {
     let (reader, mut writer) = UnixStream::pair().unwrap();
     writer.set_nonblocking(true).unwrap();
     for bytes in [&[0u8; 4096][..], &[0u8][..]] {

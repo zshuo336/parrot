@@ -94,6 +94,9 @@ async fn load_routes(
         false,
     )
     .await?;
+    if journal.has_pending_activation() {
+        return Err("target release has an unfinished wiring activation".into());
+    }
     let generations = journal.confirmed_generations()?.clone();
     let supervisor = AppSupervisor::new(
         manifest,

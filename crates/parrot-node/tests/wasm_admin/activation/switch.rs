@@ -137,7 +137,7 @@ pub(super) async fn exercise(
         (prior + 17).to_le_bytes()
     );
     candidate.retire(DEADLINE).await.unwrap();
-    release_routes(args, manifest, &logic, &state, prior + 17).await;
+    release_routes(args, manifest, &logic, &state, prior + 17, business).await;
     state
 }
 
@@ -147,6 +147,7 @@ async fn release_routes(
     logic: &ComponentInstance,
     state: &ComponentInstance,
     total: u64,
+    business: &Arc<RemoteActorSystem>,
 ) {
     let dir = Path::new(&active[6]).parent().unwrap();
     let mut next = manifest.clone();
@@ -192,6 +193,53 @@ async fn release_routes(
     std::fs::write(&route, "manifest='native.toml'\ninventory='native-inventory.toml'\njournal='native-journal'\n[aliases]\n'reader:/user/second'='next-service:/user/next-service'\n").unwrap();
     let mut switch = active.to_vec();
     switch.extend(["--release-routes".into(), route.into_os_string()]);
+    if let Some(binary) = std::env::var_os("PARROT_TEST_APP_BINARY") {
+        let bindings = deploy(active).await.unwrap().unwrap();
+        let old = bindings["reader:/user/second"].connect(business).unwrap();
+        let (_reader, output) = super::interruption::full_output();
+        let mut child = tokio::process::Command::new(binary)
+            .args(&switch)
+            .stdout(output)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "CLI exited before publishing native release"
+                );
+                if matches!(
+                    call(&old, "up", &7u64.to_le_bytes()).await,
+                    Err(parrot_api::errors::ActorError::ActorNotFound(_))
+                ) {
+                    if let Ok(reply) = logic.ask(Box::new(parrot_node::NGetTotal), DEADLINE).await {
+                        assert_eq!(reply.downcast::<parrot_node::NTotal>().unwrap().0, 0);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("native release did not publish");
+        child.kill().await.unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+        let record = Path::new(&active[8]).join("stage.json");
+        let pending = std::fs::read(&record).unwrap();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&pending).unwrap()["activation"]
+                .is_object()
+        );
+        let wrong = deploy(active).await.unwrap_err();
+        assert!(
+            wrong.contains("differs from the pending activation decision"),
+            "{wrong}"
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), pending);
+        println!("interrupted published native route; conflicting rollback refused; pending decision preserved");
+    }
     deploy(&switch)
         .await
         .expect("activate staged native release through CLI");

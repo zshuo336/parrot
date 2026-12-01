@@ -35,13 +35,10 @@ impl ReleaseRoutes {
             .await?;
         let peers = target.component_peers(remote, &self.inventory)?;
         let mut resolved = BTreeMap::new();
+        let active_aliases: std::collections::BTreeSet<_> =
+            active.desired().wiring.iter().map(|w| &w.from).collect();
         for (alias, endpoint) in &self.aliases {
-            if !active
-                .desired()
-                .wiring
-                .iter()
-                .any(|wire| &wire.from == alias)
-            {
+            if !active_aliases.contains(alias) {
                 return Err(format!("unknown active release alias {alias}"));
             }
             let (source, _) = crate::manifest::wire_endpoint(alias)?;
