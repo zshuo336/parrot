@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+#[path = "singleton_commands.rs"]
+mod commands;
 use parrot_api::system::ActorSystem;
 use parrot_api::{
     actor::{Actor, ActorState},
@@ -116,10 +118,11 @@ impl Actor for Account {
             } else {
                 assert!(msg.is::<NGet>());
             }
-            Ok(
-                Box::new(NGot(Some(format!("{}:{}", self.entity.epoch(), self.total))))
-                    as BoxedMessage,
-            )
+            Ok(Box::new(NGot(Some(format!(
+                "{}:{}",
+                self.entity.epoch(),
+                self.total
+            )))) as BoxedMessage)
         })
     }
 }
@@ -144,6 +147,9 @@ async fn host() {
     let (made, lost) = (created.clone(), dropped.clone());
     let resume = Arc::new(Notify::new());
     let handler_resume = resume.clone();
+    let command_mode = std::env::var("SINGLETON_COMMANDS").as_deref() == Ok("1");
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let command_hold = hold.clone();
     let directory = OwnershipClusterClient::new(
         node.remote.clone(),
         "singleton-process",
@@ -161,6 +167,15 @@ async fn host() {
             config,
             Arc::new(move |entity| {
                 made.fetch_add(1, Ordering::SeqCst);
+                if command_mode {
+                    commands::check_unpolled(&entity);
+                    return Ok(Box::new(commands::Account {
+                        entity,
+                        directory: directory.clone(),
+                        hold: command_hold.clone(),
+                        drops: lost.clone(),
+                    }) as parrot_api::engine::RuntimeActor);
+                }
                 let total = entity.value.as_ref().map_or(0, |v| {
                     u64::from_be_bytes(v.value.as_ref().try_into().unwrap())
                 });
@@ -206,6 +221,10 @@ async fn host() {
                 }
             }
             "stop" => break,
+            "hold" => {
+                hold.store(true, Ordering::SeqCst);
+                println!("HOLD_ARMED");
+            }
             "delay" => {
                 let actor = local.clone_boxed();
                 tokio::spawn(async move {
@@ -234,7 +253,12 @@ struct Business {
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
 }
 impl Business {
-    async fn start(config: &Path, members: &[String], directory: &[String]) -> Self {
+    async fn start(
+        config: &Path,
+        members: &[String],
+        directory: &[String],
+        commands: bool,
+    ) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -243,6 +267,7 @@ impl Business {
                 "--nocapture",
             ])
             .env("SINGLETON_CONFIG", config)
+            .env("SINGLETON_COMMANDS", if commands { "1" } else { "0" })
             .env("SINGLETON_MEMBERS", members.join(","))
             .env("SINGLETON_DIRECTORY", directory.join(","))
             .stdin(std::process::Stdio::piped())
@@ -298,6 +323,13 @@ fn decode(msg: BoxedMessage) -> (u64, u64) {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stable_route_recovers_committed_business_state_after_owner_sigkill() {
+    business_recovery(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn business_receipt_survives_lost_reply_and_host_restarts() {
+    business_recovery(true).await;
+}
+async fn business_recovery(commands: bool) {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let names = ["business-a.test", "business-b.test"];
@@ -326,7 +358,7 @@ async fn stable_route_recovers_committed_business_state_after_owner_sigkill() {
             routes.push(format!("tcp://{}@{}", relay.node_id, relay.addr));
         }
         partitions.push(split);
-        processes.push(Business::start(&cfg, &addresses, &routes).await);
+        processes.push(Business::start(&cfg, &addresses, &routes, commands).await);
         remote.connect(&members[i]).await.unwrap();
     }
     let initial = tokio::time::timeout(WAIT, async {
@@ -362,6 +394,24 @@ async fn stable_route_recovers_committed_business_state_after_owner_sigkill() {
     })
     .await
     .expect("committed owner did not admit the initial read");
+    if commands {
+        let config = root.join(format!("{}.toml", names[owner]));
+        commands::replay(
+            &entry,
+            &mut processes,
+            owner,
+            &authority,
+            Business::start(&config, &addresses, &directory, true),
+            &remote,
+            &members[owner],
+        )
+        .await;
+        for voter in &mut voters {
+            voter.kill().await.unwrap();
+        }
+        remote.shutdown().await.unwrap();
+        return;
+    }
     let old = decode(
         entry
             .send(Box::new(NPut("initial".into(), "7".into())))
@@ -430,7 +480,7 @@ async fn stable_route_recovers_committed_business_state_after_owner_sigkill() {
     // Restart the original identity with the same route, hold a real handler on
     // the current owner and isolate just that owner's Directory connections.
     let cfg = root.join(format!("{}.toml", names[owner]));
-    processes[owner] = Business::start(&cfg, &addresses, &directory).await;
+    processes[owner] = Business::start(&cfg, &addresses, &directory, false).await;
     remote.connect(&members[owner]).await.unwrap();
     processes[owner].cmd("local").await;
     for _ in 0..2 {

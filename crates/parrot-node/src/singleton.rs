@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Lease-owned runtime actors and a stable single-hop business route.
+mod journal;
 use crate::sharding::owned::{call, resolve, Owned};
+pub use journal::SingletonCommandState;
 use parrot::thread::system::ThreadActorSystem;
 use parrot_api::{
     actor::{Actor, ActorState},
@@ -449,7 +451,7 @@ impl Host {
     async fn reconcile(&mut self, ctx: &dyn ActorContext) -> ActorResult<()> {
         let grant = self.authority.current();
         if let Some((epoch, actor)) = &self.active {
-            if grant.is_some_and(|g| g.epoch == *epoch) {
+            if grant.is_some_and(|g| g.epoch == *epoch) && actor.get().is_alive().await {
                 return Ok(());
             }
             stop_for_owned_cleanup(actor.get().as_ref()).await?;
