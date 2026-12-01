@@ -155,7 +155,11 @@ impl AppSupervisor {
             let spec = manifest.component(target).ok_or("missing wire target")?;
             let peer = &peers[observed.component_nodes[target].as_str()];
             let address = peer
-                .resolve_instance(self.deploy_payload(spec)?, path)
+                .resolve_wire_target(
+                    self.deploy_payload(spec)?,
+                    path,
+                    &observed.component_nodes[name],
+                )
                 .await
                 .map_err(|e| format!("resolve {}: {e}", wire.to))?;
             grouped

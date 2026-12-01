@@ -163,6 +163,12 @@ pub enum AdminCommandV2 {
         req_id: u64,
         wiring: Box<crate::component_instance::ComponentWiring>,
     },
+    ResolveWireTarget {
+        req_id: u64,
+        expected: ComponentDeploy,
+        path: String,
+        source_node: String,
+    },
 }
 
 impl AdminCommandV2 {
@@ -179,6 +185,7 @@ impl AdminCommandV2 {
             | Self::ResolveComponentInstance { req_id, .. }
             | Self::BindComponentWire { req_id, .. }
             | Self::ReconcileComponentWiring { req_id, .. }
+            | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
     }
@@ -196,6 +203,7 @@ impl AdminCommandV2 {
             | Self::ResolveComponentInstance { req_id, .. }
             | Self::BindComponentWire { req_id, .. }
             | Self::ReconcileComponentWiring { req_id, .. }
+            | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
     }
@@ -431,6 +439,19 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn resolve_wire_target(
+        &self,
+        req_id: u64,
+        _expected: &ComponentDeploy,
+        _path: &str,
+        _source_node: &str,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "wire target authorization is unsupported",
+        )
+    }
     async fn reconcile_wiring(
         &self,
         req_id: u64,
@@ -578,6 +599,20 @@ pub(crate) async fn execute_admin_command_v2(
         }
         (Some(ex), AdminCommandV2::ReconcileComponentWiring { req_id, wiring }) => {
             unwind::run(cleanup, || ex.reconcile_wiring(req_id, &wiring)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ResolveWireTarget {
+                req_id,
+                expected,
+                path,
+                source_node,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.resolve_wire_target(req_id, &expected, &path, &source_node)
+            })
+            .await
         }
         (Some(ex), AdminCommandV2::MetricsReport { req_id }) => {
             unwind::run(cleanup, || ex.metrics(req_id)).await

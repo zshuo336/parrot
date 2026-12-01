@@ -1010,6 +1010,41 @@ async fn rollback(instances: Vec<Instance>) -> (Vec<Instance>, String) {
 
 #[async_trait::async_trait]
 impl ComponentExecutor for NodeComponentExecutor {
+    async fn resolve_wire_target(
+        &self,
+        req_id: u64,
+        expected: &ComponentDeploy,
+        path: &str,
+        source_node: &str,
+    ) -> R {
+        let Some(remote) = self.remote.upgrade() else {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "target node transport unavailable",
+            );
+        };
+        if remote.component_peer(source_node).is_err() {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "target requires a direct mTLS source connection",
+            );
+        }
+        if remote
+            .config
+            .actor_acl
+            .as_ref()
+            .is_some_and(|acl| !acl.permits(path, source_node))
+        {
+            return failed_v2(
+                req_id,
+                parrot_remote::ErrCode::Forbidden as u16,
+                "target actor ACL denies the source node",
+            );
+        }
+        self.resolve_instance(req_id, expected, path).await
+    }
     async fn reconcile_wiring(
         &self,
         req_id: u64,
@@ -1259,6 +1294,16 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
         }
         AdminCommandV2::ReconcileComponentWiring { req_id, wiring } => {
             executor.reconcile_wiring(req_id, &wiring).await
+        }
+        AdminCommandV2::ResolveWireTarget {
+            req_id,
+            expected,
+            path,
+            source_node,
+        } => {
+            executor
+                .resolve_wire_target(req_id, &expected, &path, &source_node)
+                .await
         }
         AdminCommandV2::ResolveComponentInstance {
             req_id,

@@ -190,6 +190,7 @@ async fn start_node(
 "/wiring/reader/count" = ["ordinary.test"]
 "/wiring/counter/reverse" = ["ordinary.test"]
 "/wiring/reader/second" = ["ordinary.test"]
+"/wiring/reader/manual" = ["ordinary.test"]
 "/wiring/drain-source/count" = ["ordinary.test"]
 "/user/reader" = ["operator.test", "wasm-node.test"]
 "/user/wasm-service-2026-0" = ["operator.test"]

@@ -62,6 +62,22 @@ pub(super) async fn exercise(
     };
     let first = controller.component_peer("wasm-node.test").unwrap();
     let second = controller.component_peer("second-node.test").unwrap();
+    let mut forbidden = manifest.clone();
+    let mut restricted = forbidden.components[0].clone();
+    restricted.name = "restricted".into();
+    forbidden.components.push(restricted);
+    forbidden.wiring[1].to = "restricted:/user/restricted".into();
+    write(&forbidden);
+    let failure = deploy(args).await.unwrap_err();
+    assert!(
+        failure.contains("target actor ACL denies the source node"),
+        "{failure}"
+    );
+    assert!(first.status("/_wiring/managed/counter").await.is_err());
+    controller
+        .stop_component("wasm-node.test", "/user/restricted")
+        .await
+        .unwrap();
     let mut invalid = manifest.clone();
     invalid
         .wiring
@@ -99,6 +115,36 @@ pub(super) async fn exercise(
         }) as parrot_api::types::BoxedMessage
     };
     let old = bindings["reader:/user/count"].connect(business).unwrap();
+    let supervisor = receipt(&manifest);
+    let manual = second
+        .bind_wire(parrot_remote::component_instance::ComponentWire {
+            source: second
+                .resolve_instance(
+                    supervisor.deploy_payload(&manifest.components[1]).unwrap(),
+                    "/user/reader",
+                )
+                .await
+                .unwrap(),
+            alias: "/user/manual".into(),
+            target: first
+                .resolve_instance(
+                    supervisor.deploy_payload(&manifest.components[0]).unwrap(),
+                    "/user/counter",
+                )
+                .await
+                .unwrap(),
+        })
+        .await
+        .unwrap()
+        .connect(business)
+        .unwrap();
+    let mut collision = manifest.clone();
+    collision.wiring[1].from = "reader:/user/manual".into();
+    write(&collision);
+    assert!(deploy(args)
+        .await
+        .unwrap_err()
+        .contains("different wiring owner"));
     old.tell(
         Box::new(WasmTell {
             type_key: "bump".into(),
@@ -166,6 +212,16 @@ pub(super) async fn exercise(
             Err(parrot_api::errors::ActorError::ActorNotFound(_))
         ));
     }
+    assert_eq!(
+        manual
+            .ask(read(), deadline)
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap()
+            .0,
+        5u64.to_le_bytes()
+    );
     let mut retire = args.clone();
     retire[0] = "retire".into();
     parrot_app::cli::execute(retire).await.unwrap();

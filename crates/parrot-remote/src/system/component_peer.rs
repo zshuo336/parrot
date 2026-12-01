@@ -181,11 +181,38 @@ impl ComponentPeer {
         expected: ComponentDeploy,
         path: &str,
     ) -> Result<crate::component_instance::ComponentAddress, RemoteError> {
+        self.resolve_address(expected, path, None).await
+    }
+
+    pub async fn resolve_wire_target(
+        &self,
+        expected: ComponentDeploy,
+        path: &str,
+        source_node: &str,
+    ) -> Result<crate::component_instance::ComponentAddress, RemoteError> {
+        self.resolve_address(expected, path, Some(source_node))
+            .await
+    }
+    async fn resolve_address(
+        &self,
+        expected: ComponentDeploy,
+        path: &str,
+        source: Option<&str>,
+    ) -> Result<crate::component_instance::ComponentAddress, RemoteError> {
         let name = expected.name.clone();
-        let command = AdminCommandV2::ResolveComponentInstance {
-            req_id: 0,
-            expected,
-            path: path.into(),
+        let command = if let Some(source) = source {
+            AdminCommandV2::ResolveWireTarget {
+                req_id: 0,
+                expected,
+                path: path.into(),
+                source_node: source.into(),
+            }
+        } else {
+            AdminCommandV2::ResolveComponentInstance {
+                req_id: 0,
+                expected,
+                path: path.into(),
+            }
         };
         let generation = match self
             .system
