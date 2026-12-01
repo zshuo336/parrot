@@ -7,6 +7,9 @@ use crate::{
     AppManifest, ApplicationLimits,
 };
 use parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig, RemoteSecurity};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
 #[cfg(unix)]
 mod journal;
@@ -20,7 +23,94 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <confirmed-stage-directory>; journal is optional for stage and retire)";
+const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <confirmed-stage-directory> and accepts --release-routes <routes-toml>; journal is optional for stage and retire)";
+
+async fn load_inventory(path: PathBuf) -> Result<BTreeMap<String, ObservedNode>, Error> {
+    let inventory: BTreeMap<String, ObservedNode> =
+        load_policy_file(path, "placement inventory", |text| {
+            toml::from_str(text)
+                .map_err(|e| DeployError::Config(format!("invalid placement inventory: {e}")))
+        })
+        .await?;
+    if inventory.is_empty() || inventory.len() as u64 > ApplicationLimits::default().max_candidates
+    {
+        return Err("placement inventory is empty or exceeds the host candidate limit".into());
+    }
+    Ok(inventory)
+}
+
+#[cfg(unix)]
+async fn open_journal(
+    dir: PathBuf,
+    manifest: &AppManifest,
+    inventory: &BTreeMap<String, ObservedNode>,
+    config: &RemoteConfig,
+    staging: bool,
+) -> Result<journal::Journal, Error> {
+    use sha2::{Digest, Sha256};
+    let RemoteSecurity::MutualTls { credentials, .. } = &config.security else {
+        return Err("controller configuration requires mTLS".into());
+    };
+    let input = serde_json::to_vec(&(
+        "parrot-stage-v1",
+        manifest.to_toml()?,
+        inventory,
+        &config.node_id,
+        Sha256::digest(&credentials.ca_pem).to_vec(),
+    ))?;
+    let plan = Sha256::digest(input).into();
+    tokio::task::spawn_blocking(move || journal::Journal::open(dir, plan, staging)).await?
+}
+
+#[cfg(unix)]
+async fn load_routes(
+    path: &Path,
+    config: &RemoteConfig,
+) -> Result<(crate::orchestrator::ReleaseRoutes, journal::Journal), Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Spec {
+        manifest: PathBuf,
+        inventory: PathBuf,
+        journal: PathBuf,
+        aliases: BTreeMap<String, String>,
+    }
+    let spec: Spec = load_policy_file(path, "release routes", |text| {
+        toml::from_str(text)
+            .map_err(|e| DeployError::Config(format!("invalid release routes: {e}")))
+    })
+    .await?;
+    if spec.aliases.is_empty() {
+        return Err("release routes require at least one active alias".into());
+    }
+    let base = path.parent().ok_or("missing routes directory")?;
+    let manifest = AppManifest::from_file(&base.join(spec.manifest))?;
+    let inventory = load_inventory(base.join(spec.inventory)).await?;
+    let journal = open_journal(
+        base.join(spec.journal),
+        &manifest,
+        &inventory,
+        config,
+        false,
+    )
+    .await?;
+    let generations = journal.confirmed_generations()?.clone();
+    let supervisor = AppSupervisor::new(
+        manifest,
+        Arc::new(MemStateStore::default()),
+        Arc::new(SystemClock),
+    )?;
+    Ok((
+        crate::orchestrator::ReleaseRoutes {
+            supervisor,
+            inventory,
+            attempt: journal.attempt().0,
+            generations,
+            aliases: spec.aliases,
+        },
+        journal,
+    ))
+}
 
 pub(super) enum Command {
     Deploy,
@@ -37,8 +127,16 @@ pub(super) async fn execute(
     let (mut manifest, mut config, mut inventory) = (None, None, None);
     #[cfg(unix)]
     let mut journal_dir = None;
+    #[cfg(unix)]
+    let mut routes_path = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
+            #[cfg(unix)]
+            Some("--release-routes")
+                if matches!(command, Command::Activate) && routes_path.is_none() =>
+            {
+                routes_path = Some(next_path(&mut args, "--release-routes")?)
+            }
             #[cfg(unix)]
             Some("--journal") if !matches!(command, Command::Deploy) && journal_dir.is_none() => {
                 journal_dir = Some(next_path(&mut args, "--journal")?)
@@ -63,25 +161,27 @@ pub(super) async fn execute(
     let config = parrot_config::ParrotConfig::builder()
         .load_file(config.ok_or(USAGE)?)?
         .build()?;
-    let inventory: BTreeMap<String, ObservedNode> =
-        load_policy_file(inventory.ok_or(USAGE)?, "placement inventory", |text| {
-            toml::from_str(text)
-                .map_err(|e| DeployError::Config(format!("invalid placement inventory: {e}")))
-        })
-        .await?;
-    if inventory.is_empty() || inventory.len() as u64 > ApplicationLimits::default().max_candidates
-    {
-        return Err("placement inventory is empty or exceeds the host candidate limit".into());
-    }
+    let inventory = load_inventory(inventory.ok_or(USAGE)?).await?;
     let config = RemoteConfig::from_resolved_async(&config, Duration::from_secs(10)).await?;
     if !matches!(config.security, RemoteSecurity::MutualTls { .. }) {
         return Err("controller configuration requires mTLS".into());
     }
     let mut endpoints = BTreeMap::new();
+    let nodes: std::collections::BTreeSet<_> = inventory.keys().collect();
+    #[cfg(unix)]
+    let release = match routes_path {
+        Some(path) => Some(load_routes(&path, &config).await?),
+        None => None,
+    };
+    #[cfg(unix)]
+    let nodes: std::collections::BTreeSet<_> = nodes
+        .into_iter()
+        .chain(release.iter().flat_map(|(r, _)| r.inventory.keys()))
+        .collect();
     for seed in &config.seeds {
         if !seed.identity_is_explicit
             || seed.node_id == config.node_id
-            || !inventory.contains_key(&seed.node_id)
+            || !nodes.contains(&seed.node_id)
         {
             return Err("each seed must identify a remote inventory node explicitly".into());
         }
@@ -90,27 +190,20 @@ pub(super) async fn execute(
             .or_insert_with(Vec::new)
             .push(seed.clone());
     }
-    if endpoints.len() != inventory.len() {
+    if endpoints.len() != nodes.len() {
         return Err("each inventory node needs a configured seed".into());
     }
     #[cfg(unix)]
     let mut journal = if let Some(dir) = journal_dir {
-        use sha2::{Digest, Sha256};
-        let RemoteSecurity::MutualTls { credentials, .. } = &config.security else {
-            unreachable!()
-        };
-        let input = serde_json::to_vec(&(
-            "parrot-stage-v1",
-            manifest.to_toml()?,
-            &inventory,
-            &config.node_id,
-            Sha256::digest(&credentials.ca_pem).to_vec(),
-        ))?;
-        let plan = Sha256::digest(input).into();
-        let staging = matches!(command, Command::Stage);
         Some(
-            tokio::task::spawn_blocking(move || journal::Journal::open(dir, plan, staging))
-                .await??,
+            open_journal(
+                dir,
+                &manifest,
+                &inventory,
+                &config,
+                matches!(command, Command::Stage),
+            )
+            .await?,
         )
     } else {
         None
@@ -170,6 +263,7 @@ pub(super) async fn execute(
                     journal.attempt().0,
                     &generations,
                     Some(journal),
+                    release.as_ref().map(|(routes, _)| routes),
                 )
                 .await?;
             let mut entries = BTreeMap::new();

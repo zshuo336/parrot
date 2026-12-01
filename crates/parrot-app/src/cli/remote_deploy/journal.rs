@@ -132,8 +132,8 @@ impl crate::orchestrator::ActivationJournal for Journal {
             .as_ref()
             .is_some_and(|a| a.sources.contains(component))
     }
-    fn pending(&self) -> bool {
-        self.record.activation.is_some()
+    fn ordered(&self) -> bool {
+        self.record.activation_sequence.is_some() || self.record.activation.is_some()
     }
     fn decide(
         &mut self,

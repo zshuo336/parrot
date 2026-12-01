@@ -9,6 +9,8 @@
 mod component_deployment;
 pub(crate) use component_deployment::ActivationJournal;
 #[cfg(unix)]
+pub(crate) use component_deployment::ReleaseRoutes;
+#[cfg(unix)]
 pub mod file_state;
 pub mod health;
 pub mod mirror;

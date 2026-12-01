@@ -137,5 +137,106 @@ pub(super) async fn exercise(
         (prior + 17).to_le_bytes()
     );
     candidate.retire(DEADLINE).await.unwrap();
+    release_routes(args, manifest, &logic, &state, prior + 17).await;
     state
+}
+
+async fn release_routes(
+    active: &[OsString],
+    manifest: &AppManifest,
+    logic: &ComponentInstance,
+    state: &ComponentInstance,
+    total: u64,
+) {
+    let dir = Path::new(&active[6]).parent().unwrap();
+    let mut next = manifest.clone();
+    next.version = "3.0.0".into();
+    next.wiring.clear();
+    next.components.truncate(1);
+    next.components[0].name = "next-service".into();
+    next.components[0].artifact = parrot_app::ArtifactRef::Props {
+        factory: "deploy.counter".into(),
+    };
+    std::fs::write(dir.join("native.toml"), next.to_toml().unwrap()).unwrap();
+    let mut config: toml::Table = std::fs::read_to_string(&active[2])
+        .unwrap()
+        .parse()
+        .unwrap();
+    config["remote"]["node"]["seeds"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|s| s.as_str().unwrap().contains("://wasm-node.test@"));
+    std::fs::write(
+        dir.join("native-controller.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("native-inventory.toml"),
+        "[\"wasm-node.test\"]\nengine='parrot'\nrole='primary'\nrealm=''\nlabels=[]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.join("native-journal")).unwrap();
+    let mut stage = active.to_vec();
+    stage[0] = "stage".into();
+    for (i, file) in [
+        (2, "native-controller.toml"),
+        (4, "native-inventory.toml"),
+        (6, "native.toml"),
+        (8, "native-journal"),
+    ] {
+        stage[i] = dir.join(file).into_os_string();
+    }
+    deploy(&stage).await.unwrap();
+    let route = dir.join("routes.toml");
+    std::fs::write(&route, "manifest='native.toml'\ninventory='native-inventory.toml'\njournal='native-journal'\n[aliases]\n'reader:/user/second'='next-service:/user/next-service'\n").unwrap();
+    let mut switch = active.to_vec();
+    switch.extend(["--release-routes".into(), route.into_os_string()]);
+    deploy(&switch)
+        .await
+        .expect("activate staged native release through CLI");
+    let native = logic
+        .ask(Box::new(parrot_node::NInc(41)), DEADLINE)
+        .await
+        .unwrap()
+        .downcast::<parrot_node::NTotal>()
+        .unwrap();
+    assert_eq!(native.0, 41);
+    assert_eq!(
+        call(state, "counter", &[]).await.unwrap(),
+        total.to_le_bytes()
+    );
+    deploy(active).await.unwrap();
+    assert_eq!(
+        call(logic, "up", &7u64.to_le_bytes()).await.unwrap(),
+        8u64.to_le_bytes()
+    );
+    deploy(&switch).await.unwrap();
+    assert_eq!(
+        logic
+            .ask(Box::new(parrot_node::NGetTotal), DEADLINE)
+            .await
+            .unwrap()
+            .downcast::<parrot_node::NTotal>()
+            .unwrap()
+            .0,
+        41
+    );
+    deploy(active).await.unwrap();
+    stage[0] = "retire".into();
+    deploy(&stage).await.unwrap();
+    let mut replace = stage.clone();
+    replace[0] = "stage".into();
+    std::fs::create_dir(dir.join("native-replacement")).unwrap();
+    replace[8] = dir.join("native-replacement").into_os_string();
+    deploy(&replace).await.unwrap();
+    let refused = deploy(&switch).await.unwrap_err();
+    assert!(refused.contains("next-service"), "{refused}");
+    assert_eq!(
+        call(logic, "up", &7u64.to_le_bytes()).await.unwrap(),
+        8u64.to_le_bytes()
+    );
+    replace[0] = "retire".into();
+    deploy(&replace).await.unwrap();
+    println!("release routing: Wasm up=8; native increment=41; unaffected counter={total}; rollback up=8; native resume=41; replaced candidate refused");
 }

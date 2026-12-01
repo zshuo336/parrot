@@ -14,9 +14,64 @@ pub(crate) struct StagedComponents {
     observed: ObservedState,
 }
 
+pub(crate) struct ReleaseRoutes {
+    pub supervisor: AppSupervisor,
+    pub inventory: BTreeMap<String, ObservedNode>,
+    pub attempt: [u8; 16],
+    pub generations: BTreeMap<String, [u8; 16]>,
+    pub aliases: BTreeMap<String, String>,
+}
+
+impl ReleaseRoutes {
+    async fn resolve(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        active: &AppSupervisor,
+        sources: &ObservedState,
+    ) -> Result<BTreeMap<String, ComponentAddress>, String> {
+        let target = &self.supervisor;
+        let observed = target
+            .inspect_staged(remote, &self.inventory, self.attempt, &self.generations)
+            .await?;
+        let peers = target.component_peers(remote, &self.inventory)?;
+        let mut resolved = BTreeMap::new();
+        for (alias, endpoint) in &self.aliases {
+            if !active
+                .desired()
+                .wiring
+                .iter()
+                .any(|wire| &wire.from == alias)
+            {
+                return Err(format!("unknown active release alias {alias}"));
+            }
+            let (source, _) = crate::manifest::wire_endpoint(alias)?;
+            let (name, path) = crate::manifest::wire_endpoint(endpoint)?;
+            let spec = target
+                .desired()
+                .component(name)
+                .ok_or_else(|| format!("unknown release target {name}"))?;
+            let peer = &peers[observed.component_nodes[name].as_str()];
+            let address = peer
+                .resolve_wire_target(
+                    target.deploy_payload(spec)?,
+                    path,
+                    &sources.component_nodes[source],
+                )
+                .await
+                .map_err(|e| format!("resolve release target {endpoint}: {e}"))?;
+            resolved.insert(alias.clone(), address);
+        }
+        // A child path can have a separate generation from its owning component.
+        target
+            .inspect_staged(remote, &self.inventory, self.attempt, &self.generations)
+            .await?;
+        Ok(resolved)
+    }
+}
+
 pub(crate) trait ActivationJournal {
     fn pending_source(&self, component: &str) -> bool;
-    fn pending(&self) -> bool;
+    fn ordered(&self) -> bool;
     fn decide(&mut self, groups: &BTreeMap<&str, Vec<ComponentWiring>>)
         -> Result<[u8; 16], String>;
     fn published(&self, node: &str) -> Result<(), String>;
@@ -155,8 +210,24 @@ impl AppSupervisor {
         attempt: [u8; 16],
         generations: &BTreeMap<String, [u8; 16]>,
     ) -> Result<BTreeMap<String, ComponentAddress>, String> {
-        self.activate_with_journal(remote, inventory, attempt, generations, None)
+        self.activate_with_journal(remote, inventory, attempt, generations, None, None)
             .await
+    }
+
+    async fn inspect_staged(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+        attempt: [u8; 16],
+        generations: &BTreeMap<String, [u8; 16]>,
+    ) -> Result<ObservedState, String> {
+        let staged = self
+            .stage_attempt(remote, inventory, Some((attempt, true)))
+            .await?;
+        if &staged.generations != generations {
+            return Err("confirmed candidate generations have changed".into());
+        }
+        Ok(staged.observed)
     }
 
     pub(crate) async fn activate_with_journal(
@@ -166,22 +237,24 @@ impl AppSupervisor {
         attempt: [u8; 16],
         generations: &BTreeMap<String, [u8; 16]>,
         journal: Option<&mut (dyn ActivationJournal + Send + Sync)>,
+        release: Option<&ReleaseRoutes>,
     ) -> Result<BTreeMap<String, ComponentAddress>, String> {
-        let inspect = || async {
-            let staged = self
-                .stage_attempt(remote, inventory, Some((attempt, true)))
-                .await?;
-            if &staged.generations != generations {
-                return Err("confirmed candidate generations have changed".to_owned());
-            }
-            Ok(staged.observed)
-        };
+        let inspect = || self.inspect_staged(remote, inventory, attempt, generations);
         let observed = inspect().await?;
         let peers = self.component_peers(remote, inventory)?;
+        let overrides = match release {
+            Some(release) => release.resolve(remote, self, &observed).await?,
+            None => BTreeMap::new(),
+        };
         let addresses = self
-            .reconcile_wiring(&peers, &observed, Some(generations), journal)
+            .reconcile_wiring(&peers, &observed, Some(generations), journal, &overrides)
             .await?;
         inspect().await?;
+        if let Some(release) = release {
+            if release.resolve(remote, self, &observed).await? != overrides {
+                return Err("release targets changed during activation".into());
+            }
+        }
         for peer in peers.values() {
             peer.check_connection().map_err(|e| e.to_string())?;
         }
@@ -296,7 +369,8 @@ impl AppSupervisor {
         }
         report.actions = actions;
         let addresses = if report.converged {
-            self.reconcile_wiring(&peers, &observed, None, None).await?
+            self.reconcile_wiring(&peers, &observed, None, None, &BTreeMap::new())
+                .await?
         } else {
             BTreeMap::new()
         };
@@ -313,11 +387,19 @@ impl AppSupervisor {
         observed: &ObservedState,
         generations: Option<&BTreeMap<String, [u8; 16]>>,
         journal: Option<&mut (dyn ActivationJournal + Send + Sync)>,
+        overrides: &BTreeMap<String, ComponentAddress>,
     ) -> Result<BTreeMap<String, ComponentAddress>, String> {
         let manifest = self.desired();
         let mut grouped = BTreeMap::<&str, BTreeMap<String, ComponentAddress>>::new();
         for wire in &manifest.wiring {
             let (name, alias) = crate::manifest::wire_endpoint(&wire.from)?;
+            if let Some(address) = overrides.get(&wire.from) {
+                grouped
+                    .entry(name)
+                    .or_default()
+                    .insert(alias.into(), address.clone());
+                continue;
+            }
             let (target, path) = crate::manifest::wire_endpoint(&wire.to)?;
             let spec = manifest.component(target).ok_or("missing wire target")?;
             let peer = &peers[observed.component_nodes[target].as_str()];
@@ -382,7 +464,10 @@ impl AppSupervisor {
             }
         }
         let mut addresses = BTreeMap::new();
-        if prepared.len() > 1 {
+        let barrier = prepared.len() > 1
+            || !overrides.is_empty()
+            || journal.as_ref().is_some_and(|j| j.ordered());
+        if barrier {
             for (node, sources) in &prepared {
                 self.require_current()?;
                 if journal.is_some() {
@@ -395,7 +480,7 @@ impl AppSupervisor {
                 .map_err(|e| format!("check wiring on {node}: {e}"))?;
             }
         }
-        if let Some(journal) = journal.filter(|j| prepared.len() > 1 || j.pending()) {
+        if let Some(journal) = journal.filter(|_| barrier) {
             let decision = journal.decide(&prepared)?;
             for (node, sources) in &prepared {
                 self.require_current()?;
