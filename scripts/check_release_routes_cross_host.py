@@ -24,7 +24,8 @@ import uuid
 from check_inbox_cross_host import require, run, terminate
 
 
-TEST = "activation::switch::cross_host::fixed_entry_switches_between_physical_hosts"
+SWITCH_TEST = "activation::switch::cross_host::fixed_entry_switches_between_physical_hosts"
+RETIRE_TEST = "descendants::physical_root_retirement_waits_for_the_busy_dependency"
 
 
 def until_ready(check, process):
@@ -37,6 +38,9 @@ def until_ready(check, process):
 
 
 def exercise(args, root):
+    retirement = args.scenario == "retirement"
+    test_name = RETIRE_TEST if retirement else SWITCH_TEST
+    node = "second-node.test" if retirement else "wasm-node.test"
     ssh = ["ssh", "-T", "-S", str(root / "mux"), "-o", "BatchMode=yes", "-p", str(args.port)]
     if args.identity:
         ssh += ["-i", args.identity, "-o", "IdentitiesOnly=yes"]
@@ -66,7 +70,7 @@ def exercise(args, root):
                       linux_binaries=run(inside("sha256sum", fixture, cli, "/build/release/parrot-node")).decode().splitlines())
         log = stack.enter_context(tempfile.TemporaryFile())
         test = subprocess.Popen(inside("env", "PARROT_NATIVE_PEER_EXCHANGE=/exchange",
-                                       "PARROT_TEST_APP_BINARY=" + cli, fixture, TEST,
+                                       "PARROT_TEST_APP_BINARY=" + cli, fixture, test_name,
                                        "--ignored", "--exact", "--nocapture"), stdout=log, stderr=log)
         stack.callback(terminate, test)
         try:
@@ -76,14 +80,17 @@ def exercise(args, root):
                 return result.returncode == 0
 
             until_ready(remote_ready, test)
-            for file in ("ca.pem", "wasm-node.test.key", "wasm-node.test.crt"):
+            for file in ("ca.pem", f"{node}.key", f"{node}.crt"):
                 (root / file).write_bytes(run(inside("cat", "/exchange/" + file)))
-            (root / "acl.toml").write_text('[remote.security.actor_acl]\n"/user/next-service" = ["second-node.test"]\n')
+            acl = ('"/wiring/reader/count" = ["ordinary.test"]\n"/user/reader" = ["operator.test"]'
+                   if retirement else '"/user/next-service" = ["second-node.test"]')
+            (root / "acl.toml").write_text(f"[remote.security.actor_acl]\n{acl}\n")
             env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
-            env.update(PARROT_CONFIG="acl.toml", PARROT_NODE_ID="wasm-node.test", PARROT_ACTORS="",
+            env.update(PARROT_CONFIG="acl.toml", PARROT_NODE_ID=node, PARROT_ACTORS="",
                        PARROT_BIND="127.0.0.1:0", PARROT_SCHEME="tcp", PARROT_SECURITY_MODE="mtls",
-                       PARROT_ADMIN_NODES="deploy.test", PARROT_TLS_CERT="wasm-node.test.crt",
-                       PARROT_TLS_KEY="wasm-node.test.key", PARROT_TLS_CA="ca.pem", PARROT_READY_FILE="ready")
+                       PARROT_ADMIN_NODES="deploy.test,operator.test" if retirement else "deploy.test",
+                       PARROT_TLS_CERT=f"{node}.crt", PARROT_TLS_KEY=f"{node}.key",
+                       PARROT_TLS_CA="ca.pem", PARROT_READY_FILE="ready")
             native = subprocess.Popen([str(args.local_node.resolve())], cwd=root, env=env,
                                       stdout=sys.stderr, stderr=sys.stderr)
             stack.callback(terminate, native)
@@ -103,10 +110,13 @@ def exercise(args, root):
             log.seek(0)
             output = log.read()
             sys.stderr.buffer.write(output)
-        for marker in [b"test result: ok. 1 passed; 0 failed", b"conflicting rollback refused",
-                       b"native increment=41; unaffected counter=17; rollback up=8; native resume=41; replaced candidate refused"]:
+        markers = ([b"three roots on two hosts remained sealed after drain timeout",
+                    b"pending handler returned 37; retry retired all roots"] if retirement else
+                   [b"conflicting rollback refused",
+                    b"native increment=41; unaffected counter=17; rollback up=8; native resume=41; replaced candidate refused"])
+        for marker in [b"test result: ok. 1 passed; 0 failed", *markers]:
             require(marker in output, marker)
-        return dict(passed=True, **report, transport="mTLS/TCP over SSH", test=TEST)
+        return dict(passed=True, **report, transport="mTLS/TCP over SSH", test=test_name)
 
 
 if __name__ == "__main__":
@@ -119,5 +129,6 @@ if __name__ == "__main__":
     parser.add_argument("--build", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--fixture", required=True)
+    parser.add_argument("--scenario", choices=("switch", "retirement"), default="switch")
     with tempfile.TemporaryDirectory(prefix="parrot-release-", dir="/tmp") as directory:
         print(json.dumps(exercise(parser.parse_args(), Path(directory)), indent=2))

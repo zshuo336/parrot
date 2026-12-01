@@ -122,6 +122,10 @@ pub enum WiringPhase {
 pub enum ForwardingBarrier {
     Seal,
     Wait,
+    /// After every source has drained forwarding, seal each root mailbox.
+    SealRoots,
+    /// Collect worker receipts for the sealed roots without stopping them.
+    WaitRoots,
 }
 
 /// Directory acquisition epoch for one staged release. Renewals retain this epoch.

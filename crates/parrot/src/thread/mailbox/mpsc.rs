@@ -406,9 +406,14 @@ impl Mailbox for MpscMailbox {
         notification::all(&self.notify);
     }
 
-    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+    async fn seal_business(&self) -> bool {
         *self.enqueue_gate.lock().unwrap() = true;
         notification::all(&self.capacity_notify);
+        true
+    }
+
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        self.seal_business().await;
         let (probe, reply) = super::drain_probe();
         Some(
             async {

@@ -1642,15 +1642,16 @@ impl ThreadActorSystem {
         path: &str,
         watch_id: uuid::Uuid,
     ) -> Option<Result<(), crate::thread::error::MailboxError>> {
-        let mailbox = {
-            let registry = self.registry.read().unwrap();
-            let actor = registry.get(path)?.dynamic()?;
-            if actor.watches.common.id() != watch_id {
-                return None;
-            }
-            actor.mailbox.clone()
-        };
-        mailbox.drain_business().await
+        self.generation_mailbox(path, watch_id)?
+            .drain_business()
+            .await
+    }
+
+    /// The returned handle remains bound to this mailbox if the path is reused.
+    pub fn generation_mailbox(&self, path: &str, watch_id: uuid::Uuid) -> Option<Arc<dyn Mailbox>> {
+        let registry = self.registry.read().unwrap();
+        let actor = registry.get(path)?.dynamic()?;
+        (actor.watches.common.id() == watch_id).then(|| actor.mailbox.clone())
     }
 
     /// Stop an actor with the system's configured deadline. Concurrent callers

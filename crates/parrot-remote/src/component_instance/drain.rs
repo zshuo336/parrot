@@ -28,6 +28,12 @@ impl WireDrain {
         self.0.borrow().closed
     }
 
+    /// Once this is true, the sealed source can never admit another call.
+    pub fn is_drained(&self) -> bool {
+        let state = self.0.borrow();
+        state.closed && state.pending == 0 && !state.uncertain
+    }
+
     pub fn close(&self) {
         self.0.send_modify(|s| s.closed = true);
     }

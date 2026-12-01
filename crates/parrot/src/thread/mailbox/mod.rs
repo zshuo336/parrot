@@ -498,6 +498,12 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
     /// This must be synchronous and must wake producers waiting for capacity.
     fn seal(&self);
 
+    /// Close business admission without waiting for queued or running work.
+    /// Return true when the mailbox can retain this seal across retries.
+    async fn seal_business(&self) -> bool {
+        false
+    }
+
     /// Seal ordinary producers while keeping the worker live. A successful
     /// receipt means the worker processed a normal-lane probe after earlier
     /// work. Custom mailboxes can leave this capability unsupported.

@@ -1171,7 +1171,16 @@ impl NodeComponentExecutor {
                                 "forwarding admission is open",
                             )
                         }
-                        Some(ForwardingBarrier::Wait) => (),
+                        Some(ForwardingBarrier::SealRoots | ForwardingBarrier::WaitRoots)
+                            if !instance.actor.forwarding.is_drained() =>
+                        {
+                            return failed_v2(
+                                req_id,
+                                v2_err::DRAIN_TIMEOUT,
+                                "source forwarding is not drained",
+                            );
+                        }
+                        Some(_) => (),
                         None => instance.actor.close_admission(),
                     }
                 }
@@ -1183,6 +1192,30 @@ impl NodeComponentExecutor {
                     .collect()
             };
             if let Some(phase) = phase {
+                if matches!(
+                    phase,
+                    ForwardingBarrier::SealRoots | ForwardingBarrier::WaitRoots
+                ) {
+                    for (_, instance) in &selected {
+                        let operation = owner.root_retirement_barrier(instance, phase);
+                        match tokio::time::timeout_at(deadline, operation).await {
+                            Ok(Ok(())) => (),
+                            Ok(Err(detail)) => {
+                                return failed_v2(req_id, v2_err::COMPONENT_CHANGED, detail)
+                            }
+                            Err(_) => {
+                                return failed_v2(
+                                    req_id,
+                                    v2_err::DRAIN_TIMEOUT,
+                                    format!(
+                                        "root retirement deadline expired for {}",
+                                        instance.path
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
                 if phase == ForwardingBarrier::Wait {
                     for (_, instance) in &selected {
                         match tokio::time::timeout_at(deadline, instance.actor.forwarding.wait())
@@ -1215,6 +1248,42 @@ impl NodeComponentExecutor {
             owner.drain_instances(req_id, selected, deadline).await
         })
         .await
+    }
+
+    async fn root_retirement_barrier(
+        &self,
+        instance: &Instance,
+        phase: parrot_remote::admin_v2::ForwardingBarrier,
+    ) -> Result<(), String> {
+        use parrot_remote::admin_v2::ForwardingBarrier;
+        if instance.actor.retired_after_barrier() {
+            return Ok(());
+        }
+        let mailbox = instance
+            .actor
+            .root_watch
+            .and_then(|watch| self.ts.generation_mailbox(&instance.path, watch))
+            .ok_or_else(|| format!("cannot confirm the root mailbox for {}", instance.path))?;
+        if phase == ForwardingBarrier::SealRoots {
+            if !mailbox.seal_business().await {
+                return Err(format!(
+                    "root mailbox cannot seal admission for {}",
+                    instance.path
+                ));
+            }
+            instance.actor.close_admission();
+            return Ok(());
+        }
+        if !instance.actor.targets_closed() {
+            return Err(format!("root admission is open for {}", instance.path));
+        }
+        mailbox
+            .drain_business()
+            .await
+            .ok_or_else(|| format!("root mailbox cannot confirm drain for {}", instance.path))?
+            .map_err(|error| format!("drain {}: {error}", instance.path))?;
+        instance.actor.record_drain_barrier();
+        Ok(())
     }
 }
 

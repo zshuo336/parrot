@@ -10,6 +10,12 @@ use parrot_node::{
     configuration::NodeSettings, runtime::RunningNode, CounterActor, NGetTotal, NInc, NTotal,
 };
 use std::ffi::OsString;
+use tokio::sync::oneshot;
+
+struct Pause {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
 
 struct Tree;
 impl Actor for Tree {
@@ -21,6 +27,14 @@ impl Actor for Tree {
         ctx: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            let msg = match msg.downcast::<Pause>() {
+                Ok(gate) => {
+                    gate.entered.send(()).unwrap();
+                    gate.release.await.unwrap();
+                    return Ok(Box::new(NTotal(37)) as BoxedMessage);
+                }
+                Err(msg) => msg,
+            };
             if msg.is::<NGetTotal>() {
                 ctx.spawn_named_child_factory("branch", || Tree).await?;
             } else if msg.is::<NInc>() {
@@ -58,6 +72,16 @@ parrot_api::message::inventory::submit! {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manifest_targets_only_current_owned_descendants() {
+    exercise(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires scripts/check_release_routes_cross_host.py --scenario retirement and a second host"]
+async fn physical_root_retirement_waits_for_the_busy_dependency() {
+    exercise(true).await
+}
+
+async fn exercise(physical: bool) {
     use parrot_remote::component_instance::ComponentInstance;
     const LEAF: &str = "/user/tree/branch/leaf";
     let temp = Temp::new();
@@ -87,19 +111,26 @@ ca_path = "{base}/ca.pem"
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(host_config.clone().into_os_string()),
         "PARROT_ACTORS" => Some("".into()),
-        "PARROT_ADMIN_NODES" => Some("deploy.test".into()),
+        "PARROT_ADMIN_NODES" => Some("deploy.test,operator.test".into()),
         _ => None,
     })
     .unwrap();
     let node = RunningNode::start(&settings).await.unwrap();
     let endpoint = node.remote.local_addr().unwrap();
-    let (mut source, source_addr) = start_node(
-        &temp,
-        "second-node.test",
-        "tcp",
-        Some(&NodeAddr::tcp("tree.test", endpoint)),
-    )
-    .await;
+    let (mut source, source_addr) = if physical {
+        let address = external_peer(&temp, "second-node.test").await;
+        node.remote.connect(&address).await.unwrap();
+        (None, address)
+    } else {
+        let (child, address) = start_node(
+            &temp,
+            "second-node.test",
+            "tcp",
+            Some(&NodeAddr::tcp("tree.test", endpoint)),
+        )
+        .await;
+        (Some(child), address)
+    };
     let client = RemoteActorSystem::new(
         RemoteConfig::tcp("ordinary.test", None).with_mtls(ordinary, []),
         Arc::new(Empty),
@@ -138,11 +169,13 @@ artifact = { Props = { factory = "contract.tree" } }
 [[components]]
 name = "home"
 engine = "parrot"
+deps = ["tree"]
 placement = { role = "primary" }
 artifact = { Props = { factory = "deploy.echo" } }
 [[components]]
 name = "reader"
 engine = "parrot"
+deps = ["tree"]
 placement = { role = "secondary" }
 artifact = { Props = { factory = "deploy.echo" } }
 "#;
@@ -281,7 +314,140 @@ artifact = { Props = { factory = "deploy.echo" } }
         assert_ne!(first[&name], address);
         assert_eq!(read(address.connect(&client).unwrap()).await.unwrap(), 0);
     }
+    let observer = RemoteActorSystem::new(
+        RemoteConfig::tcp("operator.test", None).with_mtls(issue("operator.test"), []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    observer.start().await.unwrap();
+    observer.connect(&source_addr).await.unwrap();
+    observer
+        .connect(&NodeAddr::tcp("tree.test", endpoint))
+        .await
+        .unwrap();
+    let mut retire = publish.clone();
+    retire[0] = "retire".into();
+    verify_retirement(&node, &observer, &retire).await;
+    observer.shutdown().await.unwrap();
     client.shutdown().await.unwrap();
-    stop_node(&mut source, "descendant source").await;
+    if let Some(source) = &mut source {
+        stop_node(source, "descendant source").await;
+    }
     node.shutdown().await.unwrap();
+}
+
+async fn verify_retirement(
+    node: &RunningNode,
+    observer: &Arc<RemoteActorSystem>,
+    retire: &[OsString],
+) {
+    use parrot_api::address::ActorRef;
+    use parrot_node::{NEcho, NEchoed};
+    let peer = observer.component_peer("second-node.test").unwrap();
+    let path = observer
+        .remote_ref("parrot://second-node.test/user/reader")
+        .unwrap();
+    let spec = ComponentDeploy {
+        name: "reader".into(),
+        version: "1.0.0".into(),
+        artifact: AdminArtifactRef::Props {
+            factory: "deploy.echo".into(),
+        },
+        instances: AdminInstancePolicy::Singleton,
+        config: None,
+    };
+    let pinned = peer
+        .resolve_instance(spec, "/user/reader")
+        .await
+        .unwrap()
+        .connect(observer)
+        .unwrap();
+    let timeout = Duration::from_secs(2);
+    assert_eq!(
+        path.send(Box::new(NEcho(1)))
+            .await
+            .unwrap()
+            .downcast::<NEchoed>()
+            .unwrap()
+            .0,
+        1
+    );
+    assert_eq!(
+        pinned
+            .ask(Box::new(NEcho(2)), timeout)
+            .await
+            .unwrap()
+            .downcast::<NEchoed>()
+            .unwrap()
+            .0,
+        2
+    );
+    let tree = node.thread.get_actor_ref("/user/tree").unwrap();
+    let worker = tree.clone();
+    let (entered, started) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let pending = tokio::spawn(async move {
+        worker
+            .send(Box::new(Pause {
+                entered,
+                release: resume,
+            }))
+            .await
+    });
+    tokio::time::timeout(timeout, started)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Let the real retirement deadline expire with the dependency still busy.
+    let failure = manifest_wiring::deploy(retire).await.unwrap_err();
+    let primary = observer.component_peer("tree.test").unwrap();
+    let states = [
+        peer.status("/user/reader").await,
+        primary.status("/user/home").await,
+        primary.status("/user/tree").await,
+    ];
+    let ordinary = path
+        .send_with_timeout(Box::new(NEcho(3)), Some(timeout))
+        .await;
+    let generation = pinned.ask(Box::new(NEcho(4)), timeout).await;
+    let local = tree.deliver(Box::new(NGetTotal)).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        pending
+            .await
+            .unwrap()
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        37
+    );
+    for rows in states {
+        assert!(
+            matches!(&rows, Ok(rows) if matches!(rows.as_slice(), [row] if row.state == "draining")),
+            "all roots must remain present and sealed while a dependency is busy: {rows:?}"
+        );
+    }
+    assert!(
+        failure.contains("root retirement deadline expired for /user/tree"),
+        "{failure}"
+    );
+    assert!(matches!(local, Err(ActorError::Stopped)), "{local:?}");
+    assert!(matches!(ordinary, Err(ActorError::Stopped)), "{ordinary:?}");
+    assert!(
+        matches!(generation, Err(ActorError::ActorNotFound(_))),
+        "{generation:?}"
+    );
+    manifest_wiring::deploy(retire).await.unwrap();
+    for (host, name) in [(&peer, "reader"), (&primary, "tree"), (&primary, "home")] {
+        assert!(matches!(
+            host.status(&format!("/user/{name}")).await,
+            Err(parrot_remote::RemoteError::AdminRejected {
+                code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                ..
+            })
+        ));
+    }
+    println!("three roots on two hosts remained sealed after drain timeout; old direct, pinned and local references rejected; pending handler returned 37; retry retired all roots");
 }

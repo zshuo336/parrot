@@ -112,6 +112,37 @@ fn issue_credentials(temp: &Temp) -> impl Fn(&str) -> parrot_remote::tls::TlsCon
     }
 }
 
+async fn external_peer(temp: &Temp, name: &str) -> NodeAddr {
+    let exchange = PathBuf::from(std::env::var_os("PARROT_NATIVE_PEER_EXCHANGE").unwrap());
+    for file in [
+        "ca.pem".to_string(),
+        format!("{name}.crt"),
+        format!("{name}.key"),
+    ] {
+        std::fs::copy(temp.0.join(&file), exchange.join(file)).unwrap();
+    }
+    std::fs::write(exchange.join("ready"), b"ready").unwrap();
+    let port = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            match std::fs::read_to_string(exchange.join("port")) {
+                Ok(port) => break port.trim().parse::<u16>().unwrap(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("read forwarded endpoint: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("external native node did not start");
+    NodeAddr {
+        node_id: name.into(),
+        identity_is_explicit: true,
+        scheme: "tcp".into(),
+        addr: ([127, 0, 0, 1], port).into(),
+    }
+}
+
 async fn authenticated_process(scheme: &str) {
     let temp = Temp::new();
     let credentials = issue_credentials(&temp);

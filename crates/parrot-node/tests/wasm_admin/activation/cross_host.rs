@@ -5,7 +5,6 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires scripts/check_release_routes_cross_host.py and a second host"]
 async fn fixed_entry_switches_between_physical_hosts() {
-    let exchange = PathBuf::from(std::env::var_os("PARROT_NATIVE_PEER_EXCHANGE").unwrap());
     assert!(std::env::var_os("PARROT_TEST_APP_BINARY").is_some());
     let temp = Temp::new();
     let issue = issue_credentials(&temp);
@@ -13,29 +12,7 @@ async fn fixed_entry_switches_between_physical_hosts() {
     issue("second-node.test");
     issue("deploy.test");
     let ordinary = issue("ordinary.test");
-    for file in ["ca.pem", "wasm-node.test.crt", "wasm-node.test.key"] {
-        std::fs::copy(temp.0.join(file), exchange.join(file)).unwrap();
-    }
-    std::fs::write(exchange.join("ready"), b"ready").unwrap();
-    let port = tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            match std::fs::read_to_string(exchange.join("port")) {
-                Ok(port) => break port.trim().parse::<u16>().unwrap(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) => panic!("read forwarded endpoint: {e}"),
-            }
-        }
-    })
-    .await
-    .expect("external native node did not start");
-    let native = NodeAddr {
-        node_id: "wasm-node.test".into(),
-        identity_is_explicit: true,
-        scheme: "tcp".into(),
-        addr: ([127, 0, 0, 1], port).into(),
-    };
+    let native = external_peer(&temp, "wasm-node.test").await;
     let (mut node, entry) = start_node(&temp, "second-node.test", "tcp", Some(&native)).await;
     let business = RemoteActorSystem::new(
         RemoteConfig::tcp("ordinary.test", Some("127.0.0.1:0".parse().unwrap()))

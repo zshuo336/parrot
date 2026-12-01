@@ -197,12 +197,17 @@ impl Mailbox for SpscRingbufMailbox {
         self.enqueue(msg, strategy, false).await
     }
 
-    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+    async fn seal_business(&self) -> bool {
         {
             let _producer = notification::lock(&self.producer).await;
             self.business_sealed.store(true, Ordering::Relaxed);
         }
         notification::all(&self.capacity_notify);
+        true
+    }
+
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        self.seal_business().await;
         let (probe, reply) = super::drain_probe();
         Some(
             async {

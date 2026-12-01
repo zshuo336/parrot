@@ -630,9 +630,13 @@ impl AppSupervisor {
             }
             prepared.extend(selected);
         }
-        if components.len() > 1 {
-            use parrot_remote::admin_v2::ForwardingBarrier::{Seal, Wait};
-            for phase in [Seal, Wait] {
+        if components.len() > 1
+            || components
+                .iter()
+                .any(|spec| spec.instances.instance_count() > 1)
+        {
+            use parrot_remote::admin_v2::ForwardingBarrier::{Seal, SealRoots, Wait, WaitRoots};
+            for phase in [Seal, Wait, SealRoots, WaitRoots] {
                 for (spec, node, receipt) in &prepared {
                     self.require_current()?;
                     receipt
