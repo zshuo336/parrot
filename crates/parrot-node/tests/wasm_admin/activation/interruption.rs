@@ -55,6 +55,11 @@ pub(super) async fn exercise(
     let spec = plan
         .deploy_payload(manifest.component("counter").unwrap())
         .unwrap();
+    let retirement = counter
+        .prepare_retirement(spec.clone())
+        .await
+        .unwrap()
+        .unwrap();
     let source = counter.resolve_wiring_source(spec.clone()).await.unwrap();
     let old = counter
         .resolve_wire_target(spec.clone(), "/user/counter", &source.node)
@@ -125,6 +130,24 @@ pub(super) async fn exercise(
         serde_json::json!(["counter", "reader"])
     );
     let decision = serde_json::from_value(load()["activation"]["id"].clone()).unwrap();
+    let pending = std::fs::read(journal.join("stage.json")).unwrap();
+    let mut retire = args.clone();
+    retire[0] = "retire".into();
+    let error = deploy(&retire).await.unwrap_err();
+    assert!(error.contains("finish the pending activation"), "{error}");
+    let error = retirement
+        .retire(Duration::from_secs(3))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("held for activation"), "{error}");
+    let separate = deploy(&retire[..7]).await.unwrap_err();
+    assert!(
+        separate.contains("counter on wasm-node.test: wiring is held for activation"),
+        "{separate}"
+    );
+    assert_eq!(std::fs::read(journal.join("stage.json")).unwrap(), pending);
+    println!("retirement refused: pending journal, previously issued SDK receipt, independent manifest preflight");
     let next_target = reader
         .resolve_wire_target(
             plan.deploy_payload(manifest.component("reader").unwrap())

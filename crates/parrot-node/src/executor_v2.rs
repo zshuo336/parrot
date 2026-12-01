@@ -820,6 +820,9 @@ impl NodeComponentExecutor {
         if selected.is_empty() {
             return not_found(req_id, &prefix);
         }
+        for (_, instance) in &selected {
+            instance.actor.forwarding.close();
+        }
         self.drain_instances(req_id, selected, deadline).await
     }
 
@@ -831,9 +834,6 @@ impl NodeComponentExecutor {
     ) -> R {
         let (mut drained, mut aborted) = (0, 0);
         let mut disposal_errors = Vec::new();
-        for (_, instance) in &selected {
-            instance.actor.forwarding.close();
-        }
         for (component, instance) in selected.into_iter().rev() {
             // A real actor control message acknowledges preceding queued work
             // AND its currently executing handler. Queue length cannot do this.
@@ -1282,6 +1282,17 @@ impl ComponentExecutor for NodeComponentExecutor {
                         "deployment generation changed",
                     );
                 }
+                if entry.wiring_barrier.held {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "wiring is held for activation",
+                    );
+                }
+                // Serialize retirement admission with Hold's source-ready check.
+                for instance in &entry.instances {
+                    instance.actor.forwarding.close();
+                }
                 entry
                     .instances
                     .iter()
@@ -1329,18 +1340,21 @@ impl ComponentExecutor for NodeComponentExecutor {
         .await
     }
     async fn status(&self, req_id: u64, prefix: &str) -> R {
-        // Earlier Nodes return COMPONENT_NOT_FOUND for this reserved selector.
-        if let Some(name) = prefix.strip_prefix("/_wiring/managed/") {
+        if let Some((kind, name)) = prefix
+            .strip_prefix("/_wiring/")
+            .and_then(|p| p.split_once('/'))
+        {
             let records = self.owner.records.lock().unwrap();
-            return match records
-                .get(name)
-                .filter(|entry| entry.wires.values().any(|b| b.managed))
-            {
+            return match records.get(name).filter(|entry| match kind {
+                "held" => entry.wiring_barrier.held,
+                "managed" => entry.wires.values().any(|b| b.managed),
+                _ => false,
+            }) {
                 Some(entry) => R::Status {
                     req_id,
                     states: vec![ComponentStateReport {
                         path: prefix.into(),
-                        state: "managed".into(),
+                        state: kind.into(),
                         version: entry.command.version.clone(),
                     }],
                 },

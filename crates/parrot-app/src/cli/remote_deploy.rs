@@ -211,6 +211,14 @@ pub(super) async fn execute(
     } else {
         None
     };
+    #[cfg(unix)]
+    if matches!(command, Command::Retire)
+        && journal
+            .as_ref()
+            .is_some_and(journal::Journal::has_pending_activation)
+    {
+        return Err("finish the pending activation before retiring this release".into());
+    }
     let mut supervisor = AppSupervisor::new(
         manifest,
         Arc::new(MemStateStore::default()),

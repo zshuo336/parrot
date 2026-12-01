@@ -19,7 +19,7 @@ enum Publication {
 pub(super) struct WiringBarrier {
     sequence: u64,
     digest: Option<[u8; 32]>,
-    held: bool,
+    pub(super) held: bool,
 }
 
 struct PreparedAlias<'a> {

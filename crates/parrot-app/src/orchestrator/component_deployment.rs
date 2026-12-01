@@ -565,6 +565,13 @@ impl AppSupervisor {
                     .await
                     .map_err(|e| format!("inspect {} on {node}: {e}", spec.name))?;
                 if let Some(receipt) = receipt {
+                    let held = format!("/_wiring/held/{}", spec.name);
+                    if !observed_cohort(peer.status(&held).await)?.is_empty() {
+                        return Err(format!(
+                            "{} on {node}: wiring is held for activation",
+                            spec.name
+                        ));
+                    }
                     if generations.is_some_and(|g| g[&spec.name] != receipt.generation()) {
                         return Err(format!(
                             "{} on {node} has changed generation since staging",
