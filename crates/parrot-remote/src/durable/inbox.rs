@@ -11,6 +11,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+mod migration_tests;
 mod snapshot;
 mod unwind;
 use unwind::{drop_catching, Transition};
@@ -88,6 +90,14 @@ pub struct InboxSnapshot {
     pub retired_streams: usize,
     pub closed: bool,
     pub terminal_error: Option<InboxError>,
+}
+/// A handler's opt-in upgrade for explicitly recognized older business state.
+/// Both functions must be pure. A successful validation identifies the current
+/// format, including on restart after an uncertain migration write.
+#[derive(Clone, Copy)]
+pub struct InboxStateMigration {
+    pub validate: fn(&[u8]) -> Result<(), String>,
+    pub convert: fn(&[u8]) -> Result<Bytes, String>,
 }
 struct Delivery {
     message: DurableEnvelope,
@@ -286,6 +296,24 @@ impl TransactionalInbox {
     where
         F: Fn(&[u8], &DurableEnvelope) -> Result<Bytes, String> + Send + 'static,
     {
+        Self::open_with_migration(directory, node, path, initial, limits, None, transition)
+    }
+
+    /// Upgrade committed state under the same owner lock as message recovery,
+    /// before the inbox is published. An admitted message in the older schema
+    /// must first be settled by a handler that can interpret that state.
+    pub fn open_with_migration<'a, F>(
+        directory: impl Into<PathBuf> + 'a,
+        node: &'a str,
+        path: &'a str,
+        initial: Bytes,
+        limits: InboxLimits,
+        migration: Option<InboxStateMigration>,
+        transition: F,
+    ) -> impl std::future::Future<Output = Result<Self, InboxError>> + 'a
+    where
+        F: Fn(&[u8], &DurableEnvelope) -> Result<Bytes, String> + Send + 'static,
+    {
         // Take protected ownership before returning a future: cancellation before
         // its first poll must not run an unguarded user callback destructor.
         let mut transition = Transition::new(transition);
@@ -322,8 +350,14 @@ impl TransactionalInbox {
                 .name("parrot-inbox".into())
                 .spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(schema) = migration {
+                            (schema.validate)(&initial).map_err(InboxError::Invalid)?;
+                        }
                         let (mut store, pending) =
                             Store::open(directory, node, path, initial, limits)?;
+                        if let Some(schema) = migration {
+                            store.migrate_state(schema, pending.is_some())?;
+                        }
                         if let Some(pending) = pending {
                             let saved = store.prepare(&pending.message)?.ok_or_else(|| {
                                 InboxError::Storage("pending sequence already committed".into())
@@ -527,6 +561,31 @@ fn inbox_owner(directory: &Path, main: &Path) -> Result<WalOwner, InboxError> {
 }
 
 impl Store {
+    fn migrate_state(
+        &mut self,
+        schema: InboxStateMigration,
+        pending: bool,
+    ) -> Result<(), InboxError> {
+        if (schema.validate)(&self.saved.state).is_ok() {
+            return Ok(());
+        }
+        if pending {
+            return Err(InboxError::Invalid(
+                "recover the admitted message with its previous handler before migration".into(),
+            ));
+        }
+        let state = (schema.convert)(&self.saved.state).map_err(InboxError::Invalid)?;
+        if state.len() > self.limits.max_state_bytes {
+            return Err(InboxError::Capacity);
+        }
+        (schema.validate)(&state).map_err(InboxError::Invalid)?;
+        let mut saved = self.saved.clone();
+        saved.state = Bytes::copy_from_slice(&state);
+        self.write(&saved, snapshot::Write::Migrate)?;
+        self.saved = saved;
+        Ok(())
+    }
+
     fn open(
         directory: PathBuf,
         node: String,

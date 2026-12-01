@@ -22,6 +22,7 @@ pub(super) enum Write<'a> {
     Commit,
     Reject,
     Retire,
+    Migrate,
 }
 
 impl Write<'_> {
@@ -49,6 +50,7 @@ impl Write<'_> {
             Self::Commit => ("inbox.file_sync", "inbox.directory_sync"),
             Self::Reject => ("inbox.reject_file_sync", "inbox.reject_directory_sync"),
             Self::Retire => ("inbox.retire_file_sync", "inbox.retire_directory_sync"),
+            Self::Migrate => ("inbox.migrate_file_sync", "inbox.migrate_directory_sync"),
         }
     }
 }

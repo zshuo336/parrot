@@ -815,7 +815,7 @@ pub use envelope::{DurableEnvelope, DURABLE_KEY, DURABLE_RECEIPT_KEY};
 mod inbox;
 pub use inbox::{
     DurableReceiver, InboxCompletion, InboxError, InboxHandle, InboxLimits, InboxSnapshot,
-    StreamRetirement, TransactionalInbox,
+    InboxStateMigration, StreamRetirement, TransactionalInbox,
 };
 
 mod outbox;

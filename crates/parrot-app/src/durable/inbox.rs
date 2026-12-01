@@ -2,7 +2,8 @@
 //! Application inbox declarations and the packaged counter transition.
 use bytes::Bytes;
 use parrot_remote::durable::{
-    DurableEnvelope, InboxError, InboxLimits, StreamRetirement, TransactionalInbox,
+    DurableEnvelope, InboxError, InboxLimits, InboxStateMigration, StreamRetirement,
+    TransactionalInbox,
 };
 use std::path::{Path, PathBuf};
 
@@ -101,6 +102,15 @@ pub struct InboxHandler {
 }
 parrot_api::message::inventory::collect!(InboxHandler);
 
+/// Register alongside a target handler that can distinguish its current state
+/// format from all supported prior formats. Reject unrecognized input and keep
+/// conversion free of external effects: the host may retry it after a crash.
+pub struct InboxHandlerMigration {
+    pub handler: &'static str,
+    pub convert: fn(&[u8]) -> Result<Bytes, String>,
+}
+parrot_api::message::inventory::collect!(InboxHandlerMigration);
+
 impl InboxHandler {
     pub fn named(name: &str) -> Result<&'static Self, String> {
         let mut found =
@@ -121,12 +131,25 @@ impl InboxHandler {
         path: &str,
     ) -> Result<TransactionalInbox, InboxError> {
         (self.validate_state)(self.initial).map_err(InboxError::Invalid)?;
-        let inbox = TransactionalInbox::open(
+        let mut migrations = parrot_api::message::inventory::iter::<InboxHandlerMigration>()
+            .filter(|migration| migration.handler == self.name);
+        let migration = migrations.next().map(|entry| InboxStateMigration {
+            validate: self.validate_state,
+            convert: entry.convert,
+        });
+        if migrations.next().is_some() {
+            return Err(InboxError::Invalid(format!(
+                "ambiguous state migration for {}",
+                self.name
+            )));
+        }
+        let inbox = TransactionalInbox::open_with_migration(
             directory,
             node,
             path,
             Bytes::from_static(self.initial),
             InboxLimits::default(),
+            migration,
             move |prior, message| {
                 (self.validate_state)(prior)?;
                 let next = (self.apply)(prior, message)?;

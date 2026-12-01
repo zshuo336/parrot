@@ -31,6 +31,101 @@ parrot_api::message::inventory::submit! { InboxHandler {
     },
 }}
 
+parrot_api::message::inventory::submit! { InboxHandler {
+    name: "test.journal.v2", initial: b"v2:",
+    validate_state: |bytes| bytes.starts_with(b"v2:").then_some(()).ok_or("expected v2 journal".into()),
+    apply: |state, message| {
+        let mut next = state.to_vec();
+        next.extend_from_slice(&message.payload);
+        Ok(next.into())
+    },
+}}
+
+parrot_api::message::inventory::submit! { parrot_app::durable::inbox::InboxHandlerMigration {
+    handler: "test.journal.v2",
+    convert: |bytes| {
+        let entries = bytes.strip_prefix(b"journal:").ok_or("unknown journal format")?;
+        Ok([b"v2:".as_slice(), entries].concat().into())
+    },
+}}
+
+#[tokio::test]
+async fn manifest_upgrade_preserves_business_state_and_sender_watermarks() {
+    let s = Scratch::new();
+    let id = unique();
+    let engine = ThreadActorSystem::shared(Default::default());
+    let routes = Arc::new(GatewayRoutes::default());
+    let lookup = Arc::new(ApplicationLookup {
+        ts: engine.clone(),
+        routes: routes.clone(),
+    });
+    let remote = RemoteActorSystem::new(RemoteConfig::mem(&id), lookup.clone()).unwrap();
+    remote.start().await.unwrap();
+    let spawner = ThreadPropsSpawner::with_remote(engine.clone(), remote.clone())
+        .with_application_routes(routes);
+    let deployer = LocalDeployer {
+        topology: &LocalTopology,
+        gateway_factory: &NoGateway,
+        parrot_spawner: &spawner,
+    };
+    let directory = s.0.join("inbox");
+    let path = "/user/orders";
+    let message = |session: &str, sequence, bytes: &'static [u8]| DurableEnvelope {
+        source: "writer".into(),
+        session: session.into(),
+        receiver: id.clone(),
+        path: path.into(),
+        sequence,
+        type_key: "append".into(),
+        payload: Bytes::from_static(bytes),
+    };
+    let mut ctx = AssemblingContext::new();
+    let mut v1 = inbox_manifest(&s, "test.journal.v1");
+    v1.config_overlay = None;
+    let p = plan(&v1, &LocalTopology).unwrap();
+    ctx.assemble(&p, &deployer, &v1, &Default::default())
+        .await
+        .unwrap();
+    let old = lookup.durable_receiver(path).unwrap();
+    old.receive(message("archived", 1, b"A")).await.unwrap();
+    old.receive(message("current", 1, b"B")).await.unwrap();
+    let target = InboxHandler::named("test.journal.v2").unwrap();
+    assert!(target.open(&directory, &id, path).await.is_err());
+    ctx.teardown(&deployer).await.unwrap();
+
+    let mut v2 = inbox_manifest(&s, target.name);
+    v2.version = "2.0.0".into();
+    v2.config_overlay = None;
+    let retire: toml::Table =
+        toml::from_str("retire_streams=[{source='writer',session='archived',through=1}]").unwrap();
+    v1.components[0].config.as_mut().unwrap().extend(retire);
+    let p = plan(&v1, &LocalTopology).unwrap();
+    ctx.assemble(&p, &deployer, &v1, &Default::default())
+        .await
+        .unwrap();
+    ctx.teardown(&deployer).await.unwrap();
+    let p = plan(&v2, &LocalTopology).unwrap();
+    ctx.assemble(&p, &deployer, &v2, &Default::default())
+        .await
+        .unwrap();
+    let new = lookup.durable_receiver(path).unwrap();
+    new.receive(message("archived", 1, b"A")).await.unwrap();
+    new.receive(message("current", 1, b"B")).await.unwrap();
+    assert!(new.receive(message("archived", 2, b"X")).await.is_err());
+    new.receive(message("current", 2, b"C")).await.unwrap();
+    ctx.teardown(&deployer).await.unwrap();
+    let mut reopened = target.open(&directory, &id, path).await.unwrap();
+    let view = reopened.handle().snapshot();
+    assert_eq!(view.state.as_ref(), b"v2:ABC");
+    assert_eq!(
+        (view.revision, view.streams, view.retired_streams),
+        (3, 1, 1)
+    );
+    reopened.close().await.unwrap();
+    remote.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
+
 #[tokio::test]
 async fn app_inbox_rolls_back_its_route_and_storage_owner_on_failed_assembly() {
     let s = Scratch::new();
