@@ -35,6 +35,18 @@ struct WireUpdate {
     replacing: usize,
 }
 
+impl WireUpdate {
+    fn preserves_bindings(&self, entry: &super::Deployment) -> bool {
+        self.bindings.len() == self.replacing
+            && self.bindings.iter().all(|(path, binding)| {
+                entry
+                    .wires
+                    .get(path)
+                    .is_some_and(|old| old.id == binding.id)
+            })
+    }
+}
+
 pub(super) struct Binding {
     pub(super) managed: bool,
     id: uuid::Uuid,
@@ -281,14 +293,13 @@ impl NodeComponentExecutor {
                     return Err("wiring is held by a different activation")
                 }
                 Publication::Apply if barrier.held => return Err("wiring is held for activation"),
+                Publication::Apply
+                    if managed && barrier.sequence != 0 && !update.preserves_bindings(entry) =>
+                {
+                    return Err("managed wiring requires an ordered activation")
+                }
                 Publication::Publish(_, _)
-                    if !barrier.held
-                        && update.addresses.values().any(|address| {
-                            entry
-                                .wires
-                                .get(&address.path)
-                                .is_none_or(|wire| wire.id.as_bytes() != &address.generation)
-                        }) =>
+                    if !barrier.held && !update.preserves_bindings(entry) =>
                 {
                     return Err("published wiring changed since activation")
                 }
@@ -318,9 +329,6 @@ impl NodeComponentExecutor {
                         };
                     }
                     continue;
-                }
-                if matches!(action, Publication::Apply) && managed {
-                    barrier.digest = None;
                 }
                 barrier.held = false;
                 if managed {

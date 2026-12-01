@@ -114,7 +114,7 @@ pub(super) async fn exercise(
         "second source still serves a version after controller interruption"
     );
     assert!(counter
-        .reconcile_wiring(previous)
+        .reconcile_wiring(previous.clone())
         .await
         .unwrap_err()
         .to_string()
@@ -189,6 +189,42 @@ pub(super) async fn exercise(
     assert_eq!(receipt.len(), 3);
     assert!(load().get("activation").is_none());
     use parrot_remote::admin_v2::WiringPhase;
+    let prior_value = switch::call(&entry, "counter", &[]).await.unwrap();
+    assert_eq!(prior_value, 0u64.to_le_bytes());
+    let late = counter.reconcile_wiring(previous).await;
+    let value = switch::call(&entry, "counter", &[]).await.unwrap();
+    assert_eq!(
+        value, prior_value,
+        "late controller redirected the live entry"
+    );
+    assert!(late
+        .unwrap_err()
+        .to_string()
+        .contains("requires an ordered activation"));
+    let mut clear = group.clone();
+    clear[0].aliases.clear();
+    let error = counter
+        .reconcile_node_wiring(&clear, false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("requires an ordered activation"),
+        "{error}"
+    );
+    let same = counter.reconcile_node_wiring(&group, false).await.unwrap();
+    assert_eq!(
+        same["counter:/user/reverse"],
+        receipt["counter:/user/reverse"]
+    );
+    // The unordered no-op must retain the decision receipt for a recovering controller.
+    assert_eq!(
+        counter
+            .activate_node_wiring(&group, decision, WiringPhase::Publish)
+            .await
+            .unwrap(),
+        same
+    );
+    println!("late replacement and clear refused; fixed entry still reads 0; independent counter reads 13; matching replay preserved the decision");
     counter
         .activate_node_wiring(&group, decision, WiringPhase::Hold)
         .await
