@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub(super) struct ReferenceOwner {
+    pub(super) forwarding: parrot_remote::component_instance::WireDrain,
     path: String,
     value: Option<Arc<dyn ActorRef>>,
     drain_barrier: AtomicBool,
@@ -11,6 +12,7 @@ pub(super) struct ReferenceOwner {
 impl ReferenceOwner {
     pub(super) fn new(path: String, value: Arc<dyn ActorRef>) -> Arc<Self> {
         Arc::new(Self {
+            forwarding: Default::default(),
             path,
             value: Some(value),
             drain_barrier: AtomicBool::new(false),

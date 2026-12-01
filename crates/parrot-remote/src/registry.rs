@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::component_instance::{WireCall, WireDrain};
 use crate::error::RemoteError;
 use crate::transport::{FrameSender, LATE_REPLY_DROPPED};
 
@@ -31,6 +32,7 @@ pub struct CallbackRegistry {
 }
 
 struct CallbackSlot {
+    wire: Option<Arc<WireCall>>,
     tx: tokio::sync::oneshot::Sender<ReplyPayload>,
     node: String,
     connection: Option<FrameSender>,
@@ -40,6 +42,7 @@ struct CallbackSlot {
 impl CallbackSlot {
     fn notify(self, payload: Option<ReplyPayload>) {
         let Self {
+            wire,
             tx,
             node,
             connection,
@@ -52,7 +55,7 @@ impl CallbackSlot {
             }
             None => drop(tx),
         });
-        cleanup.dispose((node, connection, identity));
+        cleanup.dispose((node, connection, identity, wire));
     }
 }
 
@@ -74,13 +77,26 @@ pub static WRONG_REPLY_SOURCE: AtomicU64 = AtomicU64::new(0);
 
 /// Removes an outstanding callback on success, error, timeout, or cancellation.
 pub(crate) struct PendingCallback<'a> {
+    wire: Option<Arc<WireCall>>,
     registry: &'a CallbackRegistry,
     cid: u64,
     identity: Arc<()>,
 }
+impl PendingCallback<'_> {
+    pub(crate) fn mark_queued(&self) {
+        if let Some(call) = &self.wire {
+            call.mark_queued();
+        }
+    }
+}
 
 impl Drop for PendingCallback<'_> {
     fn drop(&mut self) {
+        // The caller can stop waiting while the target still owns the work.
+        // Keep its bounded slot until a physical reply or disconnect.
+        if self.wire.as_ref().is_some_and(|call| call.queued()) {
+            return;
+        }
         let mut slots = self.registry.slots.lock().unwrap();
         let removed = if slots
             .get(&self.cid)
@@ -125,7 +141,7 @@ impl CallbackRegistry {
         node: impl Into<String>,
         tx: tokio::sync::oneshot::Sender<ReplyPayload>,
     ) -> Result<(), RemoteError> {
-        self.insert_slot(cid, node, tx, None).map(|_| ())
+        self.insert_slot(cid, node, tx, None, None).map(|_| ())
     }
 
     pub fn insert_on(
@@ -135,7 +151,7 @@ impl CallbackRegistry {
         tx: tokio::sync::oneshot::Sender<ReplyPayload>,
         connection: &FrameSender,
     ) -> Result<(), RemoteError> {
-        self.insert_slot(cid, node, tx, Some(connection.clone()))
+        self.insert_slot(cid, node, tx, Some(connection.clone()), None)
             .map(|_| ())
     }
 
@@ -145,6 +161,7 @@ impl CallbackRegistry {
         node: impl Into<String>,
         tx: tokio::sync::oneshot::Sender<ReplyPayload>,
         connection: Option<FrameSender>,
+        wire: Option<Arc<WireCall>>,
     ) -> Result<Arc<()>, RemoteError> {
         let cleanup = crate::ingress::unwind::Cleanup::default();
         let mut tx = cleanup.owned(tx);
@@ -170,6 +187,7 @@ impl CallbackRegistry {
         slots.insert(
             cid,
             CallbackSlot {
+                wire,
                 tx: tx.take(),
                 node,
                 connection,
@@ -193,11 +211,31 @@ impl CallbackRegistry {
         ),
         RemoteError,
     > {
+        self.register_forward_on(cid, node, connection, None)
+    }
+
+    pub(crate) fn register_forward_on(
+        &self,
+        cid: u64,
+        node: impl Into<String>,
+        connection: &FrameSender,
+        drain: Option<(&WireDrain, bool)>,
+    ) -> Result<
+        (
+            tokio::sync::oneshot::Receiver<ReplyPayload>,
+            PendingCallback<'_>,
+        ),
+        RemoteError,
+    > {
+        let wire = drain
+            .map(|(gate, completion)| gate.admit(completion))
+            .transpose()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let identity = self.insert_slot(cid, node, tx, Some(connection.clone()))?;
+        let identity = self.insert_slot(cid, node, tx, Some(connection.clone()), wire.clone())?;
         Ok((
             rx,
             PendingCallback {
+                wire,
                 registry: self,
                 cid,
                 identity,
@@ -244,6 +282,9 @@ impl CallbackRegistry {
         }
         let slot = slots.remove(&cid).expect("slot checked under lock");
         drop(slots);
+        if let Some(call) = &slot.wire {
+            call.observe_reply(&payload);
+        }
         slot.notify(Some(payload));
         true
     }
@@ -443,6 +484,57 @@ mod tests {
             futures::executor::block_on(rx).unwrap(),
             ReplyPayload::Ok(_, _)
         ));
+    }
+
+    #[tokio::test]
+    async fn source_wire_drain_distinguishes_target_receipts_from_local_failure() {
+        let (peer, _rx) = connection("target");
+        let (other, _other_rx) = connection("target");
+        for outcome in ["not-sent", "late-reply", "disconnect", "invalid-ack"] {
+            let registry = CallbackRegistry::new(1);
+            let drain = WireDrain::default();
+            let (rx, pending) = registry
+                .register_forward_on(1, "target", &peer, Some((&drain, true)))
+                .unwrap();
+            if outcome != "not-sent" {
+                pending.mark_queued();
+            }
+            drop((rx, pending));
+            drain.close();
+            assert!(registry
+                .register_forward_on(2, "target", &peer, Some((&drain, true)))
+                .is_err());
+            if outcome != "not-sent" {
+                assert_eq!(registry.len(), 1);
+                let receipt = || {
+                    ReplyPayload::Ok(
+                        bytes::Bytes::new(),
+                        crate::frame::TELL_COMPLETION_KEY.into(),
+                    )
+                };
+                assert!(!registry.complete_from(1, receipt(), &other));
+                assert!(futures::FutureExt::now_or_never(drain.wait()).is_none());
+                match outcome {
+                    "late-reply" => assert!(registry.complete_from(1, receipt(), &peer)),
+                    "disconnect" => assert_eq!(
+                        registry.fail_connection(&peer, crate::ErrCode::ConnectionLost, "closed"),
+                        1
+                    ),
+                    "invalid-ack" => assert!(registry.complete_from(
+                        1,
+                        ReplyPayload::Ok(bytes::Bytes::new(), "wrong".into()),
+                        &peer
+                    )),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(registry.len(), 0);
+            assert_eq!(
+                drain.wait().await,
+                matches!(outcome, "not-sent" | "late-reply"),
+                "{outcome}"
+            );
+        }
     }
 
     #[test]

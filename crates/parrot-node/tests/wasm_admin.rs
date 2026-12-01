@@ -133,9 +133,11 @@ async fn authenticated_process(scheme: &str) {
         }
     }
     reconcile_placement(&client, &unauthorized, &temp, [&address, &second_address]).await;
+    #[cfg(unix)]
+    exercise_wire_drain(&client, &unauthorized, child.id().unwrap()).await;
     exercise_admin(&client, &unauthorized).await;
     let stale = client.component_peer("second-node.test").unwrap();
-    stop_node(&mut second_child).await;
+    stop_node(&mut second_child, "original source").await;
     let (mut replacement, replacement_address) =
         start_node(&temp, "second-node.test", scheme, Some(&address)).await;
     tokio::time::timeout(
@@ -166,8 +168,8 @@ async fn authenticated_process(scheme: &str) {
     );
     unauthorized.shutdown().await.unwrap();
     client.shutdown().await.unwrap();
-    stop_node(&mut child).await;
-    stop_node(&mut replacement).await;
+    stop_node(&mut replacement, "replacement source").await;
+    stop_node(&mut child, "target").await;
 }
 
 async fn start_node(
@@ -182,7 +184,9 @@ async fn start_node(
         r#"
 [remote.security.actor_acl]
 "/user/counter" = ["operator.test", "second-node.test"]
+"/user/drain-target" = ["operator.test", "second-node.test"]
 "/wiring/reader/count" = ["ordinary.test"]
+"/wiring/drain-source/count" = ["ordinary.test"]
 "/user/reader" = ["operator.test"]
 "/user/wasm-service-2026-0" = ["operator.test"]
 "/user/wasm-service-2026-1" = ["operator.test", "ordinary.test"]
@@ -396,7 +400,7 @@ async fn exercise_admin(client: &Arc<RemoteActorSystem>, unauthorized: &Arc<Remo
         .unwrap();
 }
 
-async fn stop_node(child: &mut tokio::process::Child) {
+async fn stop_node(child: &mut tokio::process::Child, name: &str) {
     #[cfg(unix)]
     {
         assert!(tokio::process::Command::new("kill")
@@ -405,15 +409,18 @@ async fn stop_node(child: &mut tokio::process::Child) {
             .await
             .unwrap()
             .success());
-        assert!(tokio::time::timeout(Duration::from_secs(15), child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
             .await
-            .unwrap()
-            .unwrap()
-            .success());
+            .unwrap_or_else(|_| panic!("Node shutdown timed out: {name}"))
+            .unwrap();
+        assert!(status.success(), "{name}: {status}");
     }
     #[cfg(not(unix))]
     {
-        child.kill().await.unwrap();
+        child
+            .kill()
+            .await
+            .unwrap_or_else(|error| panic!("stop {name}: {error}"));
         child.wait().await.unwrap();
     }
 }
@@ -915,6 +922,108 @@ async fn exercise_component_wire(
 #[tokio::test]
 async fn mtls_tcp_node_admin_deploys_real_wasm_and_preserves_component_ownership() {
     authenticated_process("tcp").await;
+}
+
+#[cfg(unix)]
+async fn exercise_wire_drain(
+    controller: &Arc<RemoteActorSystem>,
+    business: &Arc<RemoteActorSystem>,
+    target_pid: u32,
+) {
+    use parrot_remote::component_instance::ComponentWire;
+    async fn signal(pid: u32, action: &str) {
+        assert!(tokio::process::Command::new("kill")
+            .args([action, &pid.to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success());
+    }
+    let source = controller.component_peer("second-node.test").unwrap();
+    let target = controller.component_peer("wasm-node.test").unwrap();
+    let mut spec = component();
+    spec.instances = AdminInstancePolicy::Singleton;
+    spec.name = "drain-source".into();
+    source.deploy(spec.clone()).await.unwrap();
+    let source_address = source
+        .resolve_instance(spec.clone(), "/user/drain-source")
+        .await
+        .unwrap();
+    // A new destination gives an independent business counter for this retirement.
+    let mut destination = spec.clone();
+    destination.name = "drain-target".into();
+    target.deploy(destination.clone()).await.unwrap();
+    let target_address = target
+        .resolve_instance(destination, "/user/drain-target")
+        .await
+        .unwrap();
+    let wire = source
+        .bind_wire(ComponentWire {
+            source: source_address,
+            target: target_address.clone(),
+            alias: "/user/count".into(),
+        })
+        .await
+        .unwrap()
+        .connect(business)
+        .unwrap();
+    let retirement = source.prepare_retirement(spec).await.unwrap().unwrap();
+    let read = || {
+        Box::new(WasmAsk {
+            type_key: "counter".into(),
+            payload: vec![],
+        }) as parrot_api::types::BoxedMessage
+    };
+    let add = || {
+        Box::new(WasmTell {
+            type_key: "bump".into(),
+            payload: vec![13],
+        }) as parrot_api::types::BoxedMessage
+    };
+    let wait = Duration::from_secs(12);
+    signal(target_pid, "-STOP").await;
+    // The source's five-second second-hop deadline expires while its target is
+    // paused. Both tracking slots must still belong to the original instance.
+    let (ask, tell) = tokio::join!(wire.ask(read(), wait), wire.tell(add(), wait));
+    let retire = retirement.retire(Duration::from_millis(200)).await;
+    let states = source.status("/user/drain-source").await.unwrap();
+    let rejected = wire.tell(add(), Duration::from_secs(2)).await;
+    signal(target_pid, "-CONT").await;
+    assert!(
+        matches!(states.as_slice(), [state] if state.state == "draining"),
+        "{states:?}"
+    );
+    let ask = ask.unwrap_err().to_string();
+    let tell = tell.unwrap_err().to_string();
+    assert!(
+        ask.contains("remote ask") && ask.contains("/user/drain-target"),
+        "{ask}"
+    );
+    assert!(
+        tell.contains("completion TELL") && tell.contains("/user/drain-target"),
+        "{tell}"
+    );
+    assert!(retire
+        .unwrap_err()
+        .to_string()
+        .contains("drained 0, aborted 1"));
+    assert!(
+        matches!(
+            rejected,
+            Err(parrot_api::errors::ActorError::ActorNotFound(_))
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(retirement.retire(Duration::from_secs(5)).await.unwrap(), 1);
+    let value = target_address
+        .connect(controller)
+        .unwrap()
+        .ask(read(), wait)
+        .await
+        .unwrap()
+        .downcast::<parrot_node::WasmReply>()
+        .unwrap();
+    assert_eq!(value.0, 13u64.to_le_bytes());
 }
 #[tokio::test]
 async fn mtls_quic_node_admin_deploys_real_wasm_and_preserves_component_ownership() {

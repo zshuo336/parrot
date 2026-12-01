@@ -20,11 +20,10 @@ impl NodeComponentExecutor {
             let records = owner.records.lock().unwrap();
             let entry = records.get(component)?;
             let wire = entry.wires.get(path)?;
-            let source = entry.instances.iter().find(|i| {
-                i.path == wire.source_path
-                    && i.cleanup_error.is_none()
-                    && !i.actor.passed_drain_barrier()
-            })?;
+            let source = entry
+                .instances
+                .iter()
+                .find(|i| i.path == wire.source_path && i.admits_business())?;
             (entry.committed && wire.id.as_bytes() == &binding)
                 .then(|| (source.clone(), wire.instance.clone()))
         };
@@ -40,7 +39,7 @@ impl NodeComponentExecutor {
         }
         // The probe ran outside the owner lock. Retirement or a rebind during
         // the probe must win before a new forwarding request is admitted.
-        lookup().map(|(_, instance)| instance)
+        lookup().map(|(source, target)| target.with_source_drain(source.actor.forwarding.clone()))
     }
 
     pub(super) fn install_wire(&self, req_id: u64, wire: &ComponentWire) -> R {
@@ -93,11 +92,10 @@ impl NodeComponentExecutor {
         };
         if !entry.committed
             || entry.generation.as_bytes() != &source.generation
-            || !entry.instances.iter().any(|i| {
-                i.path == source.path
-                    && i.cleanup_error.is_none()
-                    && !i.actor.passed_drain_barrier()
-            })
+            || !entry
+                .instances
+                .iter()
+                .any(|i| i.path == source.path && i.admits_business())
         {
             return reject("source instance changed");
         }

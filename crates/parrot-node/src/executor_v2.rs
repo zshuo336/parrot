@@ -53,6 +53,9 @@ struct Instance {
     cleanup_error: Option<String>,
 }
 impl Instance {
+    fn admits_business(&self) -> bool {
+        self.cleanup_error.is_none() && !self.actor.forwarding.is_closed()
+    }
     fn release(self) -> Result<(), String> {
         if ReferenceOwner::release(self.actor) {
             Ok(())
@@ -130,7 +133,7 @@ impl NodeComponentExecutor {
         let instance = entry
             .instances
             .iter()
-            .find(|i| i.path == path && i.cleanup_error.is_none())?;
+            .find(|i| i.path == path && i.admits_business())?;
         Some(instance.actor.shared())
     }
     pub fn new(ts: Arc<ThreadActorSystem>) -> Self {
@@ -433,7 +436,7 @@ impl NodeComponentExecutor {
         if let Some((same, instances)) = existing {
             let mut live = same && instances.len() == command.instances.instance_count();
             for instance in &instances {
-                live &= instance.cleanup_error.is_none() && instance_alive(instance, None).await;
+                live &= instance.admits_business() && instance_alive(instance, None).await;
             }
             return if live {
                 R::Deployed {
@@ -685,6 +688,9 @@ impl NodeComponentExecutor {
             return not_found(req_id, &prefix);
         }
         let mut errors = Vec::new();
+        for (_, instance) in &selected {
+            instance.actor.forwarding.close();
+        }
         for (component, instance) in selected.into_iter().rev() {
             let error = stop_instance(&instance).await.err();
             self.retire_record(&component, &instance, error.clone());
@@ -727,6 +733,9 @@ impl NodeComponentExecutor {
     ) -> R {
         let (mut drained, mut aborted) = (0, 0);
         let mut disposal_errors = Vec::new();
+        for (_, instance) in &selected {
+            instance.actor.forwarding.close();
+        }
         for (component, instance) in selected.into_iter().rev() {
             // A real actor control message acknowledges preceding queued work
             // AND its currently executing handler. Queue length cannot do this.
@@ -735,6 +744,9 @@ impl NodeComponentExecutor {
             } else {
                 match std::panic::AssertUnwindSafe(async {
                     let operation = async {
+                        if !instance.actor.forwarding.wait().await {
+                            return Err("target completion of a forwarded call is unknown".into());
+                        }
                         if !instance.actor.retired_after_barrier() {
                             health_check(&instance).await?;
                             instance.actor.record_drain_barrier();
@@ -829,6 +841,7 @@ impl NodeComponentExecutor {
             let state = match instance {
                 None => "deploying",
                 Some(instance) if instance.cleanup_error.is_some() => "cleanup_failed",
+                Some(instance) if instance.actor.forwarding.is_closed() => "draining",
                 Some(instance) if instance_alive(&instance, Some(cleanup)).await => "running",
                 Some(_) => "unavailable",
             };
@@ -1024,7 +1037,7 @@ impl ComponentExecutor for NodeComponentExecutor {
                 let Some(instance) = entry
                     .instances
                     .iter()
-                    .find(|i| i.path == path && i.cleanup_error.is_none())
+                    .find(|i| i.path == path && i.admits_business())
                 else {
                     return not_found(req_id, path);
                 };
@@ -1036,9 +1049,9 @@ impl ComponentExecutor for NodeComponentExecutor {
             let records = self.owner.records.lock().unwrap();
             if records.get(&expected.name).is_some_and(|e| {
                 e.generation == generation
-                    && e.instances.iter().any(|i| {
-                        Arc::ptr_eq(&i.actor, &instance.actor) && i.cleanup_error.is_none()
-                    })
+                    && e.instances
+                        .iter()
+                        .any(|i| Arc::ptr_eq(&i.actor, &instance.actor) && i.admits_business())
             }) {
                 R::InstanceResolved {
                     req_id,

@@ -6,6 +6,9 @@ use parrot_api::{
     types::{ActorResult, BoxedFuture, BoxedMessage},
 };
 use std::time::Duration;
+mod drain;
+pub(crate) use drain::WireCall;
+pub use drain::WireDrain;
 
 pub(crate) const KEY: &str = "bin:parrot.component.InstanceMessage#v1";
 
@@ -67,6 +70,11 @@ impl ComponentAddress {
 #[derive(Clone)]
 pub struct ComponentInstance(pub(crate) RemoteActorRef);
 impl ComponentInstance {
+    /// Attach the forwarding source's retirement barrier to this outbound handle.
+    pub fn with_source_drain(mut self, drain: WireDrain) -> Self {
+        self.0.source_drain = Some(drain);
+        self
+    }
     pub fn same_connection(&self, other: &Self) -> bool {
         self.0.same_component_connection(&other.0)
     }

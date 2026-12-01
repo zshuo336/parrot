@@ -130,6 +130,7 @@ pub struct RemoteActorRef {
     node_id: String,
     inner: Arc<RemoteInner>,
     pub(crate) component: Option<Arc<crate::component_instance::ComponentAddress>>,
+    pub(crate) source_drain: Option<crate::component_instance::WireDrain>,
 }
 
 impl std::fmt::Debug for RemoteActorRef {
@@ -162,6 +163,7 @@ impl RemoteActorRef {
             node_id: node_id.into(),
             inner,
             component: None,
+            source_drain: None,
         }
     }
 
@@ -538,10 +540,15 @@ impl RemoteActorRef {
             }
             let cid = self.inner.callbacks.next_cid();
             span.record("cid", cid);
-            let (rx, _pending) = self
+            let (rx, pending) = self
                 .inner
                 .callbacks
-                .register_on(cid, self.node_id.clone(), &sender)
+                .register_forward_on(
+                    cid,
+                    self.node_id.clone(),
+                    &sender,
+                    self.source_drain.as_ref().map(|gate| (gate, true)),
+                )
                 .map_err(|e| e.to_actor_error())?;
             let sending = Phase::new(span.clone(), "completion.queue_admission");
             let mut frame = self
@@ -554,6 +561,9 @@ impl RemoteActorRef {
                 .trace_request(frame)
                 .map_err(|e| e.to_actor_error())?;
             let sent = sender.send(frame).await;
+            if sent.is_ok() {
+                pending.mark_queued();
+            }
             sending.finish(sent.is_ok());
             sent.map_err(|e| e.to_actor_error())?;
             let waiting = Phase::new(span.clone(), "completion.reply_wait");
@@ -670,9 +680,9 @@ impl ActorRef for RemoteActorRef {
                         ))
                     })?;
                 let cid = self.inner.callbacks.next_cid();
-                let (rx, _pending) = self.inner
+                let (rx, pending) = self.inner
                     .callbacks
-                    .register_on(cid, self.node_id.clone(), &sender)
+                    .register_forward_on(cid, self.node_id.clone(), &sender, self.source_drain.as_ref().map(|gate| (gate, false)))
                     .map_err(|e| e.to_actor_error())?;
                 let reply_to = format!("parrot://{}/_remote/reply", self.inner.self_node);
                 let mut frame = self.inner.outgoing(Frame::ask(
@@ -687,6 +697,7 @@ impl ActorRef for RemoteActorRef {
                 }
                 let frame = sender.trace_request(frame).map_err(|e| e.to_actor_error())?;
                 sender.send(frame).await.map_err(|e| e.to_actor_error())?;
+                pending.mark_queued();
                 let reply = tokio::select! {
                     biased;
                     reply = rx => reply.map_err(|_| ErrCode::ConnectionLost.to_actor_error("connection lost".into()))?,
