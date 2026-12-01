@@ -79,11 +79,23 @@ impl Authority {
 /// Application activation. State is loaded from a fresh committed view before construction.
 #[derive(Clone)]
 pub struct SingletonEntity {
-    pub epoch: u64,
+    epoch: u64,
     pub value: Option<OwnershipValue>,
     authority: Arc<Authority>,
 }
 impl SingletonEntity {
+    /// The immutable Directory acquisition that created this actor.
+    ///
+    /// ```compile_fail,E0616
+    /// use parrot_node::singleton::SingletonEntity;
+    /// fn change_activation(mut entity: SingletonEntity, newer: u64) {
+    ///     entity.epoch = newer;
+    /// }
+    /// ```
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Capture the Directory generation to bind a business operation to this activation.
     pub fn revision(&self) -> ActorResult<u64> {
         self.authority

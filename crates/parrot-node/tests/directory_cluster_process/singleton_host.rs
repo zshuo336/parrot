@@ -117,7 +117,7 @@ impl Actor for Account {
                 assert!(msg.is::<NGet>());
             }
             Ok(
-                Box::new(NGot(Some(format!("{}:{}", self.entity.epoch, self.total))))
+                Box::new(NGot(Some(format!("{}:{}", self.entity.epoch(), self.total))))
                     as BoxedMessage,
             )
         })
