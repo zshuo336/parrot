@@ -5,6 +5,8 @@ use parrot_app::host::{ApplicationLookup, GatewayRoutes};
 use parrot_remote::durable::DurableOutbox;
 #[path = "inbox_cross_host.rs"]
 mod cross_host;
+#[path = "inbox_set.rs"]
+mod inbox_set;
 #[path = "../../../parrot-remote/tests/ordered_sessions/pki.rs"]
 #[allow(dead_code)]
 mod pki;

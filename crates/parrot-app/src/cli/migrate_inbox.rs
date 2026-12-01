@@ -45,15 +45,7 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
         return Err(USAGE.into());
     }
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
-    let base = parrot_config::ParrotConfig::builder()
-        .load_default_locations()?
-        .with_fallback(
-            parrot_config::ParrotConfig::builder()
-                .remote_node_id("app-host")
-                .remote_bind("127.0.0.1:19880"),
-        );
-    let resolved = effective_config(&manifest, &base)?;
-    plan(&manifest, &LocalNodeTopology::from_resolved(&resolved))?;
+    let node = receiver_node(&manifest)?;
     let spec = manifest
         .component(&component.ok_or(USAGE)?)
         .ok_or("unknown inbox component")?;
@@ -66,11 +58,6 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
     let [path] = paths.as_slice() else {
         return Err("expected one inbox instance".into());
     };
-    let node = resolved
-        .remote
-        .node
-        .node_id
-        .ok_or("missing receiver node identity")?;
     let path = path.clone();
     if prepare {
         let ticket =
@@ -95,10 +82,7 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
         return Ok(());
     }
     if let (Some(input), Some(receipt)) = (receive, receipt) {
-        let schema = handler.migration()?.unwrap_or(InboxStateMigration {
-            validate: handler.validate_state,
-            convert: |_| Err("no state migration linked for target handler".into()),
-        });
+        let schema = receive_schema(handler)?;
         let revision = tokio::task::spawn_blocking(move || {
             inbox_transfer::receive(
                 &config.directory,
@@ -129,4 +113,28 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
         spec.name, manifest.name, manifest.version
     );
     Ok(())
+}
+
+pub(super) fn receiver_node(manifest: &AppManifest) -> Result<String, Error> {
+    let base = parrot_config::ParrotConfig::builder()
+        .load_default_locations()?
+        .with_fallback(
+            parrot_config::ParrotConfig::builder()
+                .remote_node_id("app-host")
+                .remote_bind("127.0.0.1:19880"),
+        );
+    let resolved = effective_config(manifest, &base)?;
+    plan(manifest, &LocalNodeTopology::from_resolved(&resolved))?;
+    Ok(resolved
+        .remote
+        .node
+        .node_id
+        .ok_or("missing receiver node identity")?)
+}
+
+pub(super) fn receive_schema(handler: &InboxHandler) -> Result<InboxStateMigration, Error> {
+    Ok(handler.migration()?.unwrap_or(InboxStateMigration {
+        validate: handler.validate_state,
+        convert: |_| Err("no state migration linked for target handler".into()),
+    }))
 }
