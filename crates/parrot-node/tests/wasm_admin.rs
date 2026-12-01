@@ -185,7 +185,7 @@ async fn start_node(
         &policy,
         r#"
 [remote.security.actor_acl]
-"/user/counter" = ["operator.test", "second-node.test"]
+"/user/counter" = ["operator.test", "second-node.test", "wasm-node.test", "offline.test"]
 "/user/drain-target" = ["operator.test", "second-node.test"]
 "/wiring/reader/count" = ["ordinary.test"]
 "/wiring/counter/reverse" = ["ordinary.test"]
@@ -775,6 +775,26 @@ async fn exercise_component_wire(
     let deadline = Duration::from_secs(3);
     let source = controller.component_peer("second-node.test").unwrap();
     let destination = controller.component_peer("wasm-node.test").unwrap();
+    let local_target = destination
+        .resolve_wire_target(counter.clone(), "/user/counter", "wasm-node.test")
+        .await
+        .expect("a locally authorized source can resolve its target generation");
+    let denied = source
+        .resolve_wire_target(reader.clone(), "/user/reader", "second-node.test")
+        .await;
+    assert!(
+        matches!(denied, Err(parrot_remote::RemoteError::AdminRejected { code, .. })
+        if code == parrot_remote::ErrCode::Forbidden as u16),
+        "{denied:?}"
+    );
+    let unavailable = destination
+        .resolve_wire_target(counter.clone(), "/user/counter", "offline.test")
+        .await;
+    assert!(
+        matches!(&unavailable, Err(parrot_remote::RemoteError::AdminRejected { detail, .. })
+        if detail.contains("direct mTLS source connection")),
+        "{unavailable:?}"
+    );
     let mut wire = ComponentWire {
         source: source
             .resolve_instance(reader.clone(), "/user/reader")
@@ -786,6 +806,7 @@ async fn exercise_component_wire(
             .await
             .unwrap(),
     };
+    assert_eq!(local_target, wire.target);
     let read = || {
         Box::new(WasmAsk {
             type_key: "counter".into(),

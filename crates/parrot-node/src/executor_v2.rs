@@ -1024,7 +1024,7 @@ impl ComponentExecutor for NodeComponentExecutor {
                 "target node transport unavailable",
             );
         };
-        if remote.component_peer(source_node).is_err() {
+        if source_node != remote.config.node_id && remote.component_peer(source_node).is_err() {
             return failed_v2(
                 req_id,
                 v2_err::COMPONENT_CHANGED,
