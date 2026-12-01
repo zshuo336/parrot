@@ -1,17 +1,30 @@
 //! Shared ownership without invoking user clone_boxed, with one final-drop boundary.
 use parrot_api::address::ActorRef;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub(super) struct ReferenceOwner {
     path: String,
     value: Option<Arc<dyn ActorRef>>,
+    drain_barrier: AtomicBool,
 }
 impl ReferenceOwner {
     pub(super) fn new(path: String, value: Arc<dyn ActorRef>) -> Arc<Self> {
         Arc::new(Self {
             path,
             value: Some(value),
+            drain_barrier: AtomicBool::new(false),
         })
+    }
+    pub(super) fn record_drain_barrier(&self) {
+        self.drain_barrier.store(true, Ordering::Release);
+    }
+    pub(super) fn retired_after_barrier(&self) -> bool {
+        self.drain_barrier.load(Ordering::Acquire)
+            && matches!(
+                self.retirement_status(),
+                parrot_api::address::RetirementStatus::Retired(_)
+            )
     }
     // Report disposal when this operation holds the final snapshot. Concurrent
     // status snapshots may keep the reference alive; their final Drop logs any

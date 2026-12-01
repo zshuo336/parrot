@@ -1246,6 +1246,93 @@ async fn stop_failure_is_reported_and_remains_inspectable() {
 }
 
 #[tokio::test]
+async fn generation_retirement_recovers_actual_cleanup_after_the_public_timeout() {
+    for fail_drop in [false, true] {
+        let setup = Setup::with_timeout(
+            Probe {
+                block_drop: true,
+                fail_drop,
+                ..Default::default()
+            },
+            1,
+            Some(Duration::from_millis(100)),
+        );
+        setup.deploy().await;
+        let original = setup.engine.get_actor_ref(&setup.path).unwrap();
+        let R::ComponentGeneration { generation, .. } =
+            setup.executor.inspect(1, &setup.command).await
+        else {
+            panic!("missing deployment generation");
+        };
+        let first = setup
+            .executor
+            .retire(2, &setup.command.name, generation, 2000)
+            .await;
+        setup.release_drop();
+        assert!(
+            matches!(
+                first,
+                R::Drained {
+                    drained: 0,
+                    aborted: 1,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                original.retirement_status(),
+                parrot_api::address::RetirementStatus::Retired(_)
+            ) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let retry = setup
+            .executor
+            .retire(3, &setup.command.name, generation, 2000)
+            .await;
+        let status = setup.executor.status(4, &setup.path).await;
+        if fail_drop {
+            assert!(
+                matches!(
+                    retry,
+                    R::Drained {
+                        drained: 0,
+                        aborted: 1,
+                        ..
+                    }
+                ),
+                "{retry:?}"
+            );
+            assert!(matches!(status,R::Status{states,..} if states[0].state == "cleanup_failed"));
+        } else {
+            assert!(
+                matches!(
+                    retry,
+                    R::Drained {
+                        drained: 1,
+                        aborted: 0,
+                        ..
+                    }
+                ),
+                "late retirement lost: {retry:?}"
+            );
+            assert!(matches!(
+                status,
+                R::Failed {
+                    code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                    ..
+                }
+            ));
+        }
+        setup.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn generation_retirement_retries_only_the_pool_member_with_inflight_work() {
     let setup = Setup::new(Probe::default(), 2);
     let paths = setup.deploy().await;

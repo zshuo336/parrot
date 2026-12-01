@@ -705,7 +705,10 @@ impl NodeComponentExecutor {
             } else {
                 match std::panic::AssertUnwindSafe(async {
                     let operation = async {
-                        health_check(&instance).await?;
+                        if !instance.actor.retired_after_barrier() {
+                            health_check(&instance).await?;
+                            instance.actor.record_drain_barrier();
+                        }
                         stop_instance(&instance).await
                     };
                     tokio::time::timeout_at(deadline, operation).await.ok()

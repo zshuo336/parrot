@@ -2307,12 +2307,18 @@ impl RemoteActorSystem {
     ) -> Result<crate::admin_v2::AdminReplyV2, RemoteError> {
         let req_id = self.callbacks.next_cid();
         cmd.set_req_id(req_id);
+        let timeout = match &cmd {
+            crate::admin_v2::AdminCommandV2::RetireComponent { timeout_ms, .. } => {
+                Duration::from_secs(30).max(Duration::from_millis((*timeout_ms).min(60_000) + 1000))
+            }
+            _ => Duration::from_secs(30),
+        };
         self.admin_exchange(
             target,
             &self.admin_pending_v2,
             req_id,
             crate::admin_v2::encode_admin_cmd_v2(&cmd),
-            Duration::from_secs(30),
+            timeout,
             match cmd {
                 crate::admin_v2::AdminCommandV2::MetricsReportV2 { .. } => {
                     crate::handshake::caps::MEASURED_METRICS
