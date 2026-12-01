@@ -21,11 +21,18 @@ impl Pki {
         self
     }
     pub(crate) fn node(&self, name: &str) -> parrot_remote::tls::TlsConfig {
+        self.node_with_grant(name, self.hubs.contains(&name).then_some("parrot-role:hub"))
+    }
+    pub(crate) fn node_with_grant(
+        &self,
+        name: &str,
+        grant: Option<&str>,
+    ) -> parrot_remote::tls::TlsConfig {
         let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
-        if self.hubs.contains(&name) {
+        if let Some(grant) = grant {
             params
                 .distinguished_name
-                .push(rcgen::DnType::OrganizationalUnitName, "parrot-role:hub");
+                .push(rcgen::DnType::OrganizationalUnitName, grant);
         }
         params
             .distinguished_name

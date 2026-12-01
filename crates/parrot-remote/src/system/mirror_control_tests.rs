@@ -16,6 +16,7 @@ async fn old_peer_is_rejected_before_sending_or_reserving_a_callback() {
     .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     sys.links.write().unwrap().push(Link {
+        directory_route: None,
         address: NodeAddr::mem("old-peer"),
         sender: FrameSender::new(tx, "old-peer"),
         status: Arc::new(NodeStatus::default()),

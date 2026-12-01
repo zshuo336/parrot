@@ -17,6 +17,7 @@ fn link(sys: &RemoteActorSystem) -> (FrameSender, mpsc::Receiver<Frame>) {
     let (tx, rx) = mpsc::channel(1);
     let sender = FrameSender::new(tx, "peer");
     sys.links.write().unwrap().push(Link {
+        directory_route: None,
         address: NodeAddr::mem("peer"),
         sender: sender.clone(),
         status: Arc::new(NodeStatus::default()),

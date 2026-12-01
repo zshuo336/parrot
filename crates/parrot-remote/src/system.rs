@@ -4,6 +4,7 @@
 //! CallbackRegistry + 连接管理。facade 集成走 RemoteGateway trait 倒置
 //! （parrot crate 只认接口——E5.2）。
 
+mod directory_routes;
 mod discovery;
 mod dispatch;
 mod probes;
@@ -777,6 +778,7 @@ impl RemoteConfig {
 // Keep handshake metadata with its physical connection so retiring a newer
 // generation can restore the endpoint and role of the surviving generation.
 struct Link {
+    directory_route: Option<directory_routes::Endpoint>,
     address: NodeAddr,
     sender: FrameSender,
     status: Arc<NodeStatus>,
@@ -1471,6 +1473,15 @@ impl RemoteActorSystem {
         conn: ConnectionHandle,
         seed: Option<&NodeAddr>,
     ) -> Result<(), RemoteError> {
+        self.register_routed_link(conn, seed, None)
+    }
+
+    fn register_routed_link(
+        self: &Arc<Self>,
+        conn: ConnectionHandle,
+        seed: Option<&NodeAddr>,
+        directory_route: Option<directory_routes::Endpoint>,
+    ) -> Result<(), RemoteError> {
         let _gate = self.link_gate.lock().unwrap();
         if self.is_closing() || conn.sender.is_closed() {
             drop(_gate);
@@ -1483,6 +1494,7 @@ impl RemoteActorSystem {
         let status = Arc::new(NodeStatus::default());
         status.set(NodeState::Connected);
         let link = Link {
+            directory_route,
             address: NodeAddr {
                 node_id: conn.node_id.clone(),
                 identity_is_explicit: true,
@@ -1763,11 +1775,12 @@ impl RemoteActorSystem {
             .unwrap()
             .iter()
             .any(|link| link.node_id() == node && !link.sender.is_closed());
-        if !self.nodes.contains(node) && !in_links && !has_uplink {
+        let directory = self.directory_authority(node);
+        if !self.nodes.contains(node) && !in_links && !has_uplink && directory.is_none() {
             return Err(RemoteError::UnknownNode(node.to_string()));
         }
         // 方案 A 重拨：有学习地址 + 链路缺失 → spawn 直拨（不阻塞 ref 构建）
-        if !in_links && self.may_dial_business() {
+        if !in_links && directory.is_none() && self.may_dial_business() {
             if let Some(addr) = self.ingress.learned.lock().unwrap().get(node).cloned() {
                 if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
                     let weak = Arc::downgrade(self);
@@ -1822,6 +1835,19 @@ impl RemoteActorSystem {
         }
         use crate::topology::TopologyMode;
         let fallback = self.config.topology.relay_fallback;
+        if let Some(authority) = self.directory_authority(node) {
+            let cached = self
+                .ingress
+                .cached_resolve(&authority, node, std::time::Instant::now());
+            return cached
+                .and_then(|(endpoints, _)| self.directory_connection(node, &authority, &endpoints))
+                .map(|direct| self.business_direct(node, direct))
+                .or_else(|| {
+                    (self.config.topology.mode == TopologyMode::Hybrid && fallback)
+                        .then(|| self.relay_sender(node))
+                        .flatten()
+                });
+        }
         match self.config.topology.mode {
             TopologyMode::Hub if self.is_relay_endpoint() => self
                 .direct_sender_of(node)
@@ -1924,6 +1950,12 @@ impl RemoteActorSystem {
         node: &str,
         allow_uplink: bool,
     ) -> Option<FrameSender> {
+        if allow_uplink {
+            let authority = weak.upgrade()?.directory_authority(node);
+            if let Some(authority) = authority {
+                return Self::directory_sender(weak, node, authority).await;
+            }
+        }
         let existing = |system: &Self| {
             if system.is_closing() {
                 None
@@ -1957,18 +1989,8 @@ impl RemoteActorSystem {
             if system.nodes.discovered(node).is_none() {
                 return allow_uplink.then(|| system.sender_of(node)).flatten();
             }
-            let mut gates = system.discovery_gates.lock().unwrap();
-            gates.retain(|_, gate| gate.strong_count() > 0);
-            let gate = gates
-                .get(node)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_else(|| {
-                    let gate = Arc::new(tokio::sync::Mutex::new(()));
-                    gates.insert(node.to_owned(), Arc::downgrade(&gate));
-                    gate
-                });
             (
-                gate,
+                system.discovery_gate(node),
                 system.discovery_slots.clone(),
                 system.shutdown_tx.subscribe(),
             )

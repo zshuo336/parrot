@@ -177,6 +177,7 @@ async fn old_connection_without_capability_fails_before_registering_or_sending()
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let sender = FrameSender::new(tx, "old-peer");
     sys.links.write().unwrap().push(Link {
+        directory_route: None,
         address: NodeAddr::mem("old-peer"),
         sender,
         status: Arc::new(NodeStatus::default()),

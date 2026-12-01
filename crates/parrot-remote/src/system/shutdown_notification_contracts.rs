@@ -80,6 +80,7 @@ fn cohort(source: u8, throwing: u8) {
         system.nodes.connected(address.clone());
         let node_status = system.nodes.get("shutdown-peer").unwrap().1;
         system.links.write().unwrap().push(Link {
+            directory_route: None,
             address,
             sender: sender.clone(),
             status: status.clone(),
@@ -258,6 +259,7 @@ fn public_waiters(source: u8, throwing: u8) {
         let status = Arc::new(NodeStatus::default());
         status.set(NodeState::Connected);
         system.links.write().unwrap().push(Link {
+            directory_route: None,
             address: NodeAddr::mem("admin-peer"),
             sender,
             status,

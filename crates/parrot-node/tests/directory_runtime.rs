@@ -68,6 +68,20 @@ async fn standard_node_owns_directory_actors_failure_supervision_and_storage_rel
         .connect(&NodeAddr::mem("standard-directory"))
         .await
         .unwrap();
+    let worker = RemoteActorSystem::new(
+        RemoteConfig::mem("worker"),
+        Arc::new(parrot_node::FacadeLookup),
+    )
+    .unwrap();
+    worker.start().await.unwrap();
+    let discovered = client.remote_ref("parrot://worker/user/echo").unwrap();
+    let result = discovered
+        .send_with_timeout(Box::new(NEcho(72)), Some(Duration::from_secs(3)))
+        .await
+        .unwrap();
+    assert_eq!(*result.downcast::<NEchoed>().unwrap(), NEchoed(72));
+    assert!(client.missing_direct_connections(&["worker"]).is_empty());
+    worker.shutdown().await.unwrap();
     let actor = client
         .remote_ref("parrot://standard-directory/user/echo")
         .unwrap();
