@@ -112,20 +112,55 @@ impl ComponentPeer {
                 "wiring group requires sources on this node".into(),
             ));
         }
+        self.wiring_group_roundtrip(
+            sources,
+            validate_only,
+            AdminCommandV2::ReconcileNodeWiring {
+                req_id: 0,
+                sources: sources.to_vec(),
+                validate_only,
+            },
+        )
+        .await
+    }
+    /// Hold the group's managed entrypoints or commit and release the exact held group.
+    pub async fn activate_node_wiring(
+        &self,
+        sources: &[crate::component_instance::ComponentWiring],
+        decision: [u8; 16],
+        phase: crate::admin_v2::WiringPhase,
+    ) -> Result<
+        std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
+        RemoteError,
+    > {
+        self.wiring_group_roundtrip(
+            sources,
+            phase != crate::admin_v2::WiringPhase::Publish,
+            AdminCommandV2::ActivateNodeWiring {
+                req_id: 0,
+                sources: sources.to_vec(),
+                decision,
+                phase,
+            },
+        )
+        .await
+    }
+    async fn wiring_group_roundtrip(
+        &self,
+        sources: &[crate::component_instance::ComponentWiring],
+        empty_receipt: bool,
+        command: AdminCommandV2,
+    ) -> Result<
+        std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
+        RemoteError,
+    > {
         let reply = self
             .system
-            .admin_roundtrip_at(
-                AdminTarget::Pinned(self),
-                AdminCommandV2::ReconcileNodeWiring {
-                    req_id: 0,
-                    sources: sources.to_vec(),
-                    validate_only,
-                },
-            )
+            .admin_roundtrip_at(AdminTarget::Pinned(self), command)
             .await?;
         match reply {
             AdminReplyV2::WiringReconciled { addresses, .. } => {
-                let valid = if validate_only {
+                let valid = if empty_receipt {
                     addresses.is_empty()
                 } else {
                     addresses.len() == sources.iter().map(|w| w.aliases.len()).sum::<usize>()

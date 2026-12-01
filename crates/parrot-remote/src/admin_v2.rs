@@ -111,6 +111,13 @@ pub struct ComponentDeploy {
 // 命令与回执
 // ─────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WiringPhase {
+    Check,
+    Hold,
+    Publish,
+}
+
 /// admin-v2 四命令（DEV_09 §5.1）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AdminCommandV2 {
@@ -186,6 +193,12 @@ pub enum AdminCommandV2 {
         sources: Vec<crate::component_instance::ComponentWiring>,
         validate_only: bool,
     },
+    ActivateNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        decision: [u8; 16],
+        phase: WiringPhase,
+    },
 }
 
 impl AdminCommandV2 {
@@ -205,6 +218,7 @@ impl AdminCommandV2 {
             | Self::BindComponentWire { req_id, .. }
             | Self::ReconcileComponentWiring { req_id, .. }
             | Self::ReconcileNodeWiring { req_id, .. }
+            | Self::ActivateNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
@@ -226,6 +240,7 @@ impl AdminCommandV2 {
             | Self::BindComponentWire { req_id, .. }
             | Self::ReconcileComponentWiring { req_id, .. }
             | Self::ReconcileNodeWiring { req_id, .. }
+            | Self::ActivateNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
@@ -462,6 +477,19 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn activate_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _decision: [u8; 16],
+        _phase: WiringPhase,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "wiring activation barriers are unsupported",
+        )
+    }
     async fn reconcile_node_wiring(
         &self,
         req_id: u64,
@@ -668,6 +696,20 @@ pub(crate) async fn execute_admin_command_v2(
         ) => unwind::run(cleanup, || ex.resolve_instance(req_id, &expected, &path)).await,
         (Some(ex), AdminCommandV2::BindComponentWire { req_id, wire }) => {
             unwind::run(cleanup, || ex.bind_wire(req_id, &wire)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ActivateNodeWiring {
+                req_id,
+                sources,
+                decision,
+                phase,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.activate_node_wiring(req_id, &sources, decision, phase)
+            })
+            .await
         }
         (Some(ex), AdminCommandV2::ReconcileComponentWiring { req_id, wiring }) => {
             unwind::run(cleanup, || ex.reconcile_wiring(req_id, &wiring)).await

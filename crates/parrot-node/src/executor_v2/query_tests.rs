@@ -85,6 +85,7 @@ fn executor(engine: Arc<ThreadActorSystem>, probe: Arc<Probe>) -> NodeComponentE
         Deployment {
             attempt: None,
             wires: Default::default(),
+            wiring_hold: None,
             command: ComponentDeploy {
                 name: "query".into(),
                 version: "1.2.3".into(),

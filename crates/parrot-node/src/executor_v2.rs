@@ -67,6 +67,7 @@ impl Instance {
 struct Deployment {
     attempt: Option<[u8; 16]>,
     wires: BTreeMap<String, wiring::Binding>,
+    wiring_hold: Option<[u8; 32]>,
     command: ComponentDeploy,
     // One reservation through commit/failed cleanup; a redeploy gets a new token.
     generation: uuid::Uuid,
@@ -570,6 +571,7 @@ impl NodeComponentExecutor {
                 Deployment {
                     attempt: mode.attempt(),
                     wires: BTreeMap::new(),
+                    wiring_hold: None,
                     command: command.clone(),
                     generation,
                     committed: false,
@@ -595,6 +597,7 @@ impl NodeComponentExecutor {
                     Deployment {
                         attempt: mode.attempt(),
                         wires: BTreeMap::new(),
+                        wiring_hold: None,
                         command,
                         generation,
                         committed: true,
@@ -622,6 +625,7 @@ impl NodeComponentExecutor {
                         Deployment {
                             attempt: mode.attempt(),
                             wires: BTreeMap::new(),
+                            wiring_hold: None,
                             command,
                             generation,
                             committed: false,
@@ -1154,6 +1158,15 @@ impl ComponentExecutor for NodeComponentExecutor {
     ) -> R {
         self.replace_node_wires(req_id, sources, validate_only)
     }
+    async fn activate_node_wiring(
+        &self,
+        req_id: u64,
+        sources: &[parrot_remote::component_instance::ComponentWiring],
+        decision: [u8; 16],
+        phase: parrot_remote::admin_v2::WiringPhase,
+    ) -> R {
+        self.activate_wires(req_id, sources, decision, phase)
+    }
     async fn bind_wire(
         &self,
         req_id: u64,
@@ -1407,6 +1420,16 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     match command {
         AdminCommandV2::BindComponentWire { req_id, wire } => {
             executor.bind_wire(req_id, &wire).await
+        }
+        AdminCommandV2::ActivateNodeWiring {
+            req_id,
+            sources,
+            decision,
+            phase,
+        } => {
+            executor
+                .activate_node_wiring(req_id, &sources, decision, phase)
+                .await
         }
         AdminCommandV2::ReconcileComponentWiring { req_id, wiring } => {
             executor.reconcile_wiring(req_id, &wiring).await

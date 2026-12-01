@@ -3,6 +3,8 @@ use super::*;
 use manifest_wiring::deploy;
 use parrot_app::{AppManifest, WireSpec};
 use std::{ffi::OsString, path::Path};
+#[path = "activation/interruption.rs"]
+mod interruption;
 #[path = "activation/switch.rs"]
 mod switch;
 
@@ -129,4 +131,7 @@ pub(super) async fn exercise(
     ));
     fresh[0] = "retire".into();
     deploy(&fresh).await.unwrap();
+    if let Some(binary) = std::env::var_os("PARROT_TEST_APP_BINARY") {
+        interruption::exercise(&binary, &fresh, dir, manifest, controller, business).await;
+    }
 }

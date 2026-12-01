@@ -2,6 +2,8 @@
 use super::Error;
 use crate::orchestrator::file_state::{regular, Access};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 
 type Generations = BTreeMap<String, [u8; 16]>;
@@ -12,6 +14,16 @@ struct Record {
     plan: [u8; 32],
     attempt: [u8; 16],
     generations: Option<Generations>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<Decision>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    id: [u8; 16],
+    digest: [u8; 32],
+    sources: BTreeSet<String>,
 }
 
 pub(super) struct Journal {
@@ -40,6 +52,7 @@ impl Journal {
                 plan,
                 attempt: *uuid::Uuid::new_v4().as_bytes(),
                 generations: None,
+                activation: None,
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err("missing candidate journal".into());
@@ -92,6 +105,13 @@ impl Journal {
         self.persist()
     }
 
+    pub fn finish_activation(&mut self) -> Result<(), Error> {
+        if self.record.activation.take().is_some() {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     fn persist(&self) -> Result<(), Error> {
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         serde_json::to_writer(&mut file, &self.record)?;
@@ -99,5 +119,49 @@ impl Journal {
         file.persist(self.directory.join("stage.json"))?;
         File::open(&self.directory)?.sync_all()?;
         Ok(())
+    }
+}
+
+impl crate::orchestrator::ActivationJournal for Journal {
+    fn pending_source(&self, component: &str) -> bool {
+        self.record
+            .activation
+            .as_ref()
+            .is_some_and(|a| a.sources.contains(component))
+    }
+    fn pending(&self) -> bool {
+        self.record.activation.is_some()
+    }
+    fn decide(
+        &mut self,
+        groups: &BTreeMap<&str, Vec<parrot_remote::component_instance::ComponentWiring>>,
+    ) -> Result<[u8; 16], String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &(self.record.plan, self.record.attempt, groups))
+            .map_err(|e| e.to_string())?;
+        let digest = hash.finalize().into();
+        let sources = groups
+            .values()
+            .flatten()
+            .map(|w| w.source.component.clone())
+            .collect();
+        let decision = self.record.activation.get_or_insert_with(|| Decision {
+            id: *uuid::Uuid::new_v4().as_bytes(),
+            digest,
+            sources,
+        });
+        if decision.digest != digest {
+            return Err("resolved wiring differs from the pending activation decision".into());
+        }
+        let id = decision.id;
+        self.persist().map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+    fn published(&self, node: &str) -> Result<(), String> {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "published activation wiring on {node}")
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())
     }
 }

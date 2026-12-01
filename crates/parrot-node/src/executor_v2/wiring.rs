@@ -7,6 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Addresses = BTreeMap<String, ComponentAddress>;
 
+#[derive(Clone, Copy)]
+enum Publication {
+    Validate,
+    Apply,
+    Hold([u8; 32]),
+    Publish([u8; 32]),
+}
+
 struct PreparedAlias<'a> {
     alias: &'a str,
     path: String,
@@ -53,6 +61,9 @@ impl NodeComponentExecutor {
             let mut records = owner.records.lock().unwrap();
             let entry = records.get_mut(component)?;
             let wire = entry.wires.get_mut(path)?;
+            if wire.managed && entry.wiring_hold.is_some() {
+                return None;
+            }
             let count = entry.instances.len();
             let through_entry = wire.managed && entry.generation.as_bytes() == &binding;
             if !entry.committed || (!through_entry && wire.id.as_bytes() != &binding) || count == 0
@@ -97,6 +108,9 @@ impl NodeComponentExecutor {
             let records = owner.records.lock().unwrap();
             let entry = records.get(component)?;
             let wire = entry.wires.get(path).filter(|b| b.id == selected_binding)?;
+            if wire.managed && entry.wiring_hold.is_some() {
+                return None;
+            }
             if !source.admits_business() {
                 continue;
             }
@@ -117,7 +131,7 @@ impl NodeComponentExecutor {
             source: wire.source.clone(),
             aliases: BTreeMap::from([(wire.alias.clone(), wire.target.clone())]),
         };
-        match self.update_wires(std::slice::from_ref(&wiring), false, false) {
+        match self.update_wires(std::slice::from_ref(&wiring), false, Publication::Apply) {
             Ok(mut addresses) => R::WireBound {
                 req_id,
                 address: addresses
@@ -131,7 +145,7 @@ impl NodeComponentExecutor {
     }
 
     pub(super) fn replace_manifest_wires(&self, req_id: u64, wiring: &ComponentWiring) -> R {
-        match self.update_wires(std::slice::from_ref(wiring), true, false) {
+        match self.update_wires(std::slice::from_ref(wiring), true, Publication::Apply) {
             Ok(mut groups) => R::WiringReconciled {
                 req_id,
                 addresses: groups.remove(&wiring.source.component).unwrap(),
@@ -146,7 +160,52 @@ impl NodeComponentExecutor {
         sources: &[ComponentWiring],
         validate_only: bool,
     ) -> R {
-        match self.update_wires(sources, true, validate_only) {
+        self.group_reply(
+            req_id,
+            sources,
+            if validate_only {
+                Publication::Validate
+            } else {
+                Publication::Apply
+            },
+        )
+    }
+
+    pub(super) fn activate_wires(
+        &self,
+        req_id: u64,
+        sources: &[ComponentWiring],
+        decision: [u8; 16],
+        phase: parrot_remote::admin_v2::WiringPhase,
+    ) -> R {
+        use parrot_remote::admin_v2::WiringPhase;
+        use sha2::{Digest, Sha256};
+        if phase == WiringPhase::Check {
+            return self.group_reply(req_id, sources, Publication::Validate);
+        }
+        let mut hash = Sha256::new();
+        hash.update(decision);
+        if serde_json::to_writer(&mut hash, sources).is_err() {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "invalid activation sources",
+            );
+        }
+        let token = hash.finalize().into();
+        self.group_reply(
+            req_id,
+            sources,
+            if phase == WiringPhase::Publish {
+                Publication::Publish(token)
+            } else {
+                Publication::Hold(token)
+            },
+        )
+    }
+
+    fn group_reply(&self, req_id: u64, sources: &[ComponentWiring], action: Publication) -> R {
+        match self.update_wires(sources, true, action) {
             Ok(groups) => R::WiringReconciled {
                 req_id,
                 addresses: groups
@@ -166,7 +225,7 @@ impl NodeComponentExecutor {
         &self,
         sources: &[ComponentWiring],
         managed: bool,
-        validate_only: bool,
+        action: Publication,
     ) -> Result<BTreeMap<String, Addresses>, &'static str> {
         let mut names = BTreeSet::new();
         let mut total = 0;
@@ -189,6 +248,19 @@ impl NodeComponentExecutor {
         let mut updates = Vec::with_capacity(sources.len());
         for (source, aliases) in prepared {
             let update = self.plan_bindings(&records, source, aliases, managed)?;
+            let held = records[&source.component].wiring_hold;
+            match action {
+                Publication::Publish(token) if held != Some(token) => {
+                    return Err("activation does not own the wiring barrier")
+                }
+                Publication::Hold(token) if held.is_some_and(|owner| owner != token) => {
+                    return Err("wiring is held by a different activation")
+                }
+                Publication::Apply if held.is_some() => {
+                    return Err("wiring is held for activation")
+                }
+                _ => (),
+            }
             remaining -= update.replacing;
             updates.push((&source.component, update));
         }
@@ -196,11 +268,16 @@ impl NodeComponentExecutor {
             return Err("component wire limit reached");
         }
         let mut receipts = BTreeMap::new();
-        if !validate_only {
+        if !matches!(action, Publication::Validate) {
             // All sources passed. Business lookup shares this lock and sees
             // either the old bindings or the complete replacement on this node.
             for (component, mut update) in updates {
                 let entry = records.get_mut(component).expect("validated source");
+                if let Publication::Hold(token) = action {
+                    entry.wiring_hold = Some(token);
+                    continue;
+                }
+                entry.wiring_hold = None;
                 if managed {
                     entry.wires.retain(|_, b| !b.managed);
                 }

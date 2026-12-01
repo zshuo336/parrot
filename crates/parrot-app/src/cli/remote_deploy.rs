@@ -161,10 +161,16 @@ pub(super) async fn execute(
         }
         #[cfg(unix)]
         if matches!(command, Command::Activate) {
-            let journal = journal.as_ref().ok_or("missing activation journal")?;
-            let generations = journal.confirmed_generations()?;
+            let journal = journal.as_mut().ok_or("missing activation journal")?;
+            let generations = journal.confirmed_generations()?.clone();
             let addresses = supervisor
-                .activate_staged_components(&remote, &inventory, journal.attempt().0, generations)
+                .activate_with_journal(
+                    &remote,
+                    &inventory,
+                    journal.attempt().0,
+                    &generations,
+                    Some(journal),
+                )
                 .await?;
             let mut entries = BTreeMap::new();
             for (alias, binding) in &addresses {
@@ -194,6 +200,7 @@ pub(super) async fn execute(
                     Err(error) => return Err(error.into()),
                 }
             }
+            journal.finish_activation()?;
             println!("wiring {}", serde_json::to_string(&addresses)?);
             println!("entrypoints {}", serde_json::to_string(&entries)?);
             println!(

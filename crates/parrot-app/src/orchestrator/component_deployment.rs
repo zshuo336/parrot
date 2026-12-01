@@ -4,6 +4,7 @@ use super::{
     ObservedState, ReconcileAction, ReconcileReport,
 };
 use crate::manifest::ComponentSpec;
+use parrot_remote::admin_v2::WiringPhase;
 use parrot_remote::component_instance::{ComponentAddress, ComponentWiring};
 use parrot_remote::{system::ComponentPeer, RemoteActorSystem};
 use std::{collections::BTreeMap, sync::Arc};
@@ -11,6 +12,14 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) struct StagedComponents {
     pub(crate) generations: BTreeMap<String, [u8; 16]>,
     observed: ObservedState,
+}
+
+pub(crate) trait ActivationJournal {
+    fn pending_source(&self, component: &str) -> bool;
+    fn pending(&self) -> bool;
+    fn decide(&mut self, groups: &BTreeMap<&str, Vec<ComponentWiring>>)
+        -> Result<[u8; 16], String>;
+    fn published(&self, node: &str) -> Result<(), String>;
 }
 
 impl AppSupervisor {
@@ -146,6 +155,18 @@ impl AppSupervisor {
         attempt: [u8; 16],
         generations: &BTreeMap<String, [u8; 16]>,
     ) -> Result<BTreeMap<String, ComponentAddress>, String> {
+        self.activate_with_journal(remote, inventory, attempt, generations, None)
+            .await
+    }
+
+    pub(crate) async fn activate_with_journal(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+        attempt: [u8; 16],
+        generations: &BTreeMap<String, [u8; 16]>,
+        journal: Option<&mut (dyn ActivationJournal + Send + Sync)>,
+    ) -> Result<BTreeMap<String, ComponentAddress>, String> {
         let inspect = || async {
             let staged = self
                 .stage_attempt(remote, inventory, Some((attempt, true)))
@@ -158,7 +179,7 @@ impl AppSupervisor {
         let observed = inspect().await?;
         let peers = self.component_peers(remote, inventory)?;
         let addresses = self
-            .reconcile_wiring(&peers, &observed, Some(generations))
+            .reconcile_wiring(&peers, &observed, Some(generations), journal)
             .await?;
         inspect().await?;
         for peer in peers.values() {
@@ -275,7 +296,7 @@ impl AppSupervisor {
         }
         report.actions = actions;
         let addresses = if report.converged {
-            self.reconcile_wiring(&peers, &observed, None).await?
+            self.reconcile_wiring(&peers, &observed, None, None).await?
         } else {
             BTreeMap::new()
         };
@@ -291,6 +312,7 @@ impl AppSupervisor {
         peers: &BTreeMap<&str, ComponentPeer>,
         observed: &ObservedState,
         generations: Option<&BTreeMap<String, [u8; 16]>>,
+        journal: Option<&mut (dyn ActivationJournal + Send + Sync)>,
     ) -> Result<BTreeMap<String, ComponentAddress>, String> {
         let manifest = self.desired();
         let mut grouped = BTreeMap::<&str, BTreeMap<String, ComponentAddress>>::new();
@@ -320,10 +342,15 @@ impl AppSupervisor {
             if aliases.is_empty() {
                 let selector = format!("/_wiring/managed/{}", spec.name);
                 let states = observed_cohort(peer.status(&selector).await)?;
-                if states.is_empty() {
+                if states.is_empty()
+                    && !journal
+                        .as_ref()
+                        .is_some_and(|j| j.pending_source(&spec.name))
+                {
                     continue;
                 }
-                if !matches!(states.as_slice(), [s] if s.path == selector && s.state == "managed" && s.version == manifest.version)
+                if !states.is_empty()
+                    && !matches!(states.as_slice(), [s] if s.path == selector && s.state == "managed" && s.version == manifest.version)
                 {
                     return Err(format!(
                         "unexpected managed wiring status for {}",
@@ -358,11 +385,36 @@ impl AppSupervisor {
         if prepared.len() > 1 {
             for (node, sources) in &prepared {
                 self.require_current()?;
-                peers[node]
-                    .reconcile_node_wiring(sources, true)
-                    .await
-                    .map_err(|e| format!("check wiring on {node}: {e}"))?;
+                if journal.is_some() {
+                    peers[node]
+                        .activate_node_wiring(sources, [0; 16], WiringPhase::Check)
+                        .await
+                } else {
+                    peers[node].reconcile_node_wiring(sources, true).await
+                }
+                .map_err(|e| format!("check wiring on {node}: {e}"))?;
             }
+        }
+        if let Some(journal) = journal.filter(|j| prepared.len() > 1 || j.pending()) {
+            let decision = journal.decide(&prepared)?;
+            for (node, sources) in &prepared {
+                self.require_current()?;
+                peers[node]
+                    .activate_node_wiring(sources, decision, WiringPhase::Hold)
+                    .await
+                    .map_err(|e| format!("hold {node} for activation: {e}"))?;
+            }
+            for (node, sources) in &prepared {
+                self.require_current()?;
+                addresses.extend(
+                    peers[node]
+                        .activate_node_wiring(sources, decision, WiringPhase::Publish)
+                        .await
+                        .map_err(|e| format!("publish {node} for activation: {e}"))?,
+                );
+                journal.published(node)?;
+            }
+            return Ok(addresses);
         }
         for (node, mut sources) in prepared {
             self.require_current()?;
