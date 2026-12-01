@@ -6,18 +6,21 @@ use super::{
     DirCmd, DirEntry, DirQuery, DurableDirectory, DurableDirectoryError, DurableDirectoryProposal,
     DurableDirectoryStatus,
 };
+use crate::transport::FrameSender;
 use crate::{
     raft::{RaftRpc, RealClock, Role},
     ErrCode, Frame, LocalLookup, NodeAddr, PeerAuthentication, RemoteActorSystem, RemoteConfig,
     RemoteSecurity, ReplyPayload,
 };
 use bytes::Bytes;
+mod subscriptions;
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{mpsc as sync, Arc},
     time::{Duration, Instant},
 };
+use subscriptions::Subscriptions;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -175,6 +178,7 @@ enum Request {
     Membership(Bytes, Instant, oneshot::Sender<Result<MembershipStatus>>),
     Read(
         DirQuery,
+        Option<FrameSender>,
         Instant,
         OwnedSemaphorePermit,
         oneshot::Sender<Result<super::DirectoryRead>>,
@@ -229,7 +233,11 @@ enum ReadReply {
         command: super::ownership::OwnershipCommand,
         reply: oneshot::Sender<Result<super::ownership::OwnershipStatus>>,
     },
-    Directory(DirQuery, oneshot::Sender<Result<super::DirectoryRead>>),
+    Directory(
+        DirQuery,
+        Option<FrameSender>,
+        oneshot::Sender<Result<super::DirectoryRead>>,
+    ),
     Ownership(
         String,
         super::ownership::View,
@@ -240,12 +248,17 @@ impl ReadReply {
     fn closed(&self) -> bool {
         match self {
             Self::Membership { reply, .. } => reply.is_closed(),
-            Self::Directory(_, reply) => reply.is_closed(),
+            Self::Directory(_, _, reply) => reply.is_closed(),
             Self::Ownership(_, _, reply) => reply.is_closed(),
             Self::ShardRequest { reply, .. } => reply.is_closed(),
         }
     }
-    fn finish(self, owner: &mut DurableDirectory, result: Result<(u64, u64)>) {
+    fn finish(
+        self,
+        owner: &mut DurableDirectory,
+        watches: &mut Subscriptions,
+        result: Result<(u64, u64)>,
+    ) {
         match self {
             Self::Membership {
                 expected,
@@ -287,10 +300,16 @@ impl ReadReply {
                     .map_err(durable_error)
                 }));
             }
-            Self::Directory(query, reply) => {
-                let _ = reply.send(
-                    result.map(|(barrier, term)| owner.directory_view(&query, barrier, term)),
-                );
+            Self::Directory(query, subscriber, reply) => {
+                let _ = reply.send(result.and_then(|(barrier, term)| {
+                    let read = owner.directory_view(&query, barrier, term);
+                    if let (DirQuery::Resolve { prefix_or_node }, Some(peer), Some(entry)) =
+                        (query, subscriber, &read.entry)
+                    {
+                        watches.register(prefix_or_node, peer, entry.version, entry.ttl_s)?;
+                    }
+                    Ok(read)
+                }));
             }
             Self::Ownership(resource, view, reply) => {
                 let _ =
@@ -303,6 +322,7 @@ impl ReadReply {
 struct Reads {
     slots: Arc<Semaphore>,
     pending: Vec<PendingRead>,
+    watches: Subscriptions,
 }
 impl Reads {
     fn begin(
@@ -317,7 +337,11 @@ impl Reads {
             return;
         }
         if Instant::now() >= deadline {
-            reply.finish(owner, Err(NetworkDirectoryError::Timeout));
+            reply.finish(
+                owner,
+                &mut self.watches,
+                Err(NetworkDirectoryError::Timeout),
+            );
             return;
         }
         match owner.begin_quorum_read().map_err(durable_error) {
@@ -328,7 +352,7 @@ impl Reads {
                 _slot: slot,
                 _budget: budget,
             }),
-            Err(error) => reply.finish(owner, Err(error)),
+            Err(error) => reply.finish(owner, &mut self.watches, Err(error)),
         }
     }
 }
@@ -383,6 +407,32 @@ impl DirectoryHandle {
         query: &DirQuery,
         timeout: Duration,
     ) -> Result<super::DirectoryRead> {
+        self.query_with_subscriber(query, timeout, None).await
+    }
+
+    pub(crate) async fn resolve_subscribed(
+        &self,
+        key: &str,
+        peer: &FrameSender,
+    ) -> std::result::Result<Option<DirEntry>, String> {
+        self.query_with_subscriber(
+            &DirQuery::Resolve {
+                prefix_or_node: key.to_owned(),
+            },
+            Duration::from_secs(2),
+            Some(peer.clone()),
+        )
+        .await
+        .map(|read| read.entry)
+        .map_err(|e| e.to_string())
+    }
+
+    async fn query_with_subscriber(
+        &self,
+        query: &DirQuery,
+        timeout: Duration,
+        peer: Option<FrameSender>,
+    ) -> Result<super::DirectoryRead> {
         self.check()?;
         let size = super::validate_query(query).map_err(invalid)?;
         if timeout.is_zero() || timeout > Duration::from_secs(60) {
@@ -395,7 +445,7 @@ impl DirectoryHandle {
             .map_err(|_| NetworkDirectoryError::Capacity)?;
         let (tx, rx) = oneshot::channel();
         self.submit(
-            Request::Read(query.clone(), Instant::now() + timeout, slot, tx),
+            Request::Read(query.clone(), peer, Instant::now() + timeout, slot, tx),
             size,
         )?;
         tokio::time::timeout(timeout, self.response(rx))
@@ -797,6 +847,7 @@ impl NetworkDirectory {
                     let mut reads = Reads {
                         slots: read_slots,
                         pending: Vec::new(),
+                        watches: Subscriptions::default(),
                     };
                     while !stop.is_cancelled() {
                         if tick.elapsed() >= TICK {
@@ -816,7 +867,15 @@ impl NetworkDirectory {
                                 owner.failure_reason().unwrap_or("durable owner closed"),
                             ));
                         }
-                        finish_reads(&mut owner, &mut reads.pending, &interruptions);
+                        reads
+                            .watches
+                            .publish(owner.state_local().map_err(operation)?);
+                        finish_reads(
+                            &mut owner,
+                            &mut reads.pending,
+                            &mut reads.watches,
+                            &interruptions,
+                        );
                         publish(&owner, &status);
                         for (peer, rpc) in owner.outbox().map_err(operation)? {
                             if let Some(output) = outputs.get(&peer) {
@@ -862,6 +921,11 @@ impl NetworkDirectory {
             }),
         )
         .map_err(operation)?;
+        remote
+            .ingress
+            .wire_directory
+            .set(host.handle.clone())
+            .map_err(|_| operation("Directory resolver already installed"))?;
         host.remote = Some(remote);
         Ok(host)
     }
@@ -1005,10 +1069,10 @@ fn apply(
                 }
             }
         }
-        Request::Read(query, deadline, slot, reply) => {
+        Request::Read(query, peer, deadline, slot, reply) => {
             reads.begin(
                 owner,
-                ReadReply::Directory(query, reply),
+                ReadReply::Directory(query, peer, reply),
                 deadline,
                 slot,
                 command._budget,
@@ -1136,7 +1200,11 @@ fn apply(
                         slot,
                         command._budget,
                     ),
-                    Err(_) => target.finish(owner, Err(NetworkDirectoryError::Capacity)),
+                    Err(_) => target.finish(
+                        owner,
+                        &mut reads.watches,
+                        Err(NetworkDirectoryError::Capacity),
+                    ),
                 }
             }
         }
@@ -1171,6 +1239,7 @@ fn apply(
 fn finish_reads(
     owner: &mut DurableDirectory,
     reads: &mut Vec<PendingRead>,
+    watches: &mut Subscriptions,
     interruptions: &watch::Sender<Option<InterruptedRead>>,
 ) {
     let mut i = 0;
@@ -1195,7 +1264,7 @@ fn finish_reads(
             if !pending.reply.closed() {
                 pending
                     .reply
-                    .finish(owner, Err(NetworkDirectoryError::Timeout));
+                    .finish(owner, watches, Err(NetworkDirectoryError::Timeout));
             }
             continue;
         }
@@ -1208,6 +1277,7 @@ fn finish_reads(
                 let pending = reads.swap_remove(i);
                 pending.reply.finish(
                     owner,
+                    watches,
                     result.map(|read| (read.expect("completed read"), pending.ticket.term())),
                 );
             }

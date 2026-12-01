@@ -205,6 +205,32 @@ pub fn encode_invalidate(value: &Invalidate) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+pub(crate) fn invalidate_frame(
+    key: &str,
+    version: u64,
+) -> Result<crate::Frame, crate::RemoteError> {
+    let payload = encode_invalidate(&Invalidate {
+        key: key.to_owned(),
+        version,
+    })
+    .map_err(|e| crate::RemoteError::Codec(e.to_string()))?;
+    Ok(crate::Frame {
+        header: crate::frame::FrameHeader {
+            frame_len: 0,
+            version: crate::frame::PROTOCOL_VERSION,
+            frame_type: crate::frame::frame_type::INVALIDATE,
+            flags: 0,
+            correlation_id: 0,
+            hop_count: 0,
+            hop_limit: crate::frame::DEFAULT_HOP_LIMIT,
+            seq: crate::frame::SEQ_NONE,
+        },
+        path: key.to_owned(),
+        type_key: RESPONSE_KEY.to_owned(),
+        payload: payload.into(),
+    })
+}
+
 pub fn decode_invalidate(input: &[u8]) -> Result<Invalidate, Error> {
     check_len(input.len())?;
     if input.first().copied() != Some(VERSION) {

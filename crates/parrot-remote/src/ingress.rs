@@ -386,6 +386,8 @@ pub struct Ingress {
     resolve_cache: std::sync::Mutex<crate::cache::ResolveCache>,
     /// Bound concurrent Directory lookups independently from actor ASK work.
     resolve_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) wire_directory:
+        std::sync::OnceLock<crate::roles::directory::network::DirectoryHandle>,
     resolve_pending: Arc<std::sync::Mutex<HashMap<u64, ResolvePending>>>,
     /// P2：SYSTEM_EVENT 分流钩子（admin/gossip/receptionist——system.rs 注入；
     /// None 时吞帧防御式丢弃）。
@@ -588,6 +590,7 @@ impl Ingress {
             trace_recorder: crate::trace_attachment::TraceRecorderSlot::default(),
             resolve_cache: std::sync::Mutex::new(crate::cache::ResolveCache::new()),
             resolve_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            wire_directory: Default::default(),
             resolve_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sys_event: std::sync::RwLock::new(None),
             relay: std::sync::RwLock::new(None),
@@ -1238,8 +1241,9 @@ impl Ingress {
             }
             let entry = tokio::time::timeout_at(
                 deadline,
-                unwind::run(&cleanup, || {
-                    self.local.resolve_directory(&query.key, query.min_version)
+                unwind::run(&cleanup, || match self.wire_directory.get() {
+                    Some(handle) => Box::pin(handle.resolve_subscribed(&query.key, back)),
+                    None => self.local.resolve_directory(&query.key, query.min_version),
                 }),
             )
             .await
@@ -1602,27 +1606,8 @@ impl Ingress {
                 "invalidate peer is not authorized".into(),
             ));
         }
-        let payload = crate::resolve::encode_invalidate(&crate::resolve::Invalidate {
-            key: key.to_owned(),
-            version,
-        })
-        .map_err(|e| crate::RemoteError::Codec(e.to_string()))?;
         sender
-            .send(Frame {
-                header: crate::frame::FrameHeader {
-                    frame_len: 0,
-                    version: crate::frame::PROTOCOL_VERSION,
-                    frame_type: frame_type::INVALIDATE,
-                    flags: 0,
-                    correlation_id: 0,
-                    hop_count: 0,
-                    hop_limit: crate::frame::DEFAULT_HOP_LIMIT,
-                    seq: crate::frame::SEQ_NONE,
-                },
-                path: key.to_owned(),
-                type_key: crate::resolve::RESPONSE_KEY.to_owned(),
-                payload: bytes::Bytes::from(payload),
-            })
+            .send(crate::resolve::invalidate_frame(key, version)?)
             .await
     }
 

@@ -3,6 +3,144 @@ use super::*;
 use parrot_remote::capture::{CaptureDirection, CaptureLimits, FrameCapture};
 use parrot_remote::roles::directory::DirEntry;
 
+#[tokio::test]
+async fn committed_directory_changes_refresh_each_subscribed_business_reference() {
+    use parrot_remote::roles::directory::{
+        network::NetworkDirectory, DirCmd, DurableDirectoryStatus,
+    };
+    let ca = pki::Pki::new();
+    let config = |id: &str, role| {
+        let grant = (role == TopologyRole::Directory).then_some("parrot-role:directory");
+        let mut cfg = RemoteConfig::tcp(id, Some("127.0.0.1:0".parse().unwrap()))
+            .with_mtls(ca.node_with_grant(id, grant), [])
+            .with_role(role);
+        cfg.topology.mode = TopologyMode::Mesh;
+        cfg
+    };
+    let storage = tempfile::tempdir().unwrap();
+    let (capture, mut stream) = FrameCapture::channel(CaptureLimits::default()).unwrap();
+    let recording = std::thread::spawn(move || {
+        let mut notices = Vec::new();
+        while let Some(event) = stream.blocking_recv() {
+            if event.direction == CaptureDirection::Tx
+                && event.frame.header.frame_type == frame_type::INVALIDATE
+            {
+                let notice =
+                    parrot_remote::resolve::decode_invalidate(&event.frame.payload).unwrap();
+                assert_eq!(notice.key, "worker.test");
+                notices.push((event.wire.peer_node.unwrap(), notice.version));
+            }
+        }
+        notices.sort();
+        notices
+    });
+    let mut host = NetworkDirectory::start(
+        storage.path(),
+        "routing",
+        config("directory.test", TopologyRole::Directory).with_capture(capture.clone()),
+        vec![],
+        Arc::new(Echo::default()),
+    )
+    .await
+    .unwrap();
+    let handle = host.handle();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while handle.observation().role != parrot_remote::raft::Role::Leader {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let node = |id, calls| RemoteActorSystem::new(config(id, TopologyRole::Normal), calls).unwrap();
+    let old_calls = Arc::new(Echo::default());
+    let new_calls = Arc::new(Echo::default());
+    let old = node("worker.test", old_calls.clone());
+    let new = node("worker.test", new_calls.clone());
+    let a = node("first.test", Arc::new(Echo::default()));
+    let b = node("second.test", Arc::new(Echo::default()));
+    for n in [&old, &new, &a, &b] {
+        n.start().await.unwrap();
+    }
+    let mut clients = Vec::new();
+    for client in [&a, &b] {
+        multi_hub::connect(client, host.remote()).await;
+        clients.push((
+            client,
+            client.links_snapshot().await.pop().unwrap().1,
+            client.remote_ref("parrot://worker.test/echo").unwrap(),
+        ));
+    }
+    let upsert = |key: &str, worker: &RemoteActorSystem| DirCmd::Upsert {
+        node: key.to_owned(),
+        endpoints: vec![format!("tcp://{}", worker.local_addr().unwrap())],
+    };
+    for (step, change) in [
+        upsert("worker.test", &old),
+        upsert("unrelated.test", &old),
+        upsert("worker.test", &new),
+        DirCmd::Remove {
+            node: "worker.test".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let receipt = handle.propose(&change).await.unwrap();
+        assert_eq!(
+            handle.proposal_status(&receipt).await.unwrap(),
+            DurableDirectoryStatus::Applied
+        );
+        for (index, (client, authority, actor)) in clients.iter().enumerate() {
+            let cache = || {
+                client
+                    .ingress
+                    .cached_resolve(authority, "worker.test", std::time::Instant::now())
+            };
+            if step == 1 {
+                assert_eq!(cache().unwrap().1, parrot_remote::cache::CacheState::Fresh);
+                continue;
+            }
+            if step >= 2 {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while cache().is_some() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("committed change should invalidate the previous 3600-second route");
+            }
+            let n = (step * 10 + index) as u64;
+            let reply = actor
+                .send_with_timeout(Box::new(Ping(n)), Some(Duration::from_secs(2)))
+                .await;
+            if step == 3 {
+                assert!(reply.is_err());
+            } else {
+                assert_eq!(reply.unwrap().downcast_ref::<Ping>().unwrap().0, n);
+            }
+        }
+    }
+    assert_eq!(*old_calls.1.lock().unwrap(), [0, 1]);
+    assert_eq!(*new_calls.1.lock().unwrap(), [20, 21]);
+    for n in [&a, &b, &new, &old] {
+        n.shutdown().await.unwrap();
+    }
+    host.close().await.unwrap();
+    capture.close();
+    let notices = recording.join().unwrap();
+    assert_eq!(capture.stats().lost, 0);
+    assert_eq!(
+        notices,
+        [
+            ("first.test".into(), 3),
+            ("first.test".into(), 4),
+            ("second.test".into(), 3),
+            ("second.test".into(), 4)
+        ]
+    );
+    eprintln!("committed invalidations={notices:?} old=[0, 1] new=[20, 21] capture_lost=0");
+}
+
 #[derive(Default)]
 struct Directory {
     first: Mutex<Option<DirEntry>>,

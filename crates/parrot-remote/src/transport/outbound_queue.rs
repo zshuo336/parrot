@@ -124,16 +124,23 @@ impl Writer {
     }
 
     pub(super) fn try_send(&self, frame: Frame, body: u32) -> Result<(), RemoteError> {
-        let full = || RemoteError::Transport("relay queue full".into());
+        fn send_error<T>(error: mpsc::error::TrySendError<T>) -> RemoteError {
+            match error {
+                mpsc::error::TrySendError::Full(_) => RemoteError::OutboundFull,
+                mpsc::error::TrySendError::Closed(_) => {
+                    RemoteError::Transport("writer dropped".into())
+                }
+            }
+        }
         match self {
-            Self::External(tx) => tx.try_send(frame).map_err(|_| full()),
+            Self::External(tx) => tx.try_send(frame).map_err(send_error),
             Self::Managed(tx, budget) => {
                 let charge = budget.charge(body)?;
                 tx.try_send(Queued {
                     frame,
                     charge: Some(charge),
                 })
-                .map_err(|_| full())
+                .map_err(send_error)
             }
         }
     }
