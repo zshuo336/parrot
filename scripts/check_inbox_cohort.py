@@ -99,6 +99,13 @@ def joint_return(args, root, stack, plan, base, senders, inside, upload, remote,
     stop_linux(inside)
     exports = json.loads(run([*reverse_cli, "seal"]))
     require(exports == json.loads(run([*reverse_cli, "seal"])), "unstable seals")
+    saved = json.loads((journal / "cohort.json").read_text())
+    damaged = root / "damaged-return"
+    damaged.mkdir()
+    for wrong, message in [({"local": exports["local"]}, b"incomplete source exports"),
+                           ({"local": exports["remote"], "remote": exports["local"]}, b"invalid source transfer")]:
+        (damaged / "cohort.json").write_text(json.dumps({**saved, "exports": wrong}))
+        run([*reverse_cli, "--journal", damaged, "publish"], refusal=message)
     for s in senders.values():
         s.reply("queue")
         pending = s.event("pending")

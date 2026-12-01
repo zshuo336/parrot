@@ -64,6 +64,18 @@ def validate_state(state, plan, digest):
     tickets, decision, published = state["tickets"], state["decision"], state["published"]
     if tickets is not None and (not isinstance(tickets, dict) or tickets.keys() != plan.keys()):
         raise ValueError("journal tickets do not cover the target plan")
+    if tickets is not None:
+        for group in tickets.values():
+            validate_tickets(group)
+    managed = all("source" in peer for peer in plan.values())
+    exports = state.get("exports")
+    if exports is not None:
+        if not managed or tickets is None or not isinstance(exports, dict) or exports.keys() != plan.keys():
+            raise ValueError("incomplete source exports in journal")
+        for name in plan:
+            validate_export(name, exports[name], tickets[name])
+    if managed and decision is not None and exports is None:
+        raise ValueError("missing source exports for publication decision")
     if decision is not None and (tickets is None or not isinstance(decision, dict)
             or decision.keys() != plan.keys()
             or not all(isinstance(p, str) and re.fullmatch("[0-9a-f]{64}", p) for p in decision.values())):
@@ -114,6 +126,25 @@ def request(peer, member_id, flags, prefix, args, tickets=None):
     return out[0][len(prefix) + 1:]
 
 
+def validate_tickets(group):
+    if (not isinstance(group, dict) or not group
+            or any(not key or not isinstance(t, str) or str(uuid.UUID(t)) != t for key, t in group.items())
+            or len(set(group.values())) != len(group)):
+        raise ValueError("invalid inbox group tickets")
+
+
+def validate_export(name, files, tickets):
+    if not isinstance(files, dict) or files.keys() != tickets.keys():
+        raise ValueError(f"{name}: incomplete source transfer")
+    for member, ticket in tickets.items():
+        file = files[member]
+        if (not isinstance(file, dict) or file.keys() != {"snapshot", "receipt"}
+                or not isinstance(file["snapshot"], str) or not os.path.isabs(file["snapshot"])
+                or not isinstance(file["receipt"], str)
+                or not re.fullmatch(re.escape(ticket) + ":[0-9a-f]{64}", file["receipt"])):
+            raise ValueError(f"{name}/{member}: invalid source transfer")
+
+
 def seal_sources(plan, state, args):
     for name, peer in plan.items():
         tickets = state["tickets"][name]
@@ -125,12 +156,7 @@ def seal_sources(plan, state, args):
         tickets = state["tickets"][name]
         reply = request(peer["source"], None, ["--seal-for", "-"], "transfers", args, tickets)
         files = json.loads(reply, object_pairs_hook=unique_fields)
-        if files.keys() != tickets.keys():
-            raise ValueError(f"{name}: incomplete source transfer")
-        for member, ticket in tickets.items():
-            file = files[member]
-            if not os.path.isabs(file["snapshot"]) or not re.fullmatch(re.escape(ticket) + ":[0-9a-f]{64}", file["receipt"]):
-                raise ValueError(f"{name}/{member}: invalid source transfer")
+        validate_export(name, files, tickets)
         exports[name] = files
     return exports
 
@@ -156,9 +182,8 @@ def coordinate(args, plan):
             tickets = {}
             for name, peer in plan.items():
                 reply = request(peer, member_ids[name], ["--prepare"], "tickets", args)
-                tickets[name] = json.loads(reply)
-                if not tickets[name] or not isinstance(tickets[name], dict):
-                    raise ValueError(f"{name}: invalid tickets")
+                tickets[name] = json.loads(reply, object_pairs_hook=unique_fields)
+                validate_tickets(tickets[name])
             state["tickets"] = tickets
             save(path, state)
         print(json.dumps(state["tickets"], sort_keys=True))
