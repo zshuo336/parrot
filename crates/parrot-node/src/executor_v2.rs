@@ -1010,6 +1010,13 @@ async fn rollback(instances: Vec<Instance>) -> (Vec<Instance>, String) {
 
 #[async_trait::async_trait]
 impl ComponentExecutor for NodeComponentExecutor {
+    async fn reconcile_wiring(
+        &self,
+        req_id: u64,
+        wiring: &parrot_remote::component_instance::ComponentWiring,
+    ) -> R {
+        self.replace_manifest_wires(req_id, wiring)
+    }
     async fn bind_wire(
         &self,
         req_id: u64,
@@ -1158,6 +1165,24 @@ impl ComponentExecutor for NodeComponentExecutor {
         .await
     }
     async fn status(&self, req_id: u64, prefix: &str) -> R {
+        // Earlier Nodes return COMPONENT_NOT_FOUND for this reserved selector.
+        if let Some(name) = prefix.strip_prefix("/_wiring/managed/") {
+            let records = self.owner.records.lock().unwrap();
+            return match records
+                .get(name)
+                .filter(|entry| entry.wires.values().any(|b| b.managed))
+            {
+                Some(entry) => R::Status {
+                    req_id,
+                    states: vec![ComponentStateReport {
+                        path: prefix.into(),
+                        state: "managed".into(),
+                        version: entry.command.version.clone(),
+                    }],
+                },
+                None => not_found(req_id, prefix),
+            };
+        }
         self.query(req_id, "node/status", |cleanup| async move {
             let states = self.states(prefix, &cleanup).await;
             if states.is_empty() {
@@ -1231,6 +1256,9 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     match command {
         AdminCommandV2::BindComponentWire { req_id, wire } => {
             executor.bind_wire(req_id, &wire).await
+        }
+        AdminCommandV2::ReconcileComponentWiring { req_id, wiring } => {
+            executor.reconcile_wiring(req_id, &wiring).await
         }
         AdminCommandV2::ResolveComponentInstance {
             req_id,

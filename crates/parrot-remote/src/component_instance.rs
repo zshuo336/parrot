@@ -56,6 +56,13 @@ pub struct ComponentWire {
     pub target: ComponentAddress,
 }
 
+/// Complete manifest-owned alias set for a particular source instance.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ComponentWiring {
+    pub source: ComponentAddress,
+    pub aliases: std::collections::BTreeMap<String, ComponentAddress>,
+}
+
 impl ComponentAddress {
     pub fn connect(
         &self,

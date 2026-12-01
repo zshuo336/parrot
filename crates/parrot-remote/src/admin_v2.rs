@@ -159,6 +159,10 @@ pub enum AdminCommandV2 {
         req_id: u64,
         wire: Box<crate::component_instance::ComponentWire>,
     },
+    ReconcileComponentWiring {
+        req_id: u64,
+        wiring: Box<crate::component_instance::ComponentWiring>,
+    },
 }
 
 impl AdminCommandV2 {
@@ -174,6 +178,7 @@ impl AdminCommandV2 {
             | Self::RetireComponent { req_id, .. }
             | Self::ResolveComponentInstance { req_id, .. }
             | Self::BindComponentWire { req_id, .. }
+            | Self::ReconcileComponentWiring { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
     }
@@ -190,6 +195,7 @@ impl AdminCommandV2 {
             | Self::RetireComponent { req_id, .. }
             | Self::ResolveComponentInstance { req_id, .. }
             | Self::BindComponentWire { req_id, .. }
+            | Self::ReconcileComponentWiring { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
     }
@@ -258,6 +264,10 @@ pub enum AdminReplyV2 {
     WireBound {
         req_id: u64,
         address: crate::component_instance::ComponentAddress,
+    },
+    WiringReconciled {
+        req_id: u64,
+        addresses: std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
     },
 }
 
@@ -330,6 +340,7 @@ impl AdminReplyV2 {
             | Self::ComponentGeneration { req_id, .. }
             | Self::InstanceResolved { req_id, .. }
             | Self::WireBound { req_id, .. }
+            | Self::WiringReconciled { req_id, .. }
             | Self::Failed { req_id, .. } => *req_id,
         }
     }
@@ -420,6 +431,17 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn reconcile_wiring(
+        &self,
+        req_id: u64,
+        _wiring: &crate::component_instance::ComponentWiring,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "manifest wiring is unsupported",
+        )
+    }
     async fn bind_wire(
         &self,
         req_id: u64,
@@ -553,6 +575,9 @@ pub(crate) async fn execute_admin_command_v2(
         ) => unwind::run(cleanup, || ex.resolve_instance(req_id, &expected, &path)).await,
         (Some(ex), AdminCommandV2::BindComponentWire { req_id, wire }) => {
             unwind::run(cleanup, || ex.bind_wire(req_id, &wire)).await
+        }
+        (Some(ex), AdminCommandV2::ReconcileComponentWiring { req_id, wiring }) => {
+            unwind::run(cleanup, || ex.reconcile_wiring(req_id, &wiring)).await
         }
         (Some(ex), AdminCommandV2::MetricsReport { req_id }) => {
             unwind::run(cleanup, || ex.metrics(req_id)).await

@@ -4,6 +4,7 @@ use super::{
     ObservedState, ReconcileAction, ReconcileReport,
 };
 use crate::manifest::ComponentSpec;
+use parrot_remote::component_instance::{ComponentAddress, ComponentWiring};
 use parrot_remote::{system::ComponentPeer, RemoteActorSystem};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -21,6 +22,17 @@ impl AppSupervisor {
         remote: &Arc<RemoteActorSystem>,
         inventory: &BTreeMap<String, ObservedNode>,
     ) -> Result<ReconcileReport, String> {
+        self.reconcile_remote_with_wiring(remote, inventory)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    /// Return the addresses issued by the source nodes, keyed by manifest alias.
+    pub async fn reconcile_remote_with_wiring(
+        &mut self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+    ) -> Result<(ReconcileReport, BTreeMap<String, ComponentAddress>), String> {
         self.require_current()?;
         let peers = self.component_peers(remote, inventory)?;
         let manifest = self.desired();
@@ -52,6 +64,20 @@ impl AppSupervisor {
                 observed.components.entry(spec.name.clone()).or_default();
             }
             check_observed(&observed, &self.limits)?;
+        }
+        for wire in &manifest.wiring {
+            let (source, _) = crate::manifest::wire_endpoint(&wire.from)?;
+            let (target, _) = crate::manifest::wire_endpoint(&wire.to)?;
+            if observed
+                .component_nodes
+                .get(source)
+                .is_some_and(|node| Some(node) == observed.component_nodes.get(target))
+            {
+                return Err(format!(
+                    "{} requires distinct source and target nodes",
+                    wire.from
+                ));
+            }
         }
         for peer in peers.values() {
             peer.check_connection().map_err(|e| e.to_string())?;
@@ -104,11 +130,78 @@ impl AppSupervisor {
             }
         }
         report.actions = actions;
+        let addresses = if report.converged {
+            self.reconcile_wiring(&peers, &observed).await?
+        } else {
+            BTreeMap::new()
+        };
         for peer in peers.values() {
             peer.check_connection().map_err(|e| e.to_string())?;
         }
         self.require_current()?;
-        Ok(report)
+        Ok((report, addresses))
+    }
+
+    async fn reconcile_wiring(
+        &self,
+        peers: &BTreeMap<&str, ComponentPeer>,
+        observed: &ObservedState,
+    ) -> Result<BTreeMap<String, ComponentAddress>, String> {
+        let manifest = self.desired();
+        let mut grouped = BTreeMap::<&str, BTreeMap<String, ComponentAddress>>::new();
+        for wire in &manifest.wiring {
+            let (name, alias) = crate::manifest::wire_endpoint(&wire.from)?;
+            let (target, path) = crate::manifest::wire_endpoint(&wire.to)?;
+            let spec = manifest.component(target).ok_or("missing wire target")?;
+            let peer = &peers[observed.component_nodes[target].as_str()];
+            let address = peer
+                .resolve_instance(self.deploy_payload(spec)?, path)
+                .await
+                .map_err(|e| format!("resolve {}: {e}", wire.to))?;
+            grouped
+                .entry(name)
+                .or_default()
+                .insert(alias.into(), address);
+        }
+        let mut prepared = Vec::new();
+        for spec in &manifest.components {
+            let peer = &peers[observed.component_nodes[&spec.name].as_str()];
+            let aliases = grouped.remove(spec.name.as_str()).unwrap_or_default();
+            if aliases.is_empty() {
+                let selector = format!("/_wiring/managed/{}", spec.name);
+                let states = observed_cohort(peer.status(&selector).await)?;
+                if states.is_empty() {
+                    continue;
+                }
+                if !matches!(states.as_slice(), [s] if s.path == selector && s.state == "managed" && s.version == manifest.version)
+                {
+                    return Err(format!(
+                        "unexpected managed wiring status for {}",
+                        spec.name
+                    ));
+                }
+            }
+            let source = peer
+                .resolve_instance(self.deploy_payload(spec)?, &format!("/user/{}", spec.name))
+                .await
+                .map_err(|e| format!("resolve source {}: {e}", spec.name))?;
+            prepared.push((peer, ComponentWiring { source, aliases }));
+        }
+        let mut addresses = BTreeMap::new();
+        for (peer, wiring) in prepared {
+            self.require_current()?;
+            let name = wiring.source.component.clone();
+            let bindings = peer
+                .reconcile_wiring(wiring)
+                .await
+                .map_err(|e| format!("wire {name}: {e}"))?;
+            addresses.extend(
+                bindings
+                    .into_iter()
+                    .map(|(alias, address)| (format!("{name}:{alias}"), address)),
+            );
+        }
+        Ok(addresses)
     }
 
     /// Explicitly retire matching components in reverse dependency order.
@@ -182,8 +275,19 @@ impl AppSupervisor {
         inventory: &'a BTreeMap<String, ObservedNode>,
     ) -> Result<BTreeMap<&'a str, ComponentPeer>, String> {
         let manifest = self.desired();
-        if !manifest.wiring.is_empty()
-            || !manifest.mirrors.is_empty()
+        for wire in &manifest.wiring {
+            let (source, _) = crate::manifest::wire_endpoint(&wire.from)?;
+            let (_, target) = crate::manifest::wire_endpoint(&wire.to)?;
+            if wire.qos == "wan"
+                || target["/user/".len()..].contains('/')
+                || !manifest.component(source).is_some_and(|spec| {
+                    matches!(spec.instances, crate::manifest::InstancePolicy::Singleton)
+                })
+            {
+                return Err(format!("{} requires a singleton source, concrete target instance and direct LAN delivery", wire.from));
+            }
+        }
+        if !manifest.mirrors.is_empty()
             || manifest.config_overlay.is_some()
             || manifest.components.iter().any(|spec| {
                 spec.hooks != Default::default()
@@ -192,7 +296,7 @@ impl AppSupervisor {
                     || matches!(spec.instances, crate::manifest::InstancePolicy::Ephemeral)
             })
         {
-            return Err("remote component deployment supports stock Parrot components without wiring, mirrors, host overlays, alternate artifacts, ephemeral lifetime or explicit application hooks".into());
+            return Err("remote component deployment supports stock Parrot components without mirrors, host overlays, alternate artifacts, ephemeral lifetime or explicit application hooks".into());
         }
         if inventory.is_empty() || inventory.len() as u64 > self.limits.max_candidates {
             return Err(

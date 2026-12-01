@@ -80,6 +80,55 @@ impl RemoteActorSystem {
 }
 
 impl ComponentPeer {
+    pub async fn reconcile_wiring(
+        &self,
+        wiring: crate::component_instance::ComponentWiring,
+    ) -> Result<
+        std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
+        RemoteError,
+    > {
+        if wiring.source.node != self.node {
+            return Err(RemoteError::Transport(
+                "wiring requires the source node".into(),
+            ));
+        }
+        let component = wiring.source.component.clone();
+        let expected: Vec<_> = wiring.aliases.keys().cloned().collect();
+        match self
+            .system
+            .admin_roundtrip_at(
+                AdminTarget::Pinned(self),
+                AdminCommandV2::ReconcileComponentWiring {
+                    req_id: 0,
+                    wiring: Box::new(wiring),
+                },
+            )
+            .await?
+        {
+            AdminReplyV2::WiringReconciled { addresses, .. }
+                if addresses.len() == expected.len()
+                    && expected.iter().all(|alias| {
+                        addresses.get(alias).is_some_and(|address| {
+                            address.node == self.node
+                                && address.component == component
+                                && alias.strip_prefix("/user/").is_some_and(|tail| {
+                                    address.path == format!("/wiring/{component}/{tail}")
+                                })
+                        })
+                    }) =>
+            {
+                Ok(addresses)
+            }
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "reconcile-wiring",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport(
+                "unexpected component wiring receipt".into(),
+            )),
+        }
+    }
     /// Install a component-qualified alias on its source and return the
     /// business address. A replacement target or physical link fences the
     /// previous binding. Repeating the same installation is idempotent.

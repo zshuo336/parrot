@@ -113,10 +113,13 @@ pub(super) async fn execute(
             return Ok(());
         }
         for _ in 0..=supervisor.desired().components.len() {
-            let pass = supervisor
-                .reconcile_remote_components(&remote, &inventory)
+            let (pass, addresses) = supervisor
+                .reconcile_remote_with_wiring(&remote, &inventory)
                 .await?;
             if pass.converged {
+                if !addresses.is_empty() {
+                    println!("wiring {}", serde_json::to_string(&addresses)?);
+                }
                 println!(
                     "confirmed desired components for {} {}",
                     supervisor.desired().name,

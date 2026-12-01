@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+#[path = "wasm_admin/manifest_wiring.rs"]
+mod manifest_wiring;
 
 struct Empty;
 #[async_trait::async_trait]
@@ -186,8 +188,10 @@ async fn start_node(
 "/user/counter" = ["operator.test", "second-node.test"]
 "/user/drain-target" = ["operator.test", "second-node.test"]
 "/wiring/reader/count" = ["ordinary.test"]
+"/wiring/counter/reverse" = ["ordinary.test"]
+"/wiring/reader/second" = ["ordinary.test"]
 "/wiring/drain-source/count" = ["ordinary.test"]
-"/user/reader" = ["operator.test"]
+"/user/reader" = ["operator.test", "wasm-node.test"]
 "/user/wasm-service-2026-0" = ["operator.test"]
 "/user/wasm-service-2026-1" = ["operator.test", "ordinary.test"]
 "#,
@@ -623,8 +627,17 @@ ca_path = "{}"
         "--inventory".into(),
         inventory_path.into_os_string(),
         "--manifest".into(),
-        manifest_path.into_os_string(),
+        manifest_path.clone().into_os_string(),
     ];
+    manifest_wiring::exercise(
+        &args,
+        &manifest_path,
+        &manifest,
+        &inventory,
+        client,
+        unauthorized,
+    )
+    .await;
     parrot_app::cli::execute(args.clone()).await.unwrap();
     assert_eq!(ask(&reader, "echo", b"cli").await, b"cli");
     counter
