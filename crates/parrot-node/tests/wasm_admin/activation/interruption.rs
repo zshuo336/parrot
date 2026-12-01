@@ -61,7 +61,7 @@ pub(super) async fn exercise(
         .await
         .unwrap();
     let previous = ComponentWiring {
-        source,
+        source: source.clone(),
         aliases: BTreeMap::from([("/user/reverse".into(), old)]),
     };
     counter.reconcile_wiring(previous.clone()).await.unwrap();
@@ -124,6 +124,20 @@ pub(super) async fn exercise(
         load()["activation"]["sources"],
         serde_json::json!(["counter", "reader"])
     );
+    let decision = serde_json::from_value(load()["activation"]["id"].clone()).unwrap();
+    let next_target = reader
+        .resolve_wire_target(
+            plan.deploy_payload(manifest.component("reader").unwrap())
+                .unwrap(),
+            "/user/reader",
+            &source.node,
+        )
+        .await
+        .unwrap();
+    let group = [ComponentWiring {
+        source,
+        aliases: BTreeMap::from([("/user/reverse".into(), next_target)]),
+    }];
     let first = reader
         .resolve_instance(
             plan.deploy_payload(manifest.component("reader").unwrap())
@@ -151,6 +165,11 @@ pub(super) async fn exercise(
     let receipt = deploy(&args).await.unwrap().unwrap();
     assert_eq!(receipt.len(), 3);
     assert!(load().get("activation").is_none());
+    use parrot_remote::admin_v2::WiringPhase;
+    counter
+        .activate_node_wiring(&group, decision, WiringPhase::Hold)
+        .await
+        .unwrap();
     assert_eq!(
         switch::call(&entry, "echo", b"recovered").await.unwrap(),
         b"recovered"
@@ -160,6 +179,22 @@ pub(super) async fn exercise(
         13u64.to_le_bytes()
     );
     assert_eq!(deploy(&args).await.unwrap().unwrap(), receipt);
+    assert!(counter
+        .activate_node_wiring(&group, decision, WiringPhase::Hold)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("stale activation decision"));
+    assert!(counter
+        .activate_node_wiring(&group, decision, WiringPhase::Publish)
+        .await
+        .is_err());
+    assert_eq!(
+        switch::call(&entry, "echo", b"still current")
+            .await
+            .unwrap(),
+        b"still current"
+    );
     args[0] = "retire".into();
     deploy(&args).await.unwrap();
 }

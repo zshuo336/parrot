@@ -196,6 +196,7 @@ pub enum AdminCommandV2 {
     ActivateNodeWiring {
         req_id: u64,
         sources: Vec<crate::component_instance::ComponentWiring>,
+        /// Big-endian journal sequence followed by a per-decision nonce.
         decision: [u8; 16],
         phase: WiringPhase,
     },

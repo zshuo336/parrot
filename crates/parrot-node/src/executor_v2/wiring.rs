@@ -11,8 +11,15 @@ type Addresses = BTreeMap<String, ComponentAddress>;
 enum Publication {
     Validate,
     Apply,
-    Hold([u8; 32]),
-    Publish([u8; 32]),
+    Hold(u64, [u8; 32]),
+    Publish(u64, [u8; 32]),
+}
+
+#[derive(Default)]
+pub(super) struct WiringBarrier {
+    sequence: u64,
+    digest: Option<[u8; 32]>,
+    held: bool,
 }
 
 struct PreparedAlias<'a> {
@@ -61,7 +68,7 @@ impl NodeComponentExecutor {
             let mut records = owner.records.lock().unwrap();
             let entry = records.get_mut(component)?;
             let wire = entry.wires.get_mut(path)?;
-            if wire.managed && entry.wiring_hold.is_some() {
+            if wire.managed && entry.wiring_barrier.held {
                 return None;
             }
             let count = entry.instances.len();
@@ -108,7 +115,7 @@ impl NodeComponentExecutor {
             let records = owner.records.lock().unwrap();
             let entry = records.get(component)?;
             let wire = entry.wires.get(path).filter(|b| b.id == selected_binding)?;
-            if wire.managed && entry.wiring_hold.is_some() {
+            if wire.managed && entry.wiring_barrier.held {
                 return None;
             }
             if !source.admits_business() {
@@ -193,13 +200,21 @@ impl NodeComponentExecutor {
             );
         }
         let token = hash.finalize().into();
+        let sequence = u64::from_be_bytes(decision[..8].try_into().expect("decision prefix"));
+        if sequence == 0 {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "invalid activation sequence",
+            );
+        }
         self.group_reply(
             req_id,
             sources,
             if phase == WiringPhase::Publish {
-                Publication::Publish(token)
+                Publication::Publish(sequence, token)
             } else {
-                Publication::Hold(token)
+                Publication::Hold(sequence, token)
             },
         )
     }
@@ -248,16 +263,34 @@ impl NodeComponentExecutor {
         let mut updates = Vec::with_capacity(sources.len());
         for (source, aliases) in prepared {
             let update = self.plan_bindings(&records, source, aliases, managed)?;
-            let held = records[&source.component].wiring_hold;
+            let entry = &records[&source.component];
+            let barrier = &entry.wiring_barrier;
             match action {
-                Publication::Publish(token) if held != Some(token) => {
+                Publication::Publish(sequence, token)
+                    if sequence != barrier.sequence || barrier.digest != Some(token) =>
+                {
                     return Err("activation does not own the wiring barrier")
                 }
-                Publication::Hold(token) if held.is_some_and(|owner| owner != token) => {
+                Publication::Hold(sequence, token)
+                    if sequence < barrier.sequence
+                        || (sequence == barrier.sequence && barrier.digest != Some(token)) =>
+                {
+                    return Err("stale activation decision")
+                }
+                Publication::Hold(sequence, _) if barrier.held && sequence != barrier.sequence => {
                     return Err("wiring is held by a different activation")
                 }
-                Publication::Apply if held.is_some() => {
-                    return Err("wiring is held for activation")
+                Publication::Apply if barrier.held => return Err("wiring is held for activation"),
+                Publication::Publish(_, _)
+                    if !barrier.held
+                        && update.addresses.values().any(|address| {
+                            entry
+                                .wires
+                                .get(&address.path)
+                                .is_none_or(|wire| wire.id.as_bytes() != &address.generation)
+                        }) =>
+                {
+                    return Err("published wiring changed since activation")
                 }
                 _ => (),
             }
@@ -273,11 +306,23 @@ impl NodeComponentExecutor {
             // either the old bindings or the complete replacement on this node.
             for (component, mut update) in updates {
                 let entry = records.get_mut(component).expect("validated source");
-                if let Publication::Hold(token) = action {
-                    entry.wiring_hold = Some(token);
+                let barrier = &mut entry.wiring_barrier;
+                if let Publication::Hold(sequence, token) = action {
+                    // A replay can arrive after this node has published. Only
+                    // a newer decision is allowed to close admission again.
+                    if sequence > barrier.sequence {
+                        *barrier = WiringBarrier {
+                            sequence,
+                            digest: Some(token),
+                            held: true,
+                        };
+                    }
                     continue;
                 }
-                entry.wiring_hold = None;
+                if matches!(action, Publication::Apply) && managed {
+                    barrier.digest = None;
+                }
+                barrier.held = false;
                 if managed {
                     entry.wires.retain(|_, b| !b.managed);
                 }

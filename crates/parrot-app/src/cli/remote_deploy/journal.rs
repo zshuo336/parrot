@@ -16,6 +16,8 @@ struct Record {
     generations: Option<Generations>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation_sequence: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -53,6 +55,7 @@ impl Journal {
                 attempt: *uuid::Uuid::new_v4().as_bytes(),
                 generations: None,
                 activation: None,
+                activation_sequence: None,
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err("missing candidate journal".into());
@@ -146,11 +149,23 @@ impl crate::orchestrator::ActivationJournal for Journal {
             .flatten()
             .map(|w| w.source.component.clone())
             .collect();
-        let decision = self.record.activation.get_or_insert_with(|| Decision {
-            id: *uuid::Uuid::new_v4().as_bytes(),
-            digest,
-            sources,
-        });
+        if self.record.activation.is_none() {
+            let sequence = self
+                .record
+                .activation_sequence
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("activation sequence exhausted")?;
+            let mut id = *uuid::Uuid::new_v4().as_bytes();
+            id[..8].copy_from_slice(&sequence.to_be_bytes());
+            self.record.activation_sequence = Some(sequence);
+            self.record.activation = Some(Decision {
+                id,
+                digest,
+                sources,
+            });
+        }
+        let decision = self.record.activation.as_ref().expect("pending activation");
         if decision.digest != digest {
             return Err("resolved wiring differs from the pending activation decision".into());
         }

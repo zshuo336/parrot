@@ -67,7 +67,7 @@ impl Instance {
 struct Deployment {
     attempt: Option<[u8; 16]>,
     wires: BTreeMap<String, wiring::Binding>,
-    wiring_hold: Option<[u8; 32]>,
+    wiring_barrier: wiring::WiringBarrier,
     command: ComponentDeploy,
     // One reservation through commit/failed cleanup; a redeploy gets a new token.
     generation: uuid::Uuid,
@@ -571,7 +571,7 @@ impl NodeComponentExecutor {
                 Deployment {
                     attempt: mode.attempt(),
                     wires: BTreeMap::new(),
-                    wiring_hold: None,
+                    wiring_barrier: Default::default(),
                     command: command.clone(),
                     generation,
                     committed: false,
@@ -597,7 +597,7 @@ impl NodeComponentExecutor {
                     Deployment {
                         attempt: mode.attempt(),
                         wires: BTreeMap::new(),
-                        wiring_hold: None,
+                        wiring_barrier: Default::default(),
                         command,
                         generation,
                         committed: true,
@@ -625,7 +625,7 @@ impl NodeComponentExecutor {
                         Deployment {
                             attempt: mode.attempt(),
                             wires: BTreeMap::new(),
-                            wiring_hold: None,
+                            wiring_barrier: Default::default(),
                             command,
                             generation,
                             committed: false,
