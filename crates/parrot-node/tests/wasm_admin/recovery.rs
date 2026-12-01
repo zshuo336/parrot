@@ -5,7 +5,7 @@ use parrot_api::{
     errors::ActorError,
     types::{ActorResult, BoxedFuture},
 };
-use parrot_node::{runtime::RunningNode, CounterActor, NGetTotal, NInc, NTotal};
+use parrot_node::{runtime::RunningNode, CounterActor, NGetTotal, NInc};
 use std::{
     ffi::OsString,
     path::Path,
@@ -113,10 +113,8 @@ artifact = { Props = { factory = "deploy.echo" } }
         node.thread
             .get_actor_ref("/user/recovering")
             .unwrap()
-            .ask(Box::new(NGetTotal))
+            .ask(NGetTotal)
             .await
-            .unwrap()
-            .downcast::<NTotal>()
             .unwrap()
             .0
     };
