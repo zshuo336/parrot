@@ -17,7 +17,6 @@ use std::{
     os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
-use uuid::Uuid;
 
 const USAGE: &str = "usage: migrate-inbox-set --manifest <target> --directory <private-root> (--prepare | --receive <transfers.json>)";
 const LOCK: &str = "group.lock";
@@ -30,7 +29,7 @@ const LIMIT: u64 = 8 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct Group {
     plan: [u8; 32],
-    tickets: BTreeMap<String, Uuid>,
+    tickets: BTreeMap<String, String>,
     received: Option<BTreeMap<String, String>>,
 }
 
@@ -169,14 +168,9 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
             directory(&dir)?;
             group
                 .tickets
-                .insert(name.clone(), inbox_transfer::prepare(&dir)?);
+                .insert(name.clone(), inbox_transfer::prepare(&dir)?.to_string());
         }
         save(&root, &group)?;
-        File::open(
-            root.parent()
-                .ok_or("inbox set requires a parent directory")?,
-        )?
-        .sync_all()?;
     }
     if group.tickets.keys().ne(members.keys()) {
         return Err("inbox set member list changed".into());
@@ -185,6 +179,12 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
         if link == Path::new(STAGED) {
             return Err("inbox set already published".into());
         }
+        File::open(&root)?.sync_all()?;
+        File::open(
+            root.parent()
+                .ok_or("inbox set requires a parent directory")?,
+        )?
+        .sync_all()?;
         println!("tickets {}", serde_json::to_string(&group.tickets)?);
         return Ok(());
     };
