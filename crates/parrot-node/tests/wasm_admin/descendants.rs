@@ -63,6 +63,7 @@ async fn manifest_targets_only_current_owned_descendants() {
     let temp = Temp::new();
     let issue = issue_credentials(&temp);
     issue("tree.test");
+    issue("second-node.test");
     issue("deploy.test");
     let ordinary = issue("ordinary.test");
     let config = |id: &str| {
@@ -82,7 +83,7 @@ ca_path = "{base}/ca.pem"
         )
     };
     let host_config = temp.0.join("node.toml");
-    std::fs::write(&host_config, format!("{}\n[remote.security.actor_acl]\n\"/wiring/reader/count\" = [\"ordinary.test\"]\n\"{LEAF}\" = [\"tree.test\"]\n",config("tree.test"))).unwrap();
+    std::fs::write(&host_config, format!("{}\n[remote.security.actor_acl]\n\"/wiring/home/count\" = [\"ordinary.test\"]\n\"{LEAF}\" = [\"tree.test\",\"second-node.test\"]\n",config("tree.test"))).unwrap();
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(host_config.clone().into_os_string()),
         "PARROT_ACTORS" => Some("".into()),
@@ -92,6 +93,13 @@ ca_path = "{base}/ca.pem"
     .unwrap();
     let node = RunningNode::start(&settings).await.unwrap();
     let endpoint = node.remote.local_addr().unwrap();
+    let (mut source, source_addr) = start_node(
+        &temp,
+        "second-node.test",
+        "tcp",
+        Some(&NodeAddr::tcp("tree.test", endpoint)),
+    )
+    .await;
     let client = RemoteActorSystem::new(
         RemoteConfig::tcp("ordinary.test", None).with_mtls(ordinary, []),
         Arc::new(Empty),
@@ -103,18 +111,19 @@ ca_path = "{base}/ca.pem"
         .await
         .unwrap();
     let controller = temp.0.join("controller.toml");
+    client.connect(&source_addr).await.unwrap();
     std::fs::write(
         &controller,
         config("deploy.test").replace(
             "[remote.security]",
-            &format!("seeds = [\"tcp://tree.test@{endpoint}\"]\n[remote.security]"),
+            &format!("seeds = [\"tcp://tree.test@{endpoint}\", \"tcp://second-node.test@{}\"]\n[remote.security]", source_addr.addr),
         ),
     )
     .unwrap();
     let inventory = temp.0.join("inventory.toml");
     std::fs::write(
         &inventory,
-        "[\"tree.test\"]\nengine = 'parrot'\nrole = 'primary'\nrealm = ''\nlabels = []\n",
+        "[\"tree.test\"]\nengine = 'parrot'\nrole = 'primary'\nrealm = ''\nlabels = []\n[\"second-node.test\"]\nengine = 'parrot'\nrole = 'secondary'\nrealm = ''\nlabels = []\n",
     )
     .unwrap();
     let manifest = temp.0.join("tree.toml");
@@ -124,10 +133,17 @@ version = "1.0.0"
 [[components]]
 name = "tree"
 engine = "parrot"
+placement = { role = "primary" }
 artifact = { Props = { factory = "contract.tree" } }
+[[components]]
+name = "home"
+engine = "parrot"
+placement = { role = "primary" }
+artifact = { Props = { factory = "deploy.echo" } }
 [[components]]
 name = "reader"
 engine = "parrot"
+placement = { role = "secondary" }
 artifact = { Props = { factory = "deploy.echo" } }
 "#;
     std::fs::write(&manifest, initial).unwrap();
@@ -152,7 +168,7 @@ artifact = { Props = { factory = "deploy.echo" } }
     std::fs::write(
         &manifest,
         format!(
-            "{initial}\n[[wiring]]\nfrom = 'reader:/user/count'\nto = 'tree:{LEAF}'\nqos = 'lan'\n"
+            "{initial}\n[[wiring]]\nfrom = 'reader:/user/count'\nto = 'tree:{LEAF}'\nqos = 'lan'\n[[wiring]]\nfrom = 'home:/user/count'\nto = 'tree:{LEAF}'\nqos = 'lan'\n"
         ),
     )
     .unwrap();
@@ -161,7 +177,7 @@ artifact = { Props = { factory = "deploy.echo" } }
     // binding with the same controller through the public SDK in that mode.
     let bindings = || async {
         if let Some(receipts) = manifest_wiring::deploy(&args).await.unwrap() {
-            return receipts["reader:/user/count"].clone();
+            return receipts;
         }
         let admin = RemoteActorSystem::new(
             RemoteConfig::tcp("deploy.test", None).with_mtls(issue("deploy.test"), []),
@@ -169,6 +185,7 @@ artifact = { Props = { factory = "deploy.echo" } }
         )
         .unwrap();
         admin.start().await.unwrap();
+        admin.connect(&source_addr).await.unwrap();
         admin
             .connect(&NodeAddr::tcp("tree.test", endpoint))
             .await
@@ -191,7 +208,7 @@ artifact = { Props = { factory = "deploy.echo" } }
                 .unwrap()
         };
         admin.shutdown().await.unwrap();
-        addresses["reader:/user/count"].clone()
+        addresses
     };
     let read = |reference: ComponentInstance| async move {
         reference
@@ -200,11 +217,15 @@ artifact = { Props = { factory = "deploy.echo" } }
             .map(|m| m.downcast::<NTotal>().unwrap().0)
     };
     let first = bindings().await;
-    let old = first.connect(&client).unwrap();
+    let old = first["reader:/user/count"].connect(&client).unwrap();
+    let local = first["home:/user/count"].connect(&client).unwrap();
+    assert_eq!(first["reader:/user/count"].node, "second-node.test");
+    assert_eq!(first["home:/user/count"].node, "tree.test");
     old.tell(Box::new(NInc(23)), Duration::from_secs(3))
         .await
         .unwrap();
     assert_eq!(read(old.clone()).await.unwrap(), 23);
+    assert_eq!(read(local.clone()).await.unwrap(), 23);
     node.thread.stop_actor(LEAF).await.unwrap();
     let unrelated = node
         .thread
@@ -233,12 +254,19 @@ artifact = { Props = { factory = "deploy.echo" } }
     node.thread.stop_actor(LEAF).await.unwrap();
     branch.send(Box::new(NInc(1))).await.unwrap();
     assert!(matches!(
+        read(local).await,
+        Err(ActorError::ActorNotFound(_))
+    ));
+    assert!(matches!(
         old.tell(Box::new(NInc(7)), Duration::from_secs(3)).await,
         Err(ActorError::ActorNotFound(_))
     ));
     let next = bindings().await;
-    assert_ne!(first, next);
-    assert_eq!(read(next.connect(&client).unwrap()).await.unwrap(), 0);
+    for (name, address) in next {
+        assert_ne!(first[&name], address);
+        assert_eq!(read(address.connect(&client).unwrap()).await.unwrap(), 0);
+    }
     client.shutdown().await.unwrap();
+    stop_node(&mut source, "descendant source").await;
     node.shutdown().await.unwrap();
 }
