@@ -303,6 +303,37 @@ async fn deployment_waits_for_actual_startup_while_native_mailbox_is_full() {
 }
 
 #[tokio::test]
+async fn cancelled_deployment_keeps_the_initializing_store_until_real_guest_drain() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let engine = ThreadActorSystem::shared(Default::default());
+        let (native, observed, attempted) = full_native_mailbox(&engine).await;
+        let budget = parrot_wasm::runtime::LinearMemoryBudget::new(8 * 1024 * 1024).unwrap();
+        let host = spawner(&engine).with_wasm_memory_budget(budget.clone());
+        let artifact = artifact();
+        let paths = ["/user/guest".into()];
+        let config = config(&[("start-value", "3"), ("drain-value", "5"), ("timeout-ms", "10000")]);
+        let mut deployment = Box::pin(host.spawn_artifact(&artifact, &paths, Some(&config)));
+        tokio::select! {
+            result = &mut deployment => panic!("startup returned while target was full: {result:?}"),
+            () = attempted.notified() => {}
+        }
+        drop(deployment);
+        drop(host);
+        assert!(budget.used_bytes() > 0 && engine.get_actor_ref(&paths[0]).is_some());
+        observed.release.notify_one();
+        while engine.get_actor_ref(&paths[0]).is_some() || budget.used_bytes() > 0 {
+            tokio::task::yield_now().await;
+        }
+        native.send(Box::new(Request(9))).await.unwrap();
+        assert_eq!(*observed.values.lock().unwrap(), [42, 6, 3, 5, 9]);
+        let replacement = spawner(&engine).spawn_artifact(&artifact, &paths, None).await.unwrap().remove(0);
+        assert_eq!(replacement.ask(WasmAsk { type_key: "started".into(), payload: vec![] }).await.unwrap().0, [1]);
+        replacement.stop().await.unwrap();
+        engine.shutdown_internal().await.unwrap();
+    }).await.expect("unclaimed Wasm initialization and physical retirement deadline");
+}
+
+#[tokio::test]
 async fn cancelled_stop_wait_keeps_suspended_guest_drain_and_store_owned() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let engine = ThreadActorSystem::shared(Default::default());

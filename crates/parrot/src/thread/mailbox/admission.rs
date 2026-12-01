@@ -1,9 +1,11 @@
 //! Admission before queueing, shared by every dynamic Thread delivery path.
+mod drain_gate;
 #[cfg(test)]
 mod entry_contracts;
 mod managed;
 use super::*;
 use crate::thread::envelope::{AskEnvelope, AskPayload, ControlMessage};
+pub use drain_gate::DrainGate;
 pub(crate) use managed::ManagedAdmission;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -25,7 +27,7 @@ impl AdmissionMailbox {
     pub(crate) fn new(inner: Arc<dyn Mailbox>, policy: Arc<dyn MessageAdmission>) -> Self {
         Self { inner, policy }
     }
-    fn prepare_message(&self, message: BoxedMessage) -> Result<BoxedMessage, MailboxError> {
+    async fn prepare_message(&self, message: BoxedMessage) -> Result<BoxedMessage, MailboxError> {
         if message.is::<crate::children::ChildTerminated>()
             || message.is::<crate::streams::StreamEvent>()
             || message.is::<crate::receive_timeout::IdleSignal>()
@@ -37,12 +39,17 @@ impl AdmissionMailbox {
         {
             return Ok(message);
         }
-        catch_unwind(AssertUnwindSafe(|| self.policy.prepare(message))).unwrap_or_else(|payload| {
-            Err(MailboxError::PushError(format!(
-                "message admission panicked: {}",
-                crate::owned_payload::panic_message(payload)
-            )))
-        })
+        let prepared = catch_unwind(AssertUnwindSafe(|| self.policy.prepare(message)))
+            .unwrap_or_else(|payload| {
+                Err(MailboxError::PushError(format!(
+                    "message admission panicked: {}",
+                    crate::owned_payload::panic_message(payload)
+                )))
+            })?;
+        match prepared.downcast::<drain_gate::PendingDrain>() {
+            Ok(drain) => Ok(drain.wait().await),
+            Err(message) => Ok(message),
+        }
     }
     async fn prepare_item(&self, item: MailboxItem) -> Result<MailboxItem, MailboxError> {
         let item = super::Input::unbound(item);
@@ -66,7 +73,7 @@ impl AdmissionMailbox {
                         MailboxItem::Ask(*envelope)
                     }
                     Err(message) => {
-                        return self.prepare_message(message).map(|message| {
+                        return self.prepare_message(message).await.map(|message| {
                             MailboxItem::Plain(crate::thread::envelope::TraceEnvelope::with_parent(
                                 message, parent,
                             ))
@@ -80,7 +87,8 @@ impl AdmissionMailbox {
             MailboxItem::Ask(mut envelope) => {
                 let payload =
                     std::mem::replace(&mut envelope.payload, AskPayload::Boxed(Box::new(())));
-                envelope.payload = AskPayload::Boxed(self.prepare_message(payload.into_boxed())?);
+                envelope.payload =
+                    AskPayload::Boxed(self.prepare_message(payload.into_boxed()).await?);
                 Ok(MailboxItem::Ask(envelope))
             }
             MailboxItem::Plain(_) => unreachable!(),
@@ -220,6 +228,51 @@ mod tests {
             )),
         ]
     }
+    #[tokio::test]
+    async fn drain_waits_for_a_producer_blocked_before_final_enqueue() {
+        #[derive(Debug, Default)]
+        struct Policy(DrainGate);
+        impl MessageAdmission for Policy {
+            fn prepare(&self, message: BoxedMessage) -> Result<BoxedMessage, MailboxError> {
+                if message.is::<()>() {
+                    Ok(self.0.drain(message))
+                } else {
+                    self.0.admit(message)
+                }
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for inner in fixtures() {
+                let m = AdmissionMailbox::new(inner, Arc::new(Policy::default()));
+                let push = |value| m.push(Box::new(value), BackpressureStrategy::Block);
+                push(1u64).await.unwrap();
+                let mut waiting = push(2);
+                assert!(futures::poll!(&mut waiting).is_pending());
+                let mut drain =
+                    m.push_with_priority(Box::new(()), BackpressureStrategy::Block, true);
+                assert!(futures::poll!(&mut drain).is_pending());
+                let (first, permit) = DrainGate::unpack(m.pop().await.unwrap());
+                assert_eq!(*first.downcast::<u64>().unwrap(), 1);
+                drop(permit);
+                assert!(futures::poll!(&mut drain).is_pending());
+                waiting.await.unwrap();
+                let (second, permit) = DrainGate::unpack(m.pop().await.unwrap());
+                assert_eq!(*second.downcast::<u64>().unwrap(), 2);
+                assert!(futures::poll!(&mut drain).is_pending());
+                drop(permit);
+                drain.await.unwrap();
+                assert!(push(3).await.is_err());
+                let (hook, exclusive) = DrainGate::unpack(m.pop().await.unwrap());
+                assert!(hook.is::<()>() && exclusive.is_some());
+                drop(exclusive); // Simulate disposal before a handler commits close.
+                push(4).await.unwrap();
+                m.close().await;
+            }
+        })
+        .await
+        .expect("producer fence must not deadlock a full mailbox");
+    }
+
     #[tokio::test]
     async fn preparation_lifetime_covers_blocked_producers_popped_items_and_close() {
         for inner in fixtures() {

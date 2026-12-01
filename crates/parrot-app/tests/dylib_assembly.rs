@@ -968,6 +968,78 @@ mod enabled {
         native_message_and_cleanup_gates_do_not_block_async_runtime,
         runtime_progress_contract
     );
+    native_test!(
+        drain_fences_numbered_requests_and_cancelled_enqueue_reopens_admission,
+        producer_drain_contract
+    );
+    async fn producer_drain_contract() {
+        use futures::FutureExt;
+        use parrot_app::{assemble::ParrotAppHook, hook_phase};
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut setup = Setup::new();
+            let gate = setup.gate("message_gate");
+            let _release = ReleaseConstructor(gate.clone());
+            let actor = setup.spawn(&["/user/gated"]).await.unwrap().pop().unwrap();
+            let producer = setup.engine.resolve_actor("/user/gated").unwrap();
+            let deliver = |id| {
+                producer.deliver(Box::new(DylibTell {
+                    type_key: "record".into(),
+                    payload: vec![id],
+                }))
+            };
+            let drain = || actor.send(Box::new(ParrotAppHook(hook_phase::STOP)));
+            actor
+                .deliver(Box::new(DylibTell {
+                    type_key: "gate".into(),
+                    payload: vec![],
+                }))
+                .await
+                .unwrap();
+            setup.wait_for("message-enter:/user/gated").await;
+            deliver(10).await.unwrap();
+            let mut cancelled = drain();
+            assert!(cancelled.as_mut().now_or_never().is_none());
+            let rejected_before_cancel = deliver(20).await.is_err();
+            drop(cancelled);
+            deliver(11).await.unwrap();
+            let mut receipt = drain();
+            assert!(receipt.as_mut().now_or_never().is_none());
+            let rejected_while_draining = deliver(21).await.is_err();
+            std::fs::write(gate, b"release").unwrap();
+            let ack = receipt.await.unwrap().downcast::<ParrotAppHook>().unwrap();
+            assert_eq!(ack.0, hook_phase::STOP);
+            assert!(deliver(22).await.is_err());
+            actor.stop().await.unwrap();
+            assert!(
+                rejected_before_cancel && rejected_while_draining,
+                "a producer crossed the pending drain"
+            );
+            let events = setup.events();
+            let events: Vec<_> = events
+                .lines()
+                .map(|s| s.split_once(':').unwrap().0)
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    "construct-enter",
+                    "construct",
+                    "message-enter",
+                    "message",
+                    "record-10",
+                    "record-11",
+                    "drain-enter",
+                    "drain",
+                    "destroy"
+                ]
+            );
+            assert!(setup.engine.resolve_actor("/user/gated").is_none());
+            setup.engine.shutdown_internal().await.unwrap();
+        })
+        .await
+        .expect("native producer drain deadline");
+    }
+
     async fn runtime_progress_contract() {
         let mut setup = Setup::new();
         let message_gate = setup.gate("message_gate");

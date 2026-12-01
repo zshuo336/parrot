@@ -583,10 +583,13 @@ async fn default_supervision_retires_trapped_guest_registration_and_all_gateway_
             )
             .with_acl(AclRules::permissive()),
         );
-        let h = Harness::with_gateway(all(), gateway);
+        let mut h = Harness::with_gateway(all(), gateway);
+        let budget = parrot_wasm::runtime::LinearMemoryBudget::new(8 * 1024 * 1024).unwrap();
+        h.spawner = h.spawner.with_wasm_memory_budget(budget.clone());
         let mut observed = h.gateway.subscribe(key()).await.unwrap();
         let guest = h.spawn(None).await;
         assert_eq!(call(&guest, "register", b"").await, b"ok");
+        assert!(budget.used_bytes() > 0);
         event(&mut observed, true, "/user/guest").await;
         for n in 1u64..=16 {
             assert_eq!(call(&guest, "subscribe", b"").await, n.to_le_bytes());
@@ -607,6 +610,7 @@ async fn default_supervision_retires_trapped_guest_registration_and_all_gateway_
         })
         .await
         .unwrap();
+        assert_eq!(budget.used_bytes(), 0);
         let replacement = h.spawn(None).await;
         assert_eq!(call(&replacement, "register", b"").await, b"ok");
         event(&mut observed, true, "/user/guest").await;
@@ -616,6 +620,7 @@ async fn default_supervision_retires_trapped_guest_registration_and_all_gateway_
         assert!(h.gateway.subscribe(key()).await.is_err());
         assert_eq!(call(&replacement, "subscribe", b"").await, b"error:Limit");
         replacement.stop().await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
         event(&mut observed, false, "/user/guest").await;
         let mut recovered = Vec::new();
         for _ in 0..16 {

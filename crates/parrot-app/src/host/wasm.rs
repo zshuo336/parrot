@@ -13,8 +13,11 @@ use super::DeployError;
 use crate::assemble::{hook_phase, ParrotAppHook};
 use futures::FutureExt;
 use parrot::thread::{
-    config::ThreadActorConfig, context::ThreadContext, error::MailboxError,
-    mailbox::admission::MessageAdmission, system::ThreadActorSystem,
+    config::ThreadActorConfig,
+    context::ThreadContext,
+    error::MailboxError,
+    mailbox::admission::{DrainGate, MessageAdmission},
+    system::ThreadActorSystem,
 };
 use parrot_api::{
     actor::{Actor, ActorState, EmptyConfig},
@@ -30,10 +33,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
 };
 
 mod initialization;
@@ -85,23 +85,21 @@ codec!(WasmTell, "bin:parrot.wasm.Tell#v1");
 codec!(WasmReply, "bin:parrot.wasm.Reply#v1");
 
 #[derive(Debug, Default)]
-struct Admission(AtomicBool);
+struct Admission(DrainGate);
 impl MessageAdmission for Admission {
     fn prepare(&self, message: BoxedMessage) -> Result<BoxedMessage, MailboxError> {
-        if message.is::<ParrotAppHook>() {
+        if let Some(hook) = message.downcast_ref::<ParrotAppHook>() {
+            if matches!(hook.0, hook_phase::DRAIN | hook_phase::STOP) {
+                return Ok(self.0.drain(message));
+            }
             return Ok(message);
-        }
-        if self.0.load(Ordering::Acquire) {
-            return Err(MailboxError::PushError(
-                "wasm is draining; business admission is closed".into(),
-            ));
         }
         if !message.is::<WasmAsk>() && !message.is::<WasmTell>() {
             return Err(MailboxError::PushError(
                 "expected WasmAsk or WasmTell".into(),
             ));
         }
-        Ok(message)
+        self.0.admit(message)
     }
 }
 
@@ -109,9 +107,9 @@ impl MessageAdmission for Admission {
 /// successful initialization. DRAIN/STOP and `before_stop` share one idempotent
 /// `on-drain` attempt, including its error. WIT has no `on-stop` operation.
 ///
-/// Host-created actors reject new business admission after drain. Work already
-/// admitted can finish; `on-drain` is a cooperative notification, not a barrier
-/// for concurrent producers. Stop retires the mailbox. Guest errors use the
+/// Host-created actors fence new business while a DRAIN or STOP message waits
+/// for admitted calls. The guest hook permanently closes admission. A direct
+/// actor stop retires the mailbox. Guest errors use the
 /// engine's configured supervision; Resume is never implicitly selected.
 /// Explicit ambient trace contexts record actual startup/drain invocations and
 /// supply the guest recording capability. Repeated cached drain receipts do not
@@ -154,7 +152,7 @@ impl WasmActor {
                 "async guest requires drain_async".into(),
             ));
         }
-        self.admission.0.store(true, Ordering::Release);
+        self.admission.0.close();
         self.drain_result
             .get_or_insert_with(|| recording::on_drain(&mut self.component))
             .clone()
@@ -163,7 +161,7 @@ impl WasmActor {
         if !self.component.uses_async() {
             return self.drain();
         }
-        self.admission.0.store(true, Ordering::Release);
+        self.admission.0.close();
         if let Some(error) = self.component.cleanup_error() {
             let result = Err(error);
             self.drain_result = Some(result.clone());
@@ -197,6 +195,7 @@ fn guest_error(e: ComponentError) -> ActorError {
 impl WasmActor {
     fn receive<'a>(&'a mut self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            let (msg, _permit) = DrainGate::unpack(msg);
             if let Some(hook) = msg.downcast_ref::<ParrotAppHook>() {
                 match hook.0 {
                     hook_phase::START => {}

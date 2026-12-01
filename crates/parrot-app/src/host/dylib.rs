@@ -4,8 +4,11 @@
 use super::DeployError;
 use crate::assemble::{hook_phase, ParrotAppHook};
 use parrot::thread::{
-    config::ThreadActorConfig, context::ThreadContext, error::MailboxError,
-    mailbox::admission::MessageAdmission, system::ThreadActorSystem,
+    config::ThreadActorConfig,
+    context::ThreadContext,
+    error::MailboxError,
+    mailbox::admission::{DrainGate, MessageAdmission},
+    system::ThreadActorSystem,
 };
 use parrot_abi::{
     AbiMsg, AbiReplyBuf, AbiTraceParentV1, DylibLoader, LoadError, NativeArtifact,
@@ -20,10 +23,7 @@ use parrot_api::{
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 mod budget;
@@ -83,16 +83,16 @@ codec!(DylibTell, "bin:parrot.dylib.Tell#v1");
 codec!(DylibReply, "bin:parrot.dylib.Reply#v1");
 
 #[derive(Debug, Default)]
-struct Admission(AtomicBool);
+struct Admission(DrainGate);
 impl MessageAdmission for Admission {
     fn prepare(&self, message: BoxedMessage) -> Result<BoxedMessage, MailboxError> {
-        if message.is::<ParrotAppHook>() {
+        if let Some(hook) = message.downcast_ref::<ParrotAppHook>() {
+            if matches!(hook.0, hook_phase::DRAIN | hook_phase::STOP) {
+                return Ok(self.0.drain(message));
+            }
             return Ok(message);
         }
         let invalid = |s: &str| MailboxError::PushError(s.into());
-        if self.0.load(Ordering::Acquire) {
-            return Err(invalid("dylib is draining; business admission is closed"));
-        }
         let (key, payload) = if let Some(m) = message.downcast_ref::<DylibAsk>() {
             (&m.type_key, &m.payload)
         } else if let Some(m) = message.downcast_ref::<DylibTell>() {
@@ -103,7 +103,7 @@ impl MessageAdmission for Admission {
         if key.len() > MAX_KEY_BYTES || payload.len() > MAX_MESSAGE_BYTES {
             return Err(invalid("dylib message exceeds host byte limit"));
         }
-        Ok(message)
+        self.0.admit(message)
     }
 }
 
@@ -256,11 +256,12 @@ impl Actor for DylibActor {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            let (msg, _permit) = DrainGate::unpack(msg);
             if let Some(hook) = msg.downcast_ref::<ParrotAppHook>() {
                 match hook.0 {
                     hook_phase::START => {} // ABI construct already completed.
                     hook_phase::DRAIN | hook_phase::STOP => {
-                        self.admission.0.store(true, Ordering::Release);
+                        self.admission.0.close();
                         self.control
                             .as_ref()
                             .expect("initialized native worker")
@@ -290,7 +291,7 @@ impl Actor for DylibActor {
         })
     }
     fn before_stop<'a>(&'a mut self, _: &'a mut Self::Context) -> BoxedFuture<'a, ActorResult<()>> {
-        self.admission.0.store(true, Ordering::Release);
+        self.admission.0.close();
         Box::pin(async move {
             let result = match &self.control {
                 Some(control) => control.stop().await,
