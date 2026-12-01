@@ -23,7 +23,7 @@ use parrot_api::{
     types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
 };
 use parrot_wasm::{
-    runtime::{CompilationLimits, WasmComponent, WasmRuntime},
+    runtime::{CompilationLimits, LinearMemoryBudget, WasmComponent, WasmRuntime},
     ComponentError, HostCtx, WasmConfig,
 };
 use sha2::{Digest, Sha256};
@@ -327,6 +327,7 @@ pub(super) fn validate_artifact(
 pub(super) struct WasmHost {
     config: WasmConfig,
     limits: CompilationLimits,
+    linear_memory: LinearMemoryBudget,
     runtime: OnceLock<Result<Arc<WasmRuntime>, String>>,
     preparation: Arc<tokio::sync::Semaphore>,
     grants: Vec<WasmMessageGrant>,
@@ -342,6 +343,7 @@ impl WasmHost {
         Self {
             config,
             limits,
+            linear_memory: LinearMemoryBudget::default(),
             runtime: OnceLock::new(),
             preparation: Arc::new(tokio::sync::Semaphore::new(1)),
             grants: Vec::new(),
@@ -350,6 +352,7 @@ impl WasmHost {
     }
     pub(super) fn with_limits(&self, config: WasmConfig, limits: CompilationLimits) -> Self {
         let mut host = Self::new(config, limits);
+        host.linear_memory = self.linear_memory.clone();
         host.grants = self.grants.clone();
         host.service_grants = self.service_grants.clone();
         host
@@ -359,27 +362,34 @@ impl WasmHost {
         mut grants: Vec<WasmMessageGrant>,
     ) -> Result<Self, DeployError> {
         messaging::validate(&mut grants)?;
-        let mut host = Self::new(self.config.clone(), self.limits);
+        let mut host = self.with_limits(self.config.clone(), self.limits);
         host.grants = grants;
-        host.service_grants = self.service_grants.clone();
         Ok(host)
+    }
+    pub(super) fn with_memory_budget(&self, budget: LinearMemoryBudget) -> Self {
+        let mut host = self.with_limits(self.config.clone(), self.limits);
+        host.linear_memory = budget;
+        host
     }
     pub(super) fn with_services(
         &self,
         mut grants: Vec<WasmServiceGrant>,
     ) -> Result<Self, DeployError> {
         services::validate(&mut grants)?;
-        let mut host = Self::new(self.config.clone(), self.limits);
-        host.grants = self.grants.clone();
+        let mut host = self.with_limits(self.config.clone(), self.limits);
         host.service_grants = grants;
         Ok(host)
     }
     fn runtime(&self) -> Result<Arc<WasmRuntime>, DeployError> {
         self.runtime
             .get_or_init(|| {
-                WasmRuntime::new_with_compilation_limits(self.config.clone(), self.limits)
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string())
+                WasmRuntime::new_with_memory_budget(
+                    self.config.clone(),
+                    self.limits,
+                    self.linear_memory.clone(),
+                )
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
             })
             .clone()
             .map_err(DeployError::Artifact)

@@ -175,6 +175,15 @@ impl ThreadPropsSpawner {
         self.wasm = Arc::new(self.wasm.with_limits(config, limits));
         self
     }
+    /// Charge subsequent Wasm deployments to this shared linear-memory budget.
+    #[cfg(feature = "wasm")]
+    pub fn with_wasm_memory_budget(
+        mut self,
+        budget: parrot_wasm::runtime::LinearMemoryBudget,
+    ) -> Self {
+        self.wasm = Arc::new(self.wasm.with_memory_budget(budget));
+        self
+    }
     /// Replace optional guest messaging authority for subsequent deployments.
     /// Grants bind exact actor path, verified artifact, destination and codec.
     /// Existing clones keep their policy. CLI/Node hosts require an explicit

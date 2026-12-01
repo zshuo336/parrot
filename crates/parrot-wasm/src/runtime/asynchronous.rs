@@ -62,6 +62,7 @@ impl Drop for Authorities {
 /// Compiled immutable code; preparation may block and should run off an async
 /// executor. Instantiation and all messaging-enabled calls use async fibers.
 pub struct PreparedComponent {
+    pub(super) linear_memory: super::LinearMemoryBudget,
     pub(super) engine: wasmtime::Engine,
     pub(super) component: Arc<wasmtime::component::Component>,
     pub(super) cfg: WasmConfig,
@@ -95,7 +96,7 @@ impl PreparedComponent {
         };
         async move {
             let mut authorities = authorities;
-            let mut store = create_store(&self.engine, &self.cfg, host)?;
+            let mut store = create_store(&self.engine, &self.cfg, host, &self.linear_memory)?;
             store.data_mut().messaging = authorities.messaging.take();
             store.data_mut().services = authorities.services.take();
             let linker = ParrotComponent::linker(&self.engine, true)
@@ -403,7 +404,12 @@ impl WasmComponent {
             .map_err(|error| self.classify_trap_err(&error))?;
         self.store.data_mut().trace_parent = None;
         if self.poisoned {
-            let mut store = create_store(&self.engine, &self.cfg, self.store.data().host.clone())?;
+            let mut store = create_store(
+                &self.engine,
+                &self.cfg,
+                self.store.data().host.clone(),
+                &self.store.data().limits.budget,
+            )?;
             store.data_mut().next_span_handle = self.store.data().next_span_handle;
             store.data_mut().messaging = self.store.data().messaging.clone();
             store.data_mut().services = self.store.data().services.clone();

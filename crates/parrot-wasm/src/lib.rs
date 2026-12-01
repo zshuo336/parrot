@@ -153,6 +153,7 @@ pub mod runtime {
     mod services;
     pub use asynchronous::PreparedComponent;
     pub use cache::CompilationLimits;
+    pub use limits::LinearMemoryBudget;
     pub use messaging::{GuestMessaging, MessagingError, MessagingRequest, MAX_MESSAGE_BYTES};
     pub use recording::{
         GuestScope, GuestSpan, GuestSpanStatus, GuestTrace, MAX_GUEST_SPANS,
@@ -258,12 +259,13 @@ pub mod runtime {
         engine: &wasmtime::Engine,
         cfg: &WasmConfig,
         host: HostCtx,
+        budget: &LinearMemoryBudget,
     ) -> Result<wasmtime::Store<StoreState>, ComponentError> {
         let mut store = wasmtime::Store::new(
             engine,
             StoreState {
                 host,
-                limits: limits::GuestLimits::new(memory_limit_bytes(cfg)?),
+                limits: limits::GuestLimits::new(memory_limit_bytes(cfg)?, budget.clone()),
                 trace_parent: None,
                 recording: None,
                 next_span_handle: 1,
@@ -312,6 +314,7 @@ pub mod runtime {
 
     /// Wasmtime engine with bounded, exact-source compiled component reuse.
     pub struct WasmRuntime {
+        linear_memory: LinearMemoryBudget,
         engine: wasmtime::Engine,
         cfg: WasmConfig,
         epoch_driver: Option<std::sync::Arc<epoch::Driver>>,
@@ -325,13 +328,18 @@ pub mod runtime {
         /// Create a runtime with an owned 10ms epoch ticker. Components retain
         /// the ticker after the runtime is dropped; the last owner stops it.
         pub fn new(cfg: WasmConfig) -> Result<Self, ComponentError> {
-            Self::build(cfg, true, CompilationLimits::default())
+            Self::new_with_compilation_limits(cfg, CompilationLimits::default())
         }
 
         /// Disable the automatic ticker for deterministic tests or an external
         /// scheduler. The caller must drive `tick_epoch` to enforce deadlines.
         pub fn new_with_manual_epoch(cfg: WasmConfig) -> Result<Self, ComponentError> {
-            Self::build(cfg, false, CompilationLimits::default())
+            Self::build(
+                cfg,
+                false,
+                CompilationLimits::default(),
+                LinearMemoryBudget::default(),
+            )
         }
 
         /// Override artifact/cache admission limits; automatic epochs stay enabled.
@@ -339,13 +347,23 @@ pub mod runtime {
             cfg: WasmConfig,
             limits: CompilationLimits,
         ) -> Result<Self, ComponentError> {
-            Self::build(cfg, true, limits)
+            Self::new_with_memory_budget(cfg, limits, LinearMemoryBudget::default())
+        }
+
+        /// Bind this engine and every store it creates to a shared host budget.
+        pub fn new_with_memory_budget(
+            cfg: WasmConfig,
+            limits: CompilationLimits,
+            budget: LinearMemoryBudget,
+        ) -> Result<Self, ComponentError> {
+            Self::build(cfg, true, limits, budget)
         }
 
         fn build(
             cfg: WasmConfig,
             automatic_epoch: bool,
             compilation_limits: CompilationLimits,
+            linear_memory: LinearMemoryBudget,
         ) -> Result<Self, ComponentError> {
             memory_limit_bytes(&cfg)?;
             // Wasmtime computes current_epoch + delta without saturation.
@@ -375,6 +393,7 @@ pub mod runtime {
             };
             Ok(Self {
                 engine,
+                linear_memory,
                 cfg,
                 epoch_driver,
                 compilation_limits,
@@ -448,6 +467,7 @@ pub mod runtime {
         pub fn prepare_bytes(&self, bytes: &[u8]) -> Result<PreparedComponent, ComponentError> {
             let t0 = std::time::Instant::now();
             Ok(PreparedComponent {
+                linear_memory: self.linear_memory.clone(),
                 engine: self.engine.clone(),
                 component: std::sync::Arc::new(self.compile_cached(bytes)?),
                 cfg: self.cfg.clone(),
@@ -464,7 +484,7 @@ pub mod runtime {
         ) -> Result<WasmComponent, ComponentError> {
             let component = self.compile_cached(bytes)?;
             let component = std::sync::Arc::new(component);
-            let mut store = create_store(&self.engine, &self.cfg, ctx)?;
+            let mut store = create_store(&self.engine, &self.cfg, ctx, &self.linear_memory)?;
             let bindings = guest_boundary(|| ParrotComponent::instantiate(&mut store, &component))
                 .map_err(|e| init_error("instantiate", e))?;
             Ok(WasmComponent {
@@ -940,8 +960,12 @@ pub mod runtime {
                 // instance, so rebuild cannot temporarily double the guest cap.
                 // Host context remains available on failure; poisoned remains
                 // true until all required exports have been validated.
-                let mut store =
-                    create_store(&self.engine, &self.cfg, self.store.data().host.clone())?;
+                let mut store = create_store(
+                    &self.engine,
+                    &self.cfg,
+                    self.store.data().host.clone(),
+                    &self.store.data().limits.budget,
+                )?;
                 store.data_mut().next_span_handle = self.store.data().next_span_handle;
                 self.store = store;
                 let bindings = guest_boundary(|| {
@@ -1350,7 +1374,13 @@ pub mod runtime {
                 ..Default::default()
             };
             let runtime = WasmRuntime::new_with_manual_epoch(cfg.clone()).unwrap();
-            let mut store = create_store(runtime.engine(), &cfg, HostCtx::default()).unwrap();
+            let mut store = create_store(
+                runtime.engine(),
+                &cfg,
+                HostCtx::default(),
+                &runtime.linear_memory,
+            )
+            .unwrap();
             let module = wasmtime::Module::new(
                 runtime.engine(),
                 "(module (func $start (loop br 0)) (start $start))",
@@ -1401,7 +1431,13 @@ pub mod runtime {
                 ..Default::default()
             };
             let runtime = WasmRuntime::new(cfg.clone()).unwrap();
-            let mut store = create_store(runtime.engine(), &cfg, HostCtx::default()).unwrap();
+            let mut store = create_store(
+                runtime.engine(),
+                &cfg,
+                HostCtx::default(),
+                &runtime.linear_memory,
+            )
+            .unwrap();
             let first =
                 wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(8, Some(9))).unwrap();
             let second =
@@ -1419,7 +1455,13 @@ pub mod runtime {
         fn tables_share_an_element_budget_and_instances_are_bounded() {
             let cfg = WasmConfig::default();
             let runtime = WasmRuntime::new(cfg.clone()).unwrap();
-            let mut store = create_store(runtime.engine(), &cfg, HostCtx::default()).unwrap();
+            let mut store = create_store(
+                runtime.engine(),
+                &cfg,
+                HostCtx::default(),
+                &runtime.linear_memory,
+            )
+            .unwrap();
             let first = wasmtime::Table::new(
                 &mut store,
                 wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 32_768, Some(32_768)),
@@ -1445,7 +1487,13 @@ pub mod runtime {
                 .grow(&mut store, 1, wasmtime::Ref::Func(None))
                 .is_err());
 
-            let mut store = create_store(runtime.engine(), &cfg, HostCtx::default()).unwrap();
+            let mut store = create_store(
+                runtime.engine(),
+                &cfg,
+                HostCtx::default(),
+                &runtime.linear_memory,
+            )
+            .unwrap();
             let module = wasmtime::Module::new(runtime.engine(), "(module)").unwrap();
             for _ in 0..limits::MAX_CORE_INSTANCES {
                 wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
@@ -1469,14 +1517,22 @@ pub mod runtime {
                 ..Default::default()
             };
             let runtime = WasmRuntime::new(cfg.clone()).unwrap();
-            let mut store = create_store(runtime.engine(), &cfg, HostCtx::default()).unwrap();
+            let mut store = create_store(
+                runtime.engine(),
+                &cfg,
+                HostCtx::default(),
+                &runtime.linear_memory,
+            )
+            .unwrap();
             // Fault injection at the allocator callback: no successful memory
             // allocation occurred, so the next real allocation must still fit.
             let limits = &mut store.data_mut().limits;
             assert!(limits.memory_growing(0, 1024 * 1024, None).unwrap());
+            assert_eq!(runtime.linear_memory.used_bytes(), 1024 * 1024);
             limits
                 .memory_grow_failed(wasmtime::Error::msg("injected allocator failure"))
                 .unwrap();
+            assert_eq!(runtime.linear_memory.used_bytes(), 0);
             assert!(limits
                 .table_growing(0, limits::MAX_TABLE_ELEMENTS, None)
                 .unwrap());

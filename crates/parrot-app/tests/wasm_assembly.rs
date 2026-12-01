@@ -576,6 +576,53 @@ mod enabled {
     }
 
     #[tokio::test]
+    async fn policy_copies_share_guest_memory_until_actor_retirement() {
+        use parrot_wasm::runtime::LinearMemoryBudget;
+        let engine = ThreadActorSystem::shared(Default::default());
+        let budget = LinearMemoryBudget::new(2 * 1024 * 1024).unwrap();
+        let original = test_spawner(engine.clone()).with_wasm_memory_budget(budget.clone());
+        let other = original
+            .clone()
+            .with_wasm_limits(
+                parrot_wasm::WasmConfig {
+                    epoch_deadline: 1000,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .with_wasm_messaging(vec![])
+            .unwrap()
+            .with_wasm_services(vec![])
+            .unwrap();
+        let artifact = manifest().components.remove(0).artifact;
+        let path = ["/user/shared-budget".to_string()];
+        let later = ["/user/reused-budget".to_string()];
+        let first = original
+            .spawn_artifact(&artifact, &path, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(ask(&first, "echo", b"first").await, b"first");
+        let used = budget.used_bytes();
+        assert!(used > budget.limit_bytes() / 2);
+        assert!(other.spawn_artifact(&artifact, &later, None).await.is_err());
+        assert!(engine.get_actor_ref(&later[0]).is_none());
+        assert_eq!(budget.used_bytes(), used);
+        assert_eq!(ask(&first, "echo", b"still live").await, b"still live");
+        first.stop().await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        let replacement = other
+            .spawn_artifact(&artifact, &later, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(ask(&replacement, "echo", b"second").await, b"second");
+        replacement.stop().await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        engine.shutdown_internal().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn pool_failure_rolls_back_original_instances_and_preserves_path_owner() {
         let engine = ThreadActorSystem::shared(Default::default());
         let spawner = test_spawner(engine.clone());
