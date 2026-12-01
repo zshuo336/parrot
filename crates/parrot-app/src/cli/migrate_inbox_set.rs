@@ -10,7 +10,7 @@ use parrot_remote::durable::{inbox_transfer, InboxLimits, InboxStateMigration};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File},
     io::Read,
@@ -18,12 +18,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: migrate-inbox-set --manifest <target> --directory <private-root> (--prepare | --receive <transfers.json>)";
+const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare | --receive <transfers.json> | --seal-for <tickets.json>)";
 const LOCK: &str = "group.lock";
 const STAGED: &str = "members";
 const LIVE: &str = "live";
 const RECORD: &str = "group.json";
 const LIMIT: u64 = 8 * 1024 * 1024;
+
+enum Action {
+    Prepare,
+    Receive(PathBuf),
+    Seal(PathBuf),
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,9 +37,11 @@ struct Group {
     plan: [u8; 32],
     tickets: BTreeMap<String, String>,
     received: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outgoing: Option<BTreeMap<String, uuid::Uuid>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Transfer {
     snapshot: PathBuf,
@@ -74,7 +82,79 @@ fn directory(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(), Error> {
+fn switch_live(root: &Path, target: &str) -> Result<(), Error> {
+    let tmp = tempfile::tempdir_in(root)?;
+    let link = tmp.path().join("link");
+    symlink(target, &link)?;
+    fs::rename(link, root.join(LIVE))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+fn seal_group(
+    root: &Path,
+    group: &mut Group,
+    link: &Path,
+    node: &str,
+    members: &BTreeMap<String, (String, InboxStateMigration)>,
+    input: &Path,
+) -> Result<(), Error> {
+    if group.received.is_none() || link == Path::new(LOCK) {
+        return Err("only a published inbox set can be sealed".into());
+    }
+    let tickets: BTreeMap<String, uuid::Uuid> = read_json(input)?;
+    let distinct: BTreeSet<_> = tickets.values().collect();
+    if tickets.keys().ne(members.keys()) || distinct.len() != members.len() {
+        return Err("expected one distinct destination ticket per inbox".into());
+    }
+    if group
+        .tickets
+        .values()
+        .any(|t| t.parse().is_ok_and(|id: uuid::Uuid| distinct.contains(&id)))
+    {
+        return Err("use tickets from a newly prepared destination".into());
+    }
+    if group
+        .outgoing
+        .as_ref()
+        .is_some_and(|saved| saved != &tickets)
+    {
+        return Err("inbox set already reserved for different destination tickets".into());
+    }
+    let mut guards = Vec::with_capacity(members.len());
+    for (name, (path, _)) in members {
+        let guard = inbox_transfer::lock_for_seal(
+            &root.join(STAGED).join(name),
+            tickets[name],
+            node,
+            path,
+            InboxLimits::default(),
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+        guards.push((name, guard));
+    }
+    if group.outgoing.is_none() {
+        group.outgoing = Some(tickets);
+        save(root, group)?;
+    }
+    // RECORD is a regular file. Old runners cannot initialize live/<name>
+    // after this single rename, including after the controller is killed.
+    if link == Path::new(STAGED) {
+        switch_live(root, RECORD)?;
+    } else {
+        File::open(root)?.sync_all()?;
+    }
+    let mut transfers = BTreeMap::new();
+    for (name, guard) in guards {
+        let (snapshot, receipt) = guard.finish().map_err(|e| format!("{name}: {e}"))?;
+        transfers.insert(name, Transfer { snapshot, receipt });
+        eprintln!("sealed {name}");
+    }
+    println!("transfers {}", serde_json::to_string(&transfers)?);
+    Ok(())
+}
+
+fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error> {
     let root = root.canonicalize()?;
     let node = receiver_node(&manifest)?;
     let mut members = BTreeMap::<String, (String, InboxStateMigration)>::new();
@@ -113,7 +193,7 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
         .map_err(|e| format!("inbox set owner lock: {e}"))?;
     let mut group: Group = match fs::symlink_metadata(root.join(RECORD)) {
         Ok(_) => read_json(&root.join(RECORD))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && input.is_none() => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(action, Action::Prepare) => {
             for entry in fs::read_dir(&root)? {
                 if entry?.file_name() != LOCK {
                     return Err("new inbox set requires an empty private directory".into());
@@ -123,6 +203,7 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
                 plan,
                 tickets: BTreeMap::new(),
                 received: None,
+                outgoing: None,
             };
             save(&root, &group)?;
             group
@@ -136,14 +217,15 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
     let link = match fs::read_link(&live) {
         Ok(path)
             if path == Path::new(LOCK)
-                || (path == Path::new(STAGED) && group.received.is_some()) =>
+                || (path == Path::new(STAGED) && group.received.is_some())
+                || (path == Path::new(RECORD) && group.outgoing.is_some()) =>
         {
             path
         }
         Ok(_) => return Err("unexpected inbox set publication link".into()),
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
-                && input.is_none()
+                && matches!(action, Action::Prepare)
                 && group.tickets.is_empty() =>
         {
             // Descending through this regular file fails, including for older runners
@@ -156,7 +238,7 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
     };
     let staged = root.join(STAGED);
     if group.tickets.is_empty() {
-        if input.is_some() {
+        if !matches!(action, Action::Prepare) {
             return Err("finish preparing the inbox set first".into());
         }
         directory(&staged)?;
@@ -172,7 +254,13 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
     if group.tickets.keys().ne(members.keys()) {
         return Err("inbox set member list changed".into());
     }
-    let Some(input) = input else {
+    if let Action::Seal(input) = &action {
+        return seal_group(&root, &mut group, &link, &node, &members, input);
+    }
+    if group.outgoing.is_some() {
+        return Err("source inbox set is reserved for outgoing transfer".into());
+    }
+    let Action::Receive(input) = action else {
         if link == Path::new(STAGED) {
             return Err("inbox set already published".into());
         }
@@ -226,10 +314,7 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
         save(&root, &group)?;
         // The temporary link and live are on the same filesystem. All inbox state
         // and the exact receipt set are durable before any public path can open.
-        let tmp = tempfile::tempdir_in(&root)?;
-        let ready = tmp.path().join("publish");
-        symlink(STAGED, &ready)?;
-        fs::rename(ready, &live)?;
+        switch_live(&root, STAGED)?;
     }
     File::open(&root)?.sync_all()?;
     println!("revisions {}", serde_json::to_string(&revisions)?);
@@ -237,8 +322,7 @@ fn run(manifest: AppManifest, root: PathBuf, input: Option<PathBuf>) -> Result<(
 }
 
 pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
-    let (mut manifest, mut root, mut input) = (None, None, None);
-    let mut prepare = false;
+    let (mut manifest, mut root, mut action) = (None, None, None);
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--manifest") if manifest.is_none() => {
@@ -247,17 +331,18 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
             Some("--directory") if root.is_none() => {
                 root = Some(next_path(&mut args, "--directory")?)
             }
-            Some("--receive") if !prepare && input.is_none() => {
-                input = Some(next_path(&mut args, "--receive")?)
+            Some("--receive") if action.is_none() => {
+                action = Some(Action::Receive(next_path(&mut args, "--receive")?))
             }
-            Some("--prepare") if !prepare && input.is_none() => prepare = true,
+            Some("--seal-for") if action.is_none() => {
+                action = Some(Action::Seal(next_path(&mut args, "--seal-for")?))
+            }
+            Some("--prepare") if action.is_none() => action = Some(Action::Prepare),
             _ => return Err(USAGE.into()),
         }
     }
-    if !prepare && input.is_none() {
-        return Err(USAGE.into());
-    }
+    let action = action.ok_or(USAGE)?;
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
     let root = root.ok_or(USAGE)?;
-    tokio::task::spawn_blocking(move || run(manifest, root, input)).await?
+    tokio::task::spawn_blocking(move || run(manifest, root, action)).await?
 }

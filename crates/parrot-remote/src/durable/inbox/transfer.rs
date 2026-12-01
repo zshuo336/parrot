@@ -104,10 +104,33 @@ pub fn seal(
     path: &str,
     limits: InboxLimits,
 ) -> Result<(PathBuf, String), InboxError> {
+    lock_for_seal(dir, ticket, node, path, limits)?.finish()
+}
+
+/// An idle source reserved for an offline handoff. Dropping this guard before
+/// finishing leaves the committed snapshot in place.
+pub struct InboxSeal {
+    _owner: WalOwner,
+    main: PathBuf,
+    sealed: PathBuf,
+    needs_rename: bool,
+    receipt: String,
+}
+
+/// Reserve and validate a member without sealing it. Group coordinators can
+/// acquire every member first, then close public access before sealing any.
+pub fn lock_for_seal(
+    dir: &Path,
+    ticket: Uuid,
+    node: &str,
+    path: &str,
+    limits: InboxLimits,
+) -> Result<InboxSeal, InboxError> {
     limits.validate()?;
     let main = dir.join("inbox.state");
     let sealed = dir.join(format!("inbox.sealed-{ticket}"));
-    let _owner = if exists(&main)? {
+    let needs_rename = exists(&main)?;
+    let owner = if needs_rename {
         let (store, pending) = Store::open(dir.into(), node.into(), path.into(), None, limits)?;
         if pending.is_some() {
             return Err(InboxError::Invalid(
@@ -119,7 +142,6 @@ pub fn seal(
                 "seal already exists for this ticket".into(),
             ));
         }
-        fs::rename(&main, &sealed).map_err(storage)?;
         store.owner
     } else {
         let owner = existing_owner(dir)?;
@@ -128,17 +150,36 @@ pub fn seal(
         }
         owner
     };
-    sync(dir)?;
-    let file = open_regular(&sealed, OpenKind::Read).map_err(InboxError::Storage)?;
-    let (body, pending) = snapshot::read(file, limits)?;
-    let saved = snapshot::decode_state(&body, limits)?;
-    if pending.is_some() || saved.node != node || saved.path != path {
-        return Err(InboxError::Invalid(
-            "sealed receiver binding or phase mismatch".into(),
-        ));
+    let source = if needs_rename { &main } else { &sealed };
+    if !needs_rename {
+        let file = open_regular(source, OpenKind::Read).map_err(InboxError::Storage)?;
+        let (body, pending) = snapshot::read(file, limits)?;
+        let saved = snapshot::decode_state(&body, limits)?;
+        if pending.is_some() || saved.node != node || saved.path != path {
+            return Err(InboxError::Invalid(
+                "sealed receiver binding or phase mismatch".into(),
+            ));
+        }
     }
-    let receipt = fingerprint(ticket, &bounded(&sealed, limits.max_snapshot_bytes)?);
-    Ok((sealed, receipt))
+    let receipt = fingerprint(ticket, &bounded(source, limits.max_snapshot_bytes)?);
+    Ok(InboxSeal {
+        _owner: owner,
+        main,
+        sealed,
+        needs_rename,
+        receipt,
+    })
+}
+
+impl InboxSeal {
+    /// Make the source seal durable and return its snapshot and receipt.
+    pub fn finish(self) -> Result<(PathBuf, String), InboxError> {
+        if self.needs_rename {
+            fs::rename(&self.main, &self.sealed).map_err(storage)?;
+        }
+        sync(self.sealed.parent().expect("snapshot in inbox directory"))?;
+        Ok((self.sealed, self.receipt))
+    }
 }
 
 /// Install a sealed snapshot into its prepared directory. Business conversion
