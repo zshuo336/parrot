@@ -299,6 +299,51 @@ pub(super) async fn exercise(
             .0,
         0u64.to_le_bytes()
     );
-    parrot_app::cli::execute(retire).await.unwrap();
+    parrot_app::cli::execute(retire.clone()).await.unwrap();
+    let mut previous = None::<parrot_remote::component_instance::ComponentInstance>;
+    for policy in [
+        parrot_app::manifest::InstancePolicy::Pool(2),
+        parrot_app::manifest::InstancePolicy::Sharded(2),
+    ] {
+        local.components[1].instances = policy;
+        write(&local);
+        let cli = deploy(args).await.unwrap();
+        let (_, bindings) = receipt(&local)
+            .reconcile_remote_with_wiring(controller, inventory)
+            .await
+            .unwrap();
+        if let Some(cli) = cli {
+            assert_eq!(cli, bindings);
+        }
+        if let Some(stale) = previous.take() {
+            assert!(matches!(
+                stale.tell(bump(), deadline).await,
+                Err(parrot_api::errors::ActorError::ActorNotFound(_))
+            ));
+        }
+        let alias = bindings["reader:/user/count"].connect(business).unwrap();
+        alias.tell(bump(), deadline).await.unwrap();
+        assert_eq!(
+            controller
+                .drain_component("wasm-node.test", "/user/reader-0", deadline)
+                .await
+                .unwrap(),
+            (1, 0)
+        );
+        alias.tell(bump(), deadline).await.unwrap();
+        let value = alias
+            .ask(read(), deadline)
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap();
+        assert_eq!(value.0, 34u64.to_le_bytes());
+        parrot_app::cli::execute(retire.clone()).await.unwrap();
+        assert!(matches!(
+            alias.ask(read(), deadline).await,
+            Err(parrot_api::errors::ActorError::ActorNotFound(_))
+        ));
+        previous = Some(alias);
+    }
     write(original);
 }

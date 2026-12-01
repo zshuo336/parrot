@@ -273,6 +273,55 @@ impl ComponentPeer {
         expected: ComponentDeploy,
     ) -> Result<Option<ComponentRetirement<'_>>, RemoteError> {
         let name = expected.name.clone();
+        Ok(self
+            .inspect_generation(expected)
+            .await?
+            .map(|(generation, remaining)| ComponentRetirement {
+                peer: self,
+                name,
+                generation,
+                remaining,
+            }))
+    }
+
+    /// Resolve the owner of a manifest alias. Pool and shard source aliases
+    /// belong to the deployment generation, even when one member later retires.
+    pub async fn resolve_wiring_source(
+        &self,
+        expected: ComponentDeploy,
+    ) -> Result<crate::component_instance::ComponentAddress, RemoteError> {
+        let component = expected.name.clone();
+        if matches!(
+            expected.instances,
+            crate::admin_v2::AdminInstancePolicy::Singleton
+        ) {
+            return self
+                .resolve_instance(expected, &format!("/user/{component}"))
+                .await;
+        }
+        let count = expected.instances.instance_count();
+        let Some((generation, remaining)) = self.inspect_generation(expected).await? else {
+            return Err(RemoteError::Transport(format!(
+                "source component {component} absent"
+            )));
+        };
+        if remaining as usize != count {
+            return Err(RemoteError::Transport(format!(
+                "source component {component} is incomplete"
+            )));
+        }
+        Ok(crate::component_instance::ComponentAddress {
+            node: self.node.clone(),
+            path: crate::component_instance::ComponentAddress::wiring_source_path(&component),
+            component,
+            generation,
+        })
+    }
+
+    async fn inspect_generation(
+        &self,
+        expected: ComponentDeploy,
+    ) -> Result<Option<([u8; 16], u32)>, RemoteError> {
         let count = expected.instances.instance_count();
         let cmd = AdminCommandV2::InspectComponent {
             req_id: 0,
@@ -287,12 +336,7 @@ impl ComponentPeer {
                 generation,
                 remaining,
                 ..
-            } if remaining > 0 && remaining as usize <= count => Ok(Some(ComponentRetirement {
-                peer: self,
-                name,
-                generation,
-                remaining,
-            })),
+            } if remaining > 0 && remaining as usize <= count => Ok(Some((generation, remaining))),
             AdminReplyV2::Failed {
                 code: v2_err::COMPONENT_NOT_FOUND,
                 ..

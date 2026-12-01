@@ -64,6 +64,10 @@ pub struct ComponentWiring {
 }
 
 impl ComponentAddress {
+    /// Management selector for a whole source deployment, outside the business namespace.
+    pub fn wiring_source_path(component: &str) -> String {
+        format!("/_wiring/source/{component}")
+    }
     pub fn connect(
         &self,
         remote: &std::sync::Arc<crate::RemoteActorSystem>,

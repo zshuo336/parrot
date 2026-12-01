@@ -136,7 +136,12 @@ async fn authenticated_process(scheme: &str) {
     }
     reconcile_placement(&client, &unauthorized, &temp, [&address, &second_address]).await;
     #[cfg(unix)]
-    exercise_wire_drain(&client, &unauthorized, child.id().unwrap()).await;
+    for policy in [
+        AdminInstancePolicy::Singleton,
+        AdminInstancePolicy::Pool { count: 3 },
+    ] {
+        exercise_wire_drain(&client, &unauthorized, child.id().unwrap(), policy).await;
+    }
     exercise_admin(&client, &unauthorized).await;
     let stale = client.component_peer("second-node.test").unwrap();
     stop_node(&mut second_child, "original source").await;
@@ -975,6 +980,7 @@ async fn exercise_wire_drain(
     controller: &Arc<RemoteActorSystem>,
     business: &Arc<RemoteActorSystem>,
     target_pid: u32,
+    policy: AdminInstancePolicy,
 ) {
     use parrot_remote::component_instance::ComponentWire;
     async fn signal(pid: u32, action: &str) {
@@ -988,32 +994,40 @@ async fn exercise_wire_drain(
     let source = controller.component_peer("second-node.test").unwrap();
     let target = controller.component_peer("wasm-node.test").unwrap();
     let mut spec = component();
-    spec.instances = AdminInstancePolicy::Singleton;
+    spec.instances = policy;
     spec.name = "drain-source".into();
     source.deploy(spec.clone()).await.unwrap();
-    let source_address = source
-        .resolve_instance(spec.clone(), "/user/drain-source")
-        .await
-        .unwrap();
+    let source_address = source.resolve_wiring_source(spec.clone()).await.unwrap();
     // A new destination gives an independent business counter for this retirement.
     let mut destination = spec.clone();
+    destination.instances = AdminInstancePolicy::Singleton;
     destination.name = "drain-target".into();
     target.deploy(destination.clone()).await.unwrap();
     let target_address = target
         .resolve_instance(destination, "/user/drain-target")
         .await
         .unwrap();
-    let wire = source
-        .bind_wire(ComponentWire {
-            source: source_address,
-            target: target_address.clone(),
-            alias: "/user/count".into(),
-        })
-        .await
-        .unwrap()
-        .connect(business)
-        .unwrap();
-    let retirement = source.prepare_retirement(spec).await.unwrap().unwrap();
+    let address = if matches!(policy, AdminInstancePolicy::Singleton) {
+        source
+            .bind_wire(ComponentWire {
+                source: source_address,
+                target: target_address.clone(),
+                alias: "/user/count".into(),
+            })
+            .await
+            .unwrap()
+    } else {
+        source
+            .reconcile_wiring(parrot_remote::component_instance::ComponentWiring {
+                source: source_address,
+                aliases: [("/user/count".into(), target_address.clone())].into(),
+            })
+            .await
+            .unwrap()
+            .remove("/user/count")
+            .unwrap()
+    };
+    let wire = address.connect(business).unwrap();
     let read = || {
         Box::new(WasmAsk {
             type_key: "counter".into(),
@@ -1031,12 +1045,40 @@ async fn exercise_wire_drain(
     // The source's five-second second-hop deadline expires while its target is
     // paused. Both tracking slots must still belong to the original instance.
     let (ask, tell) = tokio::join!(wire.ask(read(), wait), wire.tell(add(), wait));
+    let busy = if matches!(policy, AdminInstancePolicy::Singleton) {
+        1
+    } else {
+        // Two admissions rotate through members 0 and 1. The idle member can
+        // retire while the target is suspended and the other two own receipts.
+        assert_eq!(
+            controller
+                .drain_component(
+                    "second-node.test",
+                    "/user/drain-source-2",
+                    Duration::from_secs(2)
+                )
+                .await
+                .unwrap(),
+            (1, 0)
+        );
+        for path in ["/user/drain-source-0", "/user/drain-source-1"] {
+            assert_eq!(
+                controller
+                    .drain_component("second-node.test", path, Duration::from_millis(200))
+                    .await
+                    .unwrap(),
+                (0, 1)
+            );
+        }
+        2
+    };
+    let retirement = source.prepare_retirement(spec).await.unwrap().unwrap();
     let retire = retirement.retire(Duration::from_millis(200)).await;
     let states = source.status("/user/drain-source").await.unwrap();
     let rejected = wire.tell(add(), Duration::from_secs(2)).await;
     signal(target_pid, "-CONT").await;
     assert!(
-        matches!(states.as_slice(), [state] if state.state == "draining"),
+        states.len() == busy && states.iter().all(|s| s.state == "draining"),
         "{states:?}"
     );
     let ask = ask.unwrap_err().to_string();
@@ -1052,7 +1094,7 @@ async fn exercise_wire_drain(
     assert!(retire
         .unwrap_err()
         .to_string()
-        .contains("drained 0, aborted 1"));
+        .contains(&format!("drained 0, aborted {busy}")));
     assert!(
         matches!(
             rejected,
@@ -1060,7 +1102,10 @@ async fn exercise_wire_drain(
         ),
         "{rejected:?}"
     );
-    assert_eq!(retirement.retire(Duration::from_secs(5)).await.unwrap(), 1);
+    assert_eq!(
+        retirement.retire(Duration::from_secs(5)).await.unwrap() as usize,
+        busy
+    );
     let value = target_address
         .connect(controller)
         .unwrap()
@@ -1070,6 +1115,10 @@ async fn exercise_wire_drain(
         .downcast::<parrot_node::WasmReply>()
         .unwrap();
     assert_eq!(value.0, 13u64.to_le_bytes());
+    controller
+        .stop_component("wasm-node.test", "/user/drain-target")
+        .await
+        .unwrap();
 }
 #[tokio::test]
 async fn mtls_quic_node_admin_deploys_real_wasm_and_preserves_component_ownership() {

@@ -172,7 +172,7 @@ impl AppSupervisor {
                 }
             }
             let source = peer
-                .resolve_instance(self.deploy_payload(spec)?, &format!("/user/{}", spec.name))
+                .resolve_wiring_source(self.deploy_payload(spec)?)
                 .await
                 .map_err(|e| format!("resolve source {}: {e}", spec.name))?;
             prepared.push((peer, ComponentWiring { source, aliases }));
@@ -266,15 +266,12 @@ impl AppSupervisor {
     ) -> Result<BTreeMap<&'a str, ComponentPeer>, String> {
         let manifest = self.desired();
         for wire in &manifest.wiring {
-            let (source, _) = crate::manifest::wire_endpoint(&wire.from)?;
             let (_, target) = crate::manifest::wire_endpoint(&wire.to)?;
-            if wire.qos == "wan"
-                || target["/user/".len()..].contains('/')
-                || !manifest.component(source).is_some_and(|spec| {
-                    matches!(spec.instances, crate::manifest::InstancePolicy::Singleton)
-                })
-            {
-                return Err(format!("{} requires a singleton source, concrete target instance and direct LAN delivery", wire.from));
+            if wire.qos == "wan" || target["/user/".len()..].contains('/') {
+                return Err(format!(
+                    "{} requires a concrete target instance and direct LAN delivery",
+                    wire.from
+                ));
             }
         }
         if !manifest.mirrors.is_empty()

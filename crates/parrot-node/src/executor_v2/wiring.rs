@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 pub(super) struct Binding {
     pub(super) managed: bool,
     id: uuid::Uuid,
-    source_path: String,
+    // A concrete SDK binding has one owner. A component alias rotates among
+    // surviving members; each call uses the selected member's drain barrier.
+    source_member: Option<String>,
+    next_member: usize,
     target: ComponentAddress,
     // A local target is resolved by generation on each call, under the owner lock.
     remote: Option<ComponentInstance>,
@@ -35,44 +38,71 @@ impl NodeComponentExecutor {
         path: &str,
     ) -> Option<WireTarget> {
         let owner = NODE_OWNER.get()?;
-        fn source_binding<'a>(
-            records: &'a BTreeMap<String, super::Deployment>,
-            component: &str,
-            binding: [u8; 16],
-            path: &str,
-        ) -> Option<(&'a super::Instance, &'a Binding)> {
+        let (start, attempts) = {
+            let mut records = owner.records.lock().unwrap();
+            let entry = records.get_mut(component)?;
+            let wire = entry.wires.get_mut(path)?;
+            let count = entry.instances.len();
+            if !entry.committed || wire.id.as_bytes() != &binding || count == 0 {
+                return None;
+            }
+            if wire.source_member.is_some() {
+                (0, 1)
+            } else {
+                let first = wire.next_member % count;
+                wire.next_member = (first + 1) % count;
+                (first, count)
+            }
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for offset in 0..attempts {
+            let source = {
+                let records = owner.records.lock().unwrap();
+                let entry = records.get(component)?;
+                let wire = entry
+                    .wires
+                    .get(path)
+                    .filter(|b| b.id.as_bytes() == &binding)?;
+                // Removals can shift the index of a pinned SDK member.
+                let instance = if let Some(member) = &wire.source_member {
+                    entry.instances.iter().find(|i| i.path == *member)?
+                } else {
+                    entry
+                        .instances
+                        .get((start + offset).checked_rem(entry.instances.len())?)?
+                };
+                if !instance.admits_business() {
+                    continue;
+                }
+                instance.clone()
+            };
+            if !tokio::time::timeout_at(deadline, super::instance_alive(&source, None))
+                .await
+                .ok()?
+            {
+                continue;
+            }
+            // No business retry. Recheck the exact binding and member after its
+            // async liveness probe, before returning the target to ingress.
+            let records = owner.records.lock().unwrap();
             let entry = records.get(component)?;
-            let wire = entry.wires.get(path)?;
-            let source = entry
-                .instances
-                .iter()
-                .find(|i| i.path == wire.source_path && i.admits_business())?;
-            (entry.committed && wire.id.as_bytes() == &binding).then_some((source, wire))
+            let wire = entry
+                .wires
+                .get(path)
+                .filter(|b| b.id.as_bytes() == &binding)?;
+            if !source.admits_business() {
+                continue;
+            }
+            let drain = source.actor.forwarding.clone();
+            return Some(match &wire.remote {
+                Some(target) => WireTarget::Remote(target.clone().with_source_drain(drain)),
+                None => WireTarget::Local {
+                    actor: local_instance(&records, &wire.target)?.actor.shared(),
+                    source: drain,
+                },
+            });
         }
-        let source = source_binding(&owner.records.lock().unwrap(), component, binding, path)?
-            .0
-            .clone();
-        if !tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            super::instance_alive(&source, None),
-        )
-        .await
-        .ok()?
-        {
-            return None;
-        }
-        // The probe ran outside the owner lock. Retirement or a rebind during
-        // the probe must win before a new forwarding request is admitted.
-        let records = owner.records.lock().unwrap();
-        let (source, wire) = source_binding(&records, component, binding, path)?;
-        let drain = source.actor.forwarding.clone();
-        Some(match &wire.remote {
-            Some(target) => WireTarget::Remote(target.clone().with_source_drain(drain)),
-            None => WireTarget::Local {
-                actor: local_instance(&records, &wire.target)?.actor.shared(),
-                source: drain,
-            },
-        })
+        None
     }
 
     pub(super) fn install_wire(&self, req_id: u64, wire: &ComponentWire) -> R {
@@ -167,13 +197,18 @@ impl NodeComponentExecutor {
         let Some(entry) = records.get_mut(&source.component) else {
             return Err("source component absent");
         };
-        if !entry.committed
-            || entry.generation.as_bytes() != &source.generation
-            || !entry
+        let cohort = source.path == ComponentAddress::wiring_source_path(&source.component);
+        let source_ready = if cohort {
+            managed
+                && entry.instances.len() == entry.command.instances.instance_count()
+                && entry.instances.iter().all(super::Instance::admits_business)
+        } else {
+            entry
                 .instances
                 .iter()
                 .any(|i| i.path == source.path && i.admits_business())
-        {
+        };
+        if !entry.committed || entry.generation.as_bytes() != &source.generation || !source_ready {
             return Err("source instance changed");
         }
         if prepared
@@ -196,8 +231,9 @@ impl NodeComponentExecutor {
         let mut result = BTreeMap::new();
         let mut bindings = BTreeMap::new();
         for (alias, path, target, instance) in prepared {
-            let id = if let Some(existing) = entry.wires.get(&path).filter(|b| {
-                b.source_path == source.path
+            let member = (!cohort).then(|| source.path.clone());
+            let (id, next_member) = if let Some(existing) = entry.wires.get(&path).filter(|b| {
+                b.source_member == member
                     && b.target == *target
                     && match (&b.remote, &instance) {
                         (Some(old), Some(new)) => old.same_connection(new),
@@ -205,16 +241,17 @@ impl NodeComponentExecutor {
                         _ => false,
                     }
             }) {
-                existing.id
+                (existing.id, existing.next_member)
             } else {
-                uuid::Uuid::new_v4()
+                (uuid::Uuid::new_v4(), 0)
             };
             bindings.insert(
                 path.clone(),
                 Binding {
                     managed,
                     id,
-                    source_path: source.path.clone(),
+                    source_member: member,
+                    next_member,
                     target: target.clone(),
                     remote: instance,
                 },
