@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 
 const DEADLINE: Duration = Duration::from_secs(3);
 
+#[path = "cross_host.rs"]
+mod cross_host;
+
 pub(super) async fn call(
     target: &ComponentInstance,
     key: &str,
