@@ -92,9 +92,15 @@ pub(super) async fn exercise(
     write(&invalid);
     let failure = deploy(args).await.unwrap_err();
     assert!(failure.contains("explicit actor ACL grant"), "{failure}");
-    assert_eq!(
-        first.status("/_wiring/managed/counter").await.unwrap()[0].state,
-        "managed"
+    assert!(
+        matches!(
+            first.status("/_wiring/managed/counter").await,
+            Err(parrot_remote::RemoteError::AdminRejected {
+                code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                ..
+            })
+        ),
+        "failed manifest exposed the first source"
     );
     assert!(matches!(
         second.status("/_wiring/managed/reader").await,
@@ -168,11 +174,31 @@ pub(super) async fn exercise(
         .downcast::<parrot_node::WasmReply>()
         .unwrap();
     assert_eq!(value.0, 5u64.to_le_bytes());
+    let reverse = bindings["counter:/user/reverse"].connect(business).unwrap();
+    // Removing the first source's aliases must wait for valid publication
+    // on the second node. Exercise the already-issued business address.
+    invalid.wiring.remove(0);
     write(&invalid);
     assert!(deploy(args)
         .await
         .unwrap_err()
         .contains("explicit actor ACL grant"));
+    assert_eq!(
+        reverse
+            .ask(
+                Box::new(WasmAsk {
+                    type_key: "echo".into(),
+                    payload: b"still routed".to_vec()
+                }),
+                deadline
+            )
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap()
+            .0,
+        b"still routed"
+    );
     assert_eq!(
         old.ask(read(), deadline)
             .await
@@ -249,6 +275,72 @@ pub(super) async fn exercise(
     let local_address = &addresses["reader:/user/count"];
     assert_eq!(local_address.node, "wasm-node.test");
     let alias = local_address.connect(business).unwrap();
+    // Publish two source components on one node, then submit a group that
+    // clears reader but contains a stale generation for counter.
+    let mut together = local.clone();
+    together
+        .wiring
+        .push(wire("counter:/user/reverse", "reader:/user/reader"));
+    write(&together);
+    deploy(args).await.unwrap();
+    let mut both = receipt(&together);
+    let (_, active) = both
+        .reconcile_remote_with_wiring(controller, inventory)
+        .await
+        .unwrap();
+    assert_eq!(&active["reader:/user/count"], local_address);
+    let mut clear = Vec::new();
+    for name in ["reader", "counter"] {
+        let mut source = first
+            .resolve_wiring_source(
+                both.deploy_payload(together.component(name).unwrap())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if name == "counter" {
+            source.generation[0] ^= 1;
+        }
+        clear.push(parrot_remote::component_instance::ComponentWiring {
+            source,
+            aliases: BTreeMap::new(),
+        });
+    }
+    assert!(first
+        .reconcile_node_wiring(&clear, false)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("source instance changed"));
+    assert_eq!(
+        alias
+            .ask(read(), deadline)
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap()
+            .0,
+        0u64.to_le_bytes()
+    );
+    let reverse = active["counter:/user/reverse"].connect(business).unwrap();
+    assert_eq!(
+        reverse
+            .ask(
+                Box::new(WasmAsk {
+                    type_key: "echo".into(),
+                    payload: b"group intact".to_vec()
+                }),
+                deadline
+            )
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap()
+            .0,
+        b"group intact"
+    );
+    write(&local);
+    deploy(args).await.unwrap();
     let bump = || {
         Box::new(WasmTell {
             type_key: "bump".into(),

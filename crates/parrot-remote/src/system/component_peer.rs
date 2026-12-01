@@ -97,6 +97,77 @@ impl RemoteActorSystem {
 }
 
 impl ComponentPeer {
+    /// Check or replace a node's managed wiring sets in one operation. Receipts
+    /// use manifest-qualified aliases; validation does not issue addresses.
+    pub async fn reconcile_node_wiring(
+        &self,
+        sources: &[crate::component_instance::ComponentWiring],
+        validate_only: bool,
+    ) -> Result<
+        std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
+        RemoteError,
+    > {
+        if sources.is_empty() || sources.iter().any(|w| w.source.node != self.node) {
+            return Err(RemoteError::Transport(
+                "wiring group requires sources on this node".into(),
+            ));
+        }
+        let reply = self
+            .system
+            .admin_roundtrip_at(
+                AdminTarget::Pinned(self),
+                AdminCommandV2::ReconcileNodeWiring {
+                    req_id: 0,
+                    sources: sources.to_vec(),
+                    validate_only,
+                },
+            )
+            .await?;
+        match reply {
+            AdminReplyV2::WiringReconciled { addresses, .. } => {
+                let valid = if validate_only {
+                    addresses.is_empty()
+                } else {
+                    addresses.len() == sources.iter().map(|w| w.aliases.len()).sum::<usize>()
+                        && sources.iter().all(|w| {
+                            w.aliases.keys().all(|alias| {
+                                let component = &w.source.component;
+                                addresses
+                                    .get(&format!("{component}:{alias}"))
+                                    .is_some_and(|a| self.matches_alias(a, component, alias))
+                            })
+                        })
+                };
+                if valid {
+                    Ok(addresses)
+                } else {
+                    Err(RemoteError::Transport("invalid node wiring receipt".into()))
+                }
+            }
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "reconcile-node-wiring",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport(
+                "unexpected node wiring receipt".into(),
+            )),
+        }
+    }
+
+    fn matches_alias(
+        &self,
+        address: &crate::component_instance::ComponentAddress,
+        component: &str,
+        alias: &str,
+    ) -> bool {
+        address.node == self.node
+            && address.component == component
+            && alias
+                .strip_prefix("/user/")
+                .is_some_and(|tail| address.path == format!("/wiring/{component}/{tail}"))
+    }
+
     pub async fn reconcile_wiring(
         &self,
         wiring: crate::component_instance::ComponentWiring,
@@ -125,13 +196,9 @@ impl ComponentPeer {
             AdminReplyV2::WiringReconciled { addresses, .. }
                 if addresses.len() == expected.len()
                     && expected.iter().all(|alias| {
-                        addresses.get(alias).is_some_and(|address| {
-                            address.node == self.node
-                                && address.component == component
-                                && alias.strip_prefix("/user/").is_some_and(|tail| {
-                                    address.path == format!("/wiring/{component}/{tail}")
-                                })
-                        })
+                        addresses
+                            .get(alias)
+                            .is_some_and(|address| self.matches_alias(address, &component, alias))
                     }) =>
             {
                 Ok(addresses)

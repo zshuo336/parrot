@@ -3,7 +3,22 @@ use super::{failed_v2, v2_err, NodeComponentExecutor, NODE_OWNER, R};
 use parrot_remote::component_instance::{
     ComponentAddress, ComponentInstance, ComponentWire, ComponentWiring, WireTarget,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Addresses = BTreeMap<String, ComponentAddress>;
+
+struct PreparedAlias<'a> {
+    alias: &'a str,
+    path: String,
+    target: &'a ComponentAddress,
+    instance: Option<ComponentInstance>,
+}
+
+struct WireUpdate {
+    bindings: BTreeMap<String, Binding>,
+    addresses: Addresses,
+    replacing: usize,
+}
 
 pub(super) struct Binding {
     pub(super) managed: bool,
@@ -98,41 +113,118 @@ impl NodeComponentExecutor {
     }
 
     pub(super) fn install_wire(&self, req_id: u64, wire: &ComponentWire) -> R {
-        match self.update_wires(
-            &wire.source,
-            std::iter::once((&wire.alias, &wire.target)),
-            false,
-        ) {
+        let wiring = ComponentWiring {
+            source: wire.source.clone(),
+            aliases: BTreeMap::from([(wire.alias.clone(), wire.target.clone())]),
+        };
+        match self.update_wires(std::slice::from_ref(&wiring), false, false) {
             Ok(mut addresses) => R::WireBound {
                 req_id,
-                address: addresses.remove(&wire.alias).expect("single wire receipt"),
+                address: addresses
+                    .get_mut(&wire.source.component)
+                    .unwrap()
+                    .remove(&wire.alias)
+                    .expect("single wire receipt"),
             },
             Err(detail) => failed_v2(req_id, v2_err::COMPONENT_CHANGED, detail),
         }
     }
 
     pub(super) fn replace_manifest_wires(&self, req_id: u64, wiring: &ComponentWiring) -> R {
-        match self.update_wires(&wiring.source, wiring.aliases.iter(), true) {
-            Ok(addresses) => R::WiringReconciled { req_id, addresses },
+        match self.update_wires(std::slice::from_ref(wiring), true, false) {
+            Ok(mut groups) => R::WiringReconciled {
+                req_id,
+                addresses: groups.remove(&wiring.source.component).unwrap(),
+            },
             Err(detail) => failed_v2(req_id, v2_err::COMPONENT_CHANGED, detail),
         }
     }
 
-    fn update_wires<'a>(
+    pub(super) fn replace_node_wires(
         &self,
-        source: &ComponentAddress,
-        aliases: impl ExactSizeIterator<Item = (&'a String, &'a ComponentAddress)>,
+        req_id: u64,
+        sources: &[ComponentWiring],
+        validate_only: bool,
+    ) -> R {
+        match self.update_wires(sources, true, validate_only) {
+            Ok(groups) => R::WiringReconciled {
+                req_id,
+                addresses: groups
+                    .into_iter()
+                    .flat_map(|(component, aliases)| {
+                        aliases
+                            .into_iter()
+                            .map(move |(alias, address)| (format!("{component}:{alias}"), address))
+                    })
+                    .collect(),
+            },
+            Err(detail) => failed_v2(req_id, v2_err::COMPONENT_CHANGED, detail),
+        }
+    }
+
+    fn update_wires(
+        &self,
+        sources: &[ComponentWiring],
         managed: bool,
-    ) -> Result<BTreeMap<String, ComponentAddress>, &'static str> {
+        validate_only: bool,
+    ) -> Result<BTreeMap<String, Addresses>, &'static str> {
+        let mut names = BTreeSet::new();
+        let mut total = 0;
+        if sources.is_empty() || sources.len() > super::MAX_OWNED_INSTANCES {
+            return Err("invalid wiring source count");
+        }
+        let mut prepared = Vec::with_capacity(sources.len());
+        for wiring in sources {
+            if !names.insert(&wiring.source.component) {
+                return Err("duplicate wiring source component");
+            }
+            if wiring.aliases.len() > super::MAX_OWNED_INSTANCES - total {
+                return Err("component wire limit reached");
+            }
+            total += wiring.aliases.len();
+            prepared.push((&wiring.source, self.prepare_aliases(wiring)?));
+        }
+        let mut records = self.owner.records.lock().unwrap();
+        let mut remaining: usize = records.values().map(|r| r.wires.len()).sum();
+        let mut updates = Vec::with_capacity(sources.len());
+        for (source, aliases) in prepared {
+            let update = self.plan_bindings(&records, source, aliases, managed)?;
+            remaining -= update.replacing;
+            updates.push((&source.component, update));
+        }
+        if remaining + total > super::MAX_OWNED_INSTANCES {
+            return Err("component wire limit reached");
+        }
+        let mut receipts = BTreeMap::new();
+        if !validate_only {
+            // All sources passed. Business lookup shares this lock and sees
+            // either the old bindings or the complete replacement on this node.
+            for (component, mut update) in updates {
+                let entry = records.get_mut(component).expect("validated source");
+                if managed {
+                    entry.wires.retain(|_, b| !b.managed);
+                }
+                entry.wires.append(&mut update.bindings);
+                receipts.insert(component.clone(), update.addresses);
+            }
+        }
+        Ok(receipts)
+    }
+
+    fn prepare_aliases<'a>(
+        &self,
+        wiring: &'a ComponentWiring,
+    ) -> Result<Vec<PreparedAlias<'a>>, &'static str> {
+        let source = &wiring.source;
         let remote = self
             .remote
             .upgrade()
             .ok_or("source node transport unavailable")?;
-        if aliases.len() > super::MAX_OWNED_INSTANCES || source.node != remote.config.node_id {
+        if source.node != remote.config.node_id {
             return Err("invalid wire count or source node");
         }
-        let mut prepared = Vec::with_capacity(aliases.len());
-        for (alias, target) in aliases {
+        let mut prepared = Vec::with_capacity(wiring.aliases.len());
+        for (alias, target) in &wiring.aliases {
             if alias.len() > 4096
                 || source.component.len() > 1024
                 || parrot_app::manifest::wire_endpoint(&format!("{}:{}", source.component, alias))
@@ -178,16 +270,29 @@ impl NodeComponentExecutor {
                         .map_err(|_| "target node requires a direct mTLS connection")?,
                 )
             };
-            prepared.push((alias, path, target, instance));
+            prepared.push(PreparedAlias {
+                alias,
+                path,
+                target,
+                instance,
+            });
         }
-        let mut records = self.owner.records.lock().unwrap();
-        if prepared.iter().any(|(_, _, target, instance)| {
-            instance.is_none() && local_instance(&self.ts, &records, target).is_none()
+        Ok(prepared)
+    }
+
+    fn plan_bindings(
+        &self,
+        records: &BTreeMap<String, super::Deployment>,
+        source: &ComponentAddress,
+        prepared: Vec<PreparedAlias<'_>>,
+        managed: bool,
+    ) -> Result<WireUpdate, &'static str> {
+        if prepared.iter().any(|alias| {
+            alias.instance.is_none() && local_instance(&self.ts, records, alias.target).is_none()
         }) {
             return Err("local target instance changed");
         }
-        let count: usize = records.values().map(|r| r.wires.len()).sum();
-        let Some(entry) = records.get_mut(&source.component) else {
+        let Some(entry) = records.get(&source.component) else {
             return Err("source component absent");
         };
         let cohort = source.path == ComponentAddress::wiring_source_path(&source.component);
@@ -204,10 +309,12 @@ impl NodeComponentExecutor {
         if !entry.committed || entry.generation.as_bytes() != &source.generation || !source_ready {
             return Err("source instance changed");
         }
-        if prepared
-            .iter()
-            .any(|(_, path, _, _)| entry.wires.get(path).is_some_and(|b| b.managed != managed))
-        {
+        if prepared.iter().any(|alias| {
+            entry
+                .wires
+                .get(&alias.path)
+                .is_some_and(|b| b.managed != managed)
+        }) {
             return Err("component alias belongs to a different wiring owner");
         }
         let replacing = if managed {
@@ -215,15 +322,18 @@ impl NodeComponentExecutor {
         } else {
             prepared
                 .iter()
-                .filter(|(_, path, _, _)| entry.wires.contains_key(path))
+                .filter(|alias| entry.wires.contains_key(&alias.path))
                 .count()
         };
-        if count - replacing + prepared.len() > super::MAX_OWNED_INSTANCES {
-            return Err("component wire limit reached");
-        }
         let mut result = BTreeMap::new();
         let mut bindings = BTreeMap::new();
-        for (alias, path, target, instance) in prepared {
+        for PreparedAlias {
+            alias,
+            path,
+            target,
+            instance,
+        } in prepared
+        {
             let member = (!cohort).then(|| source.path.clone());
             let (id, next_member) = if let Some(existing) = entry.wires.get(&path).filter(|b| {
                 b.source_member == member
@@ -250,7 +360,7 @@ impl NodeComponentExecutor {
                 },
             );
             result.insert(
-                alias.clone(),
+                alias.to_owned(),
                 ComponentAddress {
                     node: source.node.clone(),
                     component: source.component.clone(),
@@ -259,10 +369,10 @@ impl NodeComponentExecutor {
                 },
             );
         }
-        if managed {
-            entry.wires.retain(|_, b| !b.managed);
-        }
-        entry.wires.append(&mut bindings);
-        Ok(result)
+        Ok(WireUpdate {
+            bindings,
+            addresses: result,
+            replacing,
+        })
     }
 }

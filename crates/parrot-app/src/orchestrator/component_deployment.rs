@@ -137,7 +137,8 @@ impl AppSupervisor {
 
     /// Install the manifest's aliases on exactly the confirmed candidate. The
     /// inspect-only stage requests never (re)create a component. Alias updates
-    /// are atomic per source; retry the same publication if a later source fails.
+    /// are checked across sources and published atomically per node. Retry the
+    /// same publication if a node becomes unavailable during the commit pass.
     pub async fn activate_staged_components(
         &self,
         remote: &Arc<RemoteActorSystem>,
@@ -311,9 +312,10 @@ impl AppSupervisor {
                 .or_default()
                 .insert(alias.into(), address);
         }
-        let mut prepared = Vec::new();
+        let mut prepared = BTreeMap::<&str, Vec<ComponentWiring>>::new();
         for spec in &manifest.components {
-            let peer = &peers[observed.component_nodes[&spec.name].as_str()];
+            let node = observed.component_nodes[&spec.name].as_str();
+            let peer = &peers[node];
             let aliases = grouped.remove(spec.name.as_str()).unwrap_or_default();
             if aliases.is_empty() {
                 let selector = format!("/_wiring/managed/{}", spec.name);
@@ -333,7 +335,10 @@ impl AppSupervisor {
                 .resolve_wiring_source(self.deploy_payload(spec)?)
                 .await
                 .map_err(|e| format!("resolve source {}: {e}", spec.name))?;
-            prepared.push((peer, ComponentWiring { source, aliases }));
+            prepared
+                .entry(node)
+                .or_default()
+                .push(ComponentWiring { source, aliases });
         }
         if let Some(generations) = generations {
             // Address resolution ran after the stage check. A descendant has
@@ -350,18 +355,37 @@ impl AppSupervisor {
             }
         }
         let mut addresses = BTreeMap::new();
-        for (peer, wiring) in prepared {
+        if prepared.len() > 1 {
+            for (node, sources) in &prepared {
+                self.require_current()?;
+                peers[node]
+                    .reconcile_node_wiring(sources, true)
+                    .await
+                    .map_err(|e| format!("check wiring on {node}: {e}"))?;
+            }
+        }
+        for (node, mut sources) in prepared {
             self.require_current()?;
-            let name = wiring.source.component.clone();
-            let bindings = peer
-                .reconcile_wiring(wiring)
-                .await
-                .map_err(|e| format!("wire {name}: {e}"))?;
-            addresses.extend(
-                bindings
-                    .into_iter()
-                    .map(|(alias, address)| (format!("{name}:{alias}"), address)),
-            );
+            let peer = &peers[node];
+            if sources.len() == 1 {
+                let wiring = sources.pop().expect("one source");
+                let name = wiring.source.component.clone();
+                let bindings = peer
+                    .reconcile_wiring(wiring)
+                    .await
+                    .map_err(|e| format!("wire {name}: {e}"))?;
+                addresses.extend(
+                    bindings
+                        .into_iter()
+                        .map(|(alias, addr)| (format!("{name}:{alias}"), addr)),
+                );
+            } else {
+                addresses.extend(
+                    peer.reconcile_node_wiring(&sources, false)
+                        .await
+                        .map_err(|e| format!("publish wiring on {node}: {e}"))?,
+                );
+            }
         }
         Ok(addresses)
     }

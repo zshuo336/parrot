@@ -180,6 +180,12 @@ pub enum AdminCommandV2 {
         attempt: [u8; 16],
         inspect_only: bool,
     },
+    /// Validate or publish all managed alias sets for this node together.
+    ReconcileNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        validate_only: bool,
+    },
 }
 
 impl AdminCommandV2 {
@@ -198,6 +204,7 @@ impl AdminCommandV2 {
             | Self::ResolveComponentInstance { req_id, .. }
             | Self::BindComponentWire { req_id, .. }
             | Self::ReconcileComponentWiring { req_id, .. }
+            | Self::ReconcileNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
@@ -218,6 +225,7 @@ impl AdminCommandV2 {
             | Self::ResolveComponentInstance { req_id, .. }
             | Self::BindComponentWire { req_id, .. }
             | Self::ReconcileComponentWiring { req_id, .. }
+            | Self::ReconcileNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
@@ -454,6 +462,18 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn reconcile_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _validate_only: bool,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "node wiring groups are unsupported",
+        )
+    }
     async fn resolve_wire_target(
         &self,
         req_id: u64,
@@ -651,6 +671,19 @@ pub(crate) async fn execute_admin_command_v2(
         }
         (Some(ex), AdminCommandV2::ReconcileComponentWiring { req_id, wiring }) => {
             unwind::run(cleanup, || ex.reconcile_wiring(req_id, &wiring)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ReconcileNodeWiring {
+                req_id,
+                sources,
+                validate_only,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.reconcile_node_wiring(req_id, &sources, validate_only)
+            })
+            .await
         }
         (
             Some(ex),

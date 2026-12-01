@@ -1146,6 +1146,14 @@ impl ComponentExecutor for NodeComponentExecutor {
     ) -> R {
         self.replace_manifest_wires(req_id, wiring)
     }
+    async fn reconcile_node_wiring(
+        &self,
+        req_id: u64,
+        sources: &[parrot_remote::component_instance::ComponentWiring],
+        validate_only: bool,
+    ) -> R {
+        self.replace_node_wires(req_id, sources, validate_only)
+    }
     async fn bind_wire(
         &self,
         req_id: u64,
@@ -1402,6 +1410,15 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
         }
         AdminCommandV2::ReconcileComponentWiring { req_id, wiring } => {
             executor.reconcile_wiring(req_id, &wiring).await
+        }
+        AdminCommandV2::ReconcileNodeWiring {
+            req_id,
+            sources,
+            validate_only,
+        } => {
+            executor
+                .reconcile_node_wiring(req_id, &sources, validate_only)
+                .await
         }
         AdminCommandV2::ResolveWireTarget {
             req_id,
