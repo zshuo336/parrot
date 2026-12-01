@@ -25,7 +25,7 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <directory> or --directory-journal <settings-toml> and accepts --release-routes <routes-toml>; stage and retire may also use a journal)";
+const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <directory> or --directory-journal <settings-toml> and accepts --release-routes <routes-toml>; activate --directory-journal also accepts --resume to finish a pending decision; stage and retire may also use a journal)";
 
 async fn load_inventory(path: PathBuf) -> Result<BTreeMap<String, ObservedNode>, Error> {
     let inventory: BTreeMap<String, ObservedNode> =
@@ -65,10 +65,38 @@ async fn open_journal(
 }
 
 #[cfg(unix)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteIntent {
+    manifest: String,
+    inventory: BTreeMap<String, ObservedNode>,
+    attempt: [u8; 16],
+    generations: BTreeMap<String, [u8; 16]>,
+    aliases: BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+impl RouteIntent {
+    fn into_routes(self) -> Result<crate::orchestrator::ReleaseRoutes, Error> {
+        Ok(crate::orchestrator::ReleaseRoutes {
+            supervisor: AppSupervisor::new(
+                AppManifest::from_toml(&self.manifest)?,
+                Arc::new(MemStateStore::default()),
+                Arc::new(SystemClock),
+            )?,
+            inventory: self.inventory,
+            attempt: self.attempt,
+            generations: self.generations,
+            aliases: self.aliases,
+        })
+    }
+}
+
+#[cfg(unix)]
 async fn load_routes(
     path: &Path,
     config: &RemoteConfig,
-) -> Result<(crate::orchestrator::ReleaseRoutes, journal::Journal), Error> {
+) -> Result<(RouteIntent, journal::Journal), Error> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Spec {
@@ -100,14 +128,9 @@ async fn load_routes(
         return Err("target release has an unfinished wiring activation".into());
     }
     let generations = journal.confirmed_generations()?.clone();
-    let supervisor = AppSupervisor::new(
-        manifest,
-        Arc::new(MemStateStore::default()),
-        Arc::new(SystemClock),
-    )?;
     Ok((
-        crate::orchestrator::ReleaseRoutes {
-            supervisor,
+        RouteIntent {
+            manifest: manifest.to_toml()?,
             inventory,
             attempt: journal.attempt().0,
             generations,
@@ -136,13 +159,21 @@ pub(super) async fn execute(
     let mut directory_journal = None;
     #[cfg(unix)]
     let mut routes_path = None;
+    #[cfg(unix)]
+    let mut resume = false;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             #[cfg(unix)]
             Some("--release-routes")
-                if matches!(command, Command::Activate) && routes_path.is_none() =>
+                if matches!(command, Command::Activate) && routes_path.is_none() && !resume =>
             {
                 routes_path = Some(next_path(&mut args, "--release-routes")?)
+            }
+            #[cfg(unix)]
+            Some("--resume")
+                if matches!(command, Command::Activate) && routes_path.is_none() && !resume =>
+            {
+                resume = true
             }
             #[cfg(unix)]
             Some("--journal")
@@ -173,6 +204,10 @@ pub(super) async fn execute(
         }
     }
     #[cfg(unix)]
+    if resume && directory_journal.is_none() {
+        return Err("--resume requires --directory-journal".into());
+    }
+    #[cfg(unix)]
     if matches!(command, Command::Activate) && journal_dir.is_none() && directory_journal.is_none()
     {
         return Err("activate requires --journal or --directory-journal".into());
@@ -186,33 +221,48 @@ pub(super) async fn execute(
     if !matches!(config.security, RemoteSecurity::MutualTls { .. }) {
         return Err("controller configuration requires mTLS".into());
     }
-    let mut endpoints = BTreeMap::new();
-    let nodes: std::collections::BTreeSet<_> = inventory.keys().collect();
     #[cfg(unix)]
-    let release = match routes_path {
-        Some(path) => Some(load_routes(&path, &config).await?),
-        None => None,
+    let (requested_routes, _target_journal) = match routes_path {
+        Some(path) => {
+            let (routes, guard) = load_routes(&path, &config).await?;
+            (Some(routes), Some(guard))
+        }
+        None => (None, None),
     };
     #[cfg(unix)]
-    let nodes: std::collections::BTreeSet<_> = nodes
-        .into_iter()
-        .chain(release.iter().flat_map(|(r, _)| r.inventory.keys()))
-        .collect();
-    for seed in &config.seeds {
-        if !seed.identity_is_explicit
-            || seed.node_id == config.node_id
-            || !nodes.contains(&seed.node_id)
-        {
-            return Err("each seed must identify a remote inventory node explicitly".into());
+    let target_nodes = requested_routes.as_ref().map(|r| &r.inventory);
+    #[cfg(not(unix))]
+    let (resume, target_nodes) = (false, None);
+    let seeds = config.seeds.clone();
+    let controller = config.node_id.clone();
+    let endpoints_for = |target: Option<&BTreeMap<String, ObservedNode>>| -> Result<_, Error> {
+        let nodes: std::collections::BTreeSet<_> = inventory
+            .keys()
+            .chain(target.into_iter().flat_map(|v| v.keys()))
+            .collect();
+        let mut endpoints = BTreeMap::new();
+        for seed in &seeds {
+            if !seed.identity_is_explicit
+                || seed.node_id == controller
+                || !nodes.contains(&seed.node_id)
+            {
+                return Err("each seed must identify a remote inventory node explicitly".into());
+            }
+            endpoints
+                .entry(seed.node_id.clone())
+                .or_insert_with(Vec::new)
+                .push(seed.clone());
         }
-        endpoints
-            .entry(seed.node_id.clone())
-            .or_insert_with(Vec::new)
-            .push(seed.clone());
-    }
-    if endpoints.len() != nodes.len() {
-        return Err("each inventory node needs a configured seed".into());
-    }
+        if endpoints.len() != nodes.len() {
+            return Err("each inventory node needs a configured seed".into());
+        }
+        Ok(endpoints)
+    };
+    let endpoints = if resume {
+        None
+    } else {
+        Some(endpoints_for(target_nodes)?)
+    };
     #[cfg(unix)]
     let mut journal = if let Some(dir) = journal_dir {
         Some(
@@ -254,6 +304,23 @@ pub(super) async fn execute(
             None
         };
         let operation = async {
+            #[cfg(unix)]
+            let intent = if matches!(command, Command::Activate) {
+                journal
+                    .as_mut()
+                    .ok_or("missing activation journal")?
+                    .select_routes(requested_routes, resume)?
+            } else {
+                None
+            };
+            #[cfg(unix)]
+            let target_nodes = intent.as_ref().map(|r| &r.inventory);
+            let endpoints = match endpoints {
+                Some(endpoints) => endpoints,
+                None => endpoints_for(target_nodes)?,
+            };
+            #[cfg(unix)]
+            let release = intent.map(RouteIntent::into_routes).transpose()?;
             for (node, addresses) in endpoints {
                 let mut last_error = None;
                 for address in addresses {
@@ -302,7 +369,7 @@ pub(super) async fn execute(
                         journal.attempt().0,
                         &generations,
                         Some(journal),
-                        release.as_ref().map(|(routes, _)| routes),
+                        release.as_ref(),
                     )
                     .await?;
                 let mut entries = BTreeMap::new();

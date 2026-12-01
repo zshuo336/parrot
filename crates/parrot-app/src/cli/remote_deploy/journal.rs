@@ -28,11 +28,14 @@ struct Decision {
     id: [u8; 16],
     digest: [u8; 32],
     sources: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routes: Option<Box<super::RouteIntent>>,
 }
 
 pub(super) struct Journal {
     record: Record,
     storage: Storage,
+    requested_routes: Option<Box<super::RouteIntent>>,
 }
 
 enum Storage {
@@ -87,6 +90,7 @@ impl Journal {
                 directory,
                 _lock: lock,
             },
+            requested_routes: None,
         };
         if !staging {
             journal.confirmed_generations()?;
@@ -123,6 +127,7 @@ impl Journal {
         let mut journal = Self {
             record,
             storage: Storage::Directory(Box::new(register)),
+            requested_routes: None,
         };
         if staging {
             // Bound the largest future JSON record before creating any remote component.
@@ -141,6 +146,7 @@ impl Journal {
                     id: [255; 16],
                     digest: [255; 32],
                     sources: manifest.components.iter().map(|c| c.name.clone()).collect(),
+                    routes: None,
                 }),
             };
             if serde_json::to_vec(&largest)?.len()
@@ -179,6 +185,29 @@ impl Journal {
 
     pub fn has_pending_activation(&self) -> bool {
         self.record.activation.is_some()
+    }
+
+    pub(super) fn select_routes(
+        &mut self,
+        requested: Option<super::RouteIntent>,
+        resume: bool,
+    ) -> Result<Option<super::RouteIntent>, Error> {
+        let pending = self.record.activation.as_ref();
+        if resume {
+            let decision = pending.ok_or("no pending activation to resume")?;
+            return Ok(decision.routes.as_deref().cloned());
+        }
+        if let Some(stored) = pending.and_then(|decision| decision.routes.as_deref()) {
+            if requested.as_ref() != Some(stored) {
+                return Err(
+                    "release routes differ from the pending activation; use --resume".into(),
+                );
+            }
+        }
+        if pending.is_none() && matches!(self.storage, Storage::Directory(_)) {
+            self.requested_routes = requested.clone().map(Box::new);
+        }
+        Ok(requested)
     }
 
     pub async fn confirm(&mut self, actual: Generations) -> Result<(), Error> {
@@ -264,6 +293,7 @@ impl crate::orchestrator::ActivationJournal for Journal {
                 id,
                 digest,
                 sources,
+                routes: self.requested_routes.take(),
             });
         }
         let decision = self.record.activation.as_ref().expect("pending activation");

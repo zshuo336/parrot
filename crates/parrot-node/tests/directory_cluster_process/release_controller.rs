@@ -58,13 +58,27 @@ async fn invoke(mut command: Command, expected_error: Option<&str>) -> Output {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
 async fn second_controller_finishes_partially_published_release_from_quorum() {
+    exercise(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
+async fn resume_recovers_native_route_without_original_target_files() {
+    exercise(true).await;
+}
+
+async fn exercise(routed: bool) {
     let binary = std::env::var_os("PARROT_TEST_APP_BINARY").expect("release CLI");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    let mut hosts = WORKERS.to_vec();
+    if routed {
+        hosts.push("native.test");
+    }
     let (voters, mut children, remote, directory) =
-        singleton::directory_fixture(root, &CONTROLLERS, &WORKERS).await;
-    let mut ports = cluster::reserve_ports(2);
-    let addresses: Vec<_> = WORKERS
+        singleton::directory_fixture(root, &CONTROLLERS, &hosts).await;
+    let mut ports = cluster::reserve_ports(hosts.len());
+    let addresses: Vec<_> = hosts
         .iter()
         .zip(&ports)
         .map(|(name, port)| NodeAddr::tcp(*name, port.as_ref().unwrap().local_addr().unwrap()))
@@ -106,6 +120,22 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
         ));
         manifest.push_str(&format!("\n[[components]]\nname={component:?}\nengine='parrot'\nplacement={{role={component:?}}}\nartifact={{Wasm={{uri='{uri}',digest='sha256:6d3140b431d842807cb9e3e0ffe34d2e1e1138af946164f3cb350202ac00788e'}}}}\n[[wiring]]\nfrom='{component}:/user/entry'\nto='{other}:/user/{other}'\nqos='lan'\n"));
     }
+    if routed {
+        let name = hosts[2];
+        let config = root.join("native-host.toml");
+        let admins = [CONTROLLERS[0], CONTROLLERS[1], AUDITOR];
+        fs::write(&config, format!(
+            "[remote.node]\nnode_id={name:?}\nbind={:?}\nseeds={:?}\n{}admin_nodes={admins:?}\n[remote.security.actor_acl]\n'/user/next-service'=['beta.test']\n",
+            addresses[2].addr.to_string(), &routes[..2], security(root, name)
+        )).unwrap();
+        drop(ports[2].take());
+        let mut worker = launch_command(&config)
+            .env("PARROT_ACTORS", "")
+            .spawn()
+            .unwrap();
+        ready(&mut worker).await;
+        children.push(worker);
+    }
     for name in CONTROLLERS {
         let work = root.join(name);
         fs::create_dir(&work).unwrap();
@@ -117,9 +147,18 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
         )
         .unwrap();
         fs::write(
-            work.join("controller.toml"),
+            work.join("activation.toml"),
             format!(
                 "[remote.node]\nnode_id={name:?}\nbind='127.0.0.1:0'\nseeds={routes:?}\n{}",
+                security(root, name)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            work.join("controller.toml"),
+            format!(
+                "[remote.node]\nnode_id={name:?}\nbind='127.0.0.1:0'\nseeds={:?}\n{}",
+                &routes[..2],
                 security(root, name)
             ),
         )
@@ -131,7 +170,11 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
             .args([
                 action,
                 "--config",
-                "controller.toml",
+                if action == "activate" {
+                    "activation.toml"
+                } else {
+                    "controller.toml"
+                },
                 "--inventory",
                 "inventory.toml",
                 "--manifest",
@@ -144,10 +187,49 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
     };
     let [first, next] = CONTROLLERS;
     invoke(command(first, "stage"), None).await;
+    let mut initial = command(first, "activate");
+    if routed {
+        let target = root.join(first).join("native");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(target.join("journal")).unwrap();
+        fs::write(target.join("manifest.toml"), "name='next'\nversion='2.0.0'\n[[components]]\nname='next-service'\nengine='parrot'\nartifact={Props={factory='deploy.counter'}}\n").unwrap();
+        fs::write(
+            target.join("inventory.toml"),
+            "['native.test']\nengine='parrot'\nrole='native'\nrealm=''\nlabels=[]\n",
+        )
+        .unwrap();
+        fs::write(
+            target.join("controller.toml"),
+            format!(
+                "[remote.node]\nnode_id={first:?}\nbind='127.0.0.1:0'\nseeds={:?}\n{}",
+                &routes[2..],
+                security(root, first)
+            ),
+        )
+        .unwrap();
+        fs::write(target.join("routes.toml"), "manifest='manifest.toml'\ninventory='inventory.toml'\njournal='journal'\n[aliases]\n'beta:/user/entry'='next-service:/user/next-service'\n").unwrap();
+        let mut stage = Command::new(&binary);
+        stage
+            .current_dir(&target)
+            .args([
+                "stage",
+                "--config",
+                "controller.toml",
+                "--manifest",
+                "manifest.toml",
+                "--inventory",
+                "inventory.toml",
+                "--journal",
+                "journal",
+            ])
+            .kill_on_drop(true);
+        invoke(stage, None).await;
+        initial.args(["--release-routes", "native/routes.toml"]);
+    }
     let (_, staged) = record(&directory).await;
     assert_eq!(staged["generations"].as_object().unwrap().len(), 2);
     let (_backpressure, output) = blocked_output::full_output();
-    let mut original = command(first, "activate").stdout(output).spawn().unwrap();
+    let mut original = initial.stdout(output).spawn().unwrap();
     let alpha = remote.component_peer(WORKERS[0]).unwrap();
     let beta = remote.component_peer(WORKERS[1]).unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -175,6 +257,10 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
     assert_eq!(u64::from_be_bytes(decision[..8].try_into().unwrap()), 1);
     original.kill().await.unwrap();
     assert_eq!(original.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+    if routed {
+        fs::remove_dir_all(root.join(first).join("native")).unwrap();
+        assert!(!root.join(next).join("native").exists());
+    }
     children[2].kill().await.unwrap(); // elect the successor with only two of three voters available
     invoke(
         command(next, "retire"),
@@ -182,7 +268,24 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
     )
     .await;
     assert_eq!(record(&directory).await, (revision, pending.clone()));
-    let resumed = invoke(command(next, "activate"), None).await;
+    let mut recovery = command(next, "activate");
+    if routed {
+        let work = root.join(next);
+        let config = work.join("activation.toml");
+        let all_hosts = fs::read(&config).unwrap();
+        fs::copy(work.join("controller.toml"), &config).unwrap();
+        let mut incomplete = command(next, "activate");
+        incomplete.arg("--resume");
+        invoke(
+            incomplete,
+            Some("each inventory node needs a configured seed"),
+        )
+        .await;
+        assert_eq!(record(&directory).await, (revision, pending));
+        fs::write(config, all_hosts).unwrap();
+        recovery.arg("--resume");
+    }
+    let resumed = invoke(recovery, None).await;
     let stdout = String::from_utf8(resumed.stdout).unwrap();
     let entries: BTreeMap<String, ComponentAddress> = serde_json::from_str(
         stdout
@@ -196,6 +299,16 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
         let entry = entries[&format!("{name}:/user/entry")]
             .connect(&remote)
             .unwrap();
+        if routed && name == "beta" {
+            let count = entry
+                .ask(Box::new(parrot_node::NInc(41)), Duration::from_secs(5))
+                .await
+                .unwrap()
+                .downcast::<parrot_node::NTotal>()
+                .unwrap();
+            assert_eq!(count.0, 41);
+            continue;
+        }
         let result = entry
             .ask(
                 Box::new(parrot_node::WasmAsk {
@@ -219,6 +332,10 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
     invoke(command(next, "retire"), None).await;
     assert_eq!(record(&directory).await.1["retiring"], true);
     invoke(command(first, "stage"), Some("release is retiring")).await;
-    println!("two of three voters: resumed sequence 1 at revision {revision} -> {finished}; both entrypoints returned 8; retirement sealed");
+    if routed {
+        println!("original target files removed; two voters resumed sequence 1; Wasm returned 8; native returned 41; retirement sealed");
+    } else {
+        println!("two of three voters: resumed sequence 1 at revision {revision} -> {finished}; both entrypoints returned 8; retirement sealed");
+    }
     remote.shutdown().await.unwrap();
 }

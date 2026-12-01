@@ -616,9 +616,9 @@ jobs:
           cargo build --locked -p parrot-app --features host --bin parrot-app
           export PARROT_TEST_APP_BINARY="$PWD/target/debug/parrot-app"
           cargo test --locked -p parrot-node --features wasm --test directory_cluster_process -- \
-            --ignored --exact release_controller::second_controller_finishes_partially_published_release_from_quorum \
+            --ignored release_controller:: \
             | tee "$RUNNER_TEMP/release-takeover.log"
-          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/release-takeover.log"
+          grep -Fq 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/release-takeover.log"
       - name: Node default feature rejection and ownership
         run: cargo test --locked -p parrot-node --no-default-features --test admin_ownership --test artifact_channel --test native_configuration --test wasm_policy
       - name: Wasm-only host feature quality
