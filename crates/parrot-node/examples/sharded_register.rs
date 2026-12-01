@@ -12,11 +12,15 @@ use parrot_node::{
     sharding::{ShardConfig, ShardEntity},
 };
 use parrot_remote::{
-    roles::directory::ownership::OwnershipStatus, LocalLookup, NodeAddr, RemoteActorSystem,
-    RemoteConfig,
+    roles::directory::ownership::{OwnershipOutcome, OwnershipStatus},
+    LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{any::Any, sync::Arc, time::Duration};
+
+#[cfg(unix)]
+#[path = "support/register_placement.rs"]
+mod placement;
 
 #[derive(Serialize, Deserialize)]
 enum Request {
@@ -128,11 +132,28 @@ fn routes(variable: &str) -> Result<Vec<NodeAddr>, NodeError> {
 #[tokio::main]
 async fn main() -> Result<(), NodeError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let usage = "serve | read NODE KEY | write NODE KEY ID REVISION_OR_none VALUE | write-window NODE KEY WINDOW ID REVISION_OR_none VALUE | retire-windows NODE KEY THROUGH";
+    let usage = "serve [--placement FILE (Unix)] | read NODE KEY | write NODE KEY ID REVISION_OR_none VALUE | write-window NODE KEY WINDOW ID REVISION_OR_none VALUE | retire-windows NODE KEY THROUGH";
     let settings = NodeSettings::from_environment(|key| std::env::var_os(key))?;
     let members = routes("PARROT_SHARD_MEMBERS")?;
     match args.first().map(String::as_str) {
-        Some("serve") if args.len() == 1 => {
+        Some("serve") => {
+            #[cfg(unix)]
+            let reload = match &args[1..] {
+                [] => None,
+                [flag, path] if flag == "--placement" => {
+                    Some(placement::Reload::new(path.as_ref(), &members)?)
+                }
+                _ => return Err(usage.into()),
+            };
+            #[cfg(not(unix))]
+            if args.len() != 1 {
+                return Err(usage.into());
+            }
+            #[cfg(unix)]
+            let members = match &reload {
+                Some(source) => source.members()?,
+                None => members.clone(),
+            };
             let config = ShardConfig::new(
                 "register",
                 members,
@@ -141,9 +162,14 @@ async fn main() -> Result<(), NodeError> {
             );
             let node = RunningNode::start(&settings).await?;
             let result: Result<(), NodeError> = async {
-                node.install_shards(config, Arc::new(|entity| Ok(Box::new(Register(entity)))))
+                let _router = node
+                    .install_shards(config, Arc::new(|entity| Ok(Box::new(Register(entity)))))
                     .await?;
                 println!("SHARDED_REGISTER_READY={}", node.endpoint()?);
+                #[cfg(unix)]
+                if let Some(reload) = reload {
+                    return reload.run(&_router).await;
+                }
                 tokio::signal::ctrl_c().await?;
                 Ok(())
             }
@@ -202,12 +228,30 @@ async fn main() -> Result<(), NodeError> {
                 let reply = actor
                     .send_with_timeout(Box::new(request), Some(Duration::from_secs(10)))
                     .await?;
-                println!(
-                    "{:?}",
-                    reply
-                        .downcast_ref::<Reply>()
-                        .ok_or("unexpected reply type")?
+                let reply = reply
+                    .downcast_ref::<Reply>()
+                    .ok_or("unexpected reply type")?;
+                let status = reply.0.as_ref().map_err(|e| e.to_owned())?;
+                let accepted = matches!(
+                    (mode, status),
+                    (
+                        "read",
+                        OwnershipStatus::Applied {
+                            outcome: OwnershipOutcome::ValueObserved { .. },
+                            ..
+                        }
+                    ) | (
+                        "write" | "write-window",
+                        OwnershipStatus::Applied {
+                            outcome: OwnershipOutcome::ValueChanged { .. },
+                            ..
+                        }
+                    ) | ("retire-windows", OwnershipStatus::Retired)
                 );
+                if !accepted {
+                    return Err(format!("register {mode} was not confirmed: {status:?}").into());
+                }
+                println!("{reply:?}");
                 Ok(())
             }
             .await;

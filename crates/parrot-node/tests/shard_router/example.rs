@@ -44,7 +44,36 @@ async fn invoke(
     directory: &NodeAddr,
     args: &[&str],
 ) -> String {
-    let output = tokio::time::timeout(
+    let output = invoke_output(binary, config, member, directory, args).await;
+    assert!(
+        output.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+async fn rejected(
+    binary: &str,
+    config: &Path,
+    member: &NodeAddr,
+    directory: &NodeAddr,
+    args: &[&str],
+) -> String {
+    let output = invoke_output(binary, config, member, directory, args).await;
+    assert!(
+        !output.status.success(),
+        "CLI accepted rejected command: {args:?}"
+    );
+    String::from_utf8(output.stderr).unwrap()
+}
+async fn invoke_output(
+    binary: &str,
+    config: &Path,
+    member: &NodeAddr,
+    directory: &NodeAddr,
+    args: &[&str],
+) -> std::process::Output {
+    tokio::time::timeout(
         WAIT,
         command(binary, config, member, directory)
             .args(args)
@@ -52,13 +81,7 @@ async fn invoke(
     )
     .await
     .unwrap()
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "CLI failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+    .unwrap()
 }
 async fn stop(mut process: Process) {
     let pid = process.child.id().expect("live example server");
@@ -84,14 +107,18 @@ async fn register_example_cli() {
         "register-dir.test",
         "register-client.test",
         "register-observer.test",
+        "register-successor.test",
     ];
     certificates(root.path(), &names);
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let member = NodeAddr::tcp(names[0], socket.local_addr().unwrap());
+    let successor_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let successor = NodeAddr::tcp(names[4], successor_socket.local_addr().unwrap());
     let mut configs = Vec::new();
     for (name, address) in [
         (names[0], member.addr),
         (names[2], "127.0.0.1:0".parse().unwrap()),
+        (names[4], successor.addr),
     ] {
         let path = root.path().join(format!("{name}.toml"));
         let text = format!("[remote.node]\nnode_id={name:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n", address.to_string(), root.path().join(format!("{name}.pem")), root.path().join(format!("{name}.key")), root.path().join("ca.pem"));
@@ -104,7 +131,7 @@ async fn register_example_cli() {
         "register-cli",
         RemoteConfig::tcp(names[1], Some("127.0.0.1:0".parse().unwrap())).with_mtls(
             tls(root.path(), names[1]),
-            vec![names[0].into(), names[3].into()],
+            vec![names[0].into(), names[3].into(), names[4].into()],
         ),
         vec![],
         Arc::new(Empty),
@@ -159,7 +186,7 @@ async fn register_example_cli() {
         first_write
     );
     window_args[6] = "altered";
-    assert!(invoke(&binary, &configs[1], &member, &peer, &window_args)
+    assert!(rejected(&binary, &configs[1], &member, &peer, &window_args)
         .await
         .contains("Conflict"));
     let close = ["retire-windows", names[0], "bob", "1"];
@@ -173,11 +200,11 @@ async fn register_example_cli() {
         .holder
         .is_none());
     let second = serve(&binary, &configs[0], &member, &peer).await;
-    assert!(invoke(&binary, &configs[1], &member, &peer, &window_args)
+    assert!(rejected(&binary, &configs[1], &member, &peer, &window_args)
         .await
         .contains("Retired"));
     window_args[4] = "never-seen";
-    assert!(invoke(&binary, &configs[1], &member, &peer, &window_args)
+    assert!(rejected(&binary, &configs[1], &member, &peer, &window_args)
         .await
         .contains("Retired"));
     let visible = invoke(
@@ -211,12 +238,17 @@ async fn register_example_cli() {
             .generation
             > old.generation
     );
-    let conflict = invoke(&binary, &configs[1], &member, &peer, &args).await;
+    let conflict = rejected(&binary, &configs[1], &member, &peer, &args).await;
     assert!(
         conflict.contains("Conflict"),
         "cross-generation write identity was silently rewritten: {conflict}"
     );
     stop(second).await;
+    drop(successor_socket);
+    live::round_trip(&binary, &configs, [&member, &successor], &peer, &authority).await;
     observer.shutdown().await.unwrap();
     directory.close().await.unwrap();
 }
+
+#[path = "register_placement.rs"]
+mod live;
