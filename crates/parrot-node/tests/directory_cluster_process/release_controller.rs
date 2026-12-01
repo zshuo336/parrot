@@ -3,6 +3,15 @@ use super::*;
 use parrot_remote::component_instance::ComponentAddress;
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, os::unix::process::ExitStatusExt, process::Output};
+#[path = "release_controller/partition.rs"]
+mod partition;
+
+#[derive(PartialEq)]
+enum Failure {
+    Kill,
+    KillWithExternalRoutes,
+    Partition,
+}
 
 const RESOURCE: &str = "/singletons/release-orders";
 const AUDITOR: &str = "election-reader.test";
@@ -58,16 +67,23 @@ async fn invoke(mut command: Command, expected_error: Option<&str>) -> Output {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
 async fn second_controller_finishes_partially_published_release_from_quorum() {
-    exercise(false).await;
+    exercise(Failure::Kill).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
 async fn resume_recovers_native_route_without_original_target_files() {
-    exercise(true).await;
+    exercise(Failure::KillWithExternalRoutes).await;
 }
 
-async fn exercise(routed: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
+async fn live_minority_controller_cannot_replay_after_takeover() {
+    exercise(Failure::Partition).await;
+}
+
+async fn exercise(failure: Failure) {
+    let routed = failure == Failure::KillWithExternalRoutes;
     let binary = std::env::var_os("PARROT_TEST_APP_BINARY").expect("release CLI");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -77,6 +93,15 @@ async fn exercise(routed: bool) {
     }
     let (voters, mut children, remote, directory) =
         singleton::directory_fixture(root, &CONTROLLERS, &hosts).await;
+    let (split, switch) = tokio::sync::watch::channel(false);
+    let mut original_voters = voters.clone();
+    if failure == Failure::Partition {
+        for route in &mut original_voters {
+            let relay = network_partition::relay(&route.parse().unwrap(), switch.clone()).await;
+            *route = format!("tcp://{}@{}", relay.node_id, relay.addr);
+        }
+    }
+    let mut delay = None;
     let mut ports = cluster::reserve_ports(hosts.len());
     let addresses: Vec<_> = hosts
         .iter()
@@ -99,10 +124,15 @@ async fn exercise(routed: bool) {
         let other = ["beta", "alpha"][i];
         let seeds = &routes[..i];
         let admins = [CONTROLLERS[0], CONTROLLERS[1], AUDITOR];
-        let policy = format!(
+        let mut policy = format!(
             "[remote.node]\nnode_id={name:?}\nbind={:?}\nseeds={seeds:?}\n{}admin_nodes={admins:?}\n[remote.security.actor_acl]\n'/user/{component}'=[{AUDITOR:?},{:?}]\n'/wiring/{component}/entry'=[{AUDITOR:?}]\n",
             addresses[i].addr.to_string(), security(root, name), WORKERS[1-i]
         );
+        if failure == Failure::Partition && i == 0 {
+            // The relay queues the observer's upload for an election. Keep
+            // sending heartbeats but allow the buffered RPC to outlive the lease.
+            policy.push_str("[remote.transport]\nheartbeat_max_loss=30\n");
+        }
         let config = root.join(format!("{name}.toml"));
         fs::write(&config, policy).unwrap();
         drop(ports[i].take());
@@ -114,7 +144,11 @@ async fn exercise(routed: bool) {
             .unwrap();
         ready(&mut worker).await;
         children.push(worker);
-        remote.connect(&addresses[i]).await.unwrap();
+        if failure == Failure::Partition && i == 0 {
+            delay = Some(partition::Delay::connect(&remote, &addresses[i]).await);
+        } else {
+            remote.connect(&addresses[i]).await.unwrap();
+        }
         inventory.push_str(&format!(
             "[{name:?}]\nengine='parrot'\nrole={component:?}\nrealm=''\nlabels=[]\n"
         ));
@@ -137,6 +171,11 @@ async fn exercise(routed: bool) {
         children.push(worker);
     }
     for name in CONTROLLERS {
+        let voters = if name == CONTROLLERS[0] {
+            &original_voters
+        } else {
+            &voters
+        };
         let work = root.join(name);
         fs::create_dir(&work).unwrap();
         fs::write(work.join("manifest.toml"), &manifest).unwrap();
@@ -228,8 +267,13 @@ async fn exercise(routed: bool) {
     }
     let (_, staged) = record(&directory).await;
     assert_eq!(staged["generations"].as_object().unwrap().len(), 2);
-    let (_backpressure, output) = blocked_output::full_output();
-    let mut original = initial.stdout(output).spawn().unwrap();
+    let (backpressure, output) = blocked_output::full_output();
+    let mut original = initial
+        .stdout(output)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(initial); // The command also owns a writer for the progress socket.
     let alpha = remote.component_peer(WORKERS[0]).unwrap();
     let beta = remote.component_peer(WORKERS[1]).unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -255,19 +299,29 @@ async fn exercise(routed: bool) {
     );
     let decision: [u8; 16] = serde_json::from_value(pending["activation"]["id"].clone()).unwrap();
     assert_eq!(u64::from_be_bytes(decision[..8].try_into().unwrap()), 1);
-    original.kill().await.unwrap();
-    assert_eq!(original.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+    let replay = if let Some(delay) = delay {
+        let replay = partition::Replay::capture(alpha, &pending, revision, decision).await;
+        let queued = replay.queue(delay).await;
+        split.send(true).unwrap();
+        Some(queued)
+    } else {
+        original.kill().await.unwrap();
+        assert_eq!(original.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+        None
+    };
     if routed {
         fs::remove_dir_all(root.join(first).join("native")).unwrap();
         assert!(!root.join(next).join("native").exists());
     }
-    children[2].kill().await.unwrap(); // elect the successor with only two of three voters available
-    invoke(
-        command(next, "retire"),
-        Some("finish the pending activation"),
-    )
-    .await;
-    assert_eq!(record(&directory).await, (revision, pending.clone()));
+    if replay.is_none() {
+        children[2].kill().await.unwrap(); // only two of three voters available
+        invoke(
+            command(next, "retire"),
+            Some("finish the pending activation"),
+        )
+        .await;
+        assert_eq!(record(&directory).await, (revision, pending.clone()));
+    }
     let mut recovery = command(next, "activate");
     if routed {
         let work = root.join(next);
@@ -286,6 +340,32 @@ async fn exercise(routed: bool) {
         recovery.arg("--resume");
     }
     let resumed = invoke(recovery, None).await;
+    if let Some((release, reply)) = replay {
+        let completed = record(&directory).await;
+        assert!(original.try_wait().unwrap().is_none());
+        release.send(false).unwrap();
+        reply.await.unwrap();
+        backpressure.set_nonblocking(true).unwrap();
+        let mut reader = tokio::net::UnixStream::from_std(backpressure).unwrap();
+        let drain =
+            tokio::spawn(async move { tokio::io::copy(&mut reader, &mut tokio::io::sink()).await });
+        let exit = tokio::time::timeout(Duration::from_secs(10), original.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("old controller progress socket stayed open")
+            .unwrap()
+            .unwrap();
+        assert!(
+            !exit.status.success()
+                && String::from_utf8_lossy(&exit.stderr).contains("leadership lost"),
+            "{exit:?}"
+        );
+        assert_eq!(record(&directory).await, completed);
+        split.send(false).unwrap();
+    }
     let stdout = String::from_utf8(resumed.stdout).unwrap();
     let entries: BTreeMap<String, ComponentAddress> = serde_json::from_str(
         stdout
@@ -334,6 +414,8 @@ async fn exercise(routed: bool) {
     invoke(command(first, "stage"), Some("release is retiring")).await;
     if routed {
         println!("original target files removed; two voters resumed sequence 1; Wasm returned 8; native returned 41; retirement sealed");
+    } else if failure == Failure::Partition {
+        println!("live old controller isolated from all voters; queued publish rejected by epoch; unfenced hold and publish rejected; sequence 1 retained; both entries returned 8");
     } else {
         println!("two of three voters: resumed sequence 1 at revision {revision} -> {finished}; both entrypoints returned 8; retirement sealed");
     }

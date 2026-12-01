@@ -254,6 +254,15 @@ impl Journal {
 
 #[async_trait::async_trait]
 impl crate::orchestrator::ActivationJournal for Journal {
+    fn wiring_fence(&self) -> Result<Option<parrot_remote::admin_v2::WiringFence>, String> {
+        match &self.storage {
+            Storage::Directory(register) => Ok(Some(parrot_remote::admin_v2::WiringFence {
+                attempt: self.record.attempt,
+                epoch: register.current_epoch()?,
+            })),
+            Storage::File { .. } => Ok(None),
+        }
+    }
     fn pending_source(&self, component: &str) -> bool {
         self.record
             .activation

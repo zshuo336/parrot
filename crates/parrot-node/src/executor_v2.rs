@@ -1165,7 +1165,17 @@ impl ComponentExecutor for NodeComponentExecutor {
         decision: [u8; 16],
         phase: parrot_remote::admin_v2::WiringPhase,
     ) -> R {
-        self.activate_wires(req_id, sources, decision, phase)
+        self.activate_wires(req_id, sources, decision, phase, None)
+    }
+    async fn activate_elected_node_wiring(
+        &self,
+        req_id: u64,
+        sources: &[parrot_remote::component_instance::ComponentWiring],
+        decision: [u8; 16],
+        phase: parrot_remote::admin_v2::WiringPhase,
+        fence: parrot_remote::admin_v2::WiringFence,
+    ) -> R {
+        self.activate_wires(req_id, sources, decision, phase, Some(fence))
     }
     async fn bind_wire(
         &self,
@@ -1443,6 +1453,17 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
         } => {
             executor
                 .activate_node_wiring(req_id, &sources, decision, phase)
+                .await
+        }
+        AdminCommandV2::ActivateElectedNodeWiring {
+            req_id,
+            sources,
+            decision,
+            phase,
+            fence,
+        } => {
+            executor
+                .activate_elected_node_wiring(req_id, &sources, decision, phase, fence)
                 .await
         }
         AdminCommandV2::ReconcileComponentWiring { req_id, wiring } => {

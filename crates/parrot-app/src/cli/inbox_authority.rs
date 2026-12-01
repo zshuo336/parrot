@@ -150,6 +150,13 @@ pub(super) struct ElectedRegister {
 }
 
 impl ElectedRegister {
+    pub(super) fn current_epoch(&self) -> Result<u64, String> {
+        self.view
+            .current()
+            .filter(|grant| grant.epoch == self.epoch)
+            .map(|grant| grant.epoch)
+            .ok_or_else(|| "cohort leadership lost".into())
+    }
     pub(super) async fn load(
         directory: OwnershipClusterClient,
         resource: &str,

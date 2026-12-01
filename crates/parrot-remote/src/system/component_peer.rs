@@ -133,15 +133,39 @@ impl ComponentPeer {
         std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
         RemoteError,
     > {
-        self.wiring_group_roundtrip(
-            sources,
-            phase != crate::admin_v2::WiringPhase::Publish,
-            AdminCommandV2::ActivateNodeWiring {
+        self.activate_node_wiring_with_fence(sources, decision, phase, None)
+            .await
+    }
+    /// Apply a journal decision under the indicated Directory acquisition, if elected.
+    pub async fn activate_node_wiring_with_fence(
+        &self,
+        sources: &[crate::component_instance::ComponentWiring],
+        decision: [u8; 16],
+        phase: crate::admin_v2::WiringPhase,
+        fence: Option<crate::admin_v2::WiringFence>,
+    ) -> Result<
+        std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
+        RemoteError,
+    > {
+        let command = match fence {
+            Some(fence) => AdminCommandV2::ActivateElectedNodeWiring {
+                req_id: 0,
+                sources: sources.to_vec(),
+                decision,
+                phase,
+                fence,
+            },
+            None => AdminCommandV2::ActivateNodeWiring {
                 req_id: 0,
                 sources: sources.to_vec(),
                 decision,
                 phase,
             },
+        };
+        self.wiring_group_roundtrip(
+            sources,
+            phase != crate::admin_v2::WiringPhase::Publish,
+            command,
         )
         .await
     }

@@ -118,6 +118,13 @@ pub enum WiringPhase {
     Publish,
 }
 
+/// Directory acquisition epoch for one staged release. Renewals retain this epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WiringFence {
+    pub attempt: [u8; 16],
+    pub epoch: u64,
+}
+
 /// admin-v2 四命令（DEV_09 §5.1）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AdminCommandV2 {
@@ -200,6 +207,14 @@ pub enum AdminCommandV2 {
         decision: [u8; 16],
         phase: WiringPhase,
     },
+    /// Appended wire variant; an elected controller must never fall back to unfenced writes.
+    ActivateElectedNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        decision: [u8; 16],
+        phase: WiringPhase,
+        fence: WiringFence,
+    },
 }
 
 impl AdminCommandV2 {
@@ -220,6 +235,7 @@ impl AdminCommandV2 {
             | Self::ReconcileComponentWiring { req_id, .. }
             | Self::ReconcileNodeWiring { req_id, .. }
             | Self::ActivateNodeWiring { req_id, .. }
+            | Self::ActivateElectedNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
@@ -242,6 +258,7 @@ impl AdminCommandV2 {
             | Self::ReconcileComponentWiring { req_id, .. }
             | Self::ReconcileNodeWiring { req_id, .. }
             | Self::ActivateNodeWiring { req_id, .. }
+            | Self::ActivateElectedNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
@@ -478,6 +495,20 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn activate_elected_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _decision: [u8; 16],
+        _phase: WiringPhase,
+        _fence: WiringFence,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "elected wiring barriers are unsupported",
+        )
+    }
     async fn activate_node_wiring(
         &self,
         req_id: u64,
@@ -709,6 +740,21 @@ pub(crate) async fn execute_admin_command_v2(
         ) => {
             unwind::run(cleanup, || {
                 ex.activate_node_wiring(req_id, &sources, decision, phase)
+            })
+            .await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ActivateElectedNodeWiring {
+                req_id,
+                sources,
+                decision,
+                phase,
+                fence,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.activate_elected_node_wiring(req_id, &sources, decision, phase, fence)
             })
             .await
         }

@@ -609,7 +609,7 @@ jobs:
         run: cargo test --locked -p parrot-app --features host --test wasm_assembly --test wasm_policy --test dylib_assembly
       - name: Node ownership, artifact limits, and real mTLS TCP/QUIC Wasm/native Admin
         run: cargo test --locked -p parrot-node --features wasm,dylib --test wasm_actor_tests --test admin_v2_executor --test admin_ownership --test artifact_channel --test wasm_admin --test wasm_policy --test native_admin --test native_ownership --test native_runtime --test native_configuration
-      - name: Directory release takeover with a failed controller and one voter down
+      - name: Directory release takeover after controller failure or quorum isolation
         shell: bash
         run: |
           set -euo pipefail
@@ -618,7 +618,7 @@ jobs:
           cargo test --locked -p parrot-node --features wasm --test directory_cluster_process -- \
             --ignored release_controller:: \
             | tee "$RUNNER_TEMP/release-takeover.log"
-          grep -Fq 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/release-takeover.log"
+          grep -Fq 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/release-takeover.log"
       - name: Node default feature rejection and ownership
         run: cargo test --locked -p parrot-node --no-default-features --test admin_ownership --test artifact_channel --test native_configuration --test wasm_policy
       - name: Wasm-only host feature quality

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{failed_v2, v2_err, NodeComponentExecutor, NODE_OWNER, R};
+use parrot_remote::admin_v2::WiringFence;
 use parrot_remote::component_instance::{
     ComponentAddress, ComponentInstance, ComponentWire, ComponentWiring, WireTarget,
 };
@@ -17,6 +18,7 @@ enum Publication {
 
 #[derive(Default)]
 pub(super) struct WiringBarrier {
+    epoch: u64,
     sequence: u64,
     digest: Option<[u8; 32]>,
     pub(super) held: bool,
@@ -150,7 +152,12 @@ impl NodeComponentExecutor {
             source: wire.source.clone(),
             aliases: BTreeMap::from([(wire.alias.clone(), wire.target.clone())]),
         };
-        match self.update_wires(std::slice::from_ref(&wiring), false, Publication::Apply) {
+        match self.update_wires(
+            std::slice::from_ref(&wiring),
+            false,
+            Publication::Apply,
+            None,
+        ) {
             Ok(mut addresses) => R::WireBound {
                 req_id,
                 address: addresses
@@ -164,7 +171,7 @@ impl NodeComponentExecutor {
     }
 
     pub(super) fn replace_manifest_wires(&self, req_id: u64, wiring: &ComponentWiring) -> R {
-        match self.update_wires(std::slice::from_ref(wiring), true, Publication::Apply) {
+        match self.update_wires(std::slice::from_ref(wiring), true, Publication::Apply, None) {
             Ok(mut groups) => R::WiringReconciled {
                 req_id,
                 addresses: groups.remove(&wiring.source.component).unwrap(),
@@ -187,6 +194,7 @@ impl NodeComponentExecutor {
             } else {
                 Publication::Apply
             },
+            None,
         )
     }
 
@@ -196,11 +204,12 @@ impl NodeComponentExecutor {
         sources: &[ComponentWiring],
         decision: [u8; 16],
         phase: parrot_remote::admin_v2::WiringPhase,
+        fence: Option<WiringFence>,
     ) -> R {
         use parrot_remote::admin_v2::WiringPhase;
         use sha2::{Digest, Sha256};
         if phase == WiringPhase::Check {
-            return self.group_reply(req_id, sources, Publication::Validate);
+            return self.group_reply(req_id, sources, Publication::Validate, fence);
         }
         let mut hash = Sha256::new();
         hash.update(decision);
@@ -228,11 +237,18 @@ impl NodeComponentExecutor {
             } else {
                 Publication::Hold(sequence, token)
             },
+            fence,
         )
     }
 
-    fn group_reply(&self, req_id: u64, sources: &[ComponentWiring], action: Publication) -> R {
-        match self.update_wires(sources, true, action) {
+    fn group_reply(
+        &self,
+        req_id: u64,
+        sources: &[ComponentWiring],
+        action: Publication,
+        fence: Option<WiringFence>,
+    ) -> R {
+        match self.update_wires(sources, true, action, fence) {
             Ok(groups) => R::WiringReconciled {
                 req_id,
                 addresses: groups
@@ -253,6 +269,7 @@ impl NodeComponentExecutor {
         sources: &[ComponentWiring],
         managed: bool,
         action: Publication,
+        fence: Option<WiringFence>,
     ) -> Result<BTreeMap<String, Addresses>, &'static str> {
         let mut names = BTreeSet::new();
         let mut total = 0;
@@ -277,6 +294,21 @@ impl NodeComponentExecutor {
             let update = self.plan_bindings(&records, source, aliases, managed)?;
             let entry = &records[&source.component];
             let barrier = &entry.wiring_barrier;
+            if let Some(fence) = fence {
+                if Some(fence.attempt) != entry.attempt || fence.epoch == 0 {
+                    return Err("invalid release attempt or controller epoch");
+                }
+                if fence.epoch < barrier.epoch {
+                    return Err("stale release controller epoch");
+                }
+                if matches!(action, Publication::Publish(..)) && fence.epoch != barrier.epoch {
+                    return Err("controller must hold wiring before publishing");
+                }
+            } else if barrier.epoch != 0
+                && matches!(action, Publication::Hold(..) | Publication::Publish(..))
+            {
+                return Err("elected wiring requires a controller epoch");
+            }
             match action {
                 Publication::Publish(sequence, token)
                     if sequence != barrier.sequence || barrier.digest != Some(token) =>
@@ -323,14 +355,16 @@ impl NodeComponentExecutor {
                     continue;
                 }
                 if let Publication::Hold(sequence, token) = action {
+                    // Transfer the fence even on a replay that must leave admission open.
+                    if let Some(fence) = fence {
+                        barrier.epoch = fence.epoch;
+                    }
                     // A replay can arrive after this node has published. Only
                     // a newer decision is allowed to close admission again.
                     if sequence > barrier.sequence {
-                        *barrier = WiringBarrier {
-                            sequence,
-                            digest: Some(token),
-                            held: true,
-                        };
+                        barrier.sequence = sequence;
+                        barrier.digest = Some(token);
+                        barrier.held = true;
                     }
                     continue;
                 }

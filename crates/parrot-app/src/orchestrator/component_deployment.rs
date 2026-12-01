@@ -68,6 +68,7 @@ impl ReleaseRoutes {
 
 #[async_trait::async_trait]
 pub(crate) trait ActivationJournal {
+    fn wiring_fence(&self) -> Result<Option<parrot_remote::admin_v2::WiringFence>, String>;
     fn pending_source(&self, component: &str) -> bool;
     fn ordered(&self) -> bool;
     async fn decide(
@@ -470,9 +471,14 @@ impl AppSupervisor {
         if barrier {
             for (node, sources) in &prepared {
                 self.require_current()?;
-                if journal.is_some() {
+                if let Some(journal) = journal.as_ref() {
                     peers[node]
-                        .activate_node_wiring(sources, [0; 16], WiringPhase::Check)
+                        .activate_node_wiring_with_fence(
+                            sources,
+                            [0; 16],
+                            WiringPhase::Check,
+                            journal.wiring_fence()?,
+                        )
                         .await
                 } else {
                     peers[node].reconcile_node_wiring(sources, true).await
@@ -485,7 +491,12 @@ impl AppSupervisor {
             for (node, sources) in &prepared {
                 self.require_current()?;
                 peers[node]
-                    .activate_node_wiring(sources, decision, WiringPhase::Hold)
+                    .activate_node_wiring_with_fence(
+                        sources,
+                        decision,
+                        WiringPhase::Hold,
+                        journal.wiring_fence()?,
+                    )
                     .await
                     .map_err(|e| format!("hold {node} for activation: {e}"))?;
             }
@@ -493,7 +504,12 @@ impl AppSupervisor {
                 self.require_current()?;
                 addresses.extend(
                     peers[node]
-                        .activate_node_wiring(sources, decision, WiringPhase::Publish)
+                        .activate_node_wiring_with_fence(
+                            sources,
+                            decision,
+                            WiringPhase::Publish,
+                            journal.wiring_fence()?,
+                        )
                         .await
                         .map_err(|e| format!("publish {node} for activation: {e}"))?,
                 );
@@ -503,7 +519,12 @@ impl AppSupervisor {
             for (node, sources) in &prepared {
                 self.require_current()?;
                 let current = peers[node]
-                    .activate_node_wiring(sources, decision, WiringPhase::Publish)
+                    .activate_node_wiring_with_fence(
+                        sources,
+                        decision,
+                        WiringPhase::Publish,
+                        journal.wiring_fence()?,
+                    )
                     .await
                     .map_err(|e| format!("confirm activation on {node}: {e}"))?;
                 if current
