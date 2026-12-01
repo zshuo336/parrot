@@ -64,25 +64,6 @@ pub struct ComponentWiring {
 }
 
 impl ComponentAddress {
-    /// Follow the current manifest-managed target of this alias for the life
-    /// of the specified source deployment. Existing in-flight calls keep
-    /// their selected binding. Source replacement invalidates the entry.
-    pub fn managed_entrypoint(&self, source_generation: [u8; 16]) -> Result<Self, RemoteError> {
-        if !self
-            .path
-            .strip_prefix("/wiring/")
-            .and_then(|suffix| suffix.split_once('/'))
-            .is_some_and(|(name, alias)| name == self.component && !alias.is_empty())
-        {
-            return Err(RemoteError::Transport(
-                "expected a component wiring address".into(),
-            ));
-        }
-        Ok(Self {
-            generation: source_generation,
-            ..self.clone()
-        })
-    }
     /// Management selector for a whole source deployment, outside the business namespace.
     pub fn wiring_source_path(component: &str) -> String {
         format!("/_wiring/source/{component}")

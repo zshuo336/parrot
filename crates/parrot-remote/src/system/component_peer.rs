@@ -192,7 +192,9 @@ impl ComponentPeer {
             )),
         }
     }
-    /// Compare the complete desired deployment and resolve one running root or pool member.
+    /// Compare the desired deployment and resolve an owned instance or managed
+    /// wiring entry. A managed entry follows target switches under the same
+    /// source generation. Older Nodes return COMPONENT_NOT_FOUND for entries.
     pub async fn resolve_instance(
         &self,
         expected: ComponentDeploy,

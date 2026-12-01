@@ -57,13 +57,15 @@ pub(super) async fn exercise(
         ]),
     };
     let original = reader.reconcile_wiring(wiring.clone()).await.unwrap();
-    let entry = |key: &str| {
-        original[key]
-            .managed_entrypoint(wiring.source.generation)
-            .unwrap()
-    };
-    let logic = entry("/user/second");
-    let state = entry("/user/count");
+    let source_spec = plan.deploy_payload(&manifest.components[1]).unwrap();
+    let logic = reader
+        .resolve_instance(source_spec.clone(), &original["/user/second"].path)
+        .await
+        .unwrap();
+    let state = reader
+        .resolve_instance(source_spec, &original["/user/count"].path)
+        .await
+        .unwrap();
     if let Some(cli) = manifest_wiring::deploy_receipt(args, "entrypoints ")
         .await
         .unwrap()

@@ -168,10 +168,31 @@ pub(super) async fn execute(
                 .await?;
             let mut entries = BTreeMap::new();
             for (alias, binding) in &addresses {
-                let source = generations
-                    .get(&binding.component)
+                let spec = supervisor
+                    .desired()
+                    .component(&binding.component)
                     .ok_or("unknown source in wiring receipt")?;
-                entries.insert(alias, binding.managed_entrypoint(*source)?);
+                let peer = remote.component_peer(&binding.node)?;
+                match peer
+                    .resolve_instance(supervisor.deploy_payload(spec)?, &binding.path)
+                    .await
+                {
+                    Ok(entry) if generations.get(&binding.component) == Some(&entry.generation) => {
+                        entries.insert(alias, entry);
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "{} changed during entrypoint resolution",
+                            binding.component
+                        )
+                        .into())
+                    }
+                    Err(parrot_remote::RemoteError::AdminRejected {
+                        code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                        ..
+                    }) => (),
+                    Err(error) => return Err(error.into()),
+                }
             }
             println!("wiring {}", serde_json::to_string(&addresses)?);
             println!("entrypoints {}", serde_json::to_string(&entries)?);

@@ -1170,6 +1170,16 @@ impl ComponentExecutor for NodeComponentExecutor {
                         "component specification differs or deployment has not committed",
                     );
                 }
+                if path.starts_with("/wiring/") {
+                    return if entry.wires.get(path).is_some_and(|wire| wire.managed) {
+                        R::InstanceResolved {
+                            req_id,
+                            generation: *entry.generation.as_bytes(),
+                        }
+                    } else {
+                        not_found(req_id, path)
+                    };
+                }
                 let Some(instance) = entry.root_for(path) else {
                     return not_found(req_id, path);
                 };
