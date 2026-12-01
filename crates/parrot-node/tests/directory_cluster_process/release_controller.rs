@@ -94,6 +94,8 @@ async fn second_controller_finishes_partially_published_release_from_quorum() {
         drop(ports[i].take());
         let mut worker = launch_command(&config)
             .env("PARROT_ACTORS", "")
+            // The assertion exercises routing after takeover across debug and release builds.
+            .env("PARROT_WASM_EPOCH_TICKS", "1000")
             .spawn()
             .unwrap();
         ready(&mut worker).await;
