@@ -422,7 +422,20 @@ impl NodeComponentExecutor {
         }
     }
 
-    async fn deploy_owned(&self, req_id: u64, command: ComponentDeploy) -> R {
+    async fn start_deployment(&self, req_id: u64, command: &ComponentDeploy, stage: bool) -> R {
+        if let Err((code, detail)) = validate(command) {
+            return failed_v2(req_id, code, detail);
+        }
+        let owner = self.clone();
+        let command = command.clone();
+        let target = if stage { "node/stage" } else { "node/deploy" };
+        self.owned(req_id, target, async move {
+            owner.deploy_owned(req_id, command, stage).await
+        })
+        .await
+    }
+
+    async fn deploy_owned(&self, req_id: u64, command: ComponentDeploy, stage: bool) -> R {
         let _mutation = self
             .operation_locks(vec![command.name.clone()])
             .remove(0)
@@ -455,6 +468,13 @@ impl NodeComponentExecutor {
             })
         };
         if let Some((same, instances)) = existing {
+            if stage {
+                return failed_v2(
+                    req_id,
+                    v2_err::SPAWN_FAILED,
+                    "candidate component already owned",
+                );
+            }
             let mut live = same && instances.len() == command.instances.instance_count();
             for instance in &instances {
                 live &= instance.admits_business() && instance_alive(instance, None).await;
@@ -536,6 +556,13 @@ impl NodeComponentExecutor {
                         instances,
                     },
                 );
+                if stage {
+                    return R::ComponentGeneration {
+                        req_id,
+                        generation: *generation.as_bytes(),
+                        remaining: paths.len() as u32,
+                    };
+                }
                 R::Deployed {
                     req_id,
                     instances: paths,
@@ -1190,16 +1217,10 @@ impl ComponentExecutor for NodeComponentExecutor {
         .await
     }
     async fn deploy(&self, req_id: u64, command: &ComponentDeploy) -> R {
-        // Reject oversized requests before duplicating their storage into a task.
-        if let Err((code, detail)) = validate(command) {
-            return failed_v2(req_id, code, detail);
-        }
-        let owner = self.clone();
-        let command = command.clone();
-        self.owned(req_id, "node/deploy", async move {
-            owner.deploy_owned(req_id, command).await
-        })
-        .await
+        self.start_deployment(req_id, command, false).await
+    }
+    async fn stage(&self, req_id: u64, command: &ComponentDeploy) -> R {
+        self.start_deployment(req_id, command, true).await
     }
     async fn stop(&self, req_id: u64, prefix: &str) -> R {
         let owner = self.clone();
@@ -1340,6 +1361,9 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
         } => executor.retire(req_id, &name, generation, timeout_ms).await,
         AdminCommandV2::DeployComponent { req_id, component } => {
             executor.deploy(req_id, &component).await
+        }
+        AdminCommandV2::StageComponent { req_id, component } => {
+            executor.stage(req_id, &component).await
         }
         AdminCommandV2::DrainComponent {
             req_id,

@@ -374,4 +374,41 @@ impl ComponentPeer {
             .deploy_component_at(AdminTarget::Pinned(self), component)
             .await
     }
+
+    /// Create a candidate on this peer, refusing to adopt any existing cohort.
+    pub async fn stage(
+        &self,
+        component: ComponentDeploy,
+    ) -> Result<ComponentRetirement<'_>, RemoteError> {
+        let name = component.name.clone();
+        let count = component.instances.instance_count();
+        let cmd = AdminCommandV2::StageComponent {
+            req_id: 0,
+            component,
+        };
+        match self
+            .system
+            .admin_roundtrip_at(AdminTarget::Pinned(self), cmd)
+            .await?
+        {
+            AdminReplyV2::ComponentGeneration {
+                generation,
+                remaining,
+                ..
+            } if remaining as usize == count && remaining > 0 => Ok(ComponentRetirement {
+                peer: self,
+                name,
+                generation,
+                remaining,
+            }),
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "stage",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport(
+                "unexpected candidate deployment receipt".into(),
+            )),
+        }
+    }
 }

@@ -9,6 +9,76 @@ use parrot_remote::{system::ComponentPeer, RemoteActorSystem};
 use std::{collections::BTreeMap, sync::Arc};
 
 impl AppSupervisor {
+    /// Start a candidate in a separate inventory before publishing application
+    /// wiring. A failed pass retires only generations created by this call.
+    pub async fn stage_remote_components(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+    ) -> Result<(), String> {
+        self.require_current()?;
+        let peers = self.component_peers(remote, inventory)?;
+        let mut observed = ObservedState {
+            links_known: true,
+            live_nodes: inventory.keys().cloned().collect(),
+            node_metadata: inventory.clone(),
+            ..Default::default()
+        };
+        let manifest = self.desired();
+        let mut prepared = Vec::new();
+        for spec in crate::planner::dependency_order(manifest) {
+            let node = Self::node_for(spec, &observed)
+                .ok_or_else(|| format!("no candidate placement for {}", spec.name))?;
+            let selector = format!("/user/{}", spec.name);
+            for (&other, peer) in &peers {
+                if other != node && !observed_cohort(peer.status(&selector).await)?.is_empty() {
+                    return Err(format!("{} already present on {other}", spec.name));
+                }
+            }
+            observed
+                .component_nodes
+                .insert(spec.name.clone(), node.clone());
+            prepared.push((spec, node, selector, self.deploy_payload(spec)?));
+        }
+        let mut created = Vec::new();
+        let outcome: Result<(), String> = async {
+            for (spec, node, selector, command) in prepared {
+                self.require_current()?;
+                let peer = &peers[node.as_str()];
+                let receipt = peer
+                    .stage(command)
+                    .await
+                    .map_err(|e| format!("stage {} on {node}: {e}", spec.name))?;
+                created.push((spec, node.clone(), receipt));
+                let states = observed_cohort(peer.status(&selector).await)?;
+                observed.components.insert(spec.name.clone(), states);
+                if !Self::healthy_observation(spec, &manifest.version, &observed) {
+                    return Err(format!("candidate {} unhealthy on {node}", spec.name));
+                }
+            }
+            for peer in peers.values() {
+                peer.check_connection().map_err(|e| e.to_string())?;
+            }
+            self.require_current()
+        }
+        .await;
+        if let Err(error) = outcome {
+            for (spec, node, receipt) in created.into_iter().rev() {
+                receipt
+                    .retire(std::time::Duration::from_secs(5))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "{error}; candidate rollback incomplete at {} on {node}: {e}",
+                            spec.name
+                        )
+                    })?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Run one deployment pass using a complete, operator-owned node inventory.
     /// All nodes must be direct mTLS peers. Use one controller for the inventory
     /// and reserve component names across its nodes. Retry uncertain operations

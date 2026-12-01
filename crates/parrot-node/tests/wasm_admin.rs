@@ -19,6 +19,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 mod descendants;
 #[path = "wasm_admin/manifest_wiring.rs"]
 mod manifest_wiring;
+#[path = "wasm_admin/staging.rs"]
+mod staging;
 
 struct Empty;
 #[async_trait::async_trait]
@@ -667,6 +669,7 @@ ca_path = "{}"
         .await
         .unwrap()
         .unwrap();
+    staging::exercise(&args, &temp.0, &manifest, client, &counter).await;
     let deadline = Duration::from_secs(3);
     let address = peer
         .resolve_instance(

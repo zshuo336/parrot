@@ -169,12 +169,18 @@ pub enum AdminCommandV2 {
         path: String,
         source_node: String,
     },
+    /// Create a fresh candidate and return its exact retirement identity.
+    StageComponent {
+        req_id: u64,
+        component: ComponentDeploy,
+    },
 }
 
 impl AdminCommandV2 {
     pub fn req_id(&self) -> u64 {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::StageComponent { req_id, .. }
             | Self::DrainComponent { req_id, .. }
             | Self::StopComponent { req_id, .. }
             | Self::ComponentStatus { req_id, .. }
@@ -193,6 +199,7 @@ impl AdminCommandV2 {
     pub fn set_req_id(&mut self, id: u64) {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::StageComponent { req_id, .. }
             | Self::DrainComponent { req_id, .. }
             | Self::StopComponent { req_id, .. }
             | Self::ComponentStatus { req_id, .. }
@@ -475,6 +482,13 @@ pub trait ComponentExecutor: Send + Sync {
         )
     }
     async fn deploy(&self, req_id: u64, c: &ComponentDeploy) -> AdminReplyV2;
+    async fn stage(&self, req_id: u64, _component: &ComponentDeploy) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "candidate staging unsupported",
+        )
+    }
     async fn drain(&self, req_id: u64, prefix: &str, timeout_ms: u64) -> AdminReplyV2;
     async fn stop(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
     async fn status(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
@@ -549,6 +563,9 @@ pub(crate) async fn execute_admin_command_v2(
     use crate::ingress::unwind;
     let req_id = cmd.req_id();
     let result = match (executor, cmd) {
+        (Some(ex), AdminCommandV2::StageComponent { req_id, component }) => {
+            unwind::run(cleanup, || ex.stage(req_id, &component)).await
+        }
         (Some(ex), AdminCommandV2::DeployComponent { req_id, component }) => {
             unwind::run(cleanup, || ex.deploy(req_id, &component)).await
         }

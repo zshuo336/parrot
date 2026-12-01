@@ -37,8 +37,9 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     let replay_mode = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
             #[cfg(unix)]
             Some("trace") => return trace_query::execute(args).await,
-            Some("deploy") => return remote_deploy::execute(args, false).await,
-            Some("retire") => return remote_deploy::execute(args, true).await,
+            Some("deploy") => return remote_deploy::execute(args, remote_deploy::Command::Deploy).await,
+            Some("stage") => return remote_deploy::execute(args, remote_deploy::Command::Stage).await,
+            Some("retire") => return remote_deploy::execute(args, remote_deploy::Command::Retire).await,
             Some("run") => false,
             Some("replay") => true,
             _ => return Err("usage: parrot-app deploy|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] (host options also apply; native trust executes code and dependencies in this process)".into()),

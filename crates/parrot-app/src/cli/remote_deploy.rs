@@ -18,11 +18,17 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>";
+const USAGE: &str = "usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>";
+
+pub(super) enum Command {
+    Deploy,
+    Stage,
+    Retire,
+}
 
 pub(super) async fn execute(
     mut args: impl Iterator<Item = OsString>,
-    retire: bool,
+    command: Command,
 ) -> Result<(), Error> {
     let (mut manifest, mut config, mut inventory) = (None, None, None);
     while let Some(flag) = args.next() {
@@ -98,7 +104,18 @@ pub(super) async fn execute(
                 return Err(format!("connect to {node}: {error}").into());
             }
         }
-        if retire {
+        if matches!(command, Command::Stage) {
+            supervisor
+                .stage_remote_components(&remote, &inventory)
+                .await?;
+            println!(
+                "staged candidate {} {}",
+                supervisor.desired().name,
+                supervisor.desired().version
+            );
+            return Ok(());
+        }
+        if matches!(command, Command::Retire) {
             let retired = supervisor
                 .retire_remote_components(&remote, &inventory, Duration::from_secs(5))
                 .await?;
