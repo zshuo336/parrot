@@ -49,6 +49,16 @@ pub static REORDER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 本地 actor 解析出口（trait 倒置：parrot facade 在应用层注入实现）。
 #[async_trait::async_trait]
 pub trait LocalLookup: Send + Sync + 'static {
+    /// Resolve an exact owned instance. Implementations without deployment
+    /// identity tracking cannot deliver generation-bound component messages.
+    async fn lookup_component(
+        &self,
+        _component: &str,
+        _generation: [u8; 16],
+        _path: &str,
+    ) -> Option<parrot_api::types::BoxedActorRef> {
+        None
+    }
     /// 路径 → 本地 ActorRef（miss 返回 None → REPLY_ERR ActorNotFound）。
     async fn lookup(&self, path: &str) -> Option<Box<dyn parrot_api::address::ActorRef>>;
 
@@ -1924,7 +1934,30 @@ impl Ingress {
             return;
         }
         let shadow = frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0;
-        if shadow {
+        let bound = frame.type_key == crate::component_instance::KEY;
+        if bound {
+            if shadow
+                || back.authentication() != crate::PeerAuthentication::MutualTls
+                || frame.header.hop_count != 0
+                || !crate::actor_path::split(&frame.path).is_some_and(|(node, path)| {
+                    path.starts_with("/user/")
+                        && self
+                            .relay
+                            .read()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|r| node == r.self_node())
+                })
+            {
+                back.send_reply(Frame::reply_err(
+                    frame.header.correlation_id,
+                    &frame.path,
+                    ErrCode::Forbidden,
+                    "component calls require a direct authenticated destination",
+                ));
+                return;
+            }
+        } else if shadow {
             let path = local_path(&frame.path);
             let local = target_node(&frame.path).is_none_or(|node| {
                 self.relay
@@ -1979,10 +2012,29 @@ impl Ingress {
                 return;
             }
         };
+        let binding = if bound {
+            match crate::component_instance::InstanceMessage::decode(&payload) {
+                Ok(message) => Some(message),
+                Err(detail) => {
+                    back.send_reply(Frame::reply_err(
+                        cid,
+                        &frame.path,
+                        ErrCode::ProtocolViolation,
+                        detail,
+                    ));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (key, data) = binding
+            .as_ref()
+            .map_or((frame.type_key.as_str(), payload.as_ref()), |m| {
+                (m.key, m.payload)
+            });
         let cleanup = Cleanup::default();
-        let decoded = match cleanup
-            .call(|| CodecRegistry::global().decode_incoming(&frame.type_key, &payload))
-        {
+        let decoded = match cleanup.call(|| CodecRegistry::global().decode_incoming(key, data)) {
             Ok(Ok(message)) => message,
             outcome => {
                 let (code, detail) = match outcome {
@@ -1999,7 +2051,12 @@ impl Ingress {
             }
         };
         let mut decoded = cleanup.owned(decoded);
-        let target = unwind::run(&cleanup, || self.local.lookup(local_path(&frame.path))).await;
+        let path = local_path(&frame.path);
+        let target = unwind::run(&cleanup, || match &binding {
+            Some(m) => self.local.lookup_component(m.component, m.generation, path),
+            None => self.local.lookup(path),
+        })
+        .await;
         let target = match target {
             Ok(Some(target)) => target,
             Ok(None) => {
@@ -2015,7 +2072,10 @@ impl Ingress {
                         .await;
                     return;
                 }
-                if self.try_relay_request(&frame, back, cid).await == Some(ErrCode::ActorNotFound) {
+                if bound
+                    || self.try_relay_request(&frame, back, cid).await
+                        == Some(ErrCode::ActorNotFound)
+                {
                     let _ = back
                         .send(Frame::reply_err(
                             cid,
@@ -2834,6 +2894,12 @@ impl Ingress {
     /// hub/直连切换的端到端 FIFO；等待窗口不能替代此保证。
     /// 背压：bounded channel 满则 dispatch 挂起 → 读循环挂起（RC8 贯通）。
     async fn on_tell(self: &Arc<Self>, frame: Frame, back: &FrameSender, from_node: &str) {
+        // Instance calls require a correlated terminal result. Ordinary TELL
+        // may otherwise enter the reorder, alias or relay paths.
+        if frame.type_key == crate::component_instance::KEY {
+            DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.reorder_closed.load(Ordering::Acquire) {
             DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;

@@ -16,6 +16,7 @@ pub mod cache;
 pub mod capture;
 pub mod codec;
 pub mod codec_registry;
+pub mod component_instance;
 mod direct_sequence;
 pub mod durable;
 pub mod envelope;

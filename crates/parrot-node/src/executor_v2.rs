@@ -114,6 +114,22 @@ pub struct NodeComponentExecutor {
     owner: Arc<Owner>,
 }
 impl NodeComponentExecutor {
+    pub(crate) fn node_instance(
+        component: &str,
+        generation: [u8; 16],
+        path: &str,
+    ) -> Option<parrot_api::types::BoxedActorRef> {
+        let records = NODE_OWNER.get()?.records.lock().unwrap();
+        let entry = records.get(component)?;
+        if !entry.committed || entry.generation.as_bytes() != &generation {
+            return None;
+        }
+        let instance = entry
+            .instances
+            .iter()
+            .find(|i| i.path == path && i.cleanup_error.is_none())?;
+        Some(instance.actor.shared())
+    }
     pub fn new(ts: Arc<ThreadActorSystem>) -> Self {
         let owner = if is_node_engine(&ts) {
             NODE_OWNER
@@ -967,6 +983,56 @@ async fn rollback(instances: Vec<Instance>) -> (Vec<Instance>, String) {
 
 #[async_trait::async_trait]
 impl ComponentExecutor for NodeComponentExecutor {
+    async fn resolve_instance(&self, req_id: u64, expected: &ComponentDeploy, path: &str) -> R {
+        if let Err((code, detail)) = validate(expected) {
+            return failed_v2(req_id, code, detail);
+        }
+        self.query(req_id, "node/resolve-instance", |cleanup| async move {
+            let (generation, instance) = {
+                let records = self.owner.records.lock().unwrap();
+                let Some(entry) = records.get(&expected.name) else {
+                    return not_found(req_id, &expected.name);
+                };
+                if !entry.committed || entry.command != *expected {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "component specification differs or deployment has not committed",
+                    );
+                }
+                let Some(instance) = entry
+                    .instances
+                    .iter()
+                    .find(|i| i.path == path && i.cleanup_error.is_none())
+                else {
+                    return not_found(req_id, path);
+                };
+                (entry.generation, instance.clone())
+            };
+            if !instance_alive(&instance, Some(&cleanup)).await {
+                return not_found(req_id, path);
+            }
+            let records = self.owner.records.lock().unwrap();
+            if records.get(&expected.name).is_some_and(|e| {
+                e.generation == generation
+                    && e.instances.iter().any(|i| {
+                        Arc::ptr_eq(&i.actor, &instance.actor) && i.cleanup_error.is_none()
+                    })
+            }) {
+                R::InstanceResolved {
+                    req_id,
+                    generation: *generation.as_bytes(),
+                }
+            } else {
+                failed_v2(
+                    req_id,
+                    v2_err::COMPONENT_CHANGED,
+                    "instance changed during resolution",
+                )
+            }
+        })
+        .await
+    }
     async fn inspect(&self, req_id: u64, expected: &ComponentDeploy) -> R {
         if let Err((code, detail)) = validate(expected) {
             return failed_v2(req_id, code, detail);
@@ -1129,6 +1195,11 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     }
     let executor = NodeComponentExecutor::new(ts.clone());
     match command {
+        AdminCommandV2::ResolveComponentInstance {
+            req_id,
+            expected,
+            path,
+        } => executor.resolve_instance(req_id, &expected, &path).await,
         AdminCommandV2::InspectComponent { req_id, expected } => {
             executor.inspect(req_id, &expected).await
         }

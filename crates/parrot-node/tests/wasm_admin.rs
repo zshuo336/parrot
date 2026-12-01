@@ -170,6 +170,18 @@ async fn authenticated_process(scheme: &str) {
 }
 
 async fn start_node(temp: &Temp, node: &str, scheme: &str) -> (tokio::process::Child, NodeAddr) {
+    let policy = temp.0.join("node-acl.toml");
+    std::fs::write(
+        &policy,
+        r#"
+[remote.security.actor_acl]
+"/user/counter" = ["operator.test"]
+"/user/reader" = ["operator.test"]
+"/user/wasm-service-2026-0" = ["operator.test"]
+"/user/wasm-service-2026-1" = ["operator.test", "ordinary.test"]
+"#,
+    )
+    .unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_parrot-node"));
     for (key, _) in
         std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("PARROT_"))
@@ -178,6 +190,7 @@ async fn start_node(temp: &Temp, node: &str, scheme: &str) -> (tokio::process::C
     }
     let mut child = command
         .current_dir(&temp.0)
+        .env("PARROT_CONFIG", policy)
         .env("PARROT_NODE_ID", node)
         .env("PARROT_BIND", "127.0.0.1:0")
         .env("PARROT_ACTORS", "")
@@ -245,6 +258,45 @@ async fn exercise_admin(client: &Arc<RemoteActorSystem>, unauthorized: &Arc<Remo
         paths,
         ["/user/wasm-service-2026-0", "/user/wasm-service-2026-1"]
     );
+    let peer = client.component_peer("wasm-node.test").unwrap();
+    let pool_member = peer
+        .resolve_instance(component.clone(), &paths[1])
+        .await
+        .unwrap();
+    assert_eq!(pool_member.path, paths[1]);
+    assert!(unauthorized
+        .component_peer("wasm-node.test")
+        .unwrap()
+        .resolve_instance(component.clone(), &paths[1])
+        .await
+        .is_err());
+    let actor = pool_member.connect(unauthorized).unwrap();
+    let response = actor
+        .ask(
+            Box::new(WasmAsk {
+                type_key: "echo".into(),
+                payload: b"authorized pool member".to_vec(),
+            }),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap()
+        .downcast::<parrot_node::WasmReply>()
+        .unwrap();
+    assert_eq!(response.0, b"authorized pool member");
+    assert!(peer
+        .resolve_instance(component.clone(), "/user/wasm-service-2026")
+        .await
+        .is_err());
+    let mut mismatch = component.clone();
+    mismatch.config = None;
+    assert!(matches!(
+        peer.resolve_instance(mismatch, &paths[1]).await,
+        Err(parrot_remote::RemoteError::AdminRejected {
+            code: parrot_remote::admin_v2::v2_err::COMPONENT_CHANGED,
+            ..
+        })
+    ));
     let actor: BoxedActorRef = Box::new(
         client
             .remote_ref(&format!("parrot://wasm-node.test{}", paths[0]))
@@ -570,6 +622,40 @@ ca_path = "{}"
         .await
         .unwrap()
         .unwrap();
+    let deadline = Duration::from_secs(3);
+    let address = peer
+        .resolve_instance(
+            supervisor.deploy_payload(&manifest.components[0]).unwrap(),
+            "/user/counter",
+        )
+        .await
+        .unwrap();
+    let old_instance = address.connect(client).unwrap();
+    let read = || {
+        Box::new(WasmAsk {
+            type_key: "counter".into(),
+            payload: vec![],
+        }) as parrot_api::types::BoxedMessage
+    };
+    let bump = || {
+        Box::new(WasmTell {
+            type_key: "bump".into(),
+            payload: vec![4],
+        }) as parrot_api::types::BoxedMessage
+    };
+    let denied = address.connect(unauthorized).unwrap();
+    let denied_result = denied.tell(bump(), deadline).await.unwrap_err();
+    assert!(
+        denied_result.to_string().contains("actor access denied"),
+        "{denied_result}"
+    );
+    let value = old_instance
+        .ask(read(), deadline)
+        .await
+        .unwrap()
+        .downcast::<parrot_node::WasmReply>()
+        .unwrap();
+    assert_eq!(value.0, 7u64.to_le_bytes());
     // The reverse dependency walk sees reader first. A later mismatch on counter
     // must fail preflight before reader or any other component is stopped.
     assert!(other
@@ -610,6 +696,32 @@ ca_path = "{}"
         "stale receipt affected replacement: {stale_result:?}"
     );
     assert_eq!(ask(&counter, "counter", &[]).await, 0u64.to_le_bytes());
+    assert!(
+        old_instance.ask(read(), deadline).await.is_err(),
+        "stale ASK reached the replacement"
+    );
+    assert!(
+        old_instance.tell(bump(), deadline).await.is_err(),
+        "stale TELL reached the replacement"
+    );
+    assert_eq!(ask(&counter, "counter", &[]).await, 0u64.to_le_bytes());
+    let fresh = peer
+        .resolve_instance(
+            supervisor.deploy_payload(&manifest.components[0]).unwrap(),
+            "/user/counter",
+        )
+        .await
+        .unwrap();
+    assert_ne!(address.generation, fresh.generation);
+    let fresh = fresh.connect(client).unwrap();
+    fresh.tell(bump(), deadline).await.unwrap();
+    let value = fresh
+        .ask(read(), deadline)
+        .await
+        .unwrap()
+        .downcast::<parrot_node::WasmReply>()
+        .unwrap();
+    assert_eq!(value.0, 4u64.to_le_bytes());
 }
 
 #[tokio::test]

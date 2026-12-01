@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Direct business delivery to one observed Node deployment.
+use crate::{ref_::RemoteActorRef, RemoteError};
+use parrot_api::{
+    address::ActorRef,
+    types::{ActorResult, BoxedFuture, BoxedMessage},
+};
+use std::time::Duration;
+
+pub(crate) const KEY: &str = "bin:parrot.component.InstanceMessage#v1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct InstanceMessage<'a> {
+    pub generation: [u8; 16],
+    pub component: &'a str,
+    pub key: &'a str,
+    pub payload: &'a [u8],
+}
+
+impl<'a> InstanceMessage<'a> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, &'static str> {
+        let (message, read): (Self, _) =
+            bincode::serde::borrow_decode_from_slice(bytes, bincode::config::standard())
+                .map_err(|_| "invalid instance message")?;
+        if read != bytes.len()
+            || message.component.is_empty()
+            || message.component.len() > 1024
+            || message.key.is_empty()
+            || message.key == KEY
+        {
+            return Err("invalid instance message fields");
+        }
+        Ok(message)
+    }
+}
+
+/// Identifies an instance across controllers and nodes. Possession conveys no
+/// network privileges. The receiver checks its actor ACL against the actual path.
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ComponentAddress {
+    pub node: String,
+    pub component: String,
+    pub generation: [u8; 16],
+    pub path: String,
+}
+
+impl ComponentAddress {
+    pub fn connect(
+        &self,
+        remote: &std::sync::Arc<crate::RemoteActorSystem>,
+    ) -> Result<ComponentInstance, RemoteError> {
+        remote.component_peer(&self.node)?.connect_instance(self)
+    }
+}
+
+/// Message-only reference. The physical connection and deployment generation
+/// are fixed at construction. A failed or timed-out send is never retried.
+pub struct ComponentInstance(pub(crate) RemoteActorRef);
+impl ComponentInstance {
+    pub fn ask(
+        &self,
+        message: BoxedMessage,
+        timeout: Duration,
+    ) -> BoxedFuture<'_, ActorResult<BoxedMessage>> {
+        self.0.send_with_timeout(message, Some(timeout))
+    }
+    pub fn tell(
+        &self,
+        message: BoxedMessage,
+        timeout: Duration,
+    ) -> BoxedFuture<'_, ActorResult<()>> {
+        Box::pin(self.0.deliver_with_ack(message, timeout))
+    }
+}

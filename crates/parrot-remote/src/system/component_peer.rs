@@ -80,6 +80,70 @@ impl RemoteActorSystem {
 }
 
 impl ComponentPeer {
+    /// Compare the complete desired deployment and resolve one running root or pool member.
+    pub async fn resolve_instance(
+        &self,
+        expected: ComponentDeploy,
+        path: &str,
+    ) -> Result<crate::component_instance::ComponentAddress, RemoteError> {
+        let name = expected.name.clone();
+        let command = AdminCommandV2::ResolveComponentInstance {
+            req_id: 0,
+            expected,
+            path: path.into(),
+        };
+        let generation = match self
+            .system
+            .admin_roundtrip_at(AdminTarget::Pinned(self), command)
+            .await?
+        {
+            AdminReplyV2::InstanceResolved { generation, .. } => generation,
+            AdminReplyV2::Failed { code, detail, .. } => {
+                return Err(RemoteError::AdminRejected {
+                    operation: "resolve-instance",
+                    code,
+                    detail,
+                })
+            }
+            _ => {
+                return Err(RemoteError::Transport(
+                    "unexpected instance resolution reply".into(),
+                ))
+            }
+        };
+        Ok(crate::component_instance::ComponentAddress {
+            node: self.node.clone(),
+            component: name,
+            generation,
+            path: path.into(),
+        })
+    }
+
+    pub(crate) fn connect_instance(
+        &self,
+        address: &crate::component_instance::ComponentAddress,
+    ) -> Result<crate::component_instance::ComponentInstance, RemoteError> {
+        self.check_connection()?;
+        if !address.path.starts_with("/user/")
+            || address.component.is_empty()
+            || address.component.len() > 1024
+        {
+            return Err(RemoteError::Transport("invalid component address".into()));
+        }
+        let path = crate::actor_path::qualify(&self.node, &address.path)
+            .ok_or_else(|| RemoteError::Transport("invalid component instance path".into()))?;
+        let inner = crate::RemoteInner {
+            system: None,
+            nodes: vec![(self.node.clone(), self.sender.clone(), Arc::default())],
+            callbacks: self.system.callbacks.clone(),
+            self_node: self.system.config.node_id.clone(),
+            uplink: None,
+            seq_counters: self.system.seq_counters.clone(),
+        };
+        let mut actor = crate::RemoteActorRef::new(path, &self.node, Arc::new(inner));
+        actor.component = Some(Arc::new(address.clone()));
+        Ok(crate::component_instance::ComponentInstance(actor))
+    }
     /// A missing exact component is idempotent absence. Any spec mismatch, timeout
     /// or unsupported executor fails preflight. Never fall back to a path drain.
     pub async fn prepare_retirement(

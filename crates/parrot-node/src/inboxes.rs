@@ -38,6 +38,14 @@ impl HostedLookup {
 
 #[async_trait::async_trait]
 impl LocalLookup for HostedLookup {
+    async fn lookup_component(
+        &self,
+        component: &str,
+        generation: [u8; 16],
+        path: &str,
+    ) -> Option<parrot_api::types::BoxedActorRef> {
+        crate::executor_v2::NodeComponentExecutor::node_instance(component, generation, path)
+    }
     async fn lookup(&self, path: &str) -> Option<parrot_api::types::BoxedActorRef> {
         FacadeLookup.lookup(path).await
     }

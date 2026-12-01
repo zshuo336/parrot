@@ -129,6 +129,7 @@ pub struct RemoteActorRef {
     path: String,
     node_id: String,
     inner: Arc<RemoteInner>,
+    pub(crate) component: Option<Arc<crate::component_instance::ComponentAddress>>,
 }
 
 impl std::fmt::Debug for RemoteActorRef {
@@ -156,6 +157,7 @@ impl RemoteActorRef {
             path: path.into(),
             node_id: node_id.into(),
             inner,
+            component: None,
         }
     }
 
@@ -586,6 +588,19 @@ impl RemoteActorRef {
         let (key, payload) = CodecRegistry::global()
             .encode_outgoing(msg)
             .map_err(|c| c.to_actor_error(format!("type_id={:?}", (**msg).type_id())))?;
+        if let Some(address) = &self.component {
+            let message = crate::component_instance::InstanceMessage {
+                generation: address.generation,
+                component: &address.component,
+                key: &key,
+                payload: &payload,
+            };
+            let bytes = bincode::serde::encode_to_vec(&message, bincode::config::standard())
+                .map_err(|_| {
+                    ActorError::InternalError("component message encoding failed".into())
+                })?;
+            return Ok((crate::component_instance::KEY.into(), bytes.into()));
+        }
         Ok((key, bytes::Bytes::from(payload)))
     }
 

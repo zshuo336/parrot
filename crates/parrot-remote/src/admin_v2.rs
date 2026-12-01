@@ -150,6 +150,11 @@ pub enum AdminCommandV2 {
         generation: [u8; 16],
         timeout_ms: u64,
     },
+    ResolveComponentInstance {
+        req_id: u64,
+        expected: ComponentDeploy,
+        path: String,
+    },
 }
 
 impl AdminCommandV2 {
@@ -163,6 +168,7 @@ impl AdminCommandV2 {
             | Self::MetricsReportV2 { req_id }
             | Self::InspectComponent { req_id, .. }
             | Self::RetireComponent { req_id, .. }
+            | Self::ResolveComponentInstance { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
     }
@@ -177,6 +183,7 @@ impl AdminCommandV2 {
             | Self::MetricsReportV2 { req_id }
             | Self::InspectComponent { req_id, .. }
             | Self::RetireComponent { req_id, .. }
+            | Self::ResolveComponentInstance { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
     }
@@ -237,6 +244,10 @@ pub enum AdminReplyV2 {
         req_id: u64,
         generation: [u8; 16],
         remaining: u32,
+    },
+    InstanceResolved {
+        req_id: u64,
+        generation: [u8; 16],
     },
 }
 
@@ -307,6 +318,7 @@ impl AdminReplyV2 {
             | Self::MeasuredMetrics { req_id, .. }
             | Self::MirrorControl { req_id, .. }
             | Self::ComponentGeneration { req_id, .. }
+            | Self::InstanceResolved { req_id, .. }
             | Self::Failed { req_id, .. } => *req_id,
         }
     }
@@ -408,6 +420,18 @@ pub trait ComponentExecutor: Send + Sync {
             "component generations are unsupported",
         )
     }
+    async fn resolve_instance(
+        &self,
+        req_id: u64,
+        _expected: &ComponentDeploy,
+        _path: &str,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "component instance delivery is unsupported",
+        )
+    }
     async fn retire(
         &self,
         req_id: u64,
@@ -497,6 +521,14 @@ pub(crate) async fn execute_admin_command_v2(
                 timeout_ms,
             },
         ) => unwind::run(cleanup, || ex.retire(req_id, &name, generation, timeout_ms)).await,
+        (
+            Some(ex),
+            AdminCommandV2::ResolveComponentInstance {
+                req_id,
+                expected,
+                path,
+            },
+        ) => unwind::run(cleanup, || ex.resolve_instance(req_id, &expected, &path)).await,
         (Some(ex), AdminCommandV2::MetricsReport { req_id }) => {
             unwind::run(cleanup, || ex.metrics(req_id)).await
         }

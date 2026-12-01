@@ -583,6 +583,11 @@ impl LocalLookup for ApplicationLookup {
 #[derive(Debug)]
 struct ArcActorRef(Arc<dyn parrot_api::address::ActorRef>);
 
+/// Box an already-owned actor identity without invoking its clone callback.
+pub fn shared_actor_ref(actor: Arc<dyn parrot_api::address::ActorRef>) -> BoxedActorRef {
+    Box::new(ArcActorRef(actor))
+}
+
 #[async_trait::async_trait]
 impl parrot_api::address::ActorRef for ArcActorRef {
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
