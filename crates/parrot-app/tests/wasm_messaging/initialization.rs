@@ -215,37 +215,48 @@ async fn actual_startup_callback_observes_the_reserved_actor_identity() {
     .expect("startup ownership and retirement deadline");
 }
 
+// Request 42 holds the handler and request 6 fills the only queue slot.
+// The probe signals when a lifecycle import actually tries to deliver value 3.
+async fn full_native_mailbox(
+    engine: &Arc<ThreadActorSystem>,
+) -> (
+    parrot::thread::ThreadActorRef<Native>,
+    Arc<Observed>,
+    Arc<tokio::sync::Notify>,
+) {
+    let observed = Arc::new(Observed::default());
+    let attempted = Arc::new(tokio::sync::Notify::new());
+    let native = engine
+        .spawn_at(
+            Native(observed.clone()),
+            "/user/native",
+            None,
+            ThreadActorConfig {
+                mailbox_capacity: Some(1),
+                backpressure_strategy: Some(parrot::thread::config::BackpressureStrategy::Block),
+                message_admission: Some(Arc::new(OwnershipProbe {
+                    engine: Arc::downgrade(engine),
+                    observations: Arc::default(),
+                    attempted: Some(attempted.clone()),
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    native.deliver(Box::new(Request(42))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), observed.entered.notified())
+        .await
+        .unwrap();
+    native.deliver(Box::new(Request(6))).await.unwrap();
+    (native, observed, attempted)
+}
+
 #[tokio::test]
 async fn deployment_waits_for_actual_startup_while_native_mailbox_is_full() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let engine = ThreadActorSystem::shared(Default::default());
-        let observed = Arc::new(Observed::default());
-        let attempted = Arc::new(tokio::sync::Notify::new());
-        let native = engine
-            .spawn_at(
-                Native(observed.clone()),
-                "/user/native",
-                None,
-                ThreadActorConfig {
-                    mailbox_capacity: Some(1),
-                    backpressure_strategy: Some(
-                        parrot::thread::config::BackpressureStrategy::Block,
-                    ),
-                    message_admission: Some(Arc::new(OwnershipProbe {
-                        engine: Arc::downgrade(&engine),
-                        observations: Arc::default(),
-                        attempted: Some(attempted.clone()),
-                    })),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        native.deliver(Box::new(Request(42))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), observed.entered.notified())
-            .await
-            .unwrap();
-        native.deliver(Box::new(Request(6))).await.unwrap();
+        let (native, observed, attempted) = full_native_mailbox(&engine).await;
         let spawner = spawner(&engine);
         let artifact = artifact();
         let paths = ["/user/guest".into()];
@@ -289,6 +300,58 @@ async fn deployment_waits_for_actual_startup_while_native_mailbox_is_full() {
     })
     .await
     .expect("gated startup and retirement deadline");
+}
+
+#[tokio::test]
+async fn cancelled_stop_wait_keeps_suspended_guest_drain_and_store_owned() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let engine = ThreadActorSystem::shared(Default::default());
+        let (native, observed, attempted) = full_native_mailbox(&engine).await;
+        let budget = parrot_wasm::runtime::LinearMemoryBudget::new(8 * 1024 * 1024).unwrap();
+        let spawner = spawner(&engine).with_wasm_memory_budget(budget.clone());
+        let artifact = artifact();
+        let paths = ["/user/guest".into()];
+        let settings = config(&[("drain-value", "3"), ("timeout-ms", "10000")]);
+        let guest = spawner
+            .spawn_artifact(&artifact, &paths, Some(&settings))
+            .await
+            .unwrap()
+            .remove(0);
+        let started = || WasmAsk {
+            type_key: "started".into(),
+            payload: vec![],
+        };
+        assert_eq!(guest.ask(started()).await.unwrap().0, [1]);
+        let store_bytes = budget.used_bytes();
+        assert!(store_bytes > 0);
+        let mut stop = Box::pin(guest.stop());
+        tokio::select! {
+            result = &mut stop => panic!("guest retired before its drain import completed: {result:?}"),
+            () = attempted.notified() => {}
+        }
+        drop(stop);
+        assert_eq!(budget.used_bytes(), store_bytes);
+        assert!(spawner.spawn_artifact(&artifact, &paths, None).await.is_err());
+        let mut completion = Box::pin(guest.stop());
+        assert!(completion.as_mut().now_or_never().is_none());
+        observed.release.notify_one();
+        completion.await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(engine.get_actor_ref(&paths[0]).is_none());
+        native.send(Box::new(Request(9))).await.unwrap();
+        assert_eq!(*observed.values.lock().unwrap(), [42, 6, 3, 9]);
+        let replacement = spawner
+            .spawn_artifact(&artifact, &paths, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(replacement.ask(started()).await.unwrap().0, [1]);
+        replacement.stop().await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        engine.shutdown_internal().await.unwrap();
+    })
+    .await
+    .expect("suspended Wasm drain and path reuse deadline");
 }
 
 #[tokio::test]
