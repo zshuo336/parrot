@@ -156,6 +156,15 @@ impl FrameSender {
             || matches!(self.peer_role, TopologyRole::Hub | TopologyRole::Border)
     }
 
+    pub(crate) fn is_directory_authority(&self) -> bool {
+        self.peer_role == crate::handshake::TopologyRole::Directory
+            && matches!(
+                self.authentication,
+                crate::security::PeerAuthentication::MutualTls
+                    | crate::security::PeerAuthentication::InProcess
+            )
+    }
+
     pub fn node_id(&self) -> &str {
         self.known_node_id().unwrap_or("?")
     }

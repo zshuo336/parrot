@@ -6,6 +6,7 @@
 //! 三态（07 §6.4）：Fresh（TTL 60s 内）/ Stale（过期但可用 + 降级标记）/
 //! Invalid（INVALIDATE 置位——必须重解析）。
 
+use crate::transport::FrameSender;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,11 +34,27 @@ pub struct CacheEntry {
     pub lru: u64,
 }
 
+impl CacheEntry {
+    fn state_at(&self, now: Instant, stale_window: Duration) -> CacheState {
+        let age = now.saturating_duration_since(self.fetched_at);
+        if self.state == CacheState::Invalid {
+            CacheState::Invalid
+        } else if age <= self.ttl {
+            CacheState::Fresh
+        } else if age <= stale_window {
+            CacheState::Stale
+        } else {
+            CacheState::Invalid
+        }
+    }
+}
+
 /// 目录解析缓存（前缀/节点 → 端点集）。
 ///
 /// S2（DEV_06 §2）：工作集管理——容量上限 + LRU 淘汰 + 命中/穿透统计。
 pub struct ResolveCache {
     entries: HashMap<Arc<str>, Record>,
+    directories: HashMap<Arc<str>, Arc<str>>,
     // Invalid records sort first; the sequence orders each class by recency.
     order: BTreeMap<(bool, u64), Arc<str>>,
     byte_limit: usize,
@@ -60,6 +77,12 @@ struct Record {
     entry: CacheEntry,
     floor_only: bool,
     bytes: usize,
+    directory: Option<Box<DirectorySource>>,
+}
+
+struct DirectorySource {
+    node: Arc<str>,
+    issuer: FrameSender,
 }
 
 impl Record {
@@ -72,6 +95,7 @@ impl Default for ResolveCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            directories: HashMap::new(),
             order: BTreeMap::new(),
             byte_limit: parrot_config::Defaults::resolve_cache_bytes(),
             used_bytes: 0,
@@ -165,15 +189,33 @@ impl ResolveCache {
 
     fn remove(&mut self, key: &str) {
         if let Some(record) = self.entries.remove(key) {
+            if let Some(source) = &record.directory {
+                if self
+                    .directories
+                    .get(&source.node)
+                    .is_some_and(|owner| owner.as_ref() == key)
+                {
+                    self.directories.remove(&source.node);
+                }
+            }
             self.order.remove(&record.rank());
             self.used_bytes -= record.bytes;
             self.values -= usize::from(!record.floor_only);
         }
     }
 
-    fn store(&mut self, key: &str, mut entry: CacheEntry, mut floor_only: bool) {
+    fn store(
+        &mut self,
+        key: &str,
+        mut entry: CacheEntry,
+        mut floor_only: bool,
+        mut directory: Option<Box<DirectorySource>>,
+    ) {
         let base = key.len() + std::mem::size_of::<Record>();
         let mut bytes = base
+            + directory
+                .as_ref()
+                .map_or(0, |s| s.node.len() + std::mem::size_of::<DirectorySource>())
             + entry.endpoints.capacity() * std::mem::size_of::<String>()
             + entry.endpoints.iter().map(String::capacity).sum::<usize>();
         self.remove(key);
@@ -183,18 +225,23 @@ impl ResolveCache {
             entry.endpoints = Vec::new();
             entry.state = CacheState::Invalid;
             floor_only = true;
+            directory = None;
             bytes = base;
         }
         if bytes > self.byte_limit || self.capacity == 0 {
             return;
         }
         entry.lru = self.tick_lru();
+        let key: Arc<str> = Arc::from(key);
+        if let Some(source) = &directory {
+            self.directories.insert(source.node.clone(), key.clone());
+        }
         let record = Record {
             entry,
             floor_only,
             bytes,
+            directory,
         };
-        let key: Arc<str> = Arc::from(key);
         self.order.insert(record.rank(), key.clone());
         self.entries.insert(key, record);
         self.used_bytes += bytes;
@@ -228,22 +275,7 @@ impl ResolveCache {
         record.entry.lru = lru;
         self.order.insert(record.rank(), indexed_key);
         let e = &record.entry;
-        // state_of 内联（避免 &self/&mut self 交叉借用）
-        let st = match e.state {
-            CacheState::Invalid => CacheState::Invalid,
-            _ => {
-                // Restored timestamps or test clocks may move backwards.
-                // Treat a future timestamp as fresh instead of panicking.
-                let age = now.saturating_duration_since(e.fetched_at);
-                if age <= e.ttl {
-                    CacheState::Fresh
-                } else if age <= self.stale_window {
-                    CacheState::Stale
-                } else {
-                    CacheState::Invalid
-                }
-            }
-        };
+        let st = e.state_at(now, self.stale_window);
         match st {
             CacheState::Fresh | CacheState::Stale => {
                 self.hits = self.hits.saturating_add(1);
@@ -275,16 +307,65 @@ impl ResolveCache {
         ttl: Duration,
         now: Instant,
     ) {
-        let key = key.into();
-        if version < self.version_floor(&key) {
+        self.put_mapping(&key.into(), endpoints, version, ttl, now, None);
+    }
+
+    pub(crate) fn put_response(
+        &mut self,
+        scoped_key: &str,
+        node: &str,
+        entry: &crate::roles::directory::DirEntry,
+        issuer: &FrameSender,
+        now: Instant,
+    ) {
+        let source = issuer.is_directory_authority().then(|| {
+            Box::new(DirectorySource {
+                node: node.into(),
+                issuer: issuer.clone(),
+            })
+        });
+        self.put_mapping(
+            scoped_key,
+            entry.endpoints.clone(),
+            entry.version,
+            Duration::from_secs(entry.ttl_s.into()),
+            now,
+            source,
+        );
+    }
+
+    pub(crate) fn directory_for(&self, node: &str, now: Instant) -> Option<FrameSender> {
+        let record = self.entries.get(self.directories.get(node)?)?;
+        let source = record.directory.as_ref()?;
+        (record.entry.state_at(now, self.stale_window) != CacheState::Invalid)
+            .then(|| source.issuer.clone())
+    }
+
+    pub(crate) fn matches_connection(&self, key: &str, issuer: &FrameSender) -> bool {
+        self.entries
+            .get(key)
+            .and_then(|r| r.directory.as_ref())
+            .is_some_and(|s| s.issuer.same_connection(issuer))
+    }
+
+    fn put_mapping(
+        &mut self,
+        key: &str,
+        endpoints: Vec<String>,
+        version: u64,
+        ttl: Duration,
+        now: Instant,
+        directory: Option<Box<DirectorySource>>,
+    ) {
+        if version < self.version_floor(key) {
             return;
         }
         if ttl.is_zero() {
-            self.store_invalid(&key, version, true);
+            self.store_invalid(key, version, true);
             return;
         }
         self.store(
-            &key,
+            key,
             CacheEntry {
                 endpoints,
                 version,
@@ -294,6 +375,7 @@ impl ResolveCache {
                 lru: 0,
             },
             false,
+            directory,
         );
     }
 
@@ -316,6 +398,7 @@ impl ResolveCache {
                 lru: 0,
             },
             floor_only,
+            None,
         );
     }
 
@@ -611,6 +694,48 @@ mod tests {
     fn s2_default_capacity() {
         let c = ResolveCache::new();
         assert_eq!(c.capacity, 65_536);
+    }
+
+    #[test]
+    fn directory_identity_index_tracks_replacement_eviction_and_byte_pressure() {
+        let now = Instant::now();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let first = FrameSender::new(tx, "one");
+        let (tx, _rx2) = tokio::sync::mpsc::channel(1);
+        let second = FrameSender::new(tx, "two");
+        let install = |cache: &mut ResolveCache, key, peer: &FrameSender| {
+            cache.put_mapping(
+                key,
+                vec!["mem://worker".into()],
+                1,
+                Duration::from_secs(1),
+                now,
+                Some(Box::new(DirectorySource {
+                    node: "worker".into(),
+                    issuer: peer.clone(),
+                })),
+            );
+        };
+        let mut c = ResolveCache::with_capacity(2);
+        install(&mut c, "one:worker", &first);
+        install(&mut c, "two:worker", &second);
+        assert!(c.matches_connection("one:worker", &first));
+        assert!(!c.matches_connection("one:worker", &second));
+        c.put("other", vec![], 1, now);
+        assert!(c
+            .directory_for("worker", now)
+            .unwrap()
+            .same_connection(&second));
+        assert!(c
+            .directory_for("worker", now + Duration::from_secs(301))
+            .is_none());
+        c.invalidate_versioned("two:worker", 2);
+        assert!(c.directories.is_empty());
+        let mut limited =
+            ResolveCache::with_limits(8, std::mem::size_of::<Record>() + "one:worker".len());
+        install(&mut limited, "one:worker", &first);
+        assert!(limited.directories.is_empty());
+        assert_eq!(limited.version_floor("one:worker"), 1);
     }
 
     #[test]

@@ -1199,6 +1199,31 @@ impl Ingress {
         self.resolve_pending.lock().unwrap().len()
     }
 
+    pub(crate) fn cached_directory_authority(&self, node: &str) -> Option<FrameSender> {
+        self.resolve_cache
+            .lock()
+            .unwrap()
+            .directory_for(node, std::time::Instant::now())
+    }
+
+    /// The subscription follows the physical connection that served RESOLVE.
+    /// A reconnected authority must revalidate even an otherwise fresh mapping.
+    pub(crate) fn cached_directory_route(
+        &self,
+        issuer: &FrameSender,
+        node: &str,
+        now: std::time::Instant,
+    ) -> Option<(Vec<String>, crate::cache::CacheState)> {
+        let key = resolve_cache_key(issuer, node);
+        let mut cache = self.resolve_cache.lock().unwrap();
+        if !cache.matches_connection(&key, issuer) {
+            return None;
+        }
+        cache
+            .get(&key, now)
+            .map(|(rows, state)| (rows.to_vec(), state))
+    }
+
     async fn on_resolve_query(&self, frame: Frame, back: &FrameSender) {
         let cleanup = Cleanup::default();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1380,11 +1405,11 @@ impl Ingress {
             }
         }
         if let Some(entry) = &response.entry {
-            cache.put_with_ttl(
-                pending.cache_key.clone(),
-                entry.endpoints.clone(),
-                entry.version,
-                std::time::Duration::from_secs(entry.ttl_s as u64),
+            cache.put_response(
+                &pending.cache_key,
+                &pending.key,
+                entry,
+                source,
                 std::time::Instant::now(),
             );
         } else {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
-use crate::{cache::CacheState, handshake::TopologyRole, node::NodeEndpoint, PeerAuthentication};
+use crate::{cache::CacheState, node::NodeEndpoint};
 use std::sync::Weak;
 use std::time::Instant;
 
@@ -36,21 +36,23 @@ impl RemoteActorSystem {
             let route = link.directory_route.as_ref()?;
             prior.get_or_insert(&route.authority);
         }
+        let prior = prior
+            .cloned()
+            .or_else(|| self.ingress.cached_directory_authority(node));
         links
             .iter()
             .rev()
             .find(|link| {
-                link.role == TopologyRole::Directory
+                link.sender.is_directory_authority()
                     && !link.sender.is_closed()
-                    && matches!(
-                        link.sender.authentication(),
-                        PeerAuthentication::MutualTls | PeerAuthentication::InProcess
-                    )
-                    && prior.is_none_or(|authority| authority.node_id() == link.node_id())
+                    && prior.as_ref().is_none_or(|authority| {
+                        authority.node_id() == link.node_id()
+                            && authority.authentication() == link.sender.authentication()
+                    })
                     && link.node_id() != node
             })
             .map(|l| l.sender.clone())
-            .or_else(|| prior.cloned())
+            .or(prior)
     }
 
     pub(super) fn directory_connection(
@@ -89,7 +91,7 @@ impl RemoteActorSystem {
             if let Some((endpoints, CacheState::Fresh)) =
                 system
                     .ingress
-                    .cached_resolve(&authority, node, Instant::now())
+                    .cached_directory_route(&authority, node, Instant::now())
             {
                 if let Some(direct) = system.directory_connection(node, &authority, &endpoints) {
                     return Some(system.business_direct(node, direct));
@@ -105,7 +107,7 @@ impl RemoteActorSystem {
         let resolution = async {
             let _gate = gate.lock().await;
             let _slot = slots.acquire_owned().await.ok()?;
-            let cached = || ingress.cached_resolve(&authority, node, Instant::now());
+            let cached = || ingress.cached_directory_route(&authority, node, Instant::now());
             let initial = cached();
             // A failed cached endpoint gets one fresh lookup before relay fallback.
             if let Some((endpoints, CacheState::Fresh)) = initial.as_ref() {
@@ -235,7 +237,7 @@ impl RemoteActorSystem {
                 };
                 let sender = conn.sender.clone();
                 let still_valid = ingress
-                    .cached_resolve(authority, node, Instant::now())
+                    .cached_directory_route(authority, node, Instant::now())
                     .is_some_and(|(rows, state)| {
                         (allow_stale || state == CacheState::Fresh) && rows.contains(advertised)
                     });

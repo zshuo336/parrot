@@ -5,6 +5,15 @@ use parrot_remote::roles::directory::DirEntry;
 
 #[tokio::test]
 async fn committed_directory_changes_refresh_each_subscribed_business_reference() {
+    committed_changes(false).await;
+}
+
+#[tokio::test]
+async fn reconnected_directory_refreshes_a_missed_move_and_subscribes_to_removal() {
+    committed_changes(true).await;
+}
+
+async fn committed_changes(reconnect: bool) {
     use parrot_remote::roles::directory::{
         network::NetworkDirectory, DirCmd, DurableDirectoryStatus,
     };
@@ -85,11 +94,26 @@ async fn committed_directory_changes_refresh_each_subscribed_business_reference(
     .into_iter()
     .enumerate()
     {
+        if reconnect && step == 2 {
+            clients[0].1.close();
+            wait_disconnected(&a, "directory.test").await;
+            wait_disconnected(host.remote(), "first.test").await;
+        }
         let receipt = handle.propose(&change).await.unwrap();
         assert_eq!(
             handle.proposal_status(&receipt).await.unwrap(),
             DurableDirectoryStatus::Applied
         );
+        if reconnect && step == 2 {
+            multi_hub::connect(&a, host.remote()).await;
+            clients[0].1 = a
+                .links_snapshot()
+                .await
+                .into_iter()
+                .find(|(id, _, _)| id == "directory.test")
+                .unwrap()
+                .1;
+        }
         for (index, (client, authority, actor)) in clients.iter().enumerate() {
             let cache = || {
                 client
@@ -100,7 +124,7 @@ async fn committed_directory_changes_refresh_each_subscribed_business_reference(
                 assert_eq!(cache().unwrap().1, parrot_remote::cache::CacheState::Fresh);
                 continue;
             }
-            if step >= 2 {
+            if step >= 2 && !(reconnect && step == 2 && index == 0) {
                 tokio::time::timeout(Duration::from_secs(2), async {
                     while cache().is_some() {
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -129,15 +153,15 @@ async fn committed_directory_changes_refresh_each_subscribed_business_reference(
     capture.close();
     let notices = recording.join().unwrap();
     assert_eq!(capture.stats().lost, 0);
-    assert_eq!(
-        notices,
-        [
-            ("first.test".into(), 3),
-            ("first.test".into(), 4),
-            ("second.test".into(), 3),
-            ("second.test".into(), 4)
-        ]
-    );
+    let mut expected = vec![
+        ("first.test".into(), 4),
+        ("second.test".into(), 3),
+        ("second.test".into(), 4),
+    ];
+    if !reconnect {
+        expected.insert(0, ("first.test".into(), 3));
+    }
+    assert_eq!(notices, expected);
     eprintln!("committed invalidations={notices:?} old=[0, 1] new=[20, 21] capture_lost=0");
 }
 
@@ -148,7 +172,22 @@ struct Directory {
     queries: AtomicUsize,
 }
 
-async fn directory_outage(mode: TopologyMode, configured: Option<u64>) {
+async fn wait_disconnected(system: &RemoteActorSystem, id: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while system
+            .links_snapshot()
+            .await
+            .iter()
+            .any(|(node, _, _)| node == id)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn directory_outage(mode: TopologyMode, configured: Option<u64>, redial: bool) {
     use std::time::Instant;
     let window = Duration::from_secs(configured.unwrap_or(300));
     let ca = pki::Pki::new().with_hub("relay.test");
@@ -231,6 +270,11 @@ async fn directory_outage(mode: TopologyMode, configured: Option<u64>) {
     tokio::time::timeout(Duration::from_secs(2), issuer.closed())
         .await
         .unwrap();
+    if redial {
+        direct.close();
+        wait_disconnected(&source, "worker.test").await;
+        wait_disconnected(&source, "directory.test").await;
+    }
     let before = start + window - Duration::from_secs(2);
     tokio::time::sleep_until(before.into()).await;
     assert_eq!(
@@ -248,7 +292,20 @@ async fn directory_outage(mode: TopologyMode, configured: Option<u64>) {
     let last_stale = start.elapsed();
     assert!(last_stale < window);
     tokio::time::sleep_until((fetched_by + window + Duration::from_millis(100)).into()).await;
-    assert!(!direct.is_closed());
+    if redial {
+        let replacement = source
+            .links_snapshot()
+            .await
+            .into_iter()
+            .find(|(id, _, _)| id == "worker.test")
+            .expect("stale cache should re-establish the physical worker link")
+            .1;
+        assert!(!direct.same_connection(&replacement));
+        replacement.close();
+        wait_disconnected(&source, "worker.test").await;
+    } else {
+        assert!(!direct.is_closed());
+    }
     assert!(source
         .ingress
         .cached_resolve(&issuer, "worker.test", Instant::now())
@@ -259,6 +316,13 @@ async fn directory_outage(mode: TopologyMode, configured: Option<u64>) {
         assert_eq!(result.unwrap().downcast_ref::<Ping>().unwrap().0, 30);
     } else {
         assert!(result.is_err());
+    }
+    if redial {
+        assert!(!source
+            .links_snapshot()
+            .await
+            .iter()
+            .any(|(id, _, _)| id == "worker.test"));
     }
     assert_eq!(actor.is_alive().await, relayed);
     assert_eq!(directory.queries.load(Ordering::SeqCst), 1);
@@ -303,8 +367,16 @@ async fn directory_outage(mode: TopologyMode, configured: Option<u64>) {
 #[tokio::test]
 async fn configured_directory_outage_window_controls_business_routes() {
     tokio::join!(
-        directory_outage(TopologyMode::Mesh, Some(4)),
-        directory_outage(TopologyMode::Hybrid, Some(4))
+        directory_outage(TopologyMode::Mesh, Some(4), false),
+        directory_outage(TopologyMode::Hybrid, Some(4), false)
+    );
+}
+
+#[tokio::test]
+async fn directory_and_worker_disconnect_redials_only_inside_the_cache_window() {
+    tokio::join!(
+        directory_outage(TopologyMode::Mesh, Some(4), true),
+        directory_outage(TopologyMode::Hybrid, Some(4), true)
     );
 }
 
@@ -312,8 +384,8 @@ async fn configured_directory_outage_window_controls_business_routes() {
 #[ignore = "real 300-second Directory outage; run explicitly in federation validation"]
 async fn default_directory_outage_window_controls_business_routes() {
     tokio::join!(
-        directory_outage(TopologyMode::Mesh, None),
-        directory_outage(TopologyMode::Hybrid, None)
+        directory_outage(TopologyMode::Mesh, None, false),
+        directory_outage(TopologyMode::Hybrid, None, false)
     );
 }
 #[async_trait::async_trait]

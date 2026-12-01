@@ -1840,9 +1840,9 @@ impl RemoteActorSystem {
         use crate::topology::TopologyMode;
         let fallback = self.config.topology.relay_fallback;
         if let Some(authority) = self.directory_authority(node) {
-            let cached = self
-                .ingress
-                .cached_resolve(&authority, node, std::time::Instant::now());
+            let cached =
+                self.ingress
+                    .cached_directory_route(&authority, node, std::time::Instant::now());
             return cached
                 .and_then(|(endpoints, _)| self.directory_connection(node, &authority, &endpoints))
                 .map(|direct| self.business_direct(node, direct))
