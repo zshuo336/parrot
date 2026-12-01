@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+services:
+  wasm-host:
+    image: "${PARROT_WASM_HOST_IMAGE:?set the image containing the Wasm-enabled parrot-app}"
+    entrypoint: ["/usr/local/bin/app"]
+    command:
+      - run
+      - --manifest
+      - /application/application.toml
+      - --bind
+      - "${PARROT_WASM_BIND:-127.0.0.1:19880}"
+      - --wasm-epoch-ticks
+      - "${PARROT_WASM_EPOCH_TICKS:-1}"
+    working_dir: /application
+    network_mode: host
+    init: true
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: "${PARROT_WASM_HOST_MEMORY:-512m}"
+    memswap_limit: "${PARROT_WASM_HOST_MEMORY:-512m}"
+    restart: "on-failure:3"
+    stop_grace_period: 30s
+    environment:
+      PARROT_APP_READY_FILE: /run/parrot/ready
+    tmpfs:
+      - /run/parrot:size=1m,uid=65532,gid=65532,mode=0700
+    volumes:
+      - type: bind
+        source: "${PARROT_WASM_BUNDLE:?set the application bundle directory}"
+        target: /application
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "test", "-s", "/run/parrot/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 3

@@ -219,6 +219,50 @@ mod enabled {
     use sha2::{Digest, Sha256};
     use std::{sync::Arc, time::Duration};
 
+    #[tokio::test]
+    #[ignore = "external Linux supervisor contract; requires a fresh host with counter and GC actors"]
+    async fn probe_supervised_host_after_start() {
+        use parrot_api::address::ActorRefExt;
+        use parrot_app::host::{wasm::WasmTell, HostLookup};
+        let endpoint: std::net::SocketAddr = std::env::var("PARROT_TEST_WASM_HOST")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(endpoint.ip().is_loopback());
+        let engine = ThreadActorSystem::shared(Default::default());
+        let client = parrot_remote::RemoteActorSystem::new(
+            parrot_remote::RemoteConfig::tcp("wasm-probe", None),
+            Arc::new(HostLookup { ts: engine.clone() }),
+        )
+        .unwrap();
+        client.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            client
+                .connect(&parrot_remote::NodeAddr::tcp("app-host", endpoint))
+                .await
+                .unwrap();
+            let counter: BoxedActorRef =
+                Box::new(client.remote_ref("parrot://app-host/user/counter").unwrap());
+            assert_eq!(ask(&counter, "counter", &[]).await, 0u64.to_le_bytes());
+            counter
+                .ask(WasmTell {
+                    type_key: "bump".into(),
+                    payload: vec![7],
+                })
+                .await
+                .unwrap();
+            assert_eq!(ask(&counter, "counter", &[]).await, 7u64.to_le_bytes());
+            let gc: BoxedActorRef =
+                Box::new(client.remote_ref("parrot://app-host/user/sum").unwrap());
+            let input: Vec<u8> = (0..=255).collect();
+            assert_eq!(ask(&gc, "sum", &input).await, 32640u32.to_le_bytes());
+        })
+        .await
+        .expect("supervised host did not serve both guests");
+        client.shutdown().await.unwrap();
+        engine.shutdown_internal().await.unwrap();
+    }
+
     fn traced_artifact() -> ArtifactRef {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../parrot-wasm/tests/fixtures/trace-component.wasm")
