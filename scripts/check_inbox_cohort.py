@@ -110,6 +110,11 @@ def check(args, root, stack):
     config.write_text("Host *\n  ControlPath " + args.control + "\n")
     base = [sys.executable, Path(__file__).resolve().parents[1] / "tools/migrate_inbox_cohort.py",
         "--plan", root / "plan.json", "--journal", root / "journal", "--ssh-config", config]
+    # A repeated JSON key would silently drop one target from the decision.
+    (root / "plan.json").write_text('{"local":{},' + json.dumps(plan)[1:])
+    run([*base, "prepare"], refusal=b"duplicate field")
+    require(not (root / "journal/cohort.json").exists(), "started an ambiguous plan")
+    (root / "plan.json").write_text(json.dumps(plan))
     tickets = json.loads(run([*base, "prepare"]))
     require(json.loads(run([*base, "prepare"])) == tickets, "unstable tickets")
     for key, s in senders.items():
@@ -126,7 +131,16 @@ def check(args, root, stack):
     require(not (local_dir / "live/orders").exists(), "early local publication")
     run(inside("test", "!", "-d", "/lab/target/live/orders"))
     journal = root / "journal/cohort.json"
-    require(json.loads(journal.read_text())["decision"] is None, "premature commit decision")
+    pending = json.loads(journal.read_text())
+    require(pending["decision"] is None, "premature commit decision")
+    member_id = str(uuid.uuid5(uuid.UUID(pending["attempt"]), "local"))
+    proof = run([local_runner, "migrate-inbox-set", "--manifest", root / "target.toml", "--directory",
+        local_dir, "--stage", root / "local.json", "--cohort", member_id]).decode().split()[1]
+    damaged = root / "damaged-journal"
+    damaged.mkdir()
+    (damaged / "cohort.json").write_text(json.dumps({**pending, "decision": {"local": proof}}))
+    run([*base, "--journal", damaged, "publish"], refusal=b"incomplete or invalid publication decision")
+    require(not (local_dir / "live/orders").exists(), "partial decision published the first target")
     run([local_runner, "migrate-inbox-set", "--manifest", root / "target.toml", "--directory",
         local_dir, "--receive", root / "local.json"], refusal=b"different migration cohort")
     upload("/lab/input", data)

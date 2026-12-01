@@ -16,8 +16,17 @@ import tempfile
 import uuid
 
 
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate field: {key}")
+        result[key] = value
+    return result
+
+
 def read_plan(path):
-    plan = json.loads(path.read_bytes())
+    plan = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
     if not isinstance(plan, dict) or len(plan) < 2:
         raise ValueError("expected at least two named participants")
     required = {"runner", "manifest", "directory", "transfers"}
@@ -33,6 +42,22 @@ def read_plan(path):
         if "port" in peer and ("host" not in peer or type(peer["port"]) != int or not 1 <= peer["port"] <= 65535):
             raise ValueError(f"{name}: invalid SSH port")
     return dict(sorted(plan.items()))
+
+
+def validate_state(state, plan, digest):
+    if state["plan"] != digest:
+        raise ValueError("journal belongs to a different target plan")
+    uuid.UUID(state["attempt"])
+    tickets, decision, published = state["tickets"], state["decision"], state["published"]
+    if tickets is not None and (not isinstance(tickets, dict) or tickets.keys() != plan.keys()):
+        raise ValueError("journal tickets do not cover the target plan")
+    if decision is not None and (tickets is None or not isinstance(decision, dict)
+            or decision.keys() != plan.keys()
+            or not all(isinstance(p, str) and re.fullmatch("[0-9a-f]{64}", p) for p in decision.values())):
+        raise ValueError("incomplete or invalid publication decision")
+    if (not isinstance(published, list) or published != list(plan)[:len(published)]
+            or (published and decision is None)):
+        raise ValueError("invalid publication acknowledgements")
 
 
 def sync_dir(path):
@@ -76,9 +101,8 @@ def coordinate(args, plan):
     path = args.journal.resolve() / "cohort.json"
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     if path.exists():
-        state = json.loads(path.read_bytes())
-        if state["plan"] != digest:
-            raise ValueError("journal belongs to a different target plan")
+        state = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+        validate_state(state, plan, digest)
     elif args.action == "prepare":
         state = dict(plan=digest, attempt=str(uuid.uuid4()), tickets=None, decision=None, published=[])
         save(path, state)
