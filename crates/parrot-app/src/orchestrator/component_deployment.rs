@@ -61,8 +61,21 @@ impl AppSupervisor {
                     .stage_with_attempt(command, attempt)
                     .await
                     .map_err(|e| {
-                        uncertain_creation =
-                            !matches!(e, parrot_remote::RemoteError::AdminRejected { .. });
+                        use parrot_remote::admin_v2::v2_err;
+                        // Connection loss can also reach us as a synthesized
+                        // AdminRejected when the pending RPC table closes.
+                        uncertain_creation = !matches!(
+                            e,
+                            parrot_remote::RemoteError::AdminRejected {
+                                code: v2_err::ARTIFACT_FETCH
+                                    | v2_err::ARTIFACT_DIGEST
+                                    | v2_err::DIALECT_MISMATCH
+                                    | v2_err::FACTORY_NOT_FOUND
+                                    | v2_err::SPAWN_FAILED
+                                    | v2_err::COMPONENT_CHANGED,
+                                ..
+                            }
+                        );
                         format!("stage {} on {node}: {e}", spec.name)
                     })?;
                 created.push((spec, node.clone(), receipt));

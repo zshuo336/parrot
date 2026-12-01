@@ -149,8 +149,8 @@ artifact = { Props = { factory = "deploy.echo" } }
     assert!(run(&args).await.unwrap_err().contains("recovering"));
     assert!(node.thread.get_actor_ref("/user/recovering").is_none());
     assert_eq!(STARTS.load(Ordering::SeqCst), 1);
-    // Withhold a second component's creation receipt until the real admin RPC
-    // expires. Its first, already acknowledged dependency must remain usable.
+    // Withhold the receipt until the real controller loses the route or reaches
+    // its RPC deadline. Its acknowledged dependency must remain usable.
     let mut late = parrot_app::AppManifest::from_toml(spec).unwrap();
     let (first, second) = late.components.split_at_mut(1);
     first[0].name = "ready-dependency".into();
@@ -173,6 +173,7 @@ artifact = { Props = { factory = "deploy.echo" } }
         .unwrap()
         .unwrap_err();
     assert!(outcome.contains("creation outcome unknown"), "{outcome}");
+    eprintln!("unconfirmed creation: {outcome}");
     let current = node.thread.get_actor_ref("/user/ready-dependency").unwrap();
     assert!(Arc::ptr_eq(&dependency, &current));
     RELEASE.notify_one();
