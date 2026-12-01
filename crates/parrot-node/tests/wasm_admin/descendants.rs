@@ -220,7 +220,16 @@ artifact = { Props = { factory = "deploy.echo" } }
         failure.contains("resolve tree:/user/tree/branch/leaf"),
         "{failure}"
     );
-    assert_eq!(unrelated.ask(NGetTotal).await.unwrap().0, 0);
+    assert_eq!(
+        unrelated
+            .ask(Box::new(NGetTotal))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        0
+    );
     node.thread.stop_actor(LEAF).await.unwrap();
     branch.send(Box::new(NInc(1))).await.unwrap();
     assert!(matches!(
