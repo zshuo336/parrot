@@ -30,7 +30,9 @@ async fn interrupted_upload_and_return() {
     let dir = Scratch::new();
     let wal = Scratch::new();
     let ca = pki::Pki::new();
-    let node = "warehouse.test";
+    let node_id =
+        std::env::var("PARROT_TEST_CROSSHOST_NODE").unwrap_or_else(|_| "warehouse.test".into());
+    let node = node_id.as_str();
     let path = "/user/orders";
     let mut source = inbox_manifest(&dir, "parrot.counter.v1");
     provision(&dir, &mut source, node, ca.node(node));

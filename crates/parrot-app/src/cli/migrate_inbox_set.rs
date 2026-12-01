@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare | --receive <transfers.json> | --seal-for <tickets.json>)";
+const USAGE: &str = "usage: migrate-inbox-set --manifest <manifest> --directory <private-root> (--prepare [--cohort <id>] | --receive <transfers.json> | --seal-for <tickets.json> | --stage <transfers.json> --cohort <id> | --publish <proof> --cohort <id>)";
 const LOCK: &str = "group.lock";
 const STAGED: &str = "members";
 const LIVE: &str = "live";
@@ -29,6 +29,8 @@ enum Action {
     Prepare,
     Receive(PathBuf),
     Seal(PathBuf),
+    Stage(PathBuf),
+    Publish(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +41,8 @@ struct Group {
     received: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outgoing: Option<BTreeMap<String, uuid::Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cohort: Option<uuid::Uuid>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,7 +158,21 @@ fn seal_group(
     Ok(())
 }
 
-fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error> {
+impl Group {
+    fn stage_proof(&self) -> Result<String, Error> {
+        let receipts = self.received.as_ref().ok_or("inbox set is not staged")?;
+        let bytes =
+            serde_json::to_vec(&("parrot-inbox-stage-v1", self.cohort, self.plan, receipts))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+}
+
+fn run(
+    manifest: AppManifest,
+    root: PathBuf,
+    action: Action,
+    cohort: Option<uuid::Uuid>,
+) -> Result<(), Error> {
     let root = root.canonicalize()?;
     let node = receiver_node(&manifest)?;
     let mut members = BTreeMap::<String, (String, InboxStateMigration)>::new();
@@ -204,6 +222,7 @@ fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error
                 tickets: BTreeMap::new(),
                 received: None,
                 outgoing: None,
+                cohort,
             };
             save(&root, &group)?;
             group
@@ -212,6 +231,9 @@ fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error
     };
     if group.plan != plan {
         return Err("inbox set belongs to another manifest or receiver".into());
+    }
+    if !matches!(action, Action::Seal(_)) && group.cohort != cohort {
+        return Err("inbox set belongs to a different migration cohort".into());
     }
     let live = root.join(LIVE);
     let link = match fs::read_link(&live) {
@@ -260,7 +282,18 @@ fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error
     if group.outgoing.is_some() {
         return Err("source inbox set is reserved for outgoing transfer".into());
     }
-    let Action::Receive(input) = action else {
+    if let Action::Publish(proof) = &action {
+        if group.stage_proof()? != *proof {
+            return Err("wrong inbox set stage proof".into());
+        }
+        if link == Path::new(LOCK) {
+            switch_live(&root, STAGED)?;
+        }
+        File::open(&root)?.sync_all()?;
+        println!("published {proof}");
+        return Ok(());
+    }
+    if matches!(action, Action::Prepare) {
         if link == Path::new(STAGED) {
             return Err("inbox set already published".into());
         }
@@ -272,8 +305,15 @@ fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error
         .sync_all()?;
         println!("tickets {}", serde_json::to_string(&group.tickets)?);
         return Ok(());
+    }
+    let input = match &action {
+        Action::Stage(input) if link == Path::new(STAGED) => {
+            return Err(format!("inbox set already published for {}", input.display()).into())
+        }
+        Action::Stage(input) | Action::Receive(input) => input,
+        _ => unreachable!(),
     };
-    let transfers: BTreeMap<String, Transfer> = read_json(&input)?;
+    let transfers: BTreeMap<String, Transfer> = read_json(input)?;
     if transfers.keys().ne(members.keys()) {
         return Err("transfers must cover exactly the manifest inbox set".into());
     }
@@ -312,6 +352,10 @@ fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error
     if link == Path::new(LOCK) {
         group.received = Some(receipts);
         save(&root, &group)?;
+        if matches!(action, Action::Stage(_)) {
+            println!("staged {}", group.stage_proof()?);
+            return Ok(());
+        }
         // The temporary link and live are on the same filesystem. All inbox state
         // and the exact receipt set are durable before any public path can open.
         switch_live(&root, STAGED)?;
@@ -322,7 +366,7 @@ fn run(manifest: AppManifest, root: PathBuf, action: Action) -> Result<(), Error
 }
 
 pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
-    let (mut manifest, mut root, mut action) = (None, None, None);
+    let (mut manifest, mut root, mut action, mut cohort) = (None, None, None, None);
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--manifest") if manifest.is_none() => {
@@ -338,11 +382,27 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
                 action = Some(Action::Seal(next_path(&mut args, "--seal-for")?))
             }
             Some("--prepare") if action.is_none() => action = Some(Action::Prepare),
+            Some("--cohort") if cohort.is_none() => {
+                cohort = Some(args.next().ok_or(USAGE)?.to_str().ok_or(USAGE)?.parse()?);
+            }
+            Some("--stage") if action.is_none() => {
+                action = Some(Action::Stage(next_path(&mut args, "--stage")?))
+            }
+            Some("--publish") if action.is_none() => {
+                action = Some(Action::Publish(
+                    args.next().ok_or(USAGE)?.into_string().map_err(|_| USAGE)?,
+                ));
+            }
             _ => return Err(USAGE.into()),
         }
     }
     let action = action.ok_or(USAGE)?;
+    match (&action, cohort.is_some()) {
+        (Action::Stage(_) | Action::Publish(_), false)
+        | (Action::Seal(_) | Action::Receive(_), true) => return Err(USAGE.into()),
+        _ => {}
+    }
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
     let root = root.ok_or(USAGE)?;
-    tokio::task::spawn_blocking(move || run(manifest, root, action)).await?
+    tokio::task::spawn_blocking(move || run(manifest, root, action, cohort)).await?
 }

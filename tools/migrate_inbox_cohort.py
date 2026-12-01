@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Coordinate durable inbox publication across Unix hosts over SSH."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import uuid
+
+
+def read_plan(path):
+    plan = json.loads(path.read_bytes())
+    if not isinstance(plan, dict) or len(plan) < 2:
+        raise ValueError("expected at least two named participants")
+    required = {"runner", "manifest", "directory", "transfers"}
+    for name, peer in plan.items():
+        if not name or not isinstance(peer, dict) or not required <= peer.keys():
+            raise ValueError(f"{name}: missing participant configuration")
+        if peer.keys() - required - {"host", "port"}:
+            raise ValueError(f"{name}: unexpected participant field")
+        if any(not isinstance(peer[k], str) or not os.path.isabs(peer[k]) for k in required):
+            raise ValueError(f"{name}: runner and file paths must be absolute")
+        if "host" in peer and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:\[\]-]*", peer["host"]):
+            raise ValueError(f"{name}: invalid SSH destination")
+        if "port" in peer and ("host" not in peer or type(peer["port"]) != int or not 1 <= peer["port"] <= 65535):
+            raise ValueError(f"{name}: invalid SSH port")
+    return dict(sorted(plan.items()))
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(path, state):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(json.dumps(state, sort_keys=True).encode())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+            sync_dir(path.parent)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def request(peer, member_id, flags, prefix, args):
+    cmd = [peer["runner"], "migrate-inbox-set", "--manifest", peer["manifest"],
+           "--directory", peer["directory"], "--cohort", member_id, *flags]
+    if "host" in peer:
+        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        if args.ssh_config:
+            ssh += ["-F", str(args.ssh_config)]
+        if "port" in peer:
+            ssh += ["-p", str(peer["port"])]
+        cmd = [*ssh, "--", peer["host"], shlex.join(cmd)]
+    out = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         check=True, text=True, timeout=args.timeout).stdout.splitlines()
+    if len(out) != 1 or not out[0].startswith(prefix + " "):
+        raise ValueError(f"expected {prefix} from {peer['directory']}")
+    return out[0][len(prefix) + 1:]
+
+
+def coordinate(args, plan):
+    path = args.journal.resolve() / "cohort.json"
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    if path.exists():
+        state = json.loads(path.read_bytes())
+        if state["plan"] != digest:
+            raise ValueError("journal belongs to a different target plan")
+    elif args.action == "prepare":
+        state = dict(plan=digest, attempt=str(uuid.uuid4()), tickets=None, decision=None, published=[])
+        save(path, state)
+    else:
+        raise ValueError("missing prepared cohort journal")
+    # A process could have stopped between rename and directory fsync.
+    sync_dir(path.parent)
+    sync_dir(path.parent.parent)
+    attempt = uuid.UUID(state["attempt"])
+    member_ids = {name: str(uuid.uuid5(attempt, name)) for name in plan}
+    if args.action == "prepare":
+        if state["tickets"] is None:
+            tickets = {}
+            for name, peer in plan.items():
+                reply = request(peer, member_ids[name], ["--prepare"], "tickets", args)
+                tickets[name] = json.loads(reply)
+                if not tickets[name] or not isinstance(tickets[name], dict):
+                    raise ValueError(f"{name}: invalid tickets")
+            state["tickets"] = tickets
+            save(path, state)
+        print(json.dumps(state["tickets"], sort_keys=True))
+        return
+    if state["tickets"] is None:
+        raise ValueError("finish preparing all participants first")
+    if state["decision"] is None:
+        decision = {}
+        for name, peer in plan.items():
+            proof = request(peer, member_ids[name], ["--stage", peer["transfers"]], "staged", args)
+            if not re.fullmatch("[0-9a-f]{64}", proof):
+                raise ValueError(f"{name}: invalid stage proof")
+            decision[name] = proof
+        state["decision"] = decision
+        save(path, state)
+    for name, peer in plan.items():
+        if name in state["published"]:
+            continue
+        proof = state["decision"][name]
+        if request(peer, member_ids[name], ["--publish", proof], "published", args) != proof:
+            raise ValueError(f"{name}: publication receipt mismatch")
+        state["published"].append(name)
+        save(path, state)
+        print(f"published {name}", flush=True)
+    print("cohort published")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("prepare", "publish"))
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--journal", type=Path, required=True, help="existing private directory")
+    parser.add_argument("--ssh-config", type=Path, help="SSH configuration for remote participants")
+    parser.add_argument("--timeout", type=int, default=120, help="seconds per participant command")
+    args = parser.parse_args()
+    plan = read_plan(args.plan)
+    with (args.journal / "cohort.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        coordinate(args, plan)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))
