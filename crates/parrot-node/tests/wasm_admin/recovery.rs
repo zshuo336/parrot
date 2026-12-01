@@ -5,7 +5,7 @@ use parrot_api::{
     errors::ActorError,
     types::{ActorResult, BoxedFuture},
 };
-use parrot_node::{runtime::RunningNode, CounterActor, NGetTotal, NInc};
+use parrot_node::{runtime::RunningNode, CounterActor, NGetTotal, NInc, NTotal};
 use std::{
     ffi::OsString,
     path::Path,
@@ -23,11 +23,12 @@ fn gated(
     _: Option<toml::Table>,
 ) -> BoxedFuture<'static, ActorResult<BoxedActorRef>> {
     Box::pin(async move {
+        let timeout_case = path.ends_with("/late-candidate");
         let actor = engine
             .spawn_at(CounterActor::default(), &path, None, Default::default())
             .await
             .map_err(|e| ActorError::InitializationError(e.to_string()))?;
-        if STARTS.fetch_add(1, Ordering::SeqCst) == 0 {
+        if STARTS.fetch_add(1, Ordering::SeqCst) == 0 || timeout_case {
             ENTERED.notify_one();
             RELEASE.notified().await;
         }
@@ -113,8 +114,10 @@ artifact = { Props = { factory = "deploy.echo" } }
         node.thread
             .get_actor_ref("/user/recovering")
             .unwrap()
-            .ask(NGetTotal)
+            .send(Box::new(NGetTotal))
             .await
+            .unwrap()
+            .downcast::<NTotal>()
             .unwrap()
             .0
     };
@@ -133,13 +136,10 @@ artifact = { Props = { factory = "deploy.echo" } }
     std::fs::write(&manifest, spec).unwrap();
     let mut retire = args[..7].to_vec();
     retire[0] = "retire".into();
-    let tail_only = spec
-        .replace(
-            &spec[spec.find("[[components]]").unwrap()..spec.rfind("[[components]]").unwrap()],
-            "",
-        )
-        .replace("deps = [\"recovering\"]", "");
-    std::fs::write(&manifest, tail_only).unwrap();
+    let mut tail_only = parrot_app::AppManifest::from_toml(spec).unwrap();
+    tail_only.components.remove(0);
+    tail_only.components[0].deps.clear();
+    std::fs::write(&manifest, tail_only.to_toml().unwrap()).unwrap();
     run(&retire).await.unwrap();
     std::fs::write(&manifest, spec).unwrap();
     assert!(run(&args).await.unwrap_err().contains("recovery-tail"));
@@ -149,4 +149,38 @@ artifact = { Props = { factory = "deploy.echo" } }
     assert!(run(&args).await.unwrap_err().contains("recovering"));
     assert!(node.thread.get_actor_ref("/user/recovering").is_none());
     assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+    // Withhold a second component's creation receipt until the real admin RPC
+    // expires. Its first, already acknowledged dependency must remain usable.
+    let mut late = parrot_app::AppManifest::from_toml(spec).unwrap();
+    let (first, second) = late.components.split_at_mut(1);
+    first[0].name = "ready-dependency".into();
+    second[0].name = "late-candidate".into();
+    second[0].deps = vec![first[0].name.clone()];
+    std::mem::swap(&mut first[0].artifact, &mut second[0].artifact);
+    std::fs::write(&manifest, late.to_toml().unwrap()).unwrap();
+    let late_journal = dir.join("late-journal");
+    std::fs::create_dir(&late_journal).unwrap();
+    args[8] = late_journal.into_os_string();
+    let pending_args = args.clone();
+    let pending = tokio::spawn(async move { run(&pending_args).await });
+    tokio::time::timeout(Duration::from_secs(20), ENTERED.notified())
+        .await
+        .unwrap();
+    let dependency = node.thread.get_actor_ref("/user/ready-dependency").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(50), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(outcome.contains("creation outcome unknown"), "{outcome}");
+    let current = node.thread.get_actor_ref("/user/ready-dependency").unwrap();
+    assert!(Arc::ptr_eq(&dependency, &current));
+    RELEASE.notify_one();
+    run(&args).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &dependency,
+        &node.thread.get_actor_ref("/user/ready-dependency").unwrap()
+    ));
+    assert_eq!(STARTS.load(Ordering::SeqCst), 2);
+    run(&retire).await.unwrap();
 }

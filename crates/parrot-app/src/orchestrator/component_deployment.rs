@@ -52,6 +52,7 @@ impl AppSupervisor {
             prepared.push((spec, node, selector, self.deploy_payload(spec)?));
         }
         let mut created = Vec::new();
+        let mut uncertain_creation = false;
         let outcome: Result<(), String> = async {
             for (spec, node, selector, command) in prepared {
                 self.require_current()?;
@@ -59,7 +60,11 @@ impl AppSupervisor {
                 let receipt = peer
                     .stage_with_attempt(command, attempt)
                     .await
-                    .map_err(|e| format!("stage {} on {node}: {e}", spec.name))?;
+                    .map_err(|e| {
+                        uncertain_creation =
+                            !matches!(e, parrot_remote::RemoteError::AdminRejected { .. });
+                        format!("stage {} on {node}: {e}", spec.name)
+                    })?;
                 created.push((spec, node.clone(), receipt));
                 let states = observed_cohort(peer.status(&selector).await)?;
                 observed.components.insert(spec.name.clone(), states);
@@ -83,6 +88,11 @@ impl AppSupervisor {
         if let Err(error) = outcome {
             if matches!(attempt, Some((_, true))) {
                 return Err(error);
+            }
+            if attempt.is_some() && uncertain_creation {
+                return Err(format!(
+                    "{error}; creation outcome unknown; retry with the same candidate journal"
+                ));
             }
             for (spec, node, receipt) in created.into_iter().rev() {
                 receipt
