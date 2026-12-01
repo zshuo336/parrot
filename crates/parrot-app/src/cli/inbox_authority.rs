@@ -3,8 +3,8 @@
 use super::{next_path, remote_deploy::Controller, Error};
 use parrot_remote::{
     roles::directory::ownership::{
-        OwnershipClusterClient, OwnershipCommand, OwnershipOutcome, OwnershipStatus,
-        MAX_VALUE_BYTES,
+        OwnershipClusterClient, OwnershipCommand, OwnershipOutcome, OwnershipRejection,
+        OwnershipStatus, MAX_VALUE_BYTES,
     },
     singleton::SingletonElection,
     RemoteActorSystem, RemoteConfig, RemoteSecurity,
@@ -111,30 +111,46 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
                     .retire_write_windows(&resource, prior, RPC)
                     .await?;
             }
-            let command = OwnershipCommand::WriteValue {
-                resource: resource.clone(),
-                generation: current()?.revision,
-                expected_revision: revision,
-                value: line,
-            };
-            let status = directory
-                .write_in_window(
-                    revision
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or("journal revision exhausted")?,
-                    &uuid::Uuid::new_v4().to_string(),
-                    &command,
-                    RPC,
-                )
-                .await?;
-            let OwnershipStatus::Applied {
-                outcome: OwnershipOutcome::ValueChanged { value, .. },
-                ..
-            } = status
-            else {
-                return Err(format!("cohort journal write refused: {status:?}").into());
-            };
+            let window = revision
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("journal revision exhausted")?;
+            let value = tokio::time::timeout(RPC, async {
+                loop {
+                    let command = OwnershipCommand::WriteValue {
+                        resource: resource.clone(),
+                        generation: current()?.revision,
+                        expected_revision: revision,
+                        value: line.clone(),
+                    };
+                    let status = directory
+                        .write_in_window(window, &uuid::Uuid::new_v4().to_string(), &command, RPC)
+                        .await?;
+                    match status {
+                        OwnershipStatus::Applied {
+                            outcome: OwnershipOutcome::ValueChanged { value, .. },
+                            ..
+                        } => return Ok::<_, Error>(value),
+                        OwnershipStatus::Applied {
+                            outcome:
+                                OwnershipOutcome::Rejected {
+                                    reason: OwnershipRejection::GenerationConflict,
+                                    current: Some(owner),
+                                },
+                            ..
+                        } if owner.holder.as_ref() == Some(&holder)
+                            && owner.generation >= grant.epoch =>
+                        {
+                            // A renewal can commit between the local lease check and Raft apply.
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        other => {
+                            return Err(format!("cohort journal write refused: {other:?}").into())
+                        }
+                    }
+                }
+            })
+            .await??;
             current()?;
             revision = Some(value.revision);
             reply(json!({"saved":value.revision}))?;

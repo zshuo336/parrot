@@ -274,8 +274,13 @@ fn run(
         .zip(cohort)
         .map(|(epoch, cohort)| Control { epoch, cohort });
     let claim = matches!(action, Action::ClaimSource | Action::ClaimTarget);
-    if matches!(action, Action::ClaimSource) && group.received.is_none() {
-        return Err("only a published source can enroll a controller".into());
+    if matches!(action, Action::ClaimSource) {
+        let link = fs::read_link(root.join(LIVE))?;
+        let published = link == Path::new(STAGED) && group.received.is_some();
+        let outgoing = link == Path::new(RECORD) && group.outgoing.is_some();
+        if !published && !outgoing {
+            return Err("only a published source can enroll a controller".into());
+        }
     }
     if source && requested.is_none() && group.target_control.is_some() {
         return Err("elected inbox source requires a controller".into());

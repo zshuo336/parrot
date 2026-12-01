@@ -97,6 +97,10 @@ def exercise(root, binary):
         primary_term = json.loads((root/"second/target/group.json").read_text())["target_control"]["epoch"]
         assert (root/"first/target/live/orders/inbox.state").is_file()
         assert not (root/"second/target/live/orders").exists()
+        delayed = json.loads((root/"delayed.json").read_text())
+        prefix = delayed[:delayed.index("--publish")]
+        premature = subprocess.run([binary,*prefix,"--claim-source"],capture_output=True,text=True,timeout=10)
+        assert premature.returncode and "only a published source" in premature.stderr, premature
         backup = invoke("publish","backup","controller-b.test")
         stack.callback(stop, backup)
         wait_for((root/"backup.pid").exists)
