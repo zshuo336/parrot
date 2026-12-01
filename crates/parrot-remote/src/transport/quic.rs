@@ -45,6 +45,7 @@ pub struct QuicTransport {
     endpoint: std::sync::Mutex<Option<quinn::Endpoint>>,
     address: SocketAddr,
     runtime_tasks: tokio_util::task::TaskTracker,
+    stop_drivers: tokio_util::sync::CancellationToken,
     clients: ClientEndpoints,
     crypto: crate::tls::LiveCredentials<QuicCrypto>,
 }
@@ -54,6 +55,7 @@ impl Drop for QuicTransport {
         // Explicitly close Quinn endpoints as well as cancelling Parrot's
         // drivers; external signal/sender clones must not extend IO ownership.
         self.close();
+        self.stop_drivers.cancel();
     }
 }
 
@@ -85,13 +87,14 @@ impl QuicTransport {
         knobs: Option<crate::transport::RuntimeKnobs>,
     ) -> Result<Self, RemoteError> {
         let runtime_tasks = tokio_util::task::TaskTracker::new();
+        let stop_drivers = tokio_util::sync::CancellationToken::new();
         let socket = std::net::UdpSocket::bind(bind)
             .map_err(|e| RemoteError::Transport(format!("quic bind {bind}: {e}")))?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(crypto.server.clone()),
             socket,
-            Arc::new(OwnedRuntime(runtime_tasks.clone())),
+            Arc::new(OwnedRuntime(runtime_tasks.clone(), stop_drivers.clone())),
         )
         .map_err(|e| RemoteError::Transport(format!("quic endpoint: {e}")))?;
         let address = endpoint
@@ -109,6 +112,7 @@ impl QuicTransport {
             endpoint: std::sync::Mutex::new(Some(endpoint)),
             address,
             runtime_tasks,
+            stop_drivers,
             clients: Arc::new(std::sync::Mutex::new(Some(Default::default()))),
             crypto: crate::tls::LiveCredentials::new(crypto, Default::default()),
         })
@@ -223,7 +227,10 @@ impl Transport for QuicTransport {
                     quinn::EndpointConfig::default(),
                     None,
                     socket,
-                    Arc::new(OwnedRuntime(self.runtime_tasks.clone())),
+                    Arc::new(OwnedRuntime(
+                        self.runtime_tasks.clone(),
+                        self.stop_drivers.clone(),
+                    )),
                 )
                 .map_err(|e| RemoteError::Transport(format!("quic client endpoint: {e}")))?;
                 let local = endpoint.local_addr().map_err(|e| {
@@ -390,9 +397,15 @@ impl Transport for QuicTransport {
     async fn shutdown(&self) {
         self.close();
         self.tasks.wait().await;
-        // Quinn's endpoint and connection drivers own the UDP socket even
-        // after Endpoint::close. Observe their actual destruction.
-        self.runtime_tasks.wait().await;
+        // Parrot has retired application I/O. Give Quinn time to transmit
+        // CONNECTION_CLOSE, then release drivers still waiting on peer timers.
+        if tokio::time::timeout(std::time::Duration::from_secs(1), self.runtime_tasks.wait())
+            .await
+            .is_err()
+        {
+            self.stop_drivers.cancel();
+            self.runtime_tasks.wait().await;
+        }
     }
 
     fn scheme(&self) -> &'static str {
@@ -406,13 +419,23 @@ impl Transport for QuicTransport {
 
 /// Track Quinn's own endpoint/connection drivers, including UDP ownership.
 #[derive(Debug)]
-struct OwnedRuntime(tokio_util::task::TaskTracker);
+struct OwnedRuntime(
+    tokio_util::task::TaskTracker,
+    tokio_util::sync::CancellationToken,
+);
 impl quinn::Runtime for OwnedRuntime {
     fn new_timer(&self, at: std::time::Instant) -> std::pin::Pin<Box<dyn quinn::AsyncTimer>> {
         quinn::TokioRuntime.new_timer(at)
     }
     fn spawn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
-        self.0.spawn(future);
+        let stop = self.1.clone();
+        self.0.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => (),
+                _ = future => (),
+            }
+        });
     }
     fn wrap_udp_socket(
         &self,
@@ -615,6 +638,17 @@ mod tests {
         let mut accepted = accepted.unwrap();
         let mut connected = connected.unwrap();
         let outgoing = connected.info.local.unwrap();
+        // An unresponsive driver must release its actual owned resource before
+        // shutdown reports success, even if Quinn's close timer never fires.
+        let (owned, released) = tokio::sync::oneshot::channel::<()>();
+        let runtime = OwnedRuntime(client.runtime_tasks.clone(), client.stop_drivers.clone());
+        quinn::Runtime::spawn(
+            &runtime,
+            Box::pin(async move {
+                let _resource = owned;
+                std::future::pending::<()>().await;
+            }),
+        );
         assert_eq!(outgoing.port(), accepted.info.peer.unwrap().port());
         assert_ne!(outgoing.port(), client_listener.port());
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -625,6 +659,7 @@ mod tests {
         assert!(accepted.closed.try_recv().is_ok());
         assert!(connected.closed.try_recv().is_ok());
         assert!(client.runtime_tasks.is_empty());
+        assert!(released.await.is_err());
         assert!(server.runtime_tasks.is_empty());
         let _outgoing = tokio::net::UdpSocket::bind(outgoing)
             .await
