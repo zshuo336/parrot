@@ -21,8 +21,7 @@ use crate::limits::ApplicationLimits;
 use crate::manifest::{ArtifactRef, ComponentSpec, EngineKind};
 
 mod cleanup;
-#[cfg(any(feature = "wasm", feature = "dylib"))]
-mod operator_policy;
+pub(crate) mod operator_policy;
 mod references;
 use references::OwnedReferences;
 mod gateway_admission;

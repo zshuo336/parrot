@@ -735,7 +735,7 @@ async fn admin_deadline_covers_discovery_gate_slots_and_real_handshake() {
             let result = tokio::time::timeout(Duration::from_secs(1), async {
                 if v2 {
                     sys.admin_exchange(
-                        "peer",
+                        AdminTarget::Node("peer"),
                         &sys.admin_pending_v2,
                         1,
                         bytes::Bytes::new(),
@@ -746,7 +746,7 @@ async fn admin_deadline_covers_discovery_gate_slots_and_real_handshake() {
                     .map(|_| ())
                 } else {
                     sys.admin_exchange(
-                        "peer",
+                        AdminTarget::Node("peer"),
                         &sys.admin_pending,
                         1,
                         bytes::Bytes::new(),

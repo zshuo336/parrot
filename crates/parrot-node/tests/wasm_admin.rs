@@ -97,8 +97,79 @@ async fn authenticated_process(scheme: &str) {
         }
     };
     let _server = credentials("wasm-node.test");
+    let _second = credentials("second-node.test");
+    let _controller = credentials("deploy.test");
     let operator = credentials("operator.test");
     let ordinary = credentials("ordinary.test");
+    let (mut child, address) = start_node(&temp, "wasm-node.test", scheme).await;
+    let (mut second_child, second_address) = start_node(&temp, "second-node.test", scheme).await;
+    let config = |name| {
+        if scheme == "tcp" {
+            RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap()))
+        } else {
+            RemoteConfig::quic(name, Some("127.0.0.1:0".parse().unwrap()))
+        }
+    };
+    let client = RemoteActorSystem::new(
+        config("operator.test").with_mtls(operator, []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    let unauthorized = RemoteActorSystem::new(
+        config("ordinary.test").with_mtls(ordinary, []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    unauthorized.start().await.unwrap();
+    for peer in [&client, &unauthorized] {
+        for addr in [&address, &second_address] {
+            tokio::time::timeout(Duration::from_secs(10), peer.connect(addr))
+                .await
+                .unwrap()
+                .unwrap();
+            peer.component_peer(&addr.node_id).unwrap();
+        }
+    }
+    reconcile_placement(&client, &unauthorized, &temp, [&address, &second_address]).await;
+    exercise_admin(&client, &unauthorized).await;
+    let stale = client.component_peer("second-node.test").unwrap();
+    stop_node(&mut second_child).await;
+    let (mut replacement, replacement_address) =
+        start_node(&temp, "second-node.test", scheme).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.connect(&replacement_address),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(stale.check_connection().is_err());
+    assert!(stale.deploy(component()).await.is_err());
+    let err = client
+        .component_peer("second-node.test")
+        .unwrap()
+        .status("/user/wasm-service-2026")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            parrot_remote::RemoteError::AdminRejected {
+                operation: "status",
+                code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    unauthorized.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+    stop_node(&mut child).await;
+    stop_node(&mut replacement).await;
+}
+
+async fn start_node(temp: &Temp, node: &str, scheme: &str) -> (tokio::process::Child, NodeAddr) {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_parrot-node"));
     for (key, _) in
         std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("PARROT_"))
@@ -107,15 +178,15 @@ async fn authenticated_process(scheme: &str) {
     }
     let mut child = command
         .current_dir(&temp.0)
-        .env("PARROT_NODE_ID", "wasm-node.test")
+        .env("PARROT_NODE_ID", node)
         .env("PARROT_BIND", "127.0.0.1:0")
         .env("PARROT_ACTORS", "")
         .env("PARROT_SCHEME", scheme)
         .env("PARROT_SECURITY_MODE", "mtls")
         .env("PARROT_WASM_EPOCH_TICKS", "1000")
-        .env("PARROT_ADMIN_NODES", "operator.test")
-        .env("PARROT_TLS_CERT", temp.0.join("wasm-node.test.crt"))
-        .env("PARROT_TLS_KEY", temp.0.join("wasm-node.test.key"))
+        .env("PARROT_ADMIN_NODES", "operator.test,deploy.test")
+        .env("PARROT_TLS_CERT", temp.0.join(format!("{node}.crt")))
+        .env("PARROT_TLS_KEY", temp.0.join(format!("{node}.key")))
         .env("PARROT_TLS_CA", temp.0.join("ca.pem"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -137,41 +208,16 @@ async fn authenticated_process(scheme: &str) {
     })
     .await
     .unwrap();
-    let config = |name| {
-        if scheme == "tcp" {
-            RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap()))
-        } else {
-            RemoteConfig::quic(name, Some("127.0.0.1:0".parse().unwrap()))
-        }
-    };
-    let client = RemoteActorSystem::new(
-        config("operator.test").with_mtls(operator, []),
-        Arc::new(Empty),
-    )
-    .unwrap();
-    let unauthorized = RemoteActorSystem::new(
-        config("ordinary.test").with_mtls(ordinary, []),
-        Arc::new(Empty),
-    )
-    .unwrap();
-    client.start().await.unwrap();
-    unauthorized.start().await.unwrap();
     let address = NodeAddr {
-        node_id: "wasm-node.test".into(),
+        node_id: node.into(),
         identity_is_explicit: true,
         scheme: scheme.into(),
         addr: endpoint.parse().unwrap(),
     };
-    for peer in [&client, &unauthorized] {
-        tokio::time::timeout(Duration::from_secs(10), peer.connect(&address))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            peer.links_snapshot().await[0].1.authentication(),
-            parrot_remote::security::PeerAuthentication::MutualTls
-        );
-    }
+    (child, address)
+}
+
+async fn exercise_admin(client: &Arc<RemoteActorSystem>, unauthorized: &Arc<RemoteActorSystem>) {
     let component = component();
     assert!(unauthorized
         .deploy_component("wasm-node.test", component.clone())
@@ -283,8 +329,9 @@ async fn authenticated_process(scheme: &str) {
         .stop_component("wasm-node.test", "/user/wasm-service-2026")
         .await
         .unwrap();
-    unauthorized.shutdown().await.unwrap();
-    client.shutdown().await.unwrap();
+}
+
+async fn stop_node(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     {
         assert!(tokio::process::Command::new("kill")
@@ -304,6 +351,219 @@ async fn authenticated_process(scheme: &str) {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
+}
+
+async fn reconcile_placement(
+    client: &Arc<RemoteActorSystem>,
+    unauthorized: &Arc<RemoteActorSystem>,
+    temp: &Temp,
+    addresses: [&NodeAddr; 2],
+) {
+    use parrot_app::{
+        orchestrator::{AppSupervisor, MemStateStore, ObservedNode, ReconcileAction, SystemClock},
+        AppManifest, EngineKind,
+    };
+    use std::collections::BTreeMap;
+    let AdminArtifactRef::Wasm { digest, uri } = component().artifact else {
+        unreachable!()
+    };
+    let manifest = AppManifest::from_toml(&format!(
+        r#"
+name = "placed"
+version = "1.0.0"
+[[components]]
+name = "counter"
+engine = "parrot"
+placement = {{ role = "primary" }}
+artifact = {{ Wasm = {{ digest = "{digest}", uri = "{uri}" }} }}
+[[components]]
+name = "reader"
+engine = "parrot"
+deps = ["counter"]
+placement = {{ role = "secondary" }}
+artifact = {{ Wasm = {{ digest = "{digest}", uri = "{uri}" }} }}
+"#
+    ))
+    .unwrap();
+    let inventory: BTreeMap<_, _> = [
+        ("wasm-node.test", "primary"),
+        ("second-node.test", "secondary"),
+    ]
+    .into_iter()
+    .map(|(node, role)| {
+        (
+            node.to_string(),
+            ObservedNode {
+                engine: EngineKind::Parrot,
+                role: role.into(),
+                realm: String::new(),
+                labels: vec![],
+            },
+        )
+    })
+    .collect();
+    let mut supervisor = AppSupervisor::new(
+        manifest.clone(),
+        Arc::new(MemStateStore::default()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let denied = supervisor
+        .reconcile_remote_components(unauthorized, &inventory)
+        .await
+        .unwrap_err();
+    assert!(denied.contains("status"), "{denied}");
+    let mut incomplete = inventory.clone();
+    incomplete.insert("absent.test".into(), inventory["second-node.test"].clone());
+    let offline = supervisor
+        .reconcile_remote_components(client, &incomplete)
+        .await
+        .unwrap_err();
+    assert!(offline.contains("absent.test"), "{offline}");
+    let first = supervisor
+        .reconcile_remote_components(client, &inventory)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&first.actions[..], [ReconcileAction::Deploy{comp,node},ReconcileAction::Wait{comp:waiting,..}] if comp=="counter" && node=="wasm-node.test" && waiting=="reader")
+    );
+    let counter: BoxedActorRef = Box::new(
+        client
+            .remote_ref("parrot://wasm-node.test/user/counter")
+            .unwrap(),
+    );
+    counter
+        .ask(WasmTell {
+            type_key: "bump".into(),
+            payload: vec![9],
+        })
+        .await
+        .unwrap();
+    let second = supervisor
+        .reconcile_remote_components(client, &inventory)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&second.actions[..], [ReconcileAction::Deploy{comp,node}] if comp=="reader" && node=="second-node.test")
+    );
+    assert!(
+        supervisor
+            .reconcile_remote_components(client, &inventory)
+            .await
+            .unwrap()
+            .converged
+    );
+    let reader: BoxedActorRef = Box::new(
+        client
+            .remote_ref("parrot://second-node.test/user/reader")
+            .unwrap(),
+    );
+    assert_eq!(ask(&reader, "echo", b"placed").await, b"placed");
+    assert_eq!(ask(&counter, "counter", &[]).await, 9u64.to_le_bytes());
+    // An equal version and path cannot vouch for different desired configuration.
+    let mut changed = manifest.clone();
+    changed.components[0].config = Some(toml::from_str("different = true").unwrap());
+    let mut other = AppSupervisor::new(
+        changed,
+        Arc::new(MemStateStore::default()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    assert!(other
+        .reconcile_remote_components(client, &inventory)
+        .await
+        .is_err());
+    assert_eq!(ask(&counter, "counter", &[]).await, 9u64.to_le_bytes());
+    let mut newer = manifest.clone();
+    newer.version = "2.0.0".into();
+    let mut upgrading = AppSupervisor::new(
+        newer,
+        Arc::new(MemStateStore::default()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let deferred = upgrading
+        .reconcile_remote_components(client, &inventory)
+        .await
+        .unwrap();
+    assert!(!deferred.converged);
+    assert!(
+        matches!(&deferred.actions[..], [ReconcileAction::Wait {comp, reason}, ReconcileAction::Wait {comp: dep, ..}] if comp == "counter" && reason.contains("retirement") && dep == "reader")
+    );
+    let duplicate = supervisor.deploy_payload(&manifest.components[0]).unwrap();
+    client
+        .deploy_component("second-node.test", duplicate)
+        .await
+        .unwrap();
+    let ambiguous = supervisor
+        .reconcile_remote_components(client, &inventory)
+        .await
+        .unwrap_err();
+    assert!(
+        ambiguous.contains("counter has instances on multiple inventory nodes"),
+        "{ambiguous}"
+    );
+    assert_eq!(ask(&counter, "counter", &[]).await, 9u64.to_le_bytes());
+    client
+        .stop_component("second-node.test", "/user/counter")
+        .await
+        .unwrap();
+    client
+        .stop_component("wasm-node.test", "/user/counter")
+        .await
+        .unwrap();
+    client
+        .stop_component("second-node.test", "/user/reader")
+        .await
+        .unwrap();
+    let manifest_path = temp.0.join("application.toml");
+    let config_path = temp.0.join("controller.toml");
+    let inventory_path = temp.0.join("placement.toml");
+    std::fs::write(&manifest_path, manifest.to_toml().unwrap()).unwrap();
+    std::fs::write(&inventory_path, toml::to_string(&inventory).unwrap()).unwrap();
+    let seeds = addresses.map(|addr| format!("{}://{}@{}", addr.scheme, addr.node_id, addr.addr));
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+[remote.node]
+node_id = "deploy.test"
+scheme = "{}"
+bind = "127.0.0.1:0"
+seeds = {seeds:?}
+[remote.security]
+mode = "mtls"
+cert_path = "{}"
+key_path = "{}"
+ca_path = "{}"
+"#,
+            addresses[0].scheme,
+            temp.0.join("deploy.test.crt").display(),
+            temp.0.join("deploy.test.key").display(),
+            temp.0.join("ca.pem").display()
+        ),
+    )
+    .unwrap();
+    let args = [
+        "deploy".into(),
+        "--config".into(),
+        config_path.into_os_string(),
+        "--inventory".into(),
+        inventory_path.into_os_string(),
+        "--manifest".into(),
+        manifest_path.into_os_string(),
+    ];
+    parrot_app::cli::execute(args.clone()).await.unwrap();
+    assert_eq!(ask(&reader, "echo", b"cli").await, b"cli");
+    counter
+        .ask(WasmTell {
+            type_key: "bump".into(),
+            payload: vec![7],
+        })
+        .await
+        .unwrap();
+    parrot_app::cli::execute(args).await.unwrap();
+    assert_eq!(ask(&counter, "counter", &[]).await, 7u64.to_le_bytes());
 }
 
 #[tokio::test]

@@ -89,7 +89,8 @@ pub struct ReconcileReport {
 }
 
 /// Placement metadata supplied by the authenticated host discovery layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedNode {
     pub engine: crate::EngineKind,
     pub role: String,
@@ -538,7 +539,7 @@ impl AppSupervisor {
     }
 
     /// placement 解析目标节点（live_nodes 空 → 默认节点名）。
-    fn node_for(spec: &ComponentSpec, observed: &ObservedState) -> Option<String> {
+    pub(super) fn node_for(spec: &ComponentSpec, observed: &ObservedState) -> Option<String> {
         let wants = &spec.placement;
         // One component-wide Deploy cannot spread a pool across hosts. Never
         // silently degrade an anti-affinity request to one host.
@@ -642,7 +643,7 @@ fn healthy(spec: &ComponentSpec, version: &str, reports: &[ComponentStateReport]
             && paths.insert(r.path.as_str())
     })
 }
-fn check_observed(
+pub(super) fn check_observed(
     observed: &ObservedState,
     limits: &crate::ApplicationLimits,
 ) -> Result<(), String> {

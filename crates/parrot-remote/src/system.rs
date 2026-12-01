@@ -4,7 +4,10 @@
 //! CallbackRegistry + 连接管理。facade 集成走 RemoteGateway trait 倒置
 //! （parrot crate 只认接口——E5.2）。
 
+mod component_peer;
 mod directory_routes;
+use component_peer::AdminTarget;
+pub use component_peer::ComponentPeer;
 mod discovery;
 mod dispatch;
 pub(crate) mod prefix_routes;
@@ -2171,7 +2174,7 @@ impl RemoteActorSystem {
         let req_id = self.callbacks.next_cid();
         cmd.set_req_id(req_id);
         self.admin_exchange(
-            node,
+            AdminTarget::Node(node),
             &self.admin_pending,
             req_id,
             crate::admin::encode_admin_cmd(&cmd),
@@ -2183,7 +2186,7 @@ impl RemoteActorSystem {
 
     async fn admin_exchange<R: crate::admin_pending::AdminResponse>(
         self: &Arc<Self>,
-        node: &str,
+        target: AdminTarget<'_>,
         pending: &crate::admin_pending::Pending<R>,
         req_id: u64,
         payload: bytes::Bytes,
@@ -2208,9 +2211,12 @@ impl RemoteActorSystem {
             payload,
         };
         let operation = parrot_api::trace::scope(context, async {
-            let sender = Self::resolve_sender(&Arc::downgrade(self), node, false)
-                .await
-                .ok_or_else(|| RemoteError::UnknownNode(node.into()))?;
+            let sender = match target {
+                AdminTarget::Node(node) => Self::resolve_sender(&Arc::downgrade(self), node, false)
+                    .await
+                    .ok_or_else(|| RemoteError::UnknownNode(node.into()))?,
+                AdminTarget::Pinned(peer) => peer.sender.clone(),
+            };
             let frame = if frame.payload.first() == Some(&crate::admin::sys_event_tag::ADMIN_CMD_V2)
             {
                 sender.trace_request(frame)?
@@ -2221,6 +2227,9 @@ impl RemoteActorSystem {
                 let _gate = self.link_gate.lock().unwrap();
                 if self.is_closing() {
                     return Err(RemoteError::Transport("system is shut down".into()));
+                }
+                if let AdminTarget::Pinned(peer) = target {
+                    peer.check_connection()?;
                 }
                 if sender.peer_capabilities() & required_caps != required_caps {
                     return Err(RemoteError::Transport(
@@ -2234,11 +2243,15 @@ impl RemoteActorSystem {
                 pending.register_on(req_id, &sender)?
             };
             sender.send(frame).await?;
-            tokio::select! {
+            let reply = tokio::select! {
                 biased;
                 result = rx => result.map_err(|_| RemoteError::Transport("admin reply channel closed".into())),
                 _ = sender.closed() => Err(RemoteError::Transport("admin connection lost".into())),
+            }?;
+            if let AdminTarget::Pinned(peer) = target {
+                peer.check_connection()?;
             }
+            Ok(reply)
         });
         crate::transport::notify_safely(async {
             tokio::select! {
@@ -2282,12 +2295,20 @@ impl RemoteActorSystem {
     async fn admin_roundtrip_v2(
         self: &Arc<Self>,
         node: &str,
+        cmd: crate::admin_v2::AdminCommandV2,
+    ) -> Result<crate::admin_v2::AdminReplyV2, RemoteError> {
+        self.admin_roundtrip_at(AdminTarget::Node(node), cmd).await
+    }
+
+    async fn admin_roundtrip_at(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
         mut cmd: crate::admin_v2::AdminCommandV2,
     ) -> Result<crate::admin_v2::AdminReplyV2, RemoteError> {
         let req_id = self.callbacks.next_cid();
         cmd.set_req_id(req_id);
         self.admin_exchange(
-            node,
+            target,
             &self.admin_pending_v2,
             req_id,
             crate::admin_v2::encode_admin_cmd_v2(&cmd),
@@ -2344,9 +2365,17 @@ impl RemoteActorSystem {
         node: &str,
         c: crate::admin_v2::ComponentDeploy,
     ) -> Result<Vec<String>, RemoteError> {
+        self.deploy_component_at(AdminTarget::Node(node), c).await
+    }
+
+    async fn deploy_component_at(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
+        c: crate::admin_v2::ComponentDeploy,
+    ) -> Result<Vec<String>, RemoteError> {
         let reply = self
-            .admin_roundtrip_v2(
-                node,
+            .admin_roundtrip_at(
+                target,
                 crate::admin_v2::AdminCommandV2::DeployComponent {
                     req_id: 0,
                     component: c,
@@ -2439,9 +2468,18 @@ impl RemoteActorSystem {
         node: &str,
         prefix: &str,
     ) -> Result<Vec<crate::admin_v2::ComponentStateReport>, RemoteError> {
+        self.component_status_at(AdminTarget::Node(node), prefix)
+            .await
+    }
+
+    async fn component_status_at(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
+        prefix: &str,
+    ) -> Result<Vec<crate::admin_v2::ComponentStateReport>, RemoteError> {
         let reply = self
-            .admin_roundtrip_v2(
-                node,
+            .admin_roundtrip_at(
+                target,
                 crate::admin_v2::AdminCommandV2::ComponentStatus {
                     req_id: 0,
                     path_prefix: prefix.into(),

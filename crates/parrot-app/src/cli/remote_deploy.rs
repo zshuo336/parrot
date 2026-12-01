@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::{next_path, Error};
+use crate::{
+    assemble::DeployError,
+    host::operator_policy::load_policy_file,
+    orchestrator::{AppSupervisor, MemStateStore, ObservedNode, ReconcileAction, SystemClock},
+    AppManifest, ApplicationLimits,
+};
+use parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig, RemoteSecurity};
+use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
+
+struct Controller;
+
+#[async_trait::async_trait]
+impl LocalLookup for Controller {
+    async fn lookup(&self, _: &str) -> Option<parrot_api::types::BoxedActorRef> {
+        None
+    }
+}
+
+const USAGE: &str = "usage: parrot-app deploy --manifest <path> --config <controller-toml> --inventory <nodes-toml>";
+
+pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
+    let (mut manifest, mut config, mut inventory) = (None, None, None);
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--manifest") if manifest.is_none() => {
+                manifest = Some(next_path(&mut args, "--manifest")?)
+            }
+            Some("--config") if config.is_none() => {
+                config = Some(next_path(&mut args, "--config")?)
+            }
+            Some("--inventory") if inventory.is_none() => {
+                inventory = Some(next_path(&mut args, "--inventory")?)
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
+    let config = parrot_config::ParrotConfig::builder()
+        .load_file(config.ok_or(USAGE)?)?
+        .build()?;
+    let inventory: BTreeMap<String, ObservedNode> =
+        load_policy_file(inventory.ok_or(USAGE)?, "placement inventory", |text| {
+            toml::from_str(text)
+                .map_err(|e| DeployError::Config(format!("invalid placement inventory: {e}")))
+        })
+        .await?;
+    if inventory.is_empty() || inventory.len() as u64 > ApplicationLimits::default().max_candidates
+    {
+        return Err("placement inventory is empty or exceeds the host candidate limit".into());
+    }
+    let config = RemoteConfig::from_resolved_async(&config, Duration::from_secs(10)).await?;
+    if !matches!(config.security, RemoteSecurity::MutualTls { .. }) {
+        return Err("controller configuration requires mTLS".into());
+    }
+    let mut endpoints = BTreeMap::new();
+    for seed in &config.seeds {
+        if !seed.identity_is_explicit
+            || seed.node_id == config.node_id
+            || !inventory.contains_key(&seed.node_id)
+        {
+            return Err("each seed must identify a remote inventory node explicitly".into());
+        }
+        endpoints
+            .entry(seed.node_id.clone())
+            .or_insert_with(Vec::new)
+            .push(seed.clone());
+    }
+    if endpoints.len() != inventory.len() {
+        return Err("each inventory node needs a configured seed".into());
+    }
+    let mut supervisor = AppSupervisor::new(
+        manifest,
+        Arc::new(MemStateStore::default()),
+        Arc::new(SystemClock),
+    )?;
+    let remote = RemoteActorSystem::new(config.with_seeds(vec![]), Arc::new(Controller))?;
+    let outcome: Result<(), Error> = async {
+        remote.start().await?;
+        for (node, addresses) in endpoints {
+            let mut last_error = None;
+            for address in addresses {
+                match tokio::time::timeout(Duration::from_secs(10), remote.connect(&address)).await
+                {
+                    Ok(Ok(())) => {
+                        last_error = None;
+                        break;
+                    }
+                    Ok(Err(error)) => last_error = Some(error.to_string()),
+                    Err(_) => last_error = Some("connection timeout".into()),
+                }
+            }
+            if let Some(error) = last_error {
+                return Err(format!("connect to {node}: {error}").into());
+            }
+        }
+        for _ in 0..=supervisor.desired().components.len() {
+            let pass = supervisor
+                .reconcile_remote_components(&remote, &inventory)
+                .await?;
+            if pass.converged {
+                println!(
+                    "confirmed desired components for {} {}",
+                    supervisor.desired().name,
+                    supervisor.desired().version
+                );
+                return Ok(());
+            }
+            let mut deployed = false;
+            for action in &pass.actions {
+                if let ReconcileAction::Deploy { comp, node } = action {
+                    println!("deployed {comp} on {node}");
+                    deployed = true;
+                }
+            }
+            if !deployed {
+                return Err(format!("remote deployment pending: {:?}", pass.actions).into());
+            }
+        }
+        Err("remote deployment did not stabilize within its dependency passes".into())
+    }
+    .await;
+    let shutdown = remote.shutdown().await;
+    outcome?;
+    Ok(shutdown?)
+}

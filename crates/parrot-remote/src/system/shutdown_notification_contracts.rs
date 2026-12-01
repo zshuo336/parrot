@@ -290,7 +290,7 @@ fn public_waiters(source: u8, throwing: u8) {
                     async move {
                         assert!(matches!(system
                             .admin_exchange(
-                                "admin-peer",
+                                AdminTarget::Node("admin-peer"),
                                 &system.admin_pending,
                                 req_id,
                                 bytes::Bytes::from_static(b"admin"),
