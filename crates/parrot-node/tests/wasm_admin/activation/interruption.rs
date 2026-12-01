@@ -254,6 +254,118 @@ pub(super) async fn exercise(
             .unwrap(),
         b"still current"
     );
+    superseded_publication(binary, &args, &plan, controller, &first).await;
     args[0] = "retire".into();
     deploy(&args).await.unwrap();
+}
+
+async fn superseded_publication(
+    binary: &std::ffi::OsStr,
+    args: &[OsString],
+    plan: &AppSupervisor,
+    controller: &Arc<RemoteActorSystem>,
+    retained_entry: &parrot_remote::component_instance::ComponentInstance,
+) {
+    use parrot_remote::admin_v2::WiringPhase;
+    let checkpoint = Path::new(&args[8]).with_file_name("parallel-activation");
+    std::fs::create_dir(&checkpoint).unwrap();
+    let record = checkpoint.join("stage.json");
+    std::fs::copy(Path::new(&args[8]).join("stage.json"), &record).unwrap();
+    let mut primary = args.to_vec();
+    primary[8] = checkpoint.into_os_string();
+    let (mut output, writer) = full_output();
+    let child = tokio::process::Command::new(binary)
+        .args(primary)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let reader = controller.component_peer("second-node.test").unwrap();
+    let counter = controller.component_peer("wasm-node.test").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if counter.status("/_wiring/held/counter").await.is_ok()
+                && matches!(
+                    reader.status("/_wiring/held/reader").await,
+                    Err(parrot_remote::RemoteError::AdminRejected {
+                        code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                        ..
+                    })
+                )
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary did not publish its first participant");
+    let saved = std::fs::read(&record).unwrap();
+    let pending: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let prior: [u8; 16] = serde_json::from_value(pending["activation"]["id"].clone()).unwrap();
+    let next_sequence = u64::from_be_bytes(prior[..8].try_into().unwrap())
+        .checked_add(1)
+        .unwrap();
+    let mut next = *uuid::Uuid::new_v4().as_bytes();
+    next[..8].copy_from_slice(&next_sequence.to_be_bytes());
+    let reader_spec = plan
+        .deploy_payload(plan.desired().component("reader").unwrap())
+        .unwrap();
+    let source = reader
+        .resolve_wiring_source(reader_spec.clone())
+        .await
+        .unwrap();
+    let target = counter
+        .resolve_wire_target(
+            plan.deploy_payload(plan.desired().component("counter").unwrap())
+                .unwrap(),
+            "/user/counter",
+            &source.node,
+        )
+        .await
+        .unwrap();
+    let changed = [ComponentWiring {
+        source,
+        aliases: BTreeMap::from([("/user/count".into(), target)]),
+    }];
+    reader
+        .activate_node_wiring(&changed, next, WiringPhase::Hold)
+        .await
+        .unwrap();
+    reader
+        .activate_node_wiring(&changed, next, WiringPhase::Publish)
+        .await
+        .unwrap();
+    let drain =
+        tokio::task::spawn_blocking(move || std::io::copy(&mut output, &mut std::io::sink()));
+    let result = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    drain.await.unwrap().unwrap();
+    assert!(
+        !result.status.success(),
+        "superseded CLI reported successful activation"
+    );
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("confirm activation on second-node.test") && error.contains("does not own"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&record).unwrap(), saved);
+    assert!(matches!(
+        reader
+            .resolve_instance(reader_spec, "/wiring/reader/second")
+            .await,
+        Err(parrot_remote::RemoteError::AdminRejected {
+            code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+            ..
+        })
+    ));
+    assert_eq!(
+        switch::call(retained_entry, "counter", &[]).await.unwrap(),
+        13u64.to_le_bytes()
+    );
+    println!("superseded live CLI refused completion; pending record preserved; successor alias removal retained; fixed entry reads 13");
 }

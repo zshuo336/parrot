@@ -318,6 +318,10 @@ impl NodeComponentExecutor {
             for (component, mut update) in updates {
                 let entry = records.get_mut(component).expect("validated source");
                 let barrier = &mut entry.wiring_barrier;
+                if matches!(action, Publication::Publish(_, _)) && !barrier.held {
+                    receipts.insert(component.clone(), update.addresses);
+                    continue;
+                }
                 if let Publication::Hold(sequence, token) = action {
                     // A replay can arrive after this node has published. Only
                     // a newer decision is allowed to close admission again.

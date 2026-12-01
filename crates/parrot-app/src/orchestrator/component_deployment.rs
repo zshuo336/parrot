@@ -496,6 +496,20 @@ impl AppSupervisor {
                 );
                 journal.published(node)?;
             }
+            // Earlier participants may have accepted a successor while later nodes published.
+            for (node, sources) in &prepared {
+                self.require_current()?;
+                let current = peers[node]
+                    .activate_node_wiring(sources, decision, WiringPhase::Publish)
+                    .await
+                    .map_err(|e| format!("confirm activation on {node}: {e}"))?;
+                if current
+                    .iter()
+                    .any(|(alias, addr)| addresses.get(alias) != Some(addr))
+                {
+                    return Err(format!("published wiring changed on {node}"));
+                }
+            }
             return Ok(addresses);
         }
         for (node, mut sources) in prepared {
