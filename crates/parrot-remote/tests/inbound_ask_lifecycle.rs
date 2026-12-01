@@ -1,4 +1,7 @@
 //! Inbound admission and task ownership, tested using actual ingress and systems.
+#[allow(dead_code)]
+#[path = "ordered_sessions/pki.rs"]
+mod pki;
 use parrot_api::message::RemoteMessage;
 use parrot_api::{
     address::ActorRef,
@@ -145,6 +148,120 @@ fn query_frame(cid: u64) -> Frame {
             .into(),
         None,
     )
+}
+
+#[tokio::test]
+async fn disconnected_local_wire_keeps_target_receipts_until_handler_completion() {
+    use parrot_remote::component_instance::{ComponentAddress, WireDrain, WireTarget};
+    struct LocalWire {
+        actor: Controlled,
+        source: WireDrain,
+    }
+    const ALIAS: &str = "/wiring/reader/count";
+    #[async_trait::async_trait]
+    impl LocalLookup for LocalWire {
+        async fn lookup(&self, _: &str) -> Option<BoxedActorRef> {
+            None
+        }
+        async fn lookup_wire_target(
+            &self,
+            component: &str,
+            binding: [u8; 16],
+            path: &str,
+        ) -> Option<WireTarget> {
+            (component == "reader" && binding == [7; 16] && path == ALIAS).then(|| {
+                WireTarget::Local {
+                    actor: self.actor.clone_boxed(),
+                    source: self.source.clone(),
+                }
+            })
+        }
+    }
+    let pki = pki::Pki::new();
+    let config = |node| {
+        RemoteConfig::tcp(node, Some("127.0.0.1:0".parse().unwrap())).with_mtls(pki.node(node), [])
+    };
+    let mut server_config = config("target.test");
+    server_config.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
+        [(ALIAS.into(), ["client.test".into()].into())].into(),
+    ));
+    let state = State::new(false);
+    let drain = WireDrain::default();
+    let server = RemoteActorSystem::new(
+        server_config,
+        Arc::new(LocalWire {
+            actor: Controlled(state.clone()),
+            source: drain.clone(),
+        }),
+    )
+    .unwrap();
+    let client = RemoteActorSystem::new(
+        config("client.test"),
+        Arc::new(Controlled(State::new(false))),
+    )
+    .unwrap();
+    server.start().await.unwrap();
+    client.start().await.unwrap();
+    client
+        .connect(&parrot_remote::NodeAddr::tcp(
+            "target.test",
+            server.local_addr().unwrap(),
+        ))
+        .await
+        .unwrap();
+    // Accept registration can follow the connect receipt.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.component_peer("client.test").is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let conn = server
+        .links_snapshot()
+        .await
+        .into_iter()
+        .find(|(n, _, _)| n == "client.test")
+        .unwrap()
+        .1;
+    let address = ComponentAddress {
+        node: "target.test".into(),
+        component: "reader".into(),
+        generation: [7; 16],
+        path: ALIAS.into(),
+    };
+    let alias = address.connect(&client).unwrap();
+    let short = Duration::from_millis(250);
+    let (ask, tell, ()) = tokio::join!(
+        alias.ask(Box::new(Query(1)), short),
+        alias.tell(Box::new(Query(2)), short),
+        state.entered(2)
+    );
+    assert!(matches!(
+        ask,
+        Err(parrot_api::errors::ActorError::TimeoutDetail(_))
+    ));
+    assert!(matches!(
+        tell,
+        Err(parrot_api::errors::ActorError::TimeoutDetail(_))
+    ));
+    drain.close();
+    client.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), drain.wait())
+            .await
+            .is_err()
+    );
+    assert_eq!(state.active.load(Ordering::SeqCst), 2);
+    state.release.add_permits(1);
+    assert!(tokio::time::timeout(Duration::from_secs(5), drain.wait())
+        .await
+        .unwrap());
+    state.drained().await;
+    server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

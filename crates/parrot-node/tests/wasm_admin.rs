@@ -807,6 +807,17 @@ async fn exercise_component_wire(
             .unwrap(),
     };
     assert_eq!(local_target, wire.target);
+    let denied_local = source
+        .bind_wire(ComponentWire {
+            target: wire.source.clone(),
+            ..wire.clone()
+        })
+        .await;
+    assert!(
+        matches!(&denied_local, Err(parrot_remote::RemoteError::AdminRejected { detail, .. })
+        if detail.contains("target actor ACL denies the source node")),
+        "{denied_local:?}"
+    );
     let read = || {
         Box::new(WasmAsk {
             type_key: "counter".into(),
