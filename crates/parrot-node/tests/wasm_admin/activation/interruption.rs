@@ -1,26 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+pub(super) use crate::blocked_output::full_output;
 use parrot_app::orchestrator::{AppSupervisor, MemStateStore, SystemClock};
 use parrot_remote::component_instance::ComponentWiring;
-use std::{collections::BTreeMap, io::Write, os::fd::OwnedFd, os::unix::net::UnixStream};
-
-// Keep the controller blocked when it reports the first remote publication.
-// No production delay, signal handler or test-specific environment is used.
-pub(super) fn full_output() -> (UnixStream, std::process::Stdio) {
-    let (reader, mut writer) = UnixStream::pair().unwrap();
-    writer.set_nonblocking(true).unwrap();
-    for bytes in [&[0u8; 4096][..], &[0u8][..]] {
-        loop {
-            match writer.write(bytes) {
-                Ok(n) => assert!(n > 0),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("fill output socket: {e}"),
-            }
-        }
-    }
-    writer.set_nonblocking(false).unwrap();
-    (reader, OwnedFd::from(writer).into())
-}
+use std::collections::BTreeMap;
 
 pub(super) async fn exercise(
     binary: &std::ffi::OsStr,

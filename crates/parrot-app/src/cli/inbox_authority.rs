@@ -80,7 +80,10 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
 
 // An idle command may have a participant request in flight. Once this grant
 // lapses it must stop campaigning, even if no journal input ever arrives.
-async fn leadership_lost(election: &mut SingletonElection, epoch: u64) -> Result<(), Error> {
+pub(super) async fn leadership_lost(
+    election: &mut SingletonElection,
+    epoch: u64,
+) -> Result<(), Error> {
     while let Some(grant) = election.current().filter(|g| g.epoch == epoch) {
         tokio::select! {
             result = election.changed() => result?,
@@ -113,31 +116,9 @@ async fn serve_journal(
     view: &SingletonLeaseView,
     epoch: u64,
 ) -> Result<(), Error> {
-    let current = || {
-        view.current()
-            .filter(|g| g.epoch == epoch)
-            .ok_or("cohort leadership lost")
-    };
-    let OwnershipStatus::Applied {
-        outcome:
-            OwnershipOutcome::ValueObserved {
-                ownership: Some(owner),
-                value,
-            },
-        ..
-    } = directory.read_value(resource, RPC).await?
-    else {
-        return Err("missing cohort authority".into());
-    };
-    if owner.holder.as_deref() != Some(holder)
-        || !(epoch..=current()?.revision).contains(&owner.generation)
-    {
-        return Err("cohort authority changed during election".into());
-    }
-    let mut revision = value.as_ref().map(|v| v.revision);
-    let journal: Option<Value> = value
-        .map(|v| serde_json::from_slice(&v.value))
-        .transpose()?;
+    let (mut register, initial) =
+        ElectedRegister::load(directory, resource, holder, view.clone(), epoch).await?;
+    let journal: Option<Value> = initial.map(|v| serde_json::from_slice(&v)).transpose()?;
     reply(json!({"epoch":epoch,"journal":journal,"max_value_bytes":MAX_VALUE_BYTES}))?;
     let mut reader = BufReader::new(journal_input()?);
     loop {
@@ -153,6 +134,78 @@ async fn serve_journal(
             return Err("replicated cohort journal exceeds Directory register capacity".into());
         }
         let _: serde_json::Map<String, Value> = serde_json::from_slice(&line)?;
+        let revision = register.save(line).await?;
+        reply(json!({"saved":revision}))?;
+    }
+    Ok(())
+}
+
+pub(super) struct ElectedRegister {
+    directory: OwnershipClusterClient,
+    resource: String,
+    holder: String,
+    view: SingletonLeaseView,
+    epoch: u64,
+    revision: Option<u64>,
+}
+
+impl ElectedRegister {
+    pub(super) async fn load(
+        directory: OwnershipClusterClient,
+        resource: &str,
+        holder: &str,
+        view: SingletonLeaseView,
+        epoch: u64,
+    ) -> Result<(Self, Option<Vec<u8>>), Error> {
+        let OwnershipStatus::Applied {
+            outcome:
+                OwnershipOutcome::ValueObserved {
+                    ownership: Some(owner),
+                    value,
+                },
+            ..
+        } = directory.read_value(resource, RPC).await?
+        else {
+            return Err("missing cohort authority".into());
+        };
+        let grant = view
+            .current()
+            .filter(|g| g.epoch == epoch)
+            .ok_or("cohort leadership lost")?;
+        if owner.holder.as_deref() != Some(holder)
+            || !(epoch..=grant.revision).contains(&owner.generation)
+        {
+            return Err("cohort authority changed during election".into());
+        }
+        let revision = value.as_ref().map(|v| v.revision);
+        Ok((
+            Self {
+                directory,
+                resource: resource.into(),
+                holder: holder.into(),
+                view,
+                epoch,
+                revision,
+            },
+            value.map(|v| v.value.to_vec()),
+        ))
+    }
+    pub(super) async fn save(&mut self, line: Vec<u8>) -> Result<u64, Error> {
+        if line.len() > MAX_VALUE_BYTES {
+            return Err("journal exceeds Directory register capacity".into());
+        }
+        let directory = &self.directory;
+        let resource = self.resource.as_str();
+        let holder = self.holder.as_str();
+        let epoch = self.epoch;
+        let revision = self.revision;
+        let current = || {
+            self.view
+                .current()
+                .filter(|g| g.epoch == epoch)
+                .ok_or("cohort leadership lost")
+        };
+        current()?;
         if let Some(prior) = revision {
             directory.retire_write_windows(resource, prior, RPC).await?;
         }
@@ -193,8 +246,7 @@ async fn serve_journal(
         })
         .await??;
         current()?;
-        revision = Some(value.revision);
-        reply(json!({"saved":value.revision}))?;
+        self.revision = Some(value.revision);
+        Ok(value.revision)
     }
-    Ok(())
 }

@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
 #[cfg(unix)]
 mod journal;
+#[cfg(unix)]
+mod quorum;
 
 pub(super) struct Controller;
 
@@ -23,7 +25,7 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <confirmed-stage-directory> and accepts --release-routes <routes-toml>; journal is optional for stage and retire)";
+const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <directory> or --directory-journal <settings-toml> and accepts --release-routes <routes-toml>; stage and retire may also use a journal)";
 
 async fn load_inventory(path: PathBuf) -> Result<BTreeMap<String, ObservedNode>, Error> {
     let inventory: BTreeMap<String, ObservedNode> =
@@ -131,6 +133,8 @@ pub(super) async fn execute(
     #[cfg(unix)]
     let mut journal_dir = None;
     #[cfg(unix)]
+    let mut directory_journal = None;
+    #[cfg(unix)]
     let mut routes_path = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -141,8 +145,20 @@ pub(super) async fn execute(
                 routes_path = Some(next_path(&mut args, "--release-routes")?)
             }
             #[cfg(unix)]
-            Some("--journal") if !matches!(command, Command::Deploy) && journal_dir.is_none() => {
+            Some("--journal")
+                if !matches!(command, Command::Deploy)
+                    && journal_dir.is_none()
+                    && directory_journal.is_none() =>
+            {
                 journal_dir = Some(next_path(&mut args, "--journal")?)
+            }
+            #[cfg(unix)]
+            Some("--directory-journal")
+                if !matches!(command, Command::Deploy)
+                    && directory_journal.is_none()
+                    && journal_dir.is_none() =>
+            {
+                directory_journal = Some(next_path(&mut args, "--directory-journal")?)
             }
             Some("--manifest") if manifest.is_none() => {
                 manifest = Some(next_path(&mut args, "--manifest")?)
@@ -157,8 +173,9 @@ pub(super) async fn execute(
         }
     }
     #[cfg(unix)]
-    if matches!(command, Command::Activate) && journal_dir.is_none() {
-        return Err("activate requires --journal <confirmed-stage-directory>".into());
+    if matches!(command, Command::Activate) && journal_dir.is_none() && directory_journal.is_none()
+    {
+        return Err("activate requires --journal or --directory-journal".into());
     }
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
     let config = parrot_config::ParrotConfig::builder()
@@ -227,142 +244,168 @@ pub(super) async fn execute(
     let remote = RemoteActorSystem::new(config.with_seeds(vec![]), Arc::new(Controller))?;
     let outcome: Result<(), Error> = async {
         remote.start().await?;
-        for (node, addresses) in endpoints {
-            let mut last_error = None;
-            for address in addresses {
-                match tokio::time::timeout(Duration::from_secs(10), remote.connect(&address)).await
-                {
-                    Ok(Ok(())) => {
-                        last_error = None;
-                        break;
-                    }
-                    Ok(Err(error)) => last_error = Some(error.to_string()),
-                    Err(_) => last_error = Some("connection timeout".into()),
-                }
-            }
-            if let Some(error) = last_error {
-                return Err(format!("connect to {node}: {error}").into());
-            }
-        }
-        if matches!(command, Command::Stage) {
-            #[cfg(unix)]
-            let attempt = journal.as_ref().map(journal::Journal::attempt);
-            #[cfg(not(unix))]
-            let attempt = None;
-            let _staged = supervisor
-                .stage_attempt(&remote, &inventory, attempt)
-                .await?;
-            #[cfg(unix)]
-            if let Some(mut journal) = journal.take() {
-                tokio::task::spawn_blocking(move || journal.confirm(_staged.generations)).await??;
-            }
-            println!(
-                "staged candidate {} {}",
-                supervisor.desired().name,
-                supervisor.desired().version
-            );
-            return Ok(());
-        }
         #[cfg(unix)]
-        if matches!(command, Command::Activate) {
-            let journal = journal.as_mut().ok_or("missing activation journal")?;
-            let generations = journal.confirmed_generations()?.clone();
-            let addresses = supervisor
-                .activate_with_journal(
-                    &remote,
-                    &inventory,
-                    journal.attempt().0,
-                    &generations,
-                    Some(journal),
-                    release.as_ref().map(|(routes, _)| routes),
-                )
-                .await?;
-            let mut entries = BTreeMap::new();
-            for (alias, binding) in &addresses {
-                let spec = supervisor
-                    .desired()
-                    .component(&binding.component)
-                    .ok_or("unknown source in wiring receipt")?;
-                let peer = remote.component_peer(&binding.node)?;
-                match peer
-                    .resolve_instance(supervisor.deploy_payload(spec)?, &binding.path)
-                    .await
-                {
-                    Ok(entry) if generations.get(&binding.component) == Some(&entry.generation) => {
-                        entries.insert(alias, entry);
+        let election = if let Some(path) = directory_journal {
+            let (replicated, election, epoch) =
+                quorum::open(&path, &remote, supervisor.desired(), &inventory, &command).await?;
+            journal = Some(replicated);
+            Some((election, epoch))
+        } else {
+            None
+        };
+        let operation = async {
+            for (node, addresses) in endpoints {
+                let mut last_error = None;
+                for address in addresses {
+                    match tokio::time::timeout(Duration::from_secs(10), remote.connect(&address))
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            last_error = None;
+                            break;
+                        }
+                        Ok(Err(error)) => last_error = Some(error.to_string()),
+                        Err(_) => last_error = Some("connection timeout".into()),
                     }
-                    Ok(_) => {
-                        return Err(format!(
-                            "{} changed during entrypoint resolution",
-                            binding.component
-                        )
-                        .into())
-                    }
-                    Err(parrot_remote::RemoteError::AdminRejected {
-                        code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
-                        ..
-                    }) => (),
-                    Err(error) => return Err(error.into()),
+                }
+                if let Some(error) = last_error {
+                    return Err(format!("connect to {node}: {error}").into());
                 }
             }
-            journal.finish_activation()?;
-            println!("wiring {}", serde_json::to_string(&addresses)?);
-            println!("entrypoints {}", serde_json::to_string(&entries)?);
-            println!(
-                "activated candidate {} {}",
-                supervisor.desired().name,
-                supervisor.desired().version
-            );
-            return Ok(());
-        }
-        if matches!(command, Command::Retire) {
-            #[cfg(unix)]
-            let generations = journal
-                .as_ref()
-                .map(journal::Journal::confirmed_generations)
-                .transpose()?;
-            #[cfg(not(unix))]
-            let generations = None;
-            let retired = supervisor
-                .retire_generations(&remote, &inventory, Duration::from_secs(5), generations)
-                .await?;
-            for (component, node, count) in retired {
-                println!("retired {component} on {node} ({count} instances)");
-            }
-            println!(
-                "confirmed retirement for {} {}",
-                supervisor.desired().name,
-                supervisor.desired().version
-            );
-            return Ok(());
-        }
-        for _ in 0..=supervisor.desired().components.len() {
-            let (pass, addresses) = supervisor
-                .reconcile_remote_with_wiring(&remote, &inventory)
-                .await?;
-            if pass.converged {
-                if !addresses.is_empty() {
-                    println!("wiring {}", serde_json::to_string(&addresses)?);
+            if matches!(command, Command::Stage) {
+                #[cfg(unix)]
+                let attempt = journal.as_ref().map(journal::Journal::attempt);
+                #[cfg(not(unix))]
+                let attempt = None;
+                let _staged = supervisor
+                    .stage_attempt(&remote, &inventory, attempt)
+                    .await?;
+                #[cfg(unix)]
+                if let Some(journal) = &mut journal {
+                    journal.confirm(_staged.generations).await?;
                 }
                 println!(
-                    "confirmed desired components for {} {}",
+                    "staged candidate {} {}",
                     supervisor.desired().name,
                     supervisor.desired().version
                 );
                 return Ok(());
             }
-            let mut deployed = false;
-            for action in &pass.actions {
-                if let ReconcileAction::Deploy { comp, node } = action {
-                    println!("deployed {comp} on {node}");
-                    deployed = true;
+            #[cfg(unix)]
+            if matches!(command, Command::Activate) {
+                let journal = journal.as_mut().ok_or("missing activation journal")?;
+                let generations = journal.confirmed_generations()?.clone();
+                let addresses = supervisor
+                    .activate_with_journal(
+                        &remote,
+                        &inventory,
+                        journal.attempt().0,
+                        &generations,
+                        Some(journal),
+                        release.as_ref().map(|(routes, _)| routes),
+                    )
+                    .await?;
+                let mut entries = BTreeMap::new();
+                for (alias, binding) in &addresses {
+                    let spec = supervisor
+                        .desired()
+                        .component(&binding.component)
+                        .ok_or("unknown source in wiring receipt")?;
+                    let peer = remote.component_peer(&binding.node)?;
+                    match peer
+                        .resolve_instance(supervisor.deploy_payload(spec)?, &binding.path)
+                        .await
+                    {
+                        Ok(entry)
+                            if generations.get(&binding.component) == Some(&entry.generation) =>
+                        {
+                            entries.insert(alias, entry);
+                        }
+                        Ok(_) => {
+                            return Err(format!(
+                                "{} changed during entrypoint resolution",
+                                binding.component
+                            )
+                            .into())
+                        }
+                        Err(parrot_remote::RemoteError::AdminRejected {
+                            code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                            ..
+                        }) => (),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                journal.finish_activation().await?;
+                println!("wiring {}", serde_json::to_string(&addresses)?);
+                println!("entrypoints {}", serde_json::to_string(&entries)?);
+                println!(
+                    "activated candidate {} {}",
+                    supervisor.desired().name,
+                    supervisor.desired().version
+                );
+                return Ok(());
+            }
+            if matches!(command, Command::Retire) {
+                #[cfg(unix)]
+                if let Some(j) = &mut journal {
+                    j.begin_retirement().await?;
+                }
+                #[cfg(unix)]
+                let generations = journal
+                    .as_ref()
+                    .map(journal::Journal::confirmed_generations)
+                    .transpose()?;
+                #[cfg(not(unix))]
+                let generations = None;
+                let retired = supervisor
+                    .retire_generations(&remote, &inventory, Duration::from_secs(5), generations)
+                    .await?;
+                for (component, node, count) in retired {
+                    println!("retired {component} on {node} ({count} instances)");
+                }
+                println!(
+                    "confirmed retirement for {} {}",
+                    supervisor.desired().name,
+                    supervisor.desired().version
+                );
+                return Ok(());
+            }
+            for _ in 0..=supervisor.desired().components.len() {
+                let (pass, addresses) = supervisor
+                    .reconcile_remote_with_wiring(&remote, &inventory)
+                    .await?;
+                if pass.converged {
+                    if !addresses.is_empty() {
+                        println!("wiring {}", serde_json::to_string(&addresses)?);
+                    }
+                    println!(
+                        "confirmed desired components for {} {}",
+                        supervisor.desired().name,
+                        supervisor.desired().version
+                    );
+                    return Ok(());
+                }
+                let mut deployed = false;
+                for action in &pass.actions {
+                    if let ReconcileAction::Deploy { comp, node } = action {
+                        println!("deployed {comp} on {node}");
+                        deployed = true;
+                    }
+                }
+                if !deployed {
+                    return Err(format!("remote deployment pending: {:?}", pass.actions).into());
                 }
             }
-            if !deployed {
-                return Err(format!("remote deployment pending: {:?}", pass.actions).into());
-            }
+            Err("remote deployment did not stabilize within its dependency passes".into())
+        };
+        #[cfg(unix)]
+        if let Some((mut election, epoch)) = election {
+            return tokio::select! { biased;
+                lost = super::inbox_authority::leadership_lost(&mut election, epoch) => lost,
+                result = operation => result,
+            };
         }
-        Err("remote deployment did not stabilize within its dependency passes".into())
+        operation.await
     }
     .await;
     let shutdown = remote.shutdown().await;

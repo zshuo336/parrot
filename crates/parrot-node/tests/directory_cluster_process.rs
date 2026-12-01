@@ -23,12 +23,18 @@ use parrot_remote::{
 use std::{net::TcpListener, path::Path, sync::Arc, time::Duration};
 #[path = "directory_cluster_process/automatic.rs"]
 mod automatic;
+#[cfg(feature = "wasm")]
+#[path = "support/blocked_output.rs"]
+mod blocked_output;
 #[path = "directory_cluster_process/inbox_controller.rs"]
 mod inbox_controller;
 #[path = "directory_cluster_process/membership.rs"]
 mod membership;
 #[path = "support/partition.rs"]
 mod network_partition;
+#[cfg(feature = "wasm")]
+#[path = "directory_cluster_process/release_controller.rs"]
+mod release_controller;
 #[path = "directory_cluster_process/route_partition.rs"]
 mod route_partition;
 #[path = "directory_cluster_process/singleton.rs"]

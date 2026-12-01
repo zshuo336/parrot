@@ -66,11 +66,14 @@ impl ReleaseRoutes {
     }
 }
 
+#[async_trait::async_trait]
 pub(crate) trait ActivationJournal {
     fn pending_source(&self, component: &str) -> bool;
     fn ordered(&self) -> bool;
-    fn decide(&mut self, groups: &BTreeMap<&str, Vec<ComponentWiring>>)
-        -> Result<[u8; 16], String>;
+    async fn decide(
+        &mut self,
+        groups: &BTreeMap<&str, Vec<ComponentWiring>>,
+    ) -> Result<[u8; 16], String>;
     fn published(&self, node: &str) -> Result<(), String>;
 }
 
@@ -478,7 +481,7 @@ impl AppSupervisor {
             }
         }
         if let Some(journal) = journal.filter(|_| barrier) {
-            let decision = journal.decide(&prepared)?;
+            let decision = journal.decide(&prepared).await?;
             for (node, sources) in &prepared {
                 self.require_current()?;
                 peers[node]

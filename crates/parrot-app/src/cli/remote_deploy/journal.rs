@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 
 type Generations = BTreeMap<String, [u8; 16]>;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     plan: [u8; 32],
@@ -18,9 +18,11 @@ struct Record {
     activation: Option<Decision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retiring: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Decision {
     id: [u8; 16],
@@ -29,9 +31,13 @@ struct Decision {
 }
 
 pub(super) struct Journal {
-    directory: PathBuf,
     record: Record,
-    _lock: File,
+    storage: Storage,
+}
+
+enum Storage {
+    File { directory: PathBuf, _lock: File },
+    Directory(Box<super::super::inbox_authority::ElectedRegister>),
 }
 
 impl Journal {
@@ -56,6 +62,7 @@ impl Journal {
                 generations: None,
                 activation: None,
                 activation_sequence: None,
+                retiring: None,
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err("missing candidate journal".into());
@@ -65,25 +72,98 @@ impl Journal {
         if record.plan != plan {
             return Err("candidate journal belongs to a different deployment plan".into());
         }
+        if staging {
+            Self::write_file(&directory, &record)?;
+            File::open(
+                directory
+                    .parent()
+                    .ok_or("journal requires a parent directory")?,
+            )?
+            .sync_all()?;
+        }
         let journal = Self {
-            directory,
             record,
-            _lock: lock,
+            storage: Storage::File {
+                directory,
+                _lock: lock,
+            },
         };
         if !staging {
             journal.confirmed_generations()?;
-            return Ok(journal);
         }
-        // Also establishes durability if an earlier process exited after rename.
-        journal.persist()?;
-        File::open(
-            journal
-                .directory
-                .parent()
-                .ok_or("journal requires a parent directory")?,
-        )?
-        .sync_all()?;
         Ok(journal)
+    }
+
+    pub(super) async fn replicated(
+        register: super::super::inbox_authority::ElectedRegister,
+        bytes: Option<Vec<u8>>,
+        plan: [u8; 32],
+        manifest: &crate::AppManifest,
+        command: &super::Command,
+    ) -> Result<Self, Error> {
+        let staging = matches!(command, super::Command::Stage);
+        let record = match bytes {
+            Some(data) => serde_json::from_slice::<Record>(&data)?,
+            None if staging => Record {
+                plan,
+                attempt: *uuid::Uuid::new_v4().as_bytes(),
+                generations: None,
+                activation: None,
+                activation_sequence: None,
+                retiring: None,
+            },
+            None => return Err("missing candidate journal in Directory".into()),
+        };
+        if record.plan != plan {
+            return Err("Directory journal belongs to a different deployment plan".into());
+        }
+        if record.retiring == Some(true) && !matches!(command, super::Command::Retire) {
+            return Err("Directory release is retiring".into());
+        }
+        let mut journal = Self {
+            record,
+            storage: Storage::Directory(Box::new(register)),
+        };
+        if staging {
+            // Bound the largest future JSON record before creating any remote component.
+            let generations = manifest
+                .components
+                .iter()
+                .map(|c| (c.name.clone(), [255; 16]))
+                .collect();
+            let largest = Record {
+                plan: [255; 32],
+                attempt: [255; 16],
+                generations: Some(generations),
+                retiring: Some(true),
+                activation_sequence: Some(u64::MAX),
+                activation: Some(Decision {
+                    id: [255; 16],
+                    digest: [255; 32],
+                    sources: manifest.components.iter().map(|c| c.name.clone()).collect(),
+                }),
+            };
+            if serde_json::to_vec(&largest)?.len()
+                > parrot_remote::roles::directory::ownership::MAX_VALUE_BYTES
+            {
+                return Err("release exceeds Directory journal capacity".into());
+            }
+            journal.persist().await?;
+        } else {
+            journal.confirmed_generations()?;
+        }
+        Ok(journal)
+    }
+
+    pub async fn begin_retirement(&mut self) -> Result<(), Error> {
+        if self.has_pending_activation() {
+            return Err("finish the pending activation before retiring this release".into());
+        }
+        if matches!(self.storage, Storage::Directory(_)) && self.record.retiring != Some(true) {
+            self.record.retiring = Some(true);
+            self.persist().await?;
+        }
+        Ok(())
     }
 
     pub fn attempt(&self) -> ([u8; 16], bool) {
@@ -101,7 +181,7 @@ impl Journal {
         self.record.activation.is_some()
     }
 
-    pub fn confirm(&mut self, actual: Generations) -> Result<(), Error> {
+    pub async fn confirm(&mut self, actual: Generations) -> Result<(), Error> {
         if let Some(expected) = &self.record.generations {
             if expected != &actual {
                 return Err("confirmed candidate generations have changed".into());
@@ -109,26 +189,41 @@ impl Journal {
             return Ok(());
         }
         self.record.generations = Some(actual);
-        self.persist()
+        self.persist().await
     }
 
-    pub fn finish_activation(&mut self) -> Result<(), Error> {
+    pub async fn finish_activation(&mut self) -> Result<(), Error> {
         if self.record.activation.take().is_some() {
-            self.persist()?;
+            self.persist().await?;
         }
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), Error> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer(&mut file, &self.record)?;
+    async fn persist(&mut self) -> Result<(), Error> {
+        match &mut self.storage {
+            Storage::Directory(register) => {
+                register.save(serde_json::to_vec(&self.record)?).await?;
+                Ok(())
+            }
+            Storage::File { directory, .. } => {
+                let directory = directory.clone();
+                let record = self.record.clone();
+                tokio::task::spawn_blocking(move || Self::write_file(&directory, &record)).await?
+            }
+        }
+    }
+
+    fn write_file(directory: &std::path::Path, record: &Record) -> Result<(), Error> {
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut file, record)?;
         file.as_file().sync_all()?;
-        file.persist(self.directory.join("stage.json"))?;
-        File::open(&self.directory)?.sync_all()?;
+        file.persist(directory.join("stage.json"))?;
+        File::open(directory)?.sync_all()?;
         Ok(())
     }
 }
 
+#[async_trait::async_trait]
 impl crate::orchestrator::ActivationJournal for Journal {
     fn pending_source(&self, component: &str) -> bool {
         self.record
@@ -137,9 +232,11 @@ impl crate::orchestrator::ActivationJournal for Journal {
             .is_some_and(|a| a.sources.contains(component))
     }
     fn ordered(&self) -> bool {
-        self.record.activation_sequence.is_some() || self.record.activation.is_some()
+        matches!(self.storage, Storage::Directory(_))
+            || self.record.activation_sequence.is_some()
+            || self.record.activation.is_some()
     }
-    fn decide(
+    async fn decide(
         &mut self,
         groups: &BTreeMap<&str, Vec<parrot_remote::component_instance::ComponentWiring>>,
     ) -> Result<[u8; 16], String> {
@@ -174,7 +271,7 @@ impl crate::orchestrator::ActivationJournal for Journal {
             return Err("resolved wiring differs from the pending activation decision".into());
         }
         let id = decision.id;
-        self.persist().map_err(|e| e.to_string())?;
+        self.persist().await.map_err(|e| e.to_string())?;
         Ok(id)
     }
     fn published(&self, node: &str) -> Result<(), String> {
