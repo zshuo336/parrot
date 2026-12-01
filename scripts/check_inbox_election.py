@@ -47,6 +47,7 @@ def stop(process):
 
 
 def exercise(root, binary):
+    exchange = os.environ.get("PARROT_CROSS_HOST_EXCHANGE")
     coordinator = Path(__file__).resolve().parents[1] / "tools/migrate_inbox_cohort.py"
     wrapper = root / "test-runner"
     shutil.copyfile(__file__, wrapper)
@@ -68,6 +69,9 @@ def exercise(root, binary):
     env = {**os.environ, "ELECTION_ROOT": str(root), "ELECTION_APP": str(binary)}
 
     def invoke(action, who, cfg):
+        if exchange and action == "publish" and who == "primary":
+            return subprocess.Popen([sys.executable, __file__, "external-primary", exchange, str(root)],
+                start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return subprocess.Popen([*base, action, "--controller-config", str(root / (cfg + ".toml"))],
             cwd=root / who, start_new_session=True, env={**env, "CANDIDATE": who},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -107,8 +111,13 @@ def exercise(root, binary):
         time.sleep(1)
         assert not (root/"claimed").exists() and backup.poll() is None
         # Stop renewal without releasing the delayed participant process.
-        helper = int((root/"primary.pid").read_text())
-        os.kill(helper, signal.SIGSTOP)
+        helper = None
+        if exchange:
+            (Path(exchange) / "disconnect").touch()
+            wait_for((Path(exchange) / "disconnected").exists)
+        else:
+            helper = int((root/"primary.pid").read_text())
+            os.kill(helper, signal.SIGSTOP)
         try:
             for name in plan:
                 (root/name/"transfers.json").unlink()
@@ -116,7 +125,11 @@ def exercise(root, binary):
             assert backup.poll() is None, backup.communicate()
             new_term = json.loads((root/"second/target/group.json").read_text())["target_control"]["epoch"]
             assert new_term > primary_term
-            os.kill(helper, signal.SIGCONT)
+            if helper is not None:
+                os.kill(helper, signal.SIGCONT)
+            else:
+                (Path(exchange) / "backup-claimed").touch()
+                wait_for((Path(exchange) / "reconnected").exists)
             (root/"deliver").touch()
             _, err = primary.communicate(timeout=10)
             assert primary.returncode and "stale or missing inbox controller" in err, err
@@ -130,7 +143,7 @@ def exercise(root, binary):
             assert (root/"second/target/live/orders/inbox.state").is_file()
             print(f"controller epochs {primary_term} -> {new_term}; delayed publication and unversioned replay refused")
         finally:
-            if primary.poll() is None:
+            if helper is not None and primary.poll() is None:
                 try:
                     os.kill(helper, signal.SIGCONT)
                 except ProcessLookupError:
@@ -140,5 +153,14 @@ def exercise(root, binary):
 if __name__ == "__main__":
     if Path(sys.argv[0]).name == "test-runner":
         runner()
+    elif sys.argv[1] == "external-primary":
+        exchange = Path(sys.argv[2])
+        (exchange / "fixture").write_text(sys.argv[3])
+        result = exchange / "primary-result.json"
+        wait_for(result.exists, timeout=100)
+        code, out, err = json.loads(result.read_text())
+        sys.stdout.write(out)
+        sys.stderr.write(err)
+        sys.exit(code)
     else:
         exercise(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
