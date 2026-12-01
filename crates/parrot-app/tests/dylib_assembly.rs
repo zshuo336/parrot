@@ -73,6 +73,10 @@ mod enabled {
     mod lifecycle {
         include!("dylib_assembly/lifecycle.rs");
     }
+    #[cfg(target_os = "linux")]
+    mod resource_cycles {
+        include!("dylib_assembly/resource_cycles.rs");
+    }
     mod guest_lifecycle {
         include!("dylib_assembly/guest_lifecycle.rs");
     }
@@ -1618,13 +1622,25 @@ mod enabled {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    struct UnloadProbe(Arc<[std::sync::atomic::AtomicU64; 9]>);
+    struct UnloadProbe(Arc<[std::sync::atomic::AtomicU64; 10]>);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl UnloadProbe {
-        fn new(setup: &mut Setup, block_constructor: bool) -> Self {
+        fn state(block_constructor: bool) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             let probe = Self(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
             probe.0[1].store(u64::from(!block_constructor), Ordering::SeqCst);
+            probe
+        }
+        fn config(&self) -> toml::Table {
+            let mut config = toml::Table::new();
+            config.insert(
+                "probe_address".into(),
+                toml::Value::Integer(i64::try_from(self.0.as_ptr() as usize).unwrap()),
+            );
+            config
+        }
+        fn new(setup: &mut Setup, block_constructor: bool) -> Self {
+            let probe = Self::state(block_constructor);
             let image = setup
                 .temp
                 .path()
@@ -1664,11 +1680,7 @@ mod enabled {
                 ThreadPropsSpawner::new(setup.engine.clone()).with_trusted_dylib(&digest)
             }
             .unwrap();
-            setup.config.clear();
-            setup.config.insert(
-                "probe_address".into(),
-                toml::Value::Integer(i64::try_from(probe.0.as_ptr() as usize).unwrap()),
-            );
+            setup.config = probe.config();
             probe
         }
         fn value(&self, slot: usize) -> u64 {
