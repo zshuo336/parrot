@@ -129,3 +129,75 @@ fn rejected_invalid_or_oversized_conversion_preserves_the_committed_file() {
         assert_eq!(&store.saved.state[..], b"v1:old");
     }
 }
+
+#[test]
+fn transfer_resumes_installed_but_unpublished_state_and_preserves_retired_streams() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let limits = InboxLimits::default();
+    let (mut store, _) = Store::open(
+        src.path().into(),
+        "node".into(),
+        "/orders".into(),
+        Some(Bytes::from_static(b"v1:old")),
+        limits,
+    )
+    .unwrap();
+    let stream = ("writer".to_owned(), "first".to_owned());
+    store.saved.streams.insert(stream.clone(), 1);
+    store.saved.revision = 1;
+    store
+        .retire(&[StreamRetirement {
+            source: stream.0.clone(),
+            session: stream.1.clone(),
+            through: 1,
+        }])
+        .unwrap();
+    let revision = store.saved.revision;
+    drop(store);
+
+    let id = transfer::prepare(dst.path()).unwrap();
+    let lock = dst.path().join(".parrot-inbox.lock");
+    let marker = std::fs::read(&lock).unwrap();
+    let (sealed, receipt) = transfer::seal(src.path(), id, "node", "/orders", limits).unwrap();
+    let accept = |schema| {
+        transfer::receive(
+            dst.path(),
+            &sealed,
+            &receipt,
+            "node",
+            "/orders",
+            schema,
+            limits,
+        )
+    };
+    let reject = InboxStateMigration {
+        validate: |_| Err("unsupported target".into()),
+        convert: |_| Err("unsupported target".into()),
+    };
+    assert!(accept(reject).is_err());
+    let main = dst.path().join("inbox.state");
+    assert!(!main.exists());
+    assert_eq!(std::fs::read(&lock).unwrap(), marker);
+    assert_eq!(accept(schema()).unwrap(), revision);
+    let expected = std::fs::read(&main).unwrap();
+    // Reconstruct the two durable boundaries before clearing the preparation marker.
+    std::fs::write(&lock, &marker).unwrap();
+    std::fs::remove_file(&main).unwrap();
+    assert_eq!(accept(schema()).unwrap(), revision);
+    assert_eq!(std::fs::read(&main).unwrap(), expected);
+    std::fs::write(&lock, &marker).unwrap();
+    assert_eq!(accept(schema()).unwrap(), revision);
+    assert!(accept(reject).is_err());
+    assert_eq!(std::fs::read(&main).unwrap(), expected);
+    let (restored, _) = Store::open(
+        dst.path().into(),
+        "node".into(),
+        "/orders".into(),
+        None,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(&restored.saved.state[..], b"v2:old");
+    assert_eq!(restored.saved.retired.get(&stream), Some(&1));
+}

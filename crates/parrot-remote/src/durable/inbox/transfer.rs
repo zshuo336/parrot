@@ -189,6 +189,13 @@ pub fn receive(
                 "received snapshot binding or revision mismatch".into(),
             ));
         }
+        match std::panic::catch_unwind(|| (schema.validate)(&saved.state)) {
+            Ok(result) => result.map_err(InboxError::Invalid)?,
+            Err(payload) => {
+                drop_catching(payload);
+                return Err(InboxError::Panicked);
+            }
+        }
         owner.file.sync_all().map_err(storage)?;
         sync(dir)?;
         return Ok(revision);
