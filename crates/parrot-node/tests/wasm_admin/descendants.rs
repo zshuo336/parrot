@@ -157,6 +157,8 @@ artifact = { Props = { factory = "deploy.echo" } }
         manifest.clone().into_os_string(),
     ];
     manifest_wiring::deploy(&args).await.unwrap();
+    #[cfg(unix)]
+    super::recovery::exercise(&args, &temp.0, &node).await;
     node.thread
         .get_actor_ref("/user/tree")
         .unwrap()

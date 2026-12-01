@@ -21,6 +21,9 @@ mod descendants;
 mod manifest_wiring;
 #[path = "wasm_admin/staging.rs"]
 mod staging;
+#[cfg(unix)]
+#[path = "wasm_admin/recovery.rs"]
+mod recovery;
 
 struct Empty;
 #[async_trait::async_trait]

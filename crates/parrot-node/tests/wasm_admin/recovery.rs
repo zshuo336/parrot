@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::*;
+use parrot::thread::system::ThreadActorSystem;
+use parrot_api::{
+    errors::ActorError,
+    types::{ActorResult, BoxedFuture},
+};
+use parrot_node::{runtime::RunningNode, CounterActor, NGetTotal, NInc, NTotal};
+use std::{
+    ffi::OsString,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::Notify;
+
+static ENTERED: Notify = Notify::const_new();
+static RELEASE: Notify = Notify::const_new();
+static STARTS: AtomicUsize = AtomicUsize::new(0);
+
+fn gated(
+    engine: Arc<ThreadActorSystem>,
+    path: String,
+    _: Option<toml::Table>,
+) -> BoxedFuture<'static, ActorResult<BoxedActorRef>> {
+    Box::pin(async move {
+        let actor = engine
+            .spawn_at(CounterActor::default(), &path, None, Default::default())
+            .await
+            .map_err(|e| ActorError::InitializationError(e.to_string()))?;
+        if STARTS.fetch_add(1, Ordering::SeqCst) == 0 {
+            ENTERED.notify_one();
+            RELEASE.notified().await;
+        }
+        Ok(Box::new(actor) as BoxedActorRef)
+    })
+}
+parrot_api::message::inventory::submit! {
+    parrot_app::host::ThreadPropsFactory { name: "contract.gated-candidate", spawn: gated }
+}
+
+async fn run(args: &[OsString]) -> Result<(), String> {
+    if let Some(program) = std::env::var_os("PARROT_TEST_APP_BINARY") {
+        let output = tokio::process::Command::new(program)
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        return if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        };
+    }
+    parrot_app::cli::execute(args.to_vec())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub(super) async fn exercise(original: &[OsString; 7], dir: &Path, node: &RunningNode) {
+    let manifest = dir.join("recovery.toml");
+    let spec = r#"name = "recovery"
+version = "2.0.0"
+[[components]]
+name = "recovering"
+engine = "parrot"
+placement = { role = "primary" }
+artifact = { Props = { factory = "contract.gated-candidate" } }
+[[components]]
+name = "recovery-tail"
+engine = "parrot"
+deps = ["recovering"]
+placement = { role = "primary" }
+artifact = { Props = { factory = "deploy.echo" } }
+"#;
+    std::fs::write(&manifest, spec).unwrap();
+    let journal = dir.join("stage-journal");
+    std::fs::create_dir(&journal).unwrap();
+    let mut args = original.to_vec();
+    args[0] = "stage".into();
+    args[6] = manifest.clone().into_os_string();
+    args.extend(["--journal".into(), journal.clone().into_os_string()]);
+    let mut process = None;
+    let mut task = None;
+    if let Some(program) = std::env::var_os("PARROT_TEST_APP_BINARY") {
+        process = Some(
+            tokio::process::Command::new(program)
+                .args(&args)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        );
+    } else {
+        let args = args.clone();
+        task = Some(tokio::spawn(async move { run(&args).await }));
+    }
+    tokio::time::timeout(Duration::from_secs(20), ENTERED.notified())
+        .await
+        .unwrap();
+    assert!(run(&args).await.unwrap_err().contains("journal lock"));
+    let actor = node.thread.get_actor_ref("/user/recovering").unwrap();
+    actor.send(Box::new(NInc(37))).await.unwrap();
+    if let Some(mut child) = process {
+        child.kill().await.unwrap();
+        assert!(!child.wait().await.unwrap().success());
+    }
+    if let Some(task) = task {
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+    RELEASE.notify_one();
+    run(&args).await.unwrap();
+    let value = || async {
+        node.thread
+            .get_actor_ref("/user/recovering")
+            .unwrap()
+            .ask(Box::new(NGetTotal))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0
+    };
+    assert_eq!(value().await, 37);
+    run(&args).await.unwrap();
+    let mut foreign = args.clone();
+    let other = dir.join("foreign-journal");
+    std::fs::create_dir(&other).unwrap();
+    foreign[8] = other.into_os_string();
+    assert!(run(&foreign).await.unwrap_err().contains("already owned"));
+    std::fs::write(&manifest, spec.replace("2.0.0", "3.0.0")).unwrap();
+    assert!(run(&args)
+        .await
+        .unwrap_err()
+        .contains("different deployment plan"));
+    std::fs::write(&manifest, spec).unwrap();
+    let mut retire = args[..7].to_vec();
+    retire[0] = "retire".into();
+    let tail_only = spec
+        .replace(
+            &spec[spec.find("[[components]]").unwrap()..spec.rfind("[[components]]").unwrap()],
+            "",
+        )
+        .replace("deps = [\"recovering\"]", "");
+    std::fs::write(&manifest, tail_only).unwrap();
+    run(&retire).await.unwrap();
+    std::fs::write(&manifest, spec).unwrap();
+    assert!(run(&args).await.unwrap_err().contains("recovery-tail"));
+    assert_eq!(value().await, 37);
+    assert!(node.thread.get_actor_ref("/user/recovery-tail").is_none());
+    run(&retire).await.unwrap();
+    assert!(run(&args).await.unwrap_err().contains("recovering"));
+    assert!(node.thread.get_actor_ref("/user/recovering").is_none());
+    assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+}

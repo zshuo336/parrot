@@ -27,6 +27,9 @@ pub struct ComponentRetirement<'a> {
 }
 
 impl ComponentRetirement<'_> {
+    pub fn generation(&self) -> [u8; 16] {
+        self.generation
+    }
     /// Check that the full cohort associated with this receipt is still owned.
     pub async fn confirm(&self, expected: ComponentDeploy) -> Result<(), RemoteError> {
         if expected.name != self.name
@@ -394,11 +397,28 @@ impl ComponentPeer {
         &self,
         component: ComponentDeploy,
     ) -> Result<ComponentRetirement<'_>, RemoteError> {
+        self.stage_with_attempt(component, None).await
+    }
+    /// Replay an outstanding creation or inspect a completed operation. An
+    /// existing candidate must belong to the same attempt and specification.
+    pub async fn stage_with_attempt(
+        &self,
+        component: ComponentDeploy,
+        attempt: Option<([u8; 16], bool)>,
+    ) -> Result<ComponentRetirement<'_>, RemoteError> {
         let name = component.name.clone();
         let count = component.instances.instance_count();
-        let cmd = AdminCommandV2::StageComponent {
-            req_id: 0,
-            component,
+        let cmd = match attempt {
+            Some((attempt, inspect_only)) => AdminCommandV2::StageAttempt {
+                req_id: 0,
+                component,
+                attempt,
+                inspect_only,
+            },
+            None => AdminCommandV2::StageComponent {
+                req_id: 0,
+                component,
+            },
         };
         match self
             .system

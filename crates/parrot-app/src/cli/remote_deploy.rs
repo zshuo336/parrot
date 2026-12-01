@@ -8,6 +8,8 @@ use crate::{
 };
 use parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig, RemoteSecurity};
 use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
+#[cfg(unix)]
+mod journal;
 
 struct Controller;
 
@@ -18,7 +20,7 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>";
+const USAGE: &str = "usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (stage also accepts --journal <existing-directory> on Unix)";
 
 pub(super) enum Command {
     Deploy,
@@ -31,8 +33,14 @@ pub(super) async fn execute(
     command: Command,
 ) -> Result<(), Error> {
     let (mut manifest, mut config, mut inventory) = (None, None, None);
+    #[cfg(unix)]
+    let mut journal_dir = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
+            #[cfg(unix)]
+            Some("--journal") if matches!(command, Command::Stage) && journal_dir.is_none() => {
+                journal_dir = Some(next_path(&mut args, "--journal")?)
+            }
             Some("--manifest") if manifest.is_none() => {
                 manifest = Some(next_path(&mut args, "--manifest")?)
             }
@@ -79,6 +87,24 @@ pub(super) async fn execute(
     if endpoints.len() != inventory.len() {
         return Err("each inventory node needs a configured seed".into());
     }
+    #[cfg(unix)]
+    let mut journal = if let Some(dir) = journal_dir {
+        use sha2::{Digest, Sha256};
+        let RemoteSecurity::MutualTls { credentials, .. } = &config.security else {
+            unreachable!()
+        };
+        let input = serde_json::to_vec(&(
+            "parrot-stage-v1",
+            manifest.to_toml()?,
+            &inventory,
+            &config.node_id,
+            Sha256::digest(&credentials.ca_pem).to_vec(),
+        ))?;
+        let plan = Sha256::digest(input).into();
+        Some(tokio::task::spawn_blocking(move || journal::Journal::open(dir, plan)).await??)
+    } else {
+        None
+    };
     let mut supervisor = AppSupervisor::new(
         manifest,
         Arc::new(MemStateStore::default()),
@@ -105,9 +131,17 @@ pub(super) async fn execute(
             }
         }
         if matches!(command, Command::Stage) {
-            supervisor
-                .stage_remote_components(&remote, &inventory)
+            #[cfg(unix)]
+            let attempt = journal.as_ref().map(journal::Journal::attempt);
+            #[cfg(not(unix))]
+            let attempt = None;
+            let _generations = supervisor
+                .stage_attempt(&remote, &inventory, attempt)
                 .await?;
+            #[cfg(unix)]
+            if let Some(mut journal) = journal.take() {
+                tokio::task::spawn_blocking(move || journal.confirm(_generations)).await??;
+            }
             println!(
                 "staged candidate {} {}",
                 supervisor.desired().name,

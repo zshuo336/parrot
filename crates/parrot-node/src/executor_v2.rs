@@ -65,12 +65,27 @@ impl Instance {
     }
 }
 struct Deployment {
+    attempt: Option<[u8; 16]>,
     wires: BTreeMap<String, wiring::Binding>,
     command: ComponentDeploy,
     // One reservation through commit/failed cleanup; a redeploy gets a new token.
     generation: uuid::Uuid,
     committed: bool,
     instances: Vec<Instance>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum DeployMode {
+    Deploy,
+    Stage,
+    Attempt { id: [u8; 16], inspect_only: bool },
+}
+impl DeployMode {
+    fn attempt(self) -> Option<[u8; 16]> {
+        match self {
+            Self::Attempt { id, .. } => Some(id),
+            _ => None,
+        }
+    }
 }
 impl Deployment {
     fn root_for(&self, path: &str) -> Option<&Instance> {
@@ -422,20 +437,29 @@ impl NodeComponentExecutor {
         }
     }
 
-    async fn start_deployment(&self, req_id: u64, command: &ComponentDeploy, stage: bool) -> R {
+    async fn start_deployment(
+        &self,
+        req_id: u64,
+        command: &ComponentDeploy,
+        mode: DeployMode,
+    ) -> R {
         if let Err((code, detail)) = validate(command) {
             return failed_v2(req_id, code, detail);
         }
         let owner = self.clone();
         let command = command.clone();
-        let target = if stage { "node/stage" } else { "node/deploy" };
+        let target = if mode == DeployMode::Deploy {
+            "node/deploy"
+        } else {
+            "node/stage"
+        };
         self.owned(req_id, target, async move {
-            owner.deploy_owned(req_id, command, stage).await
+            owner.deploy_owned(req_id, command, mode).await
         })
         .await
     }
 
-    async fn deploy_owned(&self, req_id: u64, command: ComponentDeploy, stage: bool) -> R {
+    async fn deploy_owned(&self, req_id: u64, command: ComponentDeploy, mode: DeployMode) -> R {
         let _mutation = self
             .operation_locks(vec![command.name.clone()])
             .remove(0)
@@ -464,11 +488,14 @@ impl NodeComponentExecutor {
                 (
                     entry.committed && entry.command == command,
                     entry.instances.clone(),
+                    entry.attempt,
+                    entry.generation,
                 )
             })
         };
-        if let Some((same, instances)) = existing {
-            if stage {
+        if let Some((same, instances, attempt, generation)) = existing {
+            if mode == DeployMode::Stage || (mode.attempt().is_some() && mode.attempt() != attempt)
+            {
                 return failed_v2(
                     req_id,
                     v2_err::SPAWN_FAILED,
@@ -480,6 +507,13 @@ impl NodeComponentExecutor {
                 live &= instance.admits_business() && instance_alive(instance, None).await;
             }
             return if live {
+                if mode.attempt().is_some() {
+                    return R::ComponentGeneration {
+                        req_id,
+                        generation: *generation.as_bytes(),
+                        remaining: instances.len() as u32,
+                    };
+                }
                 R::Deployed {
                     req_id,
                     instances: instances.into_iter().map(|i| i.path).collect(),
@@ -487,6 +521,15 @@ impl NodeComponentExecutor {
             } else {
                 failed_v2(req_id, v2_err::SPAWN_FAILED, "component already owned with a different specification or unavailable instances; stop it before redeploying")
             };
+        }
+        if matches!(
+            mode,
+            DeployMode::Attempt {
+                inspect_only: true,
+                ..
+            }
+        ) {
+            return not_found(req_id, &command.name);
         }
         let paths = instance_paths(&command.name, command.instances);
         let generation = uuid::Uuid::new_v4();
@@ -525,6 +568,7 @@ impl NodeComponentExecutor {
             records.insert(
                 command.name.clone(),
                 Deployment {
+                    attempt: mode.attempt(),
                     wires: BTreeMap::new(),
                     command: command.clone(),
                     generation,
@@ -549,6 +593,7 @@ impl NodeComponentExecutor {
                 self.owner.records.lock().unwrap().insert(
                     command.name.clone(),
                     Deployment {
+                        attempt: mode.attempt(),
                         wires: BTreeMap::new(),
                         command,
                         generation,
@@ -556,7 +601,7 @@ impl NodeComponentExecutor {
                         instances,
                     },
                 );
-                if stage {
+                if mode != DeployMode::Deploy {
                     return R::ComponentGeneration {
                         req_id,
                         generation: *generation.as_bytes(),
@@ -575,6 +620,7 @@ impl NodeComponentExecutor {
                     records.insert(
                         command.name.clone(),
                         Deployment {
+                            attempt: mode.attempt(),
                             wires: BTreeMap::new(),
                             command,
                             generation,
@@ -1217,10 +1263,22 @@ impl ComponentExecutor for NodeComponentExecutor {
         .await
     }
     async fn deploy(&self, req_id: u64, command: &ComponentDeploy) -> R {
-        self.start_deployment(req_id, command, false).await
+        self.start_deployment(req_id, command, DeployMode::Deploy)
+            .await
     }
     async fn stage(&self, req_id: u64, command: &ComponentDeploy) -> R {
-        self.start_deployment(req_id, command, true).await
+        self.start_deployment(req_id, command, DeployMode::Stage)
+            .await
+    }
+    async fn stage_attempt(
+        &self,
+        req_id: u64,
+        command: &ComponentDeploy,
+        id: [u8; 16],
+        inspect_only: bool,
+    ) -> R {
+        self.start_deployment(req_id, command, DeployMode::Attempt { id, inspect_only })
+            .await
     }
     async fn stop(&self, req_id: u64, prefix: &str) -> R {
         let owner = self.clone();
@@ -1364,6 +1422,16 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
         }
         AdminCommandV2::StageComponent { req_id, component } => {
             executor.stage(req_id, &component).await
+        }
+        AdminCommandV2::StageAttempt {
+            req_id,
+            component,
+            attempt,
+            inspect_only,
+        } => {
+            executor
+                .stage_attempt(req_id, &component, attempt, inspect_only)
+                .await
         }
         AdminCommandV2::DrainComponent {
             req_id,

@@ -16,6 +16,17 @@ impl AppSupervisor {
         remote: &Arc<RemoteActorSystem>,
         inventory: &BTreeMap<String, ObservedNode>,
     ) -> Result<(), String> {
+        self.stage_attempt(remote, inventory, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn stage_attempt(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        inventory: &BTreeMap<String, ObservedNode>,
+        attempt: Option<([u8; 16], bool)>,
+    ) -> Result<BTreeMap<String, [u8; 16]>, String> {
         self.require_current()?;
         let peers = self.component_peers(remote, inventory)?;
         let mut observed = ObservedState {
@@ -46,7 +57,7 @@ impl AppSupervisor {
                 self.require_current()?;
                 let peer = &peers[node.as_str()];
                 let receipt = peer
-                    .stage(command)
+                    .stage_with_attempt(command, attempt)
                     .await
                     .map_err(|e| format!("stage {} on {node}: {e}", spec.name))?;
                 created.push((spec, node.clone(), receipt));
@@ -70,6 +81,9 @@ impl AppSupervisor {
         }
         .await;
         if let Err(error) = outcome {
+            if matches!(attempt, Some((_, true))) {
+                return Err(error);
+            }
             for (spec, node, receipt) in created.into_iter().rev() {
                 receipt
                     .retire(std::time::Duration::from_secs(5))
@@ -83,7 +97,10 @@ impl AppSupervisor {
             }
             return Err(error);
         }
-        Ok(())
+        Ok(created
+            .into_iter()
+            .map(|(spec, _, receipt)| (spec.name.clone(), receipt.generation()))
+            .collect())
     }
 
     /// Run one deployment pass using a complete, operator-owned node inventory.

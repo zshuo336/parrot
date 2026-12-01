@@ -174,6 +174,12 @@ pub enum AdminCommandV2 {
         req_id: u64,
         component: ComponentDeploy,
     },
+    StageAttempt {
+        req_id: u64,
+        component: ComponentDeploy,
+        attempt: [u8; 16],
+        inspect_only: bool,
+    },
 }
 
 impl AdminCommandV2 {
@@ -181,6 +187,7 @@ impl AdminCommandV2 {
         match self {
             Self::DeployComponent { req_id, .. }
             | Self::StageComponent { req_id, .. }
+            | Self::StageAttempt { req_id, .. }
             | Self::DrainComponent { req_id, .. }
             | Self::StopComponent { req_id, .. }
             | Self::ComponentStatus { req_id, .. }
@@ -200,6 +207,7 @@ impl AdminCommandV2 {
         match self {
             Self::DeployComponent { req_id, .. }
             | Self::StageComponent { req_id, .. }
+            | Self::StageAttempt { req_id, .. }
             | Self::DrainComponent { req_id, .. }
             | Self::StopComponent { req_id, .. }
             | Self::ComponentStatus { req_id, .. }
@@ -489,6 +497,19 @@ pub trait ComponentExecutor: Send + Sync {
             "candidate staging unsupported",
         )
     }
+    async fn stage_attempt(
+        &self,
+        req_id: u64,
+        _component: &ComponentDeploy,
+        _attempt: [u8; 16],
+        _inspect_only: bool,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "recoverable staging unsupported",
+        )
+    }
     async fn drain(&self, req_id: u64, prefix: &str, timeout_ms: u64) -> AdminReplyV2;
     async fn stop(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
     async fn status(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
@@ -563,6 +584,20 @@ pub(crate) async fn execute_admin_command_v2(
     use crate::ingress::unwind;
     let req_id = cmd.req_id();
     let result = match (executor, cmd) {
+        (
+            Some(ex),
+            AdminCommandV2::StageAttempt {
+                req_id,
+                component,
+                attempt,
+                inspect_only,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.stage_attempt(req_id, &component, attempt, inspect_only)
+            })
+            .await
+        }
         (Some(ex), AdminCommandV2::StageComponent { req_id, component }) => {
             unwind::run(cleanup, || ex.stage(req_id, &component)).await
         }

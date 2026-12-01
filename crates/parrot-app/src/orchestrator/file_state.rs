@@ -224,12 +224,12 @@ fn exists(path: &Path) -> Result<bool, String> {
         Err(e) => Err(error(e)),
     }
 }
-enum Access {
+pub(crate) enum Access {
     Read,
     Lock,
     New,
 }
-fn regular(path: &Path, access: Access) -> Result<File, String> {
+pub(crate) fn regular(path: &Path, access: Access) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.read(true);
     match access {

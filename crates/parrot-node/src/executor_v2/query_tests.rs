@@ -83,6 +83,7 @@ fn executor(engine: Arc<ThreadActorSystem>, probe: Arc<Probe>) -> NodeComponentE
     executor.owner.records.lock().unwrap().insert(
         "query".into(),
         Deployment {
+            attempt: None,
             wires: Default::default(),
             command: ComponentDeploy {
                 name: "query".into(),

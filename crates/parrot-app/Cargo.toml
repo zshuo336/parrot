@@ -31,6 +31,7 @@ parrot-abi = { path = "../parrot-abi", features = ["loader"], optional = true }
 sha2 = "0.10"
 url = { version = "2", optional = true }
 tempfile = { version = "3", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -57,7 +58,7 @@ required-features = ["host"]
 
 [features]
 default = []
-host = ["dep:parrot", "dep:tempfile", "dep:url"]
+host = ["dep:parrot", "dep:tempfile", "dep:url", "dep:uuid"]
 postgres = ["host", "dep:sqlx"]
 wasm = ["host", "dep:parrot-wasm", "dep:url"]
 dylib = ["host", "dep:parrot-abi", "dep:url"]
