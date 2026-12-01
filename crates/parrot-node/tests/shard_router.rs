@@ -55,6 +55,9 @@ mod partition;
 #[cfg(feature = "postgres")]
 #[path = "shard_router/postgres.rs"]
 mod postgres;
+#[cfg(feature = "postgres")]
+#[path = "shard_router/swim_partition.rs"]
+mod swim_partition;
 struct Empty;
 #[async_trait::async_trait]
 impl LocalLookup for Empty {
@@ -65,6 +68,7 @@ impl LocalLookup for Empty {
 
 struct Control {
     router: ShardRouter,
+    remote: Arc<RemoteActorSystem>,
     members: Vec<NodeAddr>,
     events: Arc<Events>,
 }
@@ -81,6 +85,14 @@ impl Actor for Control {
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
             if let Some(NGet(key)) = message.downcast_ref::<NGet>() {
+                if let Some(id) = key.strip_prefix("swim/") {
+                    let view = self.remote.membership.lock().await;
+                    let status = view
+                        .members
+                        .get(id)
+                        .map(|m| format!("{:?}:{}", m.status, m.incarnation));
+                    return Ok(Box::new(NGot(status)) as BoxedMessage);
+                }
                 let created = self
                     .events
                     .created
@@ -127,6 +139,7 @@ async fn shard_worker() {
     let config = std::env::var_os("SHARD_WORKER_CONFIG").expect("worker config");
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(config.clone()),
+        "PARROT_SEEDS" => std::env::var_os("SHARD_TEST_SWIM_SEED"),
         "PARROT_ACTORS" => Some("".into()),
         _ => None,
     })
@@ -156,6 +169,7 @@ async fn shard_worker() {
         .spawn(
             Box::new(Control {
                 router,
+                remote: node.remote.clone(),
                 members,
                 events: events.clone(),
             }),
@@ -230,6 +244,15 @@ async fn process_with_authorities(
     authorities: &[NodeAddr],
     postgres: bool,
 ) -> Process {
+    worker(config, members, authorities, postgres, None).await
+}
+async fn worker(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+    postgres: bool,
+    swim_seed: Option<&NodeAddr>,
+) -> Process {
     let addresses = |nodes: &[NodeAddr]| {
         nodes
             .iter()
@@ -238,10 +261,17 @@ async fn process_with_authorities(
             .join(",")
     };
     let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
-    cmd.env_remove("SHARD_TEST_FENCE")
+    cmd.env_remove("SHARD_TEST_SWIM_SEED")
+        .env_remove("SHARD_TEST_FENCE")
         .env_remove("PARROT_TEST_PG_ADMIN");
     if postgres {
         cmd.env("SHARD_TEST_FENCE", "1");
+    }
+    if let Some(seed) = swim_seed {
+        cmd.env(
+            "SHARD_TEST_SWIM_SEED",
+            addresses(std::slice::from_ref(seed)),
+        );
     }
     let child = cmd
         .args(["--ignored", "--exact", "shard_worker", "--nocapture"])
@@ -341,6 +371,8 @@ enum Scenario {
     #[cfg(feature = "postgres")]
     Partition,
     #[cfg(feature = "postgres")]
+    SwimPartition,
+    #[cfg(feature = "postgres")]
     SuccessorLoss,
     #[cfg(feature = "postgres")]
     Competition {
@@ -363,6 +395,7 @@ async fn process_contract(scenario: Scenario) {
         scenario,
         Scenario::CrashRejoin
             | Scenario::Partition
+            | Scenario::SwimPartition
             | Scenario::SuccessorLoss
             | Scenario::Competition { .. }
     );
@@ -371,7 +404,14 @@ async fn process_contract(scenario: Scenario) {
     let c_name = "router-c.test";
     certificates(
         root.path(),
-        &[names[0], names[1], names[2], names[3], c_name],
+        &[
+            names[0],
+            names[1],
+            names[2],
+            names[3],
+            c_name,
+            "router-witness.test",
+        ],
     );
     let mut sockets: Vec<_> = (0..3 + usize::from(third))
         .map(|_| Some(TcpListener::bind("127.0.0.1:0").unwrap()))
@@ -433,6 +473,14 @@ async fn process_contract(scenario: Scenario) {
     remote.start().await.unwrap();
     let authority =
         OwnershipClusterClient::new(remote.clone(), "router-process", vec![peer.clone()]).unwrap();
+    #[cfg(feature = "postgres")]
+    if matches!(scenario, Scenario::SwimPartition) {
+        drop(sockets);
+        swim_partition::exercise(root.path(), &remote, &authority, &members, &peer, &configs).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
     #[cfg(feature = "postgres")]
     if let Scenario::Competition { seed_owner } = scenario {
         drop(sockets);

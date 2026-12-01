@@ -487,7 +487,8 @@ impl RemoteConfig {
         Ok(cfg)
     }
 
-    fn membership_gossip_enabled(&self) -> bool {
+    /// Whether this configuration starts the SWIM driver and negotiates gossip.
+    pub fn membership_gossip_enabled(&self) -> bool {
         self.heartbeat_enabled
             && !(matches!(self.security, crate::security::RemoteSecurity::Local)
                 && self.scheme != "mem")

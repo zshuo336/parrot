@@ -194,20 +194,34 @@ impl ShardEntity {
 /// instance is a real runtime child; no detached actor task is created.
 pub type ShardFactory = Arc<dyn Fn(ShardEntity) -> ActorResult<RuntimeActor> + Send + Sync>;
 
+/// Source of availability for the configured PostgreSQL-fenced shard hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardMembership {
+    /// Probe and dial the configured addresses.
+    DirectProbes,
+    /// Use the local SWIM view. Confirmed Alive and Suspect configured
+    /// identities participate until declared Dead or removed from the view.
+    Swim,
+}
+
 struct Placement {
     configured: Arc<HashRing>,
     ring: Arc<HashRing>,
     routes: Arc<BTreeMap<String, NodeAddr>>,
 }
 impl Placement {
-    fn new(members: Vec<NodeAddr>, scheme: &str) -> ActorResult<Self> {
+    async fn new(
+        members: Vec<NodeAddr>,
+        remote: &RemoteActorSystem,
+        source: ShardMembership,
+    ) -> ActorResult<Self> {
         if members.len() > 64 {
             return Err(error("at most 64 shard members are supported"));
         }
         let mut routes = BTreeMap::new();
         for member in members {
             if !member.identity_is_explicit
-                || member.scheme != scheme
+                || member.scheme != remote.config.scheme
                 || parrot_config::endpoint::validate_node_id(&member.node_id).is_err()
                 || routes.insert(member.node_id.clone(), member).is_some()
             {
@@ -217,8 +231,20 @@ impl Placement {
         let ring = HashRing::try_new(&routes.keys().cloned().collect::<Vec<_>>(), 256)
             .map_err(|e| error(e.to_string()))?;
         let configured = Arc::new(ring);
+        let active = match source {
+            ShardMembership::DirectProbes => configured.clone(),
+            ShardMembership::Swim => {
+                if !remote.config.membership_gossip_enabled() {
+                    return Err(error("SWIM shard placement requires membership gossip"));
+                }
+                Arc::new(
+                    HashRing::try_new(&reachability::swim_members(remote, &routes).await, 256)
+                        .map_err(|e| error(e.to_string()))?,
+                )
+            }
+        };
         Ok(Self {
-            ring: configured.clone(),
+            ring: active,
             configured,
             routes: Arc::new(routes),
         })
@@ -271,6 +297,7 @@ enum Command {
 
 struct Shared {
     remote: Arc<RemoteActorSystem>,
+    membership: ShardMembership,
     placement: Arc<RwLock<Placement>>,
     parent: Owned<BoxedActorRef>,
     permits: Arc<Semaphore>,
@@ -350,7 +377,7 @@ impl ShardRouter {
     /// Empty membership drains all local entities. Fenced routers monitor only
     /// the endpoints in the latest operator-supplied membership.
     pub async fn update_members(&self, members: Vec<NodeAddr>) -> ActorResult<()> {
-        let replacement = Placement::new(members, self.0.remote.config.scheme)?;
+        let replacement = Placement::new(members, &self.0.remote, self.0.membership).await?;
         self.0
             .control(|tx| Command::Rebalance(replacement, tx), false)
             .await
@@ -396,6 +423,7 @@ impl ShardRouter {
         config: ShardConfig,
         factory: owned::Owned<ShardFactory>,
         fencing: fence::Fencing,
+        membership: ShardMembership,
     ) -> ActorResult<Self> {
         if !segment(&config.name, 64)
             || !(1..=4096).contains(&config.max_entities)
@@ -405,7 +433,7 @@ impl ShardRouter {
         {
             return Err(error("invalid shard configuration"));
         }
-        let placement = Placement::new(config.members, remote.config.scheme)?;
+        let placement = Placement::new(config.members, &remote, membership).await?;
         let authority = OwnershipClusterClient::new(
             remote.clone(),
             config.directory_group,
@@ -442,6 +470,7 @@ impl ShardRouter {
         // The parent and proxy must see the same placement, including updates.
         let shared = Arc::new(Shared {
             remote,
+            membership,
             placement: shared_placement,
             parent: Owned::new(parent),
             permits: Arc::new(Semaphore::new(config.max_inflight)),

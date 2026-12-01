@@ -297,7 +297,12 @@ impl RunningNode {
         config: crate::sharding::ShardConfig,
         factory: crate::sharding::ShardFactory,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
-        self.install_shard_host(config, factory, crate::sharding::fence::Fencing::Graceful)
+        self.install_shard_host(
+            config,
+            factory,
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+        )
     }
 
     /// Hosts whose external business transactions use the PostgreSQL shard
@@ -309,13 +314,32 @@ impl RunningNode {
         pool: sqlx::PgPool,
         factory: crate::sharding::ShardFactory,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_postgres_shards_with_membership(
+            config,
+            pool,
+            factory,
+            crate::sharding::ShardMembership::DirectProbes,
+        )
+    }
+
+    /// Choose the availability source for this family. SWIM requires a joined
+    /// gossip network. Configured identities and forwarding addresses still
+    /// bound the family; Directory and PostgreSQL serialize ownership/effects.
+    #[cfg(feature = "postgres")]
+    pub fn install_postgres_shards_with_membership(
+        &self,
+        config: crate::sharding::ShardConfig,
+        pool: sqlx::PgPool,
+        factory: crate::sharding::ShardFactory,
+        membership: crate::sharding::ShardMembership,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         let fencing = crate::sharding::fence::Fencing::Postgres {
             pool,
             group: config.directory_group.clone(),
             family: config.name.clone(),
             registered: Arc::default(),
         };
-        self.install_shard_host(config, factory, fencing)
+        self.install_shard_host(config, factory, fencing, membership)
     }
 
     fn install_shard_host(
@@ -323,6 +347,7 @@ impl RunningNode {
         config: crate::sharding::ShardConfig,
         factory: crate::sharding::ShardFactory,
         fencing: crate::sharding::fence::Fencing,
+        membership: crate::sharding::ShardMembership,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         let factory = crate::sharding::owned::Owned::new(factory);
         Box::pin(parrot_api::trace::capture(async move {
@@ -346,6 +371,7 @@ impl RunningNode {
                 config,
                 factory,
                 fencing,
+                membership,
             )
             .await?;
             self.shards

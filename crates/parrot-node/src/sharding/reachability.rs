@@ -62,33 +62,12 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
             retry_drain = false;
             observed = Some(routes.clone());
         }
-        let endpoints = routes
-            .values()
-            .map(|addr| (addr.clone(), failures.contains_key(&addr.node_id)))
-            .collect::<Vec<_>>();
-        let mut probes = stream::iter(endpoints)
-            .map(|(addr, suspect)| {
-                let remote = &shared.remote;
-                async move { (observe(remote, &addr, suspect).await, addr.node_id) }
-            })
-            .buffer_unordered(MAX_PARALLEL);
-        while let Some((result, node)) = probes.next().await {
-            match result {
-                ProbeOutcome::Reachable => {
-                    failures.remove(&node);
-                }
-                ProbeOutcome::Failed => {
-                    let count = failures.entry(node).or_default();
-                    *count = count.saturating_add(1);
-                }
-                ProbeOutcome::Unavailable => {}
+        let available = match shared.membership {
+            ShardMembership::Swim => swim_members(&shared.remote, &routes).await,
+            ShardMembership::DirectProbes => {
+                probed_members(&shared.remote, &routes, &mut failures).await
             }
-        }
-        let available: Vec<_> = routes
-            .keys()
-            .filter(|node| failures.get(*node).copied().unwrap_or(0) < 2)
-            .cloned()
-            .collect();
+        };
         if available == active && !retry_drain {
             continue;
         }
@@ -108,4 +87,53 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
             tracing::warn!(family = %shared.name, error = %e, "shard placement drain requires retry");
         }
     }
+}
+
+pub(super) async fn swim_members(
+    remote: &RemoteActorSystem,
+    routes: &BTreeMap<String, NodeAddr>,
+) -> Vec<String> {
+    let membership = remote.membership.lock().await;
+    routes
+        .keys()
+        .filter(|node| {
+            membership.members.get(*node).is_some_and(|peer| {
+                // Incarnation zero is a provisional transport observation. Keep a
+                // confirmed peer in place during suspicion until its death is declared.
+                peer.incarnation > 0 && peer.status != parrot_remote::swim::MemberStatus::Dead
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+async fn probed_members(
+    remote: &Arc<RemoteActorSystem>,
+    routes: &BTreeMap<String, NodeAddr>,
+    failures: &mut BTreeMap<String, u8>,
+) -> Vec<String> {
+    let endpoints = routes
+        .values()
+        .map(|addr| (addr.clone(), failures.contains_key(&addr.node_id)))
+        .collect::<Vec<_>>();
+    let mut probes = stream::iter(endpoints)
+        .map(|(addr, suspect)| async move { (observe(remote, &addr, suspect).await, addr.node_id) })
+        .buffer_unordered(MAX_PARALLEL);
+    while let Some((result, node)) = probes.next().await {
+        match result {
+            ProbeOutcome::Reachable => {
+                failures.remove(&node);
+            }
+            ProbeOutcome::Failed => {
+                let count = failures.entry(node).or_default();
+                *count = count.saturating_add(1);
+            }
+            ProbeOutcome::Unavailable => {}
+        }
+    }
+    routes
+        .keys()
+        .filter(|node| failures.get(*node).copied().unwrap_or(0) < 2)
+        .cloned()
+        .collect()
 }

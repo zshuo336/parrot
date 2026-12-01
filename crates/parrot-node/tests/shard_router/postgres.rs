@@ -18,24 +18,32 @@ pub(super) async fn install(
         .await
         .unwrap();
     let business = pool("PARROT_TEST_PG_BUSINESS").await;
-    node.install_postgres_shards(
-        config,
-        host,
-        Arc::new(move |entity| {
-            events
-                .created
-                .lock()
-                .unwrap()
-                .push((entity.key.clone(), entity.generation, None));
-            Ok(Box::new(Account {
-                pool: business.clone(),
-                events: events.clone(),
-                entity,
-            }))
-        }),
-    )
-    .await
-    .unwrap()
+    let factory: ShardFactory = Arc::new(move |entity| {
+        events
+            .created
+            .lock()
+            .unwrap()
+            .push((entity.key.clone(), entity.generation, None));
+        Ok(Box::new(Account {
+            pool: business.clone(),
+            events: events.clone(),
+            entity,
+        }))
+    });
+    if std::env::var_os("SHARD_TEST_SWIM_SEED").is_some() {
+        node.install_postgres_shards_with_membership(
+            config,
+            host,
+            factory,
+            parrot_node::sharding::ShardMembership::Swim,
+        )
+        .await
+        .unwrap()
+    } else {
+        node.install_postgres_shards(config, host, factory)
+            .await
+            .unwrap()
+    }
 }
 struct Account {
     pool: PgPool,
