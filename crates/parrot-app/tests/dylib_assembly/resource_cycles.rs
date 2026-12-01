@@ -11,6 +11,7 @@ const ROUNDS: u32 = 64;
 #[derive(Debug)]
 struct Resources {
     threads: usize,
+    runtime_workers: usize,
     workers: usize,
     fds: usize,
     images: BTreeSet<PathBuf>,
@@ -19,11 +20,13 @@ struct Resources {
 impl Resources {
     fn sample() -> Self {
         let mut threads = 0;
+        let mut runtime_workers = 0;
         let mut workers = 0;
         for thread in fs::read_dir("/proc/self/task").unwrap() {
             match fs::read_to_string(thread.unwrap().path().join("comm")) {
                 Ok(name) => {
                     threads += 1;
+                    runtime_workers += usize::from(name.trim_end() == "tokio-rt-worker");
                     // Linux comm contains at most 15 bytes of the thread name.
                     workers += usize::from(name.trim_end() == "parrot-native-a");
                 }
@@ -47,6 +50,7 @@ impl Resources {
             .unwrap();
         Self {
             threads,
+            runtime_workers,
             workers,
             fds,
             images,
@@ -111,7 +115,7 @@ async fn cycle(setup: &Setup, probes: Vec<UnloadProbe>, round: u32) -> (Resource
                 && paths
                     .iter()
                     .all(|p| setup.engine.get_actor_ref(p).is_none())
-                && live.images.iter().all(|p| !p.exists())
+                && live.images.iter().all(|p| !p.parent().unwrap().exists())
             {
                 break now;
             }
@@ -135,33 +139,69 @@ async fn cycle(setup: &Setup, probes: Vec<UnloadProbe>, round: u32) -> (Resource
     (live, idle)
 }
 
+// Tokio keeps blocking workers available for ten seconds. Keep the host alive
+// through that interval and compare process resources at equal idle points.
+async fn settled(runtime_baseline: usize) -> Resources {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let state = Resources::sample();
+            if state.runtime_workers <= runtime_baseline {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("runtime workers survived the idle interval")
+}
+
+async fn repeated_loads() {
+    let mut setup = Setup::new();
+    let mut first = Some(UnloadProbe::new(&mut setup, false));
+    let runtime_baseline = Resources::sample().runtime_workers;
+    let mut fd_baseline = None;
+    let mut warm = None;
+    for round in 0..WARMUP + ROUNDS {
+        let probes = (0..LANES)
+            .map(|_| first.take().unwrap_or_else(|| UnloadProbe::state(false)))
+            .collect();
+        let (live, idle) = cycle(&setup, probes, round).await;
+        assert_eq!(
+            idle.fds,
+            *fd_baseline.get_or_insert(idle.fds),
+            "descriptor growth in round {round}"
+        );
+        println!("native-cycle pid={} round={round} live_threads={} live_workers={} live_images={} idle_threads={} idle_workers={} idle_images={} idle_fds={}",
+            std::process::id(), live.threads, live.workers, live.images.len(),
+            idle.threads, idle.workers, idle.images.len(), idle.fds);
+        if round + 1 == WARMUP {
+            warm = Some(settled(runtime_baseline).await);
+        }
+    }
+    let warm = warm.unwrap();
+    let final_state = settled(runtime_baseline).await;
+    println!(
+        "native-idle warm_threads={} final_threads={} warm_fds={} final_fds={}",
+        warm.threads, final_state.threads, warm.fds, final_state.fds
+    );
+    assert_eq!(
+        final_state.threads, warm.threads,
+        "process threads after idle"
+    );
+    assert_eq!(final_state.fds, warm.fds);
+    setup.engine.shutdown_internal().await.unwrap();
+}
+
 #[test]
 fn native_cycles_return_process_resources_in_one_host() {
     isolated_native(
         "enabled::resource_cycles::native_cycles_return_process_resources_in_one_host",
         || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let mut setup = Setup::new();
-            let mut first = Some(UnloadProbe::new(&mut setup, false));
-            let mut fd_baseline = None;
-            let mut warm_threads = 0;
-            for round in 0..WARMUP + ROUNDS {
-                let probes = (0..LANES).map(|_| first.take().unwrap_or_else(|| UnloadProbe::state(false))).collect();
-                let (live, idle) = cycle(&setup, probes, round).await;
-                assert_eq!(idle.fds, *fd_baseline.get_or_insert(idle.fds), "descriptor growth in round {round}");
-                if round < WARMUP {
-                    warm_threads = warm_threads.max(idle.threads);
-                } else {
-                    // The shared runtime may start another cohort of blocking
-                    // workers; cumulative growth beyond one cohort is a failure.
-                    assert!(idle.threads <= warm_threads + LANES, "thread growth in round {round}: {idle:?}, warm high {warm_threads}");
-                }
-                println!("native-cycle pid={} round={round} live_threads={} live_workers={} live_images={} idle_threads={} idle_workers={} idle_images={} idle_fds={}",
-                    std::process::id(), live.threads, live.workers, live.images.len(),
-                    idle.threads, idle.workers, idle.images.len(), idle.fds);
-            }
-            setup.engine.shutdown_internal().await.unwrap();
-        });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(repeated_loads());
         },
     );
 }
