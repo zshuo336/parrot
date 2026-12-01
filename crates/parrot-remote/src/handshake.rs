@@ -28,6 +28,7 @@ pub mod tlv_tag {
     pub const ACTOR_ORIGIN: u8 = 10;
     pub const DIRECT_SERIAL: u8 = 11;
     pub const DIRECTORY_REPLICAS: u8 = 12;
+    pub const PREFIX_ROUTES: u8 = 13;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -314,10 +315,10 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::DIRECTORY_REPLICAS as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::PREFIX_ROUTES as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
-    let mut out = [TlvField::default(); tlv_tag::DIRECTORY_REPLICAS as usize + 1];
+    let mut out = [TlvField::default(); tlv_tag::PREFIX_ROUTES as usize + 1];
     let mut i = 0usize;
     while i < payload.len() {
         let tag = payload[i];
@@ -329,7 +330,7 @@ fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
         if start + len > payload.len() {
             return Err(HandshakeError::Truncated(tag, len, payload.len() - start));
         }
-        if (tlv_tag::NODE_ID..=tlv_tag::DIRECTORY_REPLICAS).contains(&tag) {
+        if (tlv_tag::NODE_ID..=tlv_tag::PREFIX_ROUTES).contains(&tag) {
             let field = &mut out[tag as usize];
             if field.value.is_some() {
                 field.duplicate = true;
@@ -368,6 +369,29 @@ fn actor_origin(tlvs: &TlvFields<'_>) -> Result<bool, HandshakeError> {
 
 pub(crate) fn offer_direct_serial(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::DIRECT_SERIAL, 1, 0, 1]);
+}
+
+pub(crate) fn offer_prefix_routes(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::PREFIX_ROUTES, 1, 0, 1]);
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Extensions {
+    pub actor_origin: bool,
+    pub direct_serial: bool,
+    pub replicas: Option<DirectoryReplicas>,
+    pub prefix_routes: bool,
+}
+
+impl Extensions {
+    fn decode(tlvs: &TlvFields<'_>, common: &HandshakeBody) -> Result<Self, HandshakeError> {
+        Ok(Self {
+            actor_origin: actor_origin(tlvs)?,
+            direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
+            replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,
+            prefix_routes: version_one(tlvs, tlv_tag::PREFIX_ROUTES)?,
+        })
+    }
 }
 
 fn version_one(tlvs: &TlvFields<'_>, tag: u8) -> Result<bool, HandshakeError> {
@@ -495,21 +519,14 @@ impl HandshakeBody {
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
         Self::decode_extensions(payload).map(|v| v.0)
     }
-    pub(crate) fn decode_extensions(
-        payload: &[u8],
-    ) -> Result<(Self, bool, bool, Option<DirectoryReplicas>), HandshakeError> {
+    pub(crate) fn decode_extensions(payload: &[u8]) -> Result<(Self, Extensions), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         if take_one(&tlvs, tlv_tag::CHOSEN_CODEC)?.is_some() {
             return Err(HandshakeError::InvalidValue(tlv_tag::CHOSEN_CODEC));
         }
         let common = decode_common(&tlvs)?;
-        let replicas = DirectoryReplicas::decode(&tlvs, common.topology_role, &common.node_id)?;
-        Ok((
-            common,
-            actor_origin(&tlvs)?,
-            version_one(&tlvs, tlv_tag::DIRECT_SERIAL)?,
-            replicas,
-        ))
+        let extensions = Extensions::decode(&tlvs, &common)?;
+        Ok((common, extensions))
     }
 }
 
@@ -545,9 +562,7 @@ impl HandshakeAckBody {
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
         Self::decode_extensions(payload).map(|v| v.0)
     }
-    pub(crate) fn decode_extensions(
-        payload: &[u8],
-    ) -> Result<(Self, bool, bool, Option<DirectoryReplicas>), HandshakeError> {
+    pub(crate) fn decode_extensions(payload: &[u8]) -> Result<(Self, Extensions), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         let common = decode_common(&tlvs)?;
         let chosen = match take_one(&tlvs, tlv_tag::CHOSEN_CODEC)? {
@@ -555,7 +570,7 @@ impl HandshakeAckBody {
             None => "bin".to_owned(),
         };
         validate_chosen(&chosen, common.capabilities)?;
-        let replicas = DirectoryReplicas::decode(&tlvs, common.topology_role, &common.node_id)?;
+        let extensions = Extensions::decode(&tlvs, &common)?;
         Ok((
             Self {
                 node_id: common.node_id,
@@ -568,9 +583,7 @@ impl HandshakeAckBody {
                 direct_addr: common.direct_addr,
                 chosen_codec: chosen,
             },
-            actor_origin(&tlvs)?,
-            version_one(&tlvs, tlv_tag::DIRECT_SERIAL)?,
-            replicas,
+            extensions,
         ))
     }
 }
@@ -646,9 +659,9 @@ mod tests {
             }
             let read = |bytes: &[u8]| {
                 if ack {
-                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.2)
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.direct_serial)
                 } else {
-                    HandshakeBody::decode_extensions(bytes).map(|v| v.2)
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.direct_serial)
                 }
             };
             assert_eq!(read(&body), Ok(false));
@@ -683,7 +696,7 @@ mod tests {
         let decode = |r: &DirectoryReplicas| {
             let mut data = body.clone();
             r.encode(&mut data);
-            HandshakeBody::decode_extensions(&data).map(|v| v.3)
+            HandshakeBody::decode_extensions(&data).map(|v| v.1.replicas)
         };
         assert_eq!(decode(&a), Ok(Some(a.clone())));
         for roster in [
@@ -704,12 +717,53 @@ mod tests {
     }
 
     #[test]
+    fn prefix_route_hello_and_ack_require_one_version_one_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.prefix_routes)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.prefix_routes)
+                }
+            };
+            assert_eq!(decode(&body), Ok(false));
+            offer_prefix_routes(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::PREFIX_ROUTES))
+            );
+            offer_prefix_routes(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::PREFIX_ROUTES))
+            );
+        }
+    }
+
+    #[test]
     fn actor_origin_tlv_is_optional_versioned_and_unique() {
         let mut buf = BytesMut::new();
         sample().encode_tlv(&mut buf).unwrap();
-        assert!(!HandshakeBody::decode_extensions(&buf).unwrap().1);
+        assert!(
+            !HandshakeBody::decode_extensions(&buf)
+                .unwrap()
+                .1
+                .actor_origin
+        );
         request_actor_origin(&mut buf);
-        assert!(HandshakeBody::decode_extensions(&buf).unwrap().1);
+        assert!(
+            HandshakeBody::decode_extensions(&buf)
+                .unwrap()
+                .1
+                .actor_origin
+        );
         let mut invalid = buf.clone();
         *invalid.last_mut().unwrap() = 0;
         assert!(matches!(

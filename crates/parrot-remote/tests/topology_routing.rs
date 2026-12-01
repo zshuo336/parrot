@@ -5,6 +5,8 @@ mod directory;
 mod directory_failover;
 #[path = "topology_routing/multi_hub.rs"]
 mod multi_hub;
+#[path = "topology_routing/prefixes.rs"]
+mod prefixes;
 #[path = "ordered_sessions/pki.rs"]
 mod pki;
 #[path = "topology_routing/qos.rs"]

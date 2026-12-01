@@ -7,6 +7,7 @@
 mod directory_routes;
 mod discovery;
 mod dispatch;
+pub(crate) mod prefix_routes;
 mod probes;
 mod receptionist;
 mod seeds;
@@ -853,6 +854,7 @@ pub struct RemoteActorSystem {
     pub(crate) receptionist: Arc<std::sync::Mutex<crate::receptionist::Receptionist>>,
     receptionist_assemblies: std::sync::Mutex<receptionist::segments::Assemblies>,
     receptionist_routes: std::sync::Mutex<receptionist::routes::Routes>,
+    prefix_publications: std::sync::Mutex<prefix_routes::Publications>,
     metrics: Arc<crate::metrics::TransportMetrics>,
     transport: Arc<dyn OwnedTransport>,
     credential_reload: tokio::sync::Mutex<()>,
@@ -1096,6 +1098,7 @@ impl RemoteActorSystem {
             )),
             receptionist_assemblies: Default::default(),
             receptionist_routes: Default::default(),
+            prefix_publications: Default::default(),
             transport: Arc::from(transport),
             credential_reload: Default::default(),
             inbound_tx: in_tx,
@@ -1236,6 +1239,9 @@ impl RemoteActorSystem {
                             type_key: String::new(),
                             payload: payload.clone(),
                         };
+                        if sender.prefix_routes.is_some() {
+                            system.send_prefix_routes(&sender, &frame);
+                        }
                         let _ = sender.send_frame_sync(frame);
                     }
                 }
@@ -2806,6 +2812,15 @@ impl crate::ingress::SysEventHook for AdminHook {
             crate::admin::SysEvent::MembershipProbe(event) => {
                 probes::handle(self.system.clone(), event, back);
             }
+            crate::admin::SysEvent::PrefixRoutes(body) => {
+                if !back
+                    .prefix_routes
+                    .as_ref()
+                    .is_some_and(|peer| peer.receive(&body, from, &self.self_node))
+                {
+                    back.close();
+                }
+            }
             crate::admin::SysEvent::ReceptionistSync(body) => {
                 receptionist::receive(self.system.clone(), &body, back).await;
             }
@@ -2901,6 +2916,11 @@ struct SystemRelay {
 
 #[async_trait::async_trait]
 impl crate::ingress::RelayRouter for SystemRelay {
+    fn sender_for_path(&self, node: &str, path: &str) -> Option<FrameSender> {
+        let sys = self.system.upgrade()?;
+        sys.direct_sender_of(node)
+            .or_else(|| sys.prefix_sender(path))
+    }
     fn sender_of(&self, node: &str) -> Option<crate::transport::FrameSender> {
         let sys = self.system.upgrade()?;
         // Registry critical sections contain no awaits. Contention must not

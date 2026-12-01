@@ -525,6 +525,10 @@ impl Drop for ReorderRegistration {
 pub trait RelayRouter: Send + Sync + 'static {
     /// 目标节点直连 sender（无直连 → None → RouteUnreachable 回源）。
     fn sender_of(&self, node: &str) -> Option<FrameSender>;
+    /// Ordinary business traffic may use a more specific advertised prefix.
+    fn sender_for_path(&self, node: &str, _path: &str) -> Option<FrameSender> {
+        self.sender_of(node)
+    }
     /// 新转发 cid（hub 侧唯一——与本地 ask 的 cid 空间共用计数器防撞）。
     fn next_cid(&self) -> u64;
     /// 本节点 id（判"目标是本节点还是他节点"）。
@@ -1016,12 +1020,24 @@ impl Ingress {
                         if matches!(
                             event,
                             crate::admin::SysEvent::MembershipGossip(_)
+                                | crate::admin::SysEvent::PrefixRoutes(_)
                                 | crate::admin::SysEvent::MembershipProbe(_)
                                 | crate::admin::SysEvent::ReceptionistSync(_)
                                 | crate::admin::SysEvent::ReceptionistSegment(_)
                                 | crate::admin::SysEvent::ReceptionistRoutes(_)
                                 | crate::admin::SysEvent::ReceptionistRoutesSegment(_)
                         ) && !self.control_policy.allows_cluster(back)
+                        {
+                            back.close();
+                            return;
+                        }
+                        if matches!(event, crate::admin::SysEvent::PrefixRoutes(_))
+                            && (back.prefix_routes.is_none()
+                                || frame.header.correlation_id != 0
+                                || frame.header.flags != 0
+                                || frame.header.seq != crate::frame::SEQ_NONE
+                                || !frame.path.is_empty()
+                                || !frame.type_key.is_empty())
                         {
                             back.close();
                             return;
@@ -1126,7 +1142,7 @@ impl Ingress {
                     }
                     Err(e) => {
                         tracing::warn!(err = %e, "malformed SYSTEM_EVENT rejected");
-                        if matches!(frame.payload.first(), Some(0x11..=0x14)) {
+                        if matches!(frame.payload.first(), Some(0x11..=0x15)) {
                             back.close();
                             return;
                         }
@@ -2511,7 +2527,7 @@ impl Ingress {
             }
         };
         // ③ 有路由能力但无直连 → RouteUnreachable（比 ActorNotFound 语义准）
-        let Some(sender) = router.sender_of(target) else {
+        let Some(sender) = router.sender_for_path(target, acl_path) else {
             let _ = back
                 .send(Frame::reply_err(
                     orig_cid,
@@ -3305,7 +3321,12 @@ impl Ingress {
         if target == router.self_node() {
             return false;
         }
-        let Some(sender) = router.sender_of(target) else {
+        let sender = if frame.header.frame_type == frame_type::TELL {
+            router.sender_for_path(target, &frame.path)
+        } else {
+            router.sender_of(target)
+        };
+        let Some(sender) = sender else {
             return false;
         };
         let mut fwd = frame.clone();
