@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod migration_tests;
 mod snapshot;
+pub mod transfer;
 mod unwind;
 use unwind::{drop_catching, Transition};
 

@@ -817,6 +817,7 @@ pub use inbox::{
     DurableReceiver, InboxCompletion, InboxError, InboxHandle, InboxLimits, InboxSnapshot,
     InboxStateMigration, StreamRetirement, TransactionalInbox,
 };
+pub use inbox::transfer as inbox_transfer;
 
 mod outbox;
 pub use outbox::{DurableOutbox, OutboxConfig, OutboxError, OutboxHandle, OutboxStatus};
