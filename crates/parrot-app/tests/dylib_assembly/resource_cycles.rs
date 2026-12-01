@@ -27,7 +27,8 @@ impl Resources {
                     // Linux comm contains at most 15 bytes of the thread name.
                     workers += usize::from(name.trim_end() == "parrot-native-a");
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // A task may exit between enumeration and reading its comm.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
                 Err(e) => panic!("read task name: {e}"),
             }
         }
