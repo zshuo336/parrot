@@ -1,6 +1,8 @@
 //! Assert actual TCP next hops and destination execution, not configuration values.
 #[path = "topology_routing/directory.rs"]
 mod directory;
+#[path = "topology_routing/directory_failover.rs"]
+mod directory_failover;
 #[path = "topology_routing/multi_hub.rs"]
 mod multi_hub;
 #[path = "ordered_sessions/pki.rs"]

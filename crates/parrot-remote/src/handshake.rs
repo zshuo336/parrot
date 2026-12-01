@@ -27,6 +27,69 @@ pub mod tlv_tag {
     /// Receiver requests source attestations from this authenticated peer.
     pub const ACTOR_ORIGIN: u8 = 10;
     pub const DIRECT_SERIAL: u8 = 11;
+    pub const DIRECTORY_REPLICAS: u8 = 12;
+}
+
+/// The durable group and its immutable transport roster. Each digest is
+/// fixed-width, so a peer can advertise at most 17 bounded member identities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectoryReplicas {
+    bytes: std::sync::Arc<[u8]>,
+    pub(crate) cache_scope: std::sync::Arc<str>,
+}
+
+impl DirectoryReplicas {
+    pub(crate) fn new(group: &str, local: &str, peers: &[String]) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut members: Vec<_> = peers
+            .iter()
+            .map(String::as_str)
+            .chain([local])
+            .map(|id| Sha256::digest(id.as_bytes()))
+            .collect();
+        members.sort_unstable();
+        let mut data = Sha256::digest(group.as_bytes()).to_vec();
+        for member in members {
+            data.extend_from_slice(&member);
+        }
+        Self::from_bytes(&data)
+    }
+
+    fn from_bytes(data: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            bytes: data.into(),
+            cache_scope: hex::encode(Sha256::digest(data)).into(),
+        }
+    }
+
+    pub(crate) fn encode(&self, buf: &mut BytesMut) {
+        put_tlv(buf, tlv_tag::DIRECTORY_REPLICAS, &self.bytes).expect("bounded Directory roster");
+    }
+
+    fn decode(
+        fields: &TlvFields<'_>,
+        role: TopologyRole,
+        id: &str,
+    ) -> Result<Option<Self>, HandshakeError> {
+        use sha2::{Digest, Sha256};
+        let tag = tlv_tag::DIRECTORY_REPLICAS;
+        let Some(data) = take_one(fields, tag)? else {
+            return Ok(None);
+        };
+        if role != TopologyRole::Directory
+            || !(64..=18 * 32).contains(&data.len())
+            || !data.len().is_multiple_of(32)
+        {
+            return Err(HandshakeError::InvalidValue(tag));
+        }
+        let members = data[32..].as_chunks::<32>().0;
+        let expected: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        if members.binary_search(&expected).is_err() || !members.iter().is_sorted_by(|a, b| a < b) {
+            return Err(HandshakeError::InvalidValue(tag));
+        }
+        Ok(Some(Self::from_bytes(data)))
+    }
 }
 
 pub mod caps {
@@ -251,10 +314,10 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::DIRECT_SERIAL as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::DIRECTORY_REPLICAS as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
-    let mut out = [TlvField::default(); tlv_tag::DIRECT_SERIAL as usize + 1];
+    let mut out = [TlvField::default(); tlv_tag::DIRECTORY_REPLICAS as usize + 1];
     let mut i = 0usize;
     while i < payload.len() {
         let tag = payload[i];
@@ -266,7 +329,7 @@ fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
         if start + len > payload.len() {
             return Err(HandshakeError::Truncated(tag, len, payload.len() - start));
         }
-        if (tlv_tag::NODE_ID..=tlv_tag::DIRECT_SERIAL).contains(&tag) {
+        if (tlv_tag::NODE_ID..=tlv_tag::DIRECTORY_REPLICAS).contains(&tag) {
             let field = &mut out[tag as usize];
             if field.value.is_some() {
                 field.duplicate = true;
@@ -430,17 +493,22 @@ impl HandshakeBody {
     }
 
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
-        Self::decode_extensions(payload).map(|(body, _, _)| body)
+        Self::decode_extensions(payload).map(|v| v.0)
     }
-    pub(crate) fn decode_extensions(payload: &[u8]) -> Result<(Self, bool, bool), HandshakeError> {
+    pub(crate) fn decode_extensions(
+        payload: &[u8],
+    ) -> Result<(Self, bool, bool, Option<DirectoryReplicas>), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         if take_one(&tlvs, tlv_tag::CHOSEN_CODEC)?.is_some() {
             return Err(HandshakeError::InvalidValue(tlv_tag::CHOSEN_CODEC));
         }
+        let common = decode_common(&tlvs)?;
+        let replicas = DirectoryReplicas::decode(&tlvs, common.topology_role, &common.node_id)?;
         Ok((
-            decode_common(&tlvs)?,
+            common,
             actor_origin(&tlvs)?,
             version_one(&tlvs, tlv_tag::DIRECT_SERIAL)?,
+            replicas,
         ))
     }
 }
@@ -475,9 +543,11 @@ impl HandshakeAckBody {
     }
 
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
-        Self::decode_extensions(payload).map(|(body, _, _)| body)
+        Self::decode_extensions(payload).map(|v| v.0)
     }
-    pub(crate) fn decode_extensions(payload: &[u8]) -> Result<(Self, bool, bool), HandshakeError> {
+    pub(crate) fn decode_extensions(
+        payload: &[u8],
+    ) -> Result<(Self, bool, bool, Option<DirectoryReplicas>), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         let common = decode_common(&tlvs)?;
         let chosen = match take_one(&tlvs, tlv_tag::CHOSEN_CODEC)? {
@@ -485,6 +555,7 @@ impl HandshakeAckBody {
             None => "bin".to_owned(),
         };
         validate_chosen(&chosen, common.capabilities)?;
+        let replicas = DirectoryReplicas::decode(&tlvs, common.topology_role, &common.node_id)?;
         Ok((
             Self {
                 node_id: common.node_id,
@@ -499,6 +570,7 @@ impl HandshakeAckBody {
             },
             actor_origin(&tlvs)?,
             version_one(&tlvs, tlv_tag::DIRECT_SERIAL)?,
+            replicas,
         ))
     }
 }
@@ -593,6 +665,42 @@ mod tests {
                 Err(HandshakeError::DuplicateTag(tlv_tag::DIRECT_SERIAL))
             );
         }
+    }
+
+    #[test]
+    fn directory_rosters_bind_group_members_and_authenticated_identity() {
+        let mut hello = sample();
+        hello.topology_role = TopologyRole::Directory;
+        let mut body = BytesMut::new();
+        hello.encode_tlv(&mut body).unwrap();
+        let a = DirectoryReplicas::new("g", &hello.node_id, &["other".into()]);
+        let b = DirectoryReplicas::new("g", "other", std::slice::from_ref(&hello.node_id));
+        assert_eq!(a, b);
+        assert_ne!(
+            DirectoryReplicas::new("other-group", &hello.node_id, &["other".into()]),
+            a
+        );
+        let decode = |r: &DirectoryReplicas| {
+            let mut data = body.clone();
+            r.encode(&mut data);
+            HandshakeBody::decode_extensions(&data).map(|v| v.3)
+        };
+        assert_eq!(decode(&a), Ok(Some(a.clone())));
+        for roster in [
+            DirectoryReplicas::new("g", "stranger", &[]),
+            DirectoryReplicas::new("g", &hello.node_id, std::slice::from_ref(&hello.node_id)),
+        ] {
+            assert_eq!(
+                decode(&roster),
+                Err(HandshakeError::InvalidValue(tlv_tag::DIRECTORY_REPLICAS))
+            );
+        }
+        a.encode(&mut body);
+        a.encode(&mut body);
+        assert_eq!(
+            HandshakeBody::decode_tlv(&body),
+            Err(HandshakeError::DuplicateTag(tlv_tag::DIRECTORY_REPLICAS))
+        );
     }
 
     #[test]

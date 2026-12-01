@@ -458,6 +458,9 @@ impl ResolvePending {
 }
 
 fn resolve_cache_key(source: &FrameSender, key: &str) -> String {
+    if let Some(scope) = source.directory_scope() {
+        return format!("group:{:?}:{scope}:{key}", source.authentication());
+    }
     let authority = source.node_id();
     format!(
         "{:?}:{}:{authority}{key}",
@@ -1176,8 +1179,8 @@ impl Ingress {
             && frame.header.hop_count == 0
     }
 
-    /// Cached view scoped to this authenticated peer authority. This API does
-    /// not infer a consensus group shared by several directory nodes.
+    /// Cached view scoped to the authenticated replica set, or to the issuing
+    /// identity for peers without a persistent Directory roster.
     pub fn cached_resolve(
         &self,
         authority: &FrameSender,

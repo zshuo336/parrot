@@ -60,6 +60,7 @@ pub struct FrameSender {
 
 #[derive(Default)]
 struct PeerState {
+    directory_replicas: std::sync::OnceLock<crate::handshake::DirectoryReplicas>,
     node: std::sync::OnceLock<String>,
     closed: std::sync::atomic::AtomicBool,
     rtt: std::sync::Mutex<heartbeat_rtt::Probe>,
@@ -163,6 +164,31 @@ impl FrameSender {
                 crate::security::PeerAuthentication::MutualTls
                     | crate::security::PeerAuthentication::InProcess
             )
+    }
+
+    pub(crate) fn shares_directory(&self, other: &Self) -> bool {
+        self.is_directory_authority()
+            && other.is_directory_authority()
+            && self.authentication == other.authentication()
+            && self
+                .peer_node
+                .directory_replicas
+                .get()
+                .is_some_and(|r| Some(r) == other.peer_node.directory_replicas.get())
+    }
+
+    pub(crate) fn directory_scope(&self) -> Option<&str> {
+        self.is_directory_authority()
+            .then(|| self.peer_node.directory_replicas.get())
+            .flatten()
+            .map(|r| r.cache_scope.as_ref())
+    }
+
+    pub(crate) fn same_directory_authority(&self, other: &Self) -> bool {
+        self.shares_directory(other)
+            || (self.node_id() == other.node_id()
+                && self.authentication == other.authentication
+                && self.directory_scope() == other.directory_scope())
     }
 
     pub fn node_id(&self) -> &str {
@@ -837,13 +863,17 @@ where
         let mtls = peer.authentication() == crate::PeerAuthentication::MutualTls;
         let requests_origin =
             |name: &str| mtls && owner.is_some_and(|tasks| tasks.actor_relays.contains(name));
-        let (peer_body, send_origin, receive_origin, direct_serial) = match side {
+        let replicas = owner.and_then(|t| t.admission.directory_replicas.get());
+        let (peer_body, send_origin, receive_origin, direct_serial, peer_replicas) = match side {
             ConnSide::Connect => {
                 let mut body = BytesMut::new();
                 local_handshake
                     .encode_tlv(&mut body)
                     .map_err(|e| RemoteError::Handshake(format!("local encode: {e}")))?;
                 let receive_origin = peer.expected_node().is_some_and(requests_origin);
+                if let Some(replicas) = replicas {
+                    replicas.encode(&mut body);
+                }
                 if owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                 }
@@ -866,7 +896,7 @@ where
                     &metrics,
                 )
                 .await?;
-                let (ack_body, send_origin, direct_serial) =
+                let (ack_body, send_origin, direct_serial, peer_replicas) =
                     HandshakeAckBody::decode_extensions(&ack.payload)
                         .map_err(|e| RemoteError::Handshake(format!("ack decode: {e}")))?;
                 let common = negotiate_caps(local_handshake.capabilities, ack_body.capabilities)
@@ -895,6 +925,7 @@ where
                     send_origin,
                     receive_origin,
                     direct_serial && owner.is_some(),
+                    peer_replicas,
                 )
             }
             ConnSide::Accept => {
@@ -905,7 +936,7 @@ where
                     &metrics,
                 )
                 .await?;
-                let (theirs, send_origin, direct_serial) =
+                let (theirs, send_origin, direct_serial, peer_replicas) =
                     HandshakeBody::decode_extensions(&hs.payload)
                         .map_err(|e| RemoteError::Handshake(format!("decode: {e}")))?;
                 peer.verify(&theirs.node_id, theirs.topology_role)?;
@@ -934,6 +965,9 @@ where
                 mine_ack
                     .encode_tlv(&mut body)
                     .map_err(|e| RemoteError::Handshake(format!("ack encode: {e}")))?;
+                if let Some(replicas) = replicas {
+                    replicas.encode(&mut body);
+                }
                 if receive_origin {
                     crate::handshake::request_actor_origin(&mut body);
                 }
@@ -950,7 +984,13 @@ where
                     .await
                     .map_err(|e| RemoteError::Handshake(format!("ack send: {e}")))?;
                 metrics.sent(measured);
-                (theirs, send_origin, receive_origin, direct_serial)
+                (
+                    theirs,
+                    send_origin,
+                    receive_origin,
+                    direct_serial,
+                    peer_replicas,
+                )
             }
         };
         if matches!(side, ConnSide::Connect) {
@@ -961,10 +1001,11 @@ where
             mtls && send_origin,
             receive_origin,
             direct_serial,
+            peer_replicas,
         ))
     };
     let connection_token = peer.connection_token();
-    let (peer_body, send_origin, receive_origin, direct_serial) = tokio::select! {
+    let (peer_body, send_origin, receive_origin, direct_serial, peer_replicas) = tokio::select! {
         biased;
         _ = connection_token.cancelled() => return Err(RemoteError::Transport("TLS credentials retired during handshake".into())),
         _ = wait_shutdown(&mut shutdown) => return Err(RemoteError::Transport("connection shut down during handshake".into())),
@@ -1003,6 +1044,9 @@ where
     back_sender.receive_actor_origin = receive_origin;
     back_sender.direct_serial = direct_serial;
     back_sender.peer_role = peer_role;
+    if let Some(replicas) = peer_replicas {
+        let _ = back_sender.peer_node.directory_replicas.set(replicas);
+    }
     back_sender.peer_capabilities = peer_body.capabilities;
     back_sender.negotiated_capabilities = local_handshake.capabilities & peer_body.capabilities;
     back_sender.max_frame_len = local_handshake

@@ -60,6 +60,7 @@ pub(crate) async fn notify_safely<F: Future>(future: F) -> F::Output {
 
 #[derive(Clone)]
 pub(crate) struct ConnectionAdmission {
+    pub(crate) directory_replicas: Arc<std::sync::OnceLock<crate::handshake::DirectoryReplicas>>,
     pub(super) decode: Arc<Semaphore>,
     pub(super) outbound: super::OutboundBudget,
     connections: Arc<Semaphore>,
@@ -78,6 +79,7 @@ impl ConnectionAdmission {
         let max = Semaphore::MAX_PERMITS.min(u32::MAX as usize);
         Self {
             outbound: super::OutboundBudget::new(knobs),
+            directory_replicas: Default::default(),
             decode: Arc::new(Semaphore::new(knobs.decode_bytes.min(max))),
             connections: Arc::new(Semaphore::new(knobs.connection_capacity.min(max))),
             handshakes: Arc::new(Semaphore::new(knobs.handshake_capacity.min(max))),
@@ -165,7 +167,7 @@ pub(crate) struct ConnectionTasks {
     closed: Mutex<bool>,
     tracker: TaskTracker,
     pub(super) cancelled: CancellationToken,
-    pub(super) admission: ConnectionAdmission,
+    pub(crate) admission: ConnectionAdmission,
 }
 
 impl ConnectionTasks {

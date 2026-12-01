@@ -10,6 +10,19 @@ pub(super) struct Endpoint {
 }
 
 impl RemoteActorSystem {
+    pub(crate) fn set_directory_replicas(&self, group: &str, peers: &[String]) {
+        if self.config.topology_role == crate::TopologyRole::Directory {
+            self.direct_connections
+                .admission
+                .directory_replicas
+                .set(crate::handshake::DirectoryReplicas::new(
+                    group,
+                    &self.config.node_id,
+                    peers,
+                ))
+                .expect("Directory identity installed once before transport startup");
+        }
+    }
     pub(super) fn discovery_gate(&self, node: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut gates = self.discovery_gates.lock().unwrap();
         gates.retain(|_, gate| gate.strong_count() > 0);
@@ -36,23 +49,50 @@ impl RemoteActorSystem {
             let route = link.directory_route.as_ref()?;
             prior.get_or_insert(&route.authority);
         }
-        let prior = prior
-            .cloned()
-            .or_else(|| self.ingress.cached_directory_authority(node));
-        links
+        let prior = self
+            .ingress
+            .cached_directory_authority(node)
+            .or_else(|| prior.cloned());
+        let mut candidates = links
             .iter()
             .rev()
-            .find(|link| {
+            .filter(|link| {
                 link.sender.is_directory_authority()
                     && !link.sender.is_closed()
-                    && prior.as_ref().is_none_or(|authority| {
-                        authority.node_id() == link.node_id()
-                            && authority.authentication() == link.sender.authentication()
-                    })
                     && link.node_id() != node
             })
-            .map(|l| l.sender.clone())
-            .or(prior)
+            .map(|l| &l.sender);
+        if let Some(issuer) = prior {
+            candidates
+                .clone()
+                .find(|p| {
+                    p.node_id() == issuer.node_id()
+                        && p.authentication() == issuer.authentication()
+                        && p.directory_scope() == issuer.directory_scope()
+                })
+                .or_else(|| candidates.find(|p| p.shares_directory(&issuer)))
+                .cloned()
+                .or(Some(issuer))
+        } else {
+            candidates.next().cloned()
+        }
+    }
+
+    fn directory_alternates(&self, issuer: &FrameSender) -> Vec<FrameSender> {
+        let mut peers = Vec::new();
+        for link in self.links.read().unwrap().iter().rev() {
+            let peer = &link.sender;
+            if !peer.is_closed()
+                && peer.node_id() != issuer.node_id()
+                && peer.shares_directory(issuer)
+                && !peers
+                    .iter()
+                    .any(|p: &FrameSender| p.node_id() == peer.node_id())
+            {
+                peers.push(peer.clone());
+            }
+        }
+        peers
     }
 
     pub(super) fn directory_connection(
@@ -70,8 +110,7 @@ impl RemoteActorSystem {
                 link.node_id() == node
                     && !link.sender.is_closed()
                     && link.directory_route.as_ref().is_some_and(|r| {
-                        r.authority.node_id() == authority.node_id()
-                            && r.authority.authentication() == authority.authentication()
+                        r.authority.same_directory_authority(authority)
                             && endpoints.contains(&r.advertised)
                     })
             })
@@ -107,8 +146,7 @@ impl RemoteActorSystem {
         let resolution = async {
             let _gate = gate.lock().await;
             let _slot = slots.acquire_owned().await.ok()?;
-            let cached = || ingress.cached_directory_route(&authority, node, Instant::now());
-            let initial = cached();
+            let initial = ingress.cached_directory_route(&authority, node, Instant::now());
             // A failed cached endpoint gets one fresh lookup before relay fallback.
             if let Some((endpoints, CacheState::Fresh)) = initial.as_ref() {
                 if let Some(peer) =
@@ -123,34 +161,37 @@ impl RemoteActorSystem {
                 2
             };
             for _ in 0..lookups {
-                if authority.is_closed() {
-                    break;
-                }
-                match ingress
-                    .resolve_remote(&authority, node, 0, Duration::from_secs(2))
-                    .await
-                {
-                    Ok(Some(_)) => {
-                        let (endpoints, _) = cached()?;
-                        if let Some(peer) = Self::dial_directory_endpoints(
-                            weak, node, &authority, &endpoints, false,
-                        )
-                        .await
+                let result = Box::pin(Self::resolve_directory_member(
+                    weak, &ingress, node, &authority,
+                ))
+                .await;
+                match result {
+                    Some((issuer, true)) => {
+                        let (endpoints, _) =
+                            ingress.cached_directory_route(&issuer, node, Instant::now())?;
+                        if let Some(peer) =
+                            Self::dial_directory_endpoints(weak, node, &issuer, &endpoints, false)
+                                .await
                         {
                             return Some(peer);
                         }
                     }
-                    Ok(None) => return None,
-                    Err(_) => break,
+                    Some((_, false)) => return None,
+                    None => break,
                 }
             }
             // Re-read after the await. An INVALIDATE, newer response or eviction
             // can revoke the stale fallback while a query is in flight.
-            let (endpoints, state) = cached()?;
+            let issuer = ingress.cached_directory_authority(node)?;
+            if !issuer.same_connection(&authority) && !issuer.shares_directory(&authority) {
+                return None;
+            }
+            let (endpoints, state) =
+                ingress.cached_directory_route(&issuer, node, Instant::now())?;
             if state != CacheState::Stale {
                 return None;
             }
-            Self::dial_directory_endpoints(weak, node, &authority, &endpoints, true).await
+            Self::dial_directory_endpoints(weak, node, &issuer, &endpoints, true).await
         };
         let direct = tokio::select! {
             biased;
@@ -168,6 +209,39 @@ impl RemoteActorSystem {
             && system.config.topology.relay_fallback)
             .then(|| system.relay_sender(node))
             .flatten()
+    }
+
+    async fn resolve_directory_member(
+        weak: &Weak<Self>,
+        ingress: &crate::ingress::Ingress,
+        node: &str,
+        primary: &FrameSender,
+    ) -> Option<(FrameSender, bool)> {
+        use futures::{stream::FuturesUnordered, StreamExt};
+        let query = |peer: FrameSender| async move {
+            let entry = ingress
+                .resolve_remote(&peer, node, 0, Duration::from_secs(2))
+                .await
+                .ok()?;
+            Some((peer, entry.is_some()))
+        };
+        if !primary.is_closed() {
+            if let Some(result) = query(primary.clone()).await {
+                return Some(result);
+            }
+        }
+        let mut reads: FuturesUnordered<_> = weak
+            .upgrade()?
+            .directory_alternates(primary)
+            .into_iter()
+            .map(query)
+            .collect();
+        while let Some(result) = reads.next().await {
+            if result.is_some() {
+                return result;
+            }
+        }
+        None
     }
 
     async fn dial_directory_endpoints(
@@ -271,7 +345,7 @@ impl RemoteActorSystem {
                     .filter(|l| {
                         l.node_id() == node
                             && l.directory_route.as_ref().is_some_and(|r| {
-                                r.authority.node_id() == authority.node_id()
+                                r.authority.same_directory_authority(authority)
                                     && !endpoints.contains(&r.advertised)
                             })
                     })

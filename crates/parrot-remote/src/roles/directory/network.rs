@@ -842,7 +842,7 @@ impl NetworkDirectory {
                     .map_err(operation)?;
                     let replication_group = owner.replication_group(&group);
                     publish(&owner, &status);
-                    let _ = ready.send(());
+                    let _ = ready.send(replication_group.clone());
                     let mut tick = Instant::now();
                     let mut reads = Reads {
                         slots: read_slots,
@@ -905,14 +905,14 @@ impl NetworkDirectory {
             pending: Some(inputs),
             attempt_timeout: Duration::from_millis(timing.rpc_timeout_ms),
         };
-        if opened.await.is_err() {
+        let Ok(replication_group) = opened.await else {
             host.wait_worker().await;
             return Err(host
                 .handle
                 .observation()
                 .terminal_error
                 .unwrap_or(NetworkDirectoryError::Closed));
-        }
+        };
         let remote = RemoteActorSystem::new(
             config,
             Arc::new(Lookup {
@@ -921,6 +921,7 @@ impl NetworkDirectory {
             }),
         )
         .map_err(operation)?;
+        remote.set_directory_replicas(&replication_group, &host.handle.peers);
         remote
             .ingress
             .wire_directory
