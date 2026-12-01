@@ -27,6 +27,8 @@ mod automatic;
 mod membership;
 #[path = "support/partition.rs"]
 mod network_partition;
+#[path = "directory_cluster_process/route_partition.rs"]
+mod route_partition;
 #[path = "directory_cluster_process/singleton.rs"]
 mod singleton;
 #[path = "directory_cluster_process/singleton_host.rs"]

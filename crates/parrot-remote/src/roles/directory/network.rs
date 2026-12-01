@@ -370,6 +370,10 @@ pub struct DirectoryHandle {
     stop: CancellationToken,
     observation: watch::Receiver<DirectoryObservation>,
     peers: Arc<Vec<String>>,
+    // A still-connected issuer can lose quorum and miss a committed migration.
+    // Bound a subscribed wire mapping's fresh interval to one election base,
+    // rounded up to the wire TTL's whole-second resolution.
+    replica_cache_ttl_s: Option<u32>,
     pid: u32,
 }
 impl DirectoryHandle {
@@ -423,7 +427,13 @@ impl DirectoryHandle {
             Some(peer.clone()),
         )
         .await
-        .map(|read| read.entry)
+        .map(|read| {
+            let mut entry = read.entry?;
+            if let Some(limit) = self.replica_cache_ttl_s {
+                entry.ttl_s = entry.ttl_s.min(limit);
+            }
+            Some(entry)
+        })
         .map_err(|e| e.to_string())
     }
 
@@ -808,6 +818,8 @@ impl NetworkDirectory {
             stop: stop.clone(),
             observation,
             peers: Arc::new(members.clone()),
+            replica_cache_ttl_s: (!members.is_empty())
+                .then_some(timing.election_ms.div_ceil(1000) as u32),
             pid: std::process::id(),
         };
         let mut outputs = HashMap::new();

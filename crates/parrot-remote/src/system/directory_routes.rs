@@ -225,17 +225,23 @@ impl RemoteActorSystem {
                 .ok()?;
             Some((peer, entry.is_some()))
         };
+        let alternates = weak.upgrade()?.directory_alternates(primary);
+        let mut reads = FuturesUnordered::new();
         if !primary.is_closed() {
-            if let Some(result) = query(primary.clone()).await {
+            if alternates.is_empty() {
+                return query(primary.clone()).await;
+            }
+            // Give a healthy issuer the first read. A live minority can hold
+            // it until the two-second ReadIndex deadline; keep that read in
+            // flight while other authenticated replicas get a chance to reply.
+            reads.push(query(primary.clone()));
+            if let Ok(Some(Some(result))) =
+                tokio::time::timeout(Duration::from_millis(100), reads.next()).await
+            {
                 return Some(result);
             }
         }
-        let mut reads: FuturesUnordered<_> = weak
-            .upgrade()?
-            .directory_alternates(primary)
-            .into_iter()
-            .map(query)
-            .collect();
+        reads.extend(alternates.into_iter().map(query));
         while let Some(result) = reads.next().await {
             if result.is_some() {
                 return result;
