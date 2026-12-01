@@ -101,7 +101,27 @@ async fn transfer_set(
         success(cli(dir, bin, target, command, &prepare).await),
         prepared
     );
-    std::fs::write(last, intact).unwrap();
+    std::fs::write(&last, &intact).unwrap();
+    if target.version == "1.0.0" {
+        let stock = Path::new(env!("CARGO_BIN_EXE_parrot-app"));
+        let refused = cli(dir, stock, target, command, &receive).await;
+        assert!(
+            !refused.status.success()
+                && String::from_utf8_lossy(&refused.stderr).contains(
+                    "orders: invalid inbox input: no state migration linked for target handler"
+                ),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        for name in tickets.keys() {
+            assert!(!root.join("live").join(name).join("inbox.state").exists());
+        }
+        assert_eq!(std::fs::read(&last).unwrap(), intact);
+        assert_eq!(
+            success(cli(dir, bin, target, command, &prepare).await),
+            prepared
+        );
+    }
     let published = success(cli(dir, bin, target, command, &receive).await);
     let revisions: BTreeMap<String, u64> =
         serde_json::from_str(published.trim().strip_prefix("revisions ").unwrap()).unwrap();
@@ -178,7 +198,9 @@ async fn two_inboxes_publish_and_roll_back_together_after_a_partial_transfer() {
                 "directory".into(),
                 root.join("live").join(&spec.name).to_str().unwrap().into(),
             );
-            config.insert("handler".into(), handler.into());
+            if spec.name == "orders" {
+                config.insert("handler".into(), handler.into());
+            }
         }
         manifest
     };
@@ -193,6 +215,22 @@ async fn two_inboxes_publish_and_roll_back_together_after_a_partial_transfer() {
     send(&writers[0], 17, 2).await;
     send(&writers[1], 31, 2).await;
     stop(&mut running).await;
+    let repeated = success(
+        cli(
+            &dir,
+            &bin,
+            &next,
+            "migrate-inbox-set",
+            &[
+                "--directory",
+                next_root.to_str().unwrap(),
+                "--receive",
+                next_root.join("transfers.json").to_str().unwrap(),
+            ],
+        )
+        .await,
+    );
+    assert_eq!(repeated.trim(), r#"revisions {"ledger":1,"orders":1}"#);
     transfer_set(&dir, &bin, &next, &back, &back_root).await;
     let (mut running, _) = launch_binary(&dir, &back, &old_bin).await;
     send(&writers[0], 3, 3).await;
