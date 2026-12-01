@@ -68,10 +68,7 @@ fn directory(path: &Path) -> Result<(), Error> {
         Ok(()) => (),
         Err(e)
             if e.kind() == std::io::ErrorKind::AlreadyExists
-                && fs::symlink_metadata(path)?.is_dir() =>
-        {
-            ()
-        }
+                && fs::symlink_metadata(path)?.is_dir() => {}
         Err(e) => return Err(e.into()),
     }
     Ok(())
