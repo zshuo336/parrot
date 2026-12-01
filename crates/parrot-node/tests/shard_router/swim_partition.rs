@@ -95,8 +95,9 @@ pub(super) async fn exercise(
     }
     let allowed = HashRing::new(&[a_id.clone(), b_id.clone()], 256);
     let with_ingress = HashRing::new(&[a_id.clone(), b_id.clone(), c_id.clone()], 256);
+    let run = uuid::Uuid::new_v4();
     let key = (0..10000)
-        .map(|i| format!("swim{i}"))
+        .map(|i| format!("swim-{run}-{i}"))
         .find(|k| allowed.node(k) == Some(a_id) && with_ingress.node(k) == Some(c_id))
         .unwrap();
     let resource = format!("/shards/process/{key}");
