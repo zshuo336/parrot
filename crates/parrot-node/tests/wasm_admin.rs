@@ -205,6 +205,7 @@ async fn start_node(
         r#"
 [remote.security.actor_acl]
 "/user/counter" = ["operator.test", "second-node.test", "wasm-node.test", "offline.test"]
+"/user/next-service" = ["second-node.test"]
 "/user/drain-target" = ["operator.test", "second-node.test"]
 "/wiring/reader/count" = ["ordinary.test"]
 "/wiring/counter/reverse" = ["ordinary.test"]

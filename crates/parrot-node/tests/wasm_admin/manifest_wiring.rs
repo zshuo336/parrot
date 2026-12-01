@@ -10,6 +10,13 @@ use std::{collections::BTreeMap, ffi::OsString, path::Path};
 type Addresses = BTreeMap<String, ComponentAddress>;
 
 pub(super) async fn deploy(args: &[OsString]) -> Result<Option<Addresses>, String> {
+    deploy_receipt(args, "wiring ").await
+}
+
+pub(super) async fn deploy_receipt(
+    args: &[OsString],
+    prefix: &str,
+) -> Result<Option<Addresses>, String> {
     let Some(program) = std::env::var_os("PARROT_TEST_APP_BINARY") else {
         return parrot_app::cli::execute(args.to_vec())
             .await
@@ -27,7 +34,7 @@ pub(super) async fn deploy(args: &[OsString]) -> Result<Option<Addresses>, Strin
     let stdout = String::from_utf8(output.stdout).unwrap();
     let receipt = stdout
         .lines()
-        .find_map(|line| line.strip_prefix("wiring "))
+        .find_map(|line| line.strip_prefix(prefix))
         .map(|json| serde_json::from_str(json).unwrap())
         .unwrap_or_default();
     Ok(Some(receipt))

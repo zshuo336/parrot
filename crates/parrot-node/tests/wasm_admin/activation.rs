@@ -3,6 +3,8 @@ use super::*;
 use manifest_wiring::deploy;
 use parrot_app::{AppManifest, WireSpec};
 use std::{ffi::OsString, path::Path};
+#[path = "activation/switch.rs"]
+mod switch;
 
 pub(super) async fn exercise(
     original: &[OsString; 7],
@@ -16,6 +18,11 @@ pub(super) async fn exercise(
     manifest.version = "2.0.0".into();
     manifest.wiring.push(WireSpec {
         from: "reader:/user/count".into(),
+        to: "counter:/user/counter".into(),
+        qos: "lan".into(),
+    });
+    manifest.wiring.push(WireSpec {
+        from: "reader:/user/second".into(),
         to: "counter:/user/counter".into(),
         qos: "lan".into(),
     });
@@ -99,17 +106,27 @@ pub(super) async fn exercise(
             .unwrap();
         assert_eq!(current.0, 29u64.to_le_bytes());
     }
+    let stale = switch::exercise(&args, &manifest, controller, business).await;
     args[0] = "retire".into();
     deploy(&args).await.unwrap();
     args[0] = "activate".into();
     assert!(deploy(&args).await.unwrap_err().contains("counter"));
     assert!(absent(counter.status("/user/counter").await));
     assert!(absent(reader.status("/user/reader").await));
-    let mut fresh = args[..7].to_vec();
+    let mut fresh = args.clone();
+    let new_journal = dir.join("replacement-journal");
+    std::fs::create_dir(&new_journal).unwrap();
+    fresh[8] = new_journal.into_os_string();
     fresh[0] = "stage".into();
     deploy(&fresh).await.unwrap();
     assert!(deploy(&args).await.unwrap_err().contains("counter"));
     assert!(absent(reader.status("/_wiring/managed/reader").await));
+    fresh[0] = "activate".into();
+    deploy(&fresh).await.unwrap();
+    assert!(matches!(
+        switch::call(&stale, "counter", &[]).await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
     fresh[0] = "retire".into();
     deploy(&fresh).await.unwrap();
 }

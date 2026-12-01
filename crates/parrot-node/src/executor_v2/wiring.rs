@@ -34,20 +34,22 @@ impl NodeComponentExecutor {
         path: &str,
     ) -> Option<WireTarget> {
         let owner = NODE_OWNER.get()?;
-        let (start, attempts) = {
+        let (start, attempts, selected_binding) = {
             let mut records = owner.records.lock().unwrap();
             let entry = records.get_mut(component)?;
             let wire = entry.wires.get_mut(path)?;
             let count = entry.instances.len();
-            if !entry.committed || wire.id.as_bytes() != &binding || count == 0 {
+            let through_entry = wire.managed && entry.generation.as_bytes() == &binding;
+            if !entry.committed || (!through_entry && wire.id.as_bytes() != &binding) || count == 0
+            {
                 return None;
             }
             if wire.source_member.is_some() {
-                (0, 1)
+                (0, 1, wire.id)
             } else {
                 let first = wire.next_member % count;
                 wire.next_member = (first + 1) % count;
-                (first, count)
+                (first, count, wire.id)
             }
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -55,10 +57,7 @@ impl NodeComponentExecutor {
             let source = {
                 let records = owner.records.lock().unwrap();
                 let entry = records.get(component)?;
-                let wire = entry
-                    .wires
-                    .get(path)
-                    .filter(|b| b.id.as_bytes() == &binding)?;
+                let wire = entry.wires.get(path).filter(|b| b.id == selected_binding)?;
                 // Removals can shift the index of a pinned SDK member.
                 let instance = if let Some(member) = &wire.source_member {
                     entry.instances.iter().find(|i| i.path == *member)?
@@ -82,10 +81,7 @@ impl NodeComponentExecutor {
             // async liveness probe, before returning the target to ingress.
             let records = owner.records.lock().unwrap();
             let entry = records.get(component)?;
-            let wire = entry
-                .wires
-                .get(path)
-                .filter(|b| b.id.as_bytes() == &binding)?;
+            let wire = entry.wires.get(path).filter(|b| b.id == selected_binding)?;
             if !source.admits_business() {
                 continue;
             }
