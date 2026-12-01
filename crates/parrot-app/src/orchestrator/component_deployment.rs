@@ -52,9 +52,16 @@ impl AppSupervisor {
                 created.push((spec, node.clone(), receipt));
                 let states = observed_cohort(peer.status(&selector).await)?;
                 observed.components.insert(spec.name.clone(), states);
+                check_observed(&observed, &self.limits)?;
                 if !Self::healthy_observation(spec, &manifest.version, &observed) {
                     return Err(format!("candidate {} unhealthy on {node}", spec.name));
                 }
+            }
+            for (spec, _, receipt) in &created {
+                receipt
+                    .confirm(self.deploy_payload(spec)?)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             for peer in peers.values() {
                 peer.check_connection().map_err(|e| e.to_string())?;

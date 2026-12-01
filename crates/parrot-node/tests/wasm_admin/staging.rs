@@ -1,15 +1,55 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
-use parrot_app::{AppManifest, ArtifactRef};
+use parrot_app::{orchestrator::AppSupervisor, ArtifactRef};
+use parrot_remote::component_instance::ComponentWire;
 use std::{ffi::OsString, path::Path};
 
 pub(super) async fn exercise(
     args: &[OsString; 7],
     dir: &Path,
-    live: &AppManifest,
+    live: &AppSupervisor,
     admin: &Arc<RemoteActorSystem>,
-    live_counter: &BoxedActorRef,
+    ordinary: &Arc<RemoteActorSystem>,
 ) {
+    let primary = admin.component_peer("wasm-node.test").unwrap();
+    let peer = admin.component_peer("second-node.test").unwrap();
+    let live_address = peer
+        .bind_wire(ComponentWire {
+            source: peer
+                .resolve_instance(
+                    live.deploy_payload(&live.desired().components[1]).unwrap(),
+                    "/user/reader",
+                )
+                .await
+                .unwrap(),
+            target: primary
+                .resolve_instance(
+                    live.deploy_payload(&live.desired().components[0]).unwrap(),
+                    "/user/counter",
+                )
+                .await
+                .unwrap(),
+            alias: "/user/manual".into(),
+        })
+        .await
+        .unwrap()
+        .connect(ordinary)
+        .unwrap();
+    let read_live = || async {
+        live_address
+            .ask(
+                Box::new(WasmAsk {
+                    type_key: "counter".into(),
+                    payload: vec![],
+                }),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap()
+            .downcast::<parrot_node::WasmReply>()
+            .unwrap()
+            .0
+    };
     let mut args = args.clone();
     args[0] = "stage".into();
     let mut config: toml::Table = std::fs::read_to_string(&args[2]).unwrap().parse().unwrap();
@@ -25,7 +65,7 @@ pub(super) async fn exercise(
     )
     .unwrap();
     args[6] = dir.join("candidate.toml").into_os_string();
-    let mut candidate = live.clone();
+    let mut candidate = live.desired().clone();
     candidate.version = "2.0.0".into();
     for spec in &mut candidate.components {
         spec.placement.role = Some("candidate".into());
@@ -42,7 +82,6 @@ pub(super) async fn exercise(
         error.contains("stage candidate-probe") && error.to_lowercase().contains("digest"),
         "{error}"
     );
-    let peer = admin.component_peer("second-node.test").unwrap();
     assert!(matches!(
         peer.status("/user/counter").await,
         Err(parrot_remote::RemoteError::AdminRejected {
@@ -50,7 +89,7 @@ pub(super) async fn exercise(
             ..
         })
     ));
-    assert_eq!(ask(live_counter, "counter", &[]).await, 7u64.to_le_bytes());
+    assert_eq!(read_live().await, 7u64.to_le_bytes());
 
     std::fs::write(&args[6], candidate.to_toml().unwrap()).unwrap();
     manifest_wiring::deploy(&args).await.unwrap();
@@ -69,8 +108,8 @@ pub(super) async fn exercise(
     let error = manifest_wiring::deploy(&args).await.unwrap_err();
     assert!(error.contains("already owned"), "{error}");
     assert_eq!(ask(&staged, "counter", &[]).await, 11u64.to_le_bytes());
-    assert_eq!(ask(live_counter, "counter", &[]).await, 7u64.to_le_bytes());
+    assert_eq!(read_live().await, 7u64.to_le_bytes());
     args[0] = "retire".into();
     manifest_wiring::deploy(&args).await.unwrap();
-    assert_eq!(ask(live_counter, "counter", &[]).await, 7u64.to_le_bytes());
+    assert_eq!(read_live().await, 7u64.to_le_bytes());
 }

@@ -669,7 +669,7 @@ ca_path = "{}"
         .await
         .unwrap()
         .unwrap();
-    staging::exercise(&args, &temp.0, &manifest, client, &counter).await;
+    staging::exercise(&args, &temp.0, &supervisor, client, unauthorized).await;
     let deadline = Duration::from_secs(3);
     let address = peer
         .resolve_instance(

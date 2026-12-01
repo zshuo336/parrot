@@ -27,6 +27,20 @@ pub struct ComponentRetirement<'a> {
 }
 
 impl ComponentRetirement<'_> {
+    /// Check that the full cohort associated with this receipt is still owned.
+    pub async fn confirm(&self, expected: ComponentDeploy) -> Result<(), RemoteError> {
+        if expected.name != self.name
+            || self.peer.inspect_generation(expected).await?
+                != Some((self.generation, self.remaining))
+        {
+            return Err(RemoteError::Transport(format!(
+                "component {} changed after creation",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn retire(&self, timeout: std::time::Duration) -> Result<u32, RemoteError> {
         let cmd = AdminCommandV2::RetireComponent {
             req_id: 0,
