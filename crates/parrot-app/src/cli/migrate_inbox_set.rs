@@ -26,6 +26,8 @@ const RECORD: &str = "group.json";
 const LIMIT: u64 = 8 * 1024 * 1024;
 
 enum Action {
+    ClaimTarget,
+    ClaimSource,
     Prepare,
     Receive(PathBuf),
     Fence(PathBuf),
@@ -44,6 +46,17 @@ struct Group {
     outgoing: Option<BTreeMap<String, uuid::Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cohort: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_control: Option<Control>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_control: Option<Control>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Control {
+    cohort: uuid::Uuid,
+    epoch: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -184,6 +197,7 @@ fn run(
     root: PathBuf,
     action: Action,
     cohort: Option<uuid::Uuid>,
+    epoch: Option<u64>,
 ) -> Result<(), Error> {
     let root = root.canonicalize()?;
     let node = receiver_node(&manifest)?;
@@ -223,7 +237,10 @@ fn run(
         .map_err(|e| format!("inbox set owner lock: {e}"))?;
     let mut group: Group = match fs::symlink_metadata(root.join(RECORD)) {
         Ok(_) => read_json(&root.join(RECORD))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(action, Action::Prepare) => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(action, Action::Prepare | Action::ClaimTarget) =>
+        {
             for entry in fs::read_dir(&root)? {
                 if entry?.file_name() != LOCK {
                     return Err("new inbox set requires an empty private directory".into());
@@ -235,6 +252,8 @@ fn run(
                 received: None,
                 outgoing: None,
                 cohort,
+                target_control: None,
+                source_control: None,
             };
             save(&root, &group)?;
             group
@@ -244,8 +263,44 @@ fn run(
     if group.plan != plan {
         return Err("inbox set belongs to another manifest or receiver".into());
     }
-    if !matches!(action, Action::Fence(_) | Action::Seal(_)) && group.cohort != cohort {
+    let source = matches!(
+        action,
+        Action::ClaimSource | Action::Fence(_) | Action::Seal(_)
+    );
+    if !source && group.cohort != cohort {
         return Err("inbox set belongs to a different migration cohort".into());
+    }
+    let requested = epoch
+        .zip(cohort)
+        .map(|(epoch, cohort)| Control { epoch, cohort });
+    let claim = matches!(action, Action::ClaimSource | Action::ClaimTarget);
+    if matches!(action, Action::ClaimSource) && group.received.is_none() {
+        return Err("only a published source can enroll a controller".into());
+    }
+    if source && requested.is_none() && group.target_control.is_some() {
+        return Err("elected inbox source requires a controller".into());
+    }
+    let control = if source {
+        &mut group.source_control
+    } else {
+        &mut group.target_control
+    };
+    if claim {
+        let next = requested.ok_or("missing controller term")?;
+        if control
+            .as_ref()
+            .is_some_and(|old| old.cohort != next.cohort || old.epoch > next.epoch)
+        {
+            return Err("stale or unrelated inbox controller".into());
+        }
+        *control = Some(next);
+        save(&root, &group)?;
+    } else if control != &requested {
+        return Err("stale or missing inbox controller".into());
+    }
+    if matches!(action, Action::ClaimSource) {
+        println!("claimed {}", epoch.unwrap());
+        return Ok(());
     }
     let live = root.join(LIVE);
     let link = match fs::read_link(&live) {
@@ -259,7 +314,7 @@ fn run(
         Ok(_) => return Err("unexpected inbox set publication link".into()),
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
-                && matches!(action, Action::Prepare)
+                && matches!(action, Action::Prepare | Action::ClaimTarget)
                 && group.tickets.is_empty() =>
         {
             // Descending through this regular file fails, including for older runners
@@ -270,6 +325,11 @@ fn run(
         }
         Err(e) => return Err(e.into()),
     };
+    if matches!(action, Action::ClaimTarget) {
+        File::open(&root)?.sync_all()?;
+        println!("claimed {}", epoch.unwrap());
+        return Ok(());
+    }
     let staged = root.join(STAGED);
     if group.tickets.is_empty() {
         if !matches!(action, Action::Prepare) {
@@ -387,6 +447,7 @@ fn run(
 
 pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
     let (mut manifest, mut root, mut action, mut cohort) = (None, None, None, None);
+    let mut epoch = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--manifest") if manifest.is_none() => {
@@ -405,6 +466,18 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
                 action = Some(Action::Fence(next_path(&mut args, "--fence-for")?))
             }
             Some("--prepare") if action.is_none() => action = Some(Action::Prepare),
+            Some("--claim-target") if action.is_none() => action = Some(Action::ClaimTarget),
+            Some("--claim-source") if action.is_none() => action = Some(Action::ClaimSource),
+            Some("--epoch") if epoch.is_none() => {
+                epoch = Some(
+                    args.next()
+                        .ok_or(USAGE)?
+                        .to_str()
+                        .ok_or(USAGE)?
+                        .parse::<std::num::NonZeroU64>()?
+                        .get(),
+                );
+            }
             Some("--cohort") if cohort.is_none() => {
                 cohort = Some(args.next().ok_or(USAGE)?.to_str().ok_or(USAGE)?.parse()?);
             }
@@ -421,13 +494,19 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
     }
     let action = action.ok_or(USAGE)?;
     match (&action, cohort.is_some()) {
-        (Action::Stage(_) | Action::Publish(_), false)
-        | (Action::Fence(_) | Action::Seal(_) | Action::Receive(_), true) => {
+        (Action::Stage(_) | Action::Publish(_), false) | (Action::Receive(_), true) => {
             return Err(USAGE.into())
         }
         _ => {}
     }
     let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
     let root = root.ok_or(USAGE)?;
-    tokio::task::spawn_blocking(move || run(manifest, root, action, cohort)).await?
+    if epoch.is_some() && cohort.is_none()
+        || epoch.is_none()
+            && (matches!(action, Action::ClaimSource | Action::ClaimTarget)
+                || cohort.is_some() && matches!(action, Action::Fence(_) | Action::Seal(_)))
+    {
+        return Err(USAGE.into());
+    }
+    tokio::task::spawn_blocking(move || run(manifest, root, action, cohort, epoch)).await?
 }

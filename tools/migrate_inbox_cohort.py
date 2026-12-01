@@ -3,6 +3,7 @@
 """Coordinate durable inbox publication across Unix hosts over SSH."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -110,6 +111,8 @@ def request(peer, member_id, flags, prefix, args, tickets=None):
            "--directory", peer["directory"]]
     if member_id is not None:
         cmd.extend(["--cohort", member_id])
+    if args.epoch is not None:
+        cmd.extend(["--epoch", str(args.epoch)])
     cmd.extend(flags)
     if "host" in peer:
         ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
@@ -145,38 +148,73 @@ def validate_export(name, files, tickets):
             raise ValueError(f"{name}/{member}: invalid source transfer")
 
 
-def seal_sources(plan, state, args):
+def seal_sources(plan, state, args, member_ids):
     for name, peer in plan.items():
         tickets = state["tickets"][name]
-        reply = request(peer["source"], None, ["--fence-for", "-"], "fenced", args, tickets)
+        reply = request(peer["source"], member_ids[name] if args.epoch else None, ["--fence-for", "-"], "fenced", args, tickets)
         if json.loads(reply, object_pairs_hook=unique_fields) != tickets:
             raise ValueError(f"{name}: source fence receipt mismatch")
     exports = {}
     for name, peer in plan.items():
         tickets = state["tickets"][name]
-        reply = request(peer["source"], None, ["--seal-for", "-"], "transfers", args, tickets)
+        reply = request(peer["source"], member_ids[name] if args.epoch else None, ["--seal-for", "-"], "transfers", args, tickets)
         files = json.loads(reply, object_pairs_hook=unique_fields)
         validate_export(name, files, tickets)
         exports[name] = files
     return exports
 
 
-def coordinate(args, plan):
-    path = args.journal.resolve() / "cohort.json"
+@contextmanager
+def journal_session(args):
+    if args.journal:
+        path = args.journal.resolve() / "cohort.json"
+        with (path.parent / "cohort.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            sync_dir(path.parent)
+            sync_dir(path.parent.parent)
+            state = json.loads(path.read_bytes(), object_pairs_hook=unique_fields) if path.exists() else None
+            yield state, lambda state: save(path, state)
+        return
+    cmd = [args.authority_runner, "inbox-authority", "--config", args.controller_config,
+           "--group", args.directory_group, "--name", args.election_name]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            hello = json.loads(child.stdout.readline())
+            args.epoch = hello["epoch"]
+            if type(args.epoch) is not int or args.epoch <= 0:
+                raise ValueError("invalid election epoch")
+            def commit(state):
+                child.stdin.write(json.dumps(state, separators=(",", ":")) + "\n")
+                child.stdin.flush()
+                ack = json.loads(child.stdout.readline())
+                if type(ack.get("saved")) != int or ack["saved"] <= 0:
+                    raise ValueError("missing replicated journal acknowledgement")
+            yield hello["journal"], commit
+        finally:
+            child.stdin.close()
+            if child.poll() is None:
+                child.terminate()
+
+
+def coordinate(args, plan, state, commit):
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-    if path.exists():
-        state = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if state is not None:
         validate_state(state, plan, digest)
     elif args.action == "prepare":
         state = dict(plan=digest, attempt=str(uuid.uuid4()), tickets=None, decision=None, published=[])
-        save(path, state)
+        commit(state)
     else:
         raise ValueError("missing prepared cohort journal")
-    # A process could have stopped between rename and directory fsync.
-    sync_dir(path.parent)
-    sync_dir(path.parent.parent)
     attempt = uuid.UUID(state["attempt"])
     member_ids = {name: str(uuid.uuid5(attempt, name)) for name in plan}
+    if args.epoch:
+        for name, peer in plan.items():
+            claims = [(peer, "--claim-target")]
+            if "source" in peer:
+                claims.append((peer["source"], "--claim-source"))
+            for endpoint, flag in claims:
+                if request(endpoint, member_ids[name], [flag], "claimed", args) != str(args.epoch):
+                    raise ValueError(f"{name}: missing controller fence acknowledgement")
     if args.action == "prepare":
         if state["tickets"] is None:
             tickets = {}
@@ -185,7 +223,7 @@ def coordinate(args, plan):
                 tickets[name] = json.loads(reply, object_pairs_hook=unique_fields)
                 validate_tickets(tickets[name])
             state["tickets"] = tickets
-            save(path, state)
+            commit(state)
         print(json.dumps(state["tickets"], sort_keys=True))
         return
     if state["tickets"] is None:
@@ -195,8 +233,8 @@ def coordinate(args, plan):
         if not managed:
             raise ValueError("seal requires a source group for every destination")
         if state.get("exports") is None:
-            state["exports"] = seal_sources(plan, state, args)
-            save(path, state)
+            state["exports"] = seal_sources(plan, state, args, member_ids)
+            commit(state)
         print(json.dumps(state["exports"], sort_keys=True))
         return
     if managed and state.get("exports") is None:
@@ -209,7 +247,7 @@ def coordinate(args, plan):
                 raise ValueError(f"{name}: invalid stage proof")
             decision[name] = proof
         state["decision"] = decision
-        save(path, state)
+        commit(state)
     for name, peer in plan.items():
         if name in state["published"]:
             continue
@@ -217,7 +255,7 @@ def coordinate(args, plan):
         if request(peer, member_ids[name], ["--publish", proof], "published", args) != proof:
             raise ValueError(f"{name}: publication receipt mismatch")
         state["published"].append(name)
-        save(path, state)
+        commit(state)
         print(f"published {name}", flush=True)
     print("cohort published")
 
@@ -226,14 +264,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "seal", "publish"))
     parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--journal", type=Path, required=True, help="existing private directory")
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--journal", type=Path, help="existing private directory")
+    backend.add_argument("--controller-config", type=Path, help="mTLS controller with Directory voters as seeds")
+    parser.add_argument("--directory-group")
+    parser.add_argument("--election-name", help="unique immutable migration name shared by candidates")
+    parser.add_argument("--authority-runner", default="parrot-app")
     parser.add_argument("--ssh-config", type=Path, help="SSH configuration for remote participants")
     parser.add_argument("--timeout", type=int, default=120, help="seconds per participant command")
     args = parser.parse_args()
+    args.epoch = None
+    if args.controller_config and not (args.directory_group and args.election_name):
+        parser.error("elected operation requires --directory-group and --election-name")
     plan = read_plan(args.plan)
-    with (args.journal / "cohort.lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        coordinate(args, plan)
+    with journal_session(args) as (state, commit):
+        coordinate(args, plan, state, commit)
 
 
 if __name__ == "__main__":

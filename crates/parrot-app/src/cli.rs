@@ -45,6 +45,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("migrate-inbox") => return migrate_inbox::execute(args).await,
             #[cfg(unix)]
             Some("migrate-inbox-set") => return migrate_inbox_set::execute(args).await,
+            #[cfg(unix)]
+            Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
             _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] (host options also apply; native trust executes code and dependencies in this process)".into()),
@@ -327,6 +329,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     }
     result
 }
+#[cfg(unix)]
+mod inbox_authority;
 mod migrate_inbox;
 #[cfg(unix)]
 mod migrate_inbox_set;

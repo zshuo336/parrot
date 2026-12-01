@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
 #[cfg(unix)]
 mod journal;
 
-struct Controller;
+pub(super) struct Controller;
 
 #[async_trait::async_trait]
 impl LocalLookup for Controller {

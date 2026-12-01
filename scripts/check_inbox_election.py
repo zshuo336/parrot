@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Process harness for the parrot-node directory_cluster_process inbox election test."""
+
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+def wait_for(check, timeout=60):
+    end = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() >= end:
+            raise TimeoutError("election test checkpoint timed out")
+        time.sleep(0.03)
+
+
+def runner():
+    root = Path(os.environ["ELECTION_ROOT"])
+    bin_path = os.environ["ELECTION_APP"]
+    who = os.environ["CANDIDATE"]
+    args = sys.argv[1:]
+    if args[0] == "inbox-authority":
+        (root / (who + ".pid")).write_text(str(os.getpid()))
+    elif "second/target" in args[args.index("--directory") + 1]:
+        if who == "primary" and "--publish" in args:
+            (root / "delayed.json").write_text(json.dumps(args))
+            wait_for((root / "deliver").exists)
+        if who == "backup" and "--claim-target" in args:
+            subprocess.run([bin_path, *args], check=True)
+            (root / "claimed").touch()
+            wait_for((root / "finish").exists)
+            return
+    os.execv(bin_path, [bin_path, *args])
+
+
+def stop(process):
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait(timeout=5)
+
+
+def exercise(root, binary):
+    coordinator = Path(__file__).resolve().parents[1] / "tools/migrate_inbox_cohort.py"
+    wrapper = root / "test-runner"
+    shutil.copyfile(__file__, wrapper)
+    wrapper.chmod(0o700)
+    plan = {}
+    for name in ("first", "second"):
+        work = root / name
+        target = work / "target"
+        target.mkdir()
+        for kind, directory in (("source", work / "source"), ("target", target / "live/orders")):
+            template = Path(__file__).resolve().parents[1] / "crates/parrot-app/examples/transactional-inbox.app.toml"
+            manifest = template.read_text().replace("/var/lib/parrot/warehouse/orders", str(directory))
+            (work / (kind + ".toml")).write_text(manifest.replace('node_id = "warehouse"', f'node_id = "{name}"'))
+        plan[name] = dict(runner=str(wrapper), manifest=str(work / "target.toml"),
+                          directory=str(target), transfers=str(work / "transfers.json"))
+    (root / "plan.json").write_text(json.dumps(plan))
+    base = [sys.executable, str(coordinator), "--plan", str(root / "plan.json"), "--directory-group",
+            "singleton-process", "--election-name", "cutover", "--authority-runner", str(wrapper)]
+    env = {**os.environ, "ELECTION_ROOT": str(root), "ELECTION_APP": str(binary)}
+
+    def invoke(action, who, cfg):
+        return subprocess.Popen([*base, action, "--controller-config", str(root / (cfg + ".toml"))],
+            cwd=root / who, start_new_session=True, env={**env, "CANDIDATE": who},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def successful(p):
+        out, err = p.communicate(timeout=75)
+        assert p.returncode == 0, err
+        return out
+
+    for who in ("primary","backup"):
+        (root / who).mkdir()
+    with ExitStack() as stack:
+        prepare = invoke("prepare", "primary", "controller-a.test")
+        stack.callback(stop, prepare)
+        tickets = json.loads(successful(prepare))
+        for name, group in tickets.items():
+            work = root / name
+            result = subprocess.check_output([binary, "migrate-inbox", "--manifest", work / "source.toml",
+                "--component", "orders", "--seal-for", group["orders"]], text=True)
+            snap, receipt = result.splitlines()
+            (work / "transfers.json").write_text(json.dumps({"orders":{
+                "snapshot":snap.split(" ",1)[1],"receipt":receipt.split(" ",1)[1]}}))
+        primary = invoke("publish","primary","controller-a.test")
+        stack.callback(stop, primary)
+        wait_for(lambda: (root/"delayed.json").exists() or primary.poll() is not None)
+        assert primary.poll() is None, primary.communicate()
+        primary_term = json.loads((root/"second/target/group.json").read_text())["target_control"]["epoch"]
+        assert (root/"first/target/live/orders/inbox.state").is_file()
+        assert not (root/"second/target/live/orders").exists()
+        backup = invoke("publish","backup","controller-b.test")
+        stack.callback(stop, backup)
+        wait_for((root/"backup.pid").exists)
+        time.sleep(1)
+        assert not (root/"claimed").exists() and backup.poll() is None
+        # Stop renewal without releasing the delayed participant process.
+        helper = int((root/"primary.pid").read_text())
+        os.kill(helper, signal.SIGSTOP)
+        try:
+            for name in plan:
+                (root/name/"transfers.json").unlink()
+            wait_for(lambda: (root/"claimed").exists() or backup.poll() is not None)
+            assert backup.poll() is None, backup.communicate()
+            new_term = json.loads((root/"second/target/group.json").read_text())["target_control"]["epoch"]
+            assert new_term > primary_term
+            os.kill(helper, signal.SIGCONT)
+            (root/"deliver").touch()
+            _, err = primary.communicate(timeout=10)
+            assert primary.returncode and "stale or missing inbox controller" in err, err
+            stale = json.loads((root/"delayed.json").read_text())
+            del stale[stale.index("--epoch"):stale.index("--epoch")+2]
+            bypass = subprocess.run([binary,*stale],capture_output=True,text=True,timeout=10)
+            assert bypass.returncode and "stale or missing inbox controller" in bypass.stderr
+            assert not (root/"second/target/live/orders").exists()
+            (root/"finish").touch()
+            assert successful(backup).splitlines() == ["published second", "cohort published"]
+            assert (root/"second/target/live/orders/inbox.state").is_file()
+            print(f"controller epochs {primary_term} -> {new_term}; delayed publication and unversioned replay refused")
+        finally:
+            if primary.poll() is None:
+                try:
+                    os.kill(helper, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+
+
+if __name__ == "__main__":
+    if Path(sys.argv[0]).name == "test-runner":
+        runner()
+    else:
+        exercise(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

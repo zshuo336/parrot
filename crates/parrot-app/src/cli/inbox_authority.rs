@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A single elected session reads and compare-and-swaps the cohort journal.
+use super::{next_path, remote_deploy::Controller, Error};
+use parrot_remote::{
+    roles::directory::ownership::{
+        OwnershipClusterClient, OwnershipCommand, OwnershipOutcome, OwnershipStatus,
+        MAX_VALUE_BYTES,
+    },
+    singleton::SingletonElection,
+    RemoteActorSystem, RemoteConfig, RemoteSecurity,
+};
+use serde_json::{json, Value};
+use std::{ffi::OsString, io::Write, sync::Arc, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+const RPC: Duration = Duration::from_secs(10);
+
+fn reply(value: Value) -> Result<(), Error> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", serde_json::to_string(&value)?)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
+    let usage = "usage: inbox-authority --config <controller.toml> --group <directory group> --name <unique migration name>";
+    let (mut config, mut group, mut name) = (None, None, None);
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--config") if config.is_none() => {
+                config = Some(next_path(&mut args, "--config")?)
+            }
+            Some("--group") if group.is_none() => {
+                group = Some(args.next().ok_or(usage)?.into_string().map_err(|_| usage)?)
+            }
+            Some("--name") if name.is_none() => {
+                name = Some(args.next().ok_or(usage)?.into_string().map_err(|_| usage)?)
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    let name = format!("inbox-cohort-{}", name.ok_or(usage)?);
+    let group = group.ok_or(usage)?;
+    let config = parrot_config::ParrotConfig::builder()
+        .load_file(config.ok_or(usage)?)?
+        .build()?;
+    let config = RemoteConfig::from_resolved_async(&config, RPC).await?;
+    if !matches!(config.security, RemoteSecurity::MutualTls { .. }) {
+        return Err("inbox election requires authenticated Directory routes".into());
+    }
+    let routes = config.seeds.clone();
+    let holder = config.node_id.clone();
+    let remote = RemoteActorSystem::new(config.with_seeds(vec![]), Arc::new(Controller))?;
+    remote.start().await?;
+    let outcome = async {
+        let directory = OwnershipClusterClient::new(remote.clone(), &group, routes.clone())?;
+        let mut election = SingletonElection::start(remote.clone(), &group, routes, &name)?;
+        let grant = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(g) = election.current() {
+                    return Ok::<_, Error>(g);
+                }
+                election.changed().await?;
+            }
+        })
+        .await??;
+        let current = || {
+            election
+                .current()
+                .filter(|g| g.epoch == grant.epoch)
+                .ok_or("cohort leadership lost")
+        };
+        let resource = format!("/singletons/{name}");
+        let OwnershipStatus::Applied {
+            outcome:
+                OwnershipOutcome::ValueObserved {
+                    ownership: Some(owner),
+                    value,
+                },
+            ..
+        } = directory.read_value(&resource, RPC).await?
+        else {
+            return Err("missing cohort authority".into());
+        };
+        if owner.holder.as_ref() != Some(&holder)
+            || !(grant.epoch..=current()?.revision).contains(&owner.generation)
+        {
+            return Err("cohort authority changed during election".into());
+        }
+        let mut revision = value.as_ref().map(|v| v.revision);
+        let journal: Option<Value> = value
+            .map(|v| serde_json::from_slice(&v.value))
+            .transpose()?;
+        reply(json!({"epoch":grant.epoch,"journal":journal}))?;
+        let mut reader = BufReader::new(tokio::io::stdin());
+        loop {
+            let mut line = Vec::new();
+            let count = (&mut reader)
+                .take(MAX_VALUE_BYTES as u64 + 2)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if count == 0 {
+                break;
+            }
+            if line.pop() != Some(b'\n') || line.len() > MAX_VALUE_BYTES {
+                return Err("replicated cohort journal exceeds Directory register capacity".into());
+            }
+            let _: serde_json::Map<String, Value> = serde_json::from_slice(&line)?;
+            if let Some(prior) = revision {
+                directory
+                    .retire_write_windows(&resource, prior, RPC)
+                    .await?;
+            }
+            let command = OwnershipCommand::WriteValue {
+                resource: resource.clone(),
+                generation: current()?.revision,
+                expected_revision: revision,
+                value: line,
+            };
+            let status = directory
+                .write_in_window(
+                    revision
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or("journal revision exhausted")?,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &command,
+                    RPC,
+                )
+                .await?;
+            let OwnershipStatus::Applied {
+                outcome: OwnershipOutcome::ValueChanged { value, .. },
+                ..
+            } = status
+            else {
+                return Err(format!("cohort journal write refused: {status:?}").into());
+            };
+            current()?;
+            revision = Some(value.revision);
+            reply(json!({"saved":value.revision}))?;
+        }
+        Ok::<_, Error>(())
+    }
+    .await;
+    remote.shutdown().await?;
+    outcome
+}

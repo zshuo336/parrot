@@ -23,6 +23,8 @@ use parrot_remote::{
 use std::{net::TcpListener, path::Path, sync::Arc, time::Duration};
 #[path = "directory_cluster_process/automatic.rs"]
 mod automatic;
+#[path = "directory_cluster_process/inbox_controller.rs"]
+mod inbox_controller;
 #[path = "directory_cluster_process/membership.rs"]
 mod membership;
 #[path = "support/partition.rs"]
