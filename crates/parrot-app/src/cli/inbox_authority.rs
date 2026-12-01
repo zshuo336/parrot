@@ -157,6 +157,21 @@ impl ElectedRegister {
             .map(|grant| grant.epoch)
             .ok_or_else(|| "cohort leadership lost".into())
     }
+    pub(super) fn confirm_wiring_lease(&self) -> Result<(), String> {
+        let grant = self
+            .view
+            .current()
+            .filter(|g| g.epoch == self.epoch)
+            .ok_or("cohort leadership lost")?;
+        if grant
+            .expires_at
+            .saturating_duration_since(std::time::Instant::now())
+            < parrot_remote::admin_v2::WIRING_MIN_REMAINING_LEASE
+        {
+            return Err("insufficient remaining release lease for host permit".into());
+        }
+        Ok(())
+    }
     pub(super) async fn load(
         directory: OwnershipClusterClient,
         resource: &str,

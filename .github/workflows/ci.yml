@@ -618,7 +618,7 @@ jobs:
           cargo test --locked -p parrot-node --features wasm --test directory_cluster_process -- \
             --ignored release_controller:: \
             | tee "$RUNNER_TEMP/release-takeover.log"
-          grep -Fq 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/release-takeover.log"
+          grep -Fq 'test result: ok. 4 passed; 0 failed;' "$RUNNER_TEMP/release-takeover.log"
       - name: Node default feature rejection and ownership
         run: cargo test --locked -p parrot-node --no-default-features --test admin_ownership --test artifact_channel --test native_configuration --test wasm_policy
       - name: Wasm-only host feature quality

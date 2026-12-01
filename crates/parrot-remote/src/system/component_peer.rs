@@ -169,6 +169,54 @@ impl ComponentPeer {
         )
         .await
     }
+    pub async fn request_wiring_permit(
+        &self,
+        fence: crate::admin_v2::WiringFence,
+    ) -> Result<crate::admin_v2::WiringPermit, RemoteError> {
+        let command = AdminCommandV2::RequestWiringPermit { req_id: 0, fence };
+        match self
+            .system
+            .admin_roundtrip_at(AdminTarget::Pinned(self), command)
+            .await?
+        {
+            AdminReplyV2::WiringPermitIssued { permit, .. } if permit.fence == fence => Ok(permit),
+            AdminReplyV2::Failed { code, detail, .. } => Err(RemoteError::AdminRejected {
+                operation: "request-wiring-permit",
+                code,
+                detail,
+            }),
+            _ => Err(RemoteError::Transport(
+                "unexpected wiring permit reply".into(),
+            )),
+        }
+    }
+
+    pub async fn activate_node_wiring_with_permit(
+        &self,
+        sources: &[crate::component_instance::ComponentWiring],
+        decision: [u8; 16],
+        phase: crate::admin_v2::WiringPhase,
+        permit: Option<crate::admin_v2::WiringPermit>,
+    ) -> Result<
+        std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
+        RemoteError,
+    > {
+        let Some(permit) = permit else {
+            return self.activate_node_wiring(sources, decision, phase).await;
+        };
+        self.wiring_group_roundtrip(
+            sources,
+            phase != crate::admin_v2::WiringPhase::Publish,
+            AdminCommandV2::ActivatePermittedNodeWiring {
+                req_id: 0,
+                sources: sources.to_vec(),
+                decision,
+                phase,
+                permit,
+            },
+        )
+        .await
+    }
     async fn wiring_group_roundtrip(
         &self,
         sources: &[crate::component_instance::ComponentWiring],

@@ -11,6 +11,7 @@ enum Failure {
     Kill,
     KillWithExternalRoutes,
     Partition,
+    PartitionBeforeHold,
 }
 
 const RESOURCE: &str = "/singletons/release-orders";
@@ -82,8 +83,17 @@ async fn live_minority_controller_cannot_replay_after_takeover() {
     exercise(Failure::Partition).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
+async fn delayed_publish_expires_before_host_observes_successor() {
+    exercise(Failure::PartitionBeforeHold).await;
+}
+
 async fn exercise(failure: Failure) {
     let routed = failure == Failure::KillWithExternalRoutes;
+    let before_hold = failure == Failure::PartitionBeforeHold;
+    let partition = before_hold || failure == Failure::Partition;
+    let delayed_host = usize::from(before_hold);
     let binary = std::env::var_os("PARROT_TEST_APP_BINARY").expect("release CLI");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -95,7 +105,7 @@ async fn exercise(failure: Failure) {
         singleton::directory_fixture(root, &CONTROLLERS, &hosts).await;
     let (split, switch) = tokio::sync::watch::channel(false);
     let mut original_voters = voters.clone();
-    if failure == Failure::Partition {
+    if partition {
         for route in &mut original_voters {
             let relay = network_partition::relay(&route.parse().unwrap(), switch.clone()).await;
             *route = format!("tcp://{}@{}", relay.node_id, relay.addr);
@@ -128,7 +138,7 @@ async fn exercise(failure: Failure) {
             "[remote.node]\nnode_id={name:?}\nbind={:?}\nseeds={seeds:?}\n{}admin_nodes={admins:?}\n[remote.security.actor_acl]\n'/user/{component}'=[{AUDITOR:?},{:?}]\n'/wiring/{component}/entry'=[{AUDITOR:?}]\n",
             addresses[i].addr.to_string(), security(root, name), WORKERS[1-i]
         );
-        if failure == Failure::Partition && i == 0 {
+        if partition && i == delayed_host {
             // The relay queues the observer's upload for an election. Keep
             // sending heartbeats but allow the buffered RPC to outlive the lease.
             policy.push_str("[remote.transport]\nheartbeat_max_loss=30\n");
@@ -144,7 +154,7 @@ async fn exercise(failure: Failure) {
             .unwrap();
         ready(&mut worker).await;
         children.push(worker);
-        if failure == Failure::Partition && i == 0 {
+        if partition && i == delayed_host {
             delay = Some(partition::Delay::connect(&remote, &addresses[i]).await);
         } else {
             remote.connect(&addresses[i]).await.unwrap();
@@ -299,9 +309,16 @@ async fn exercise(failure: Failure) {
     );
     let decision: [u8; 16] = serde_json::from_value(pending["activation"]["id"].clone()).unwrap();
     assert_eq!(u64::from_be_bytes(decision[..8].try_into().unwrap()), 1);
-    let replay = if let Some(delay) = delay {
-        let replay = partition::Replay::capture(alpha, &pending, revision, decision).await;
-        let queued = replay.queue(delay).await;
+    let mut replay = if let Some(delay) = delay {
+        let replay = partition::Replay::capture(
+            remote.component_peer(WORKERS[delayed_host]).unwrap(),
+            &pending,
+            revision,
+            decision,
+            before_hold,
+        )
+        .await;
+        let queued = replay.queue(delay, before_hold).await;
         split.send(true).unwrap();
         Some(queued)
     } else {
@@ -315,11 +332,27 @@ async fn exercise(failure: Failure) {
     }
     if replay.is_none() {
         children[2].kill().await.unwrap(); // only two of three voters available
+    }
+    if !partition || before_hold {
         invoke(
             command(next, "retire"),
             Some("finish the pending activation"),
         )
         .await;
+        assert_eq!(record(&directory).await, (revision, pending.clone()));
+    }
+    if before_hold {
+        // Retire acquired leadership but refused the pending activation without
+        // sending any wiring command. Beta still has the original reservation.
+        assert!(
+            matches!(directory.observe(RESOURCE, Duration::from_secs(5)).await.unwrap(),
+            OwnershipStatus::Applied {outcome: OwnershipOutcome::Observed(Some(owner)), ..} if owner.holder.as_deref() == Some(next))
+        );
+        let (release, reply) = replay.take().unwrap();
+        release.send(false).unwrap();
+        reply.await.unwrap();
+        assert!(original.try_wait().unwrap().is_none());
+        assert!(beta.status("/_wiring/held/beta").await.is_ok());
         assert_eq!(record(&directory).await, (revision, pending.clone()));
     }
     let mut recovery = command(next, "activate");
@@ -341,10 +374,12 @@ async fn exercise(failure: Failure) {
     }
     let resumed = invoke(recovery, None).await;
     if let Some((release, reply)) = replay {
-        let completed = record(&directory).await;
         assert!(original.try_wait().unwrap().is_none());
         release.send(false).unwrap();
         reply.await.unwrap();
+    }
+    if partition {
+        let completed = record(&directory).await;
         backpressure.set_nonblocking(true).unwrap();
         let mut reader = tokio::net::UnixStream::from_std(backpressure).unwrap();
         let drain =
@@ -414,7 +449,9 @@ async fn exercise(failure: Failure) {
     invoke(command(first, "stage"), Some("release is retiring")).await;
     if routed {
         println!("original target files removed; two voters resumed sequence 1; Wasm returned 8; native returned 41; retirement sealed");
-    } else if failure == Failure::Partition {
+    } else if before_hold {
+        println!("successor elected before host Hold; delayed Publish expired; beta stayed held; resumed sequence 1; both entries returned 8");
+    } else if partition {
         println!("live old controller isolated from all voters; queued publish rejected by epoch; unfenced hold and publish rejected; sequence 1 retained; both entries returned 8");
     } else {
         println!("two of three voters: resumed sequence 1 at revision {revision} -> {finished}; both entrypoints returned 8; retirement sealed");

@@ -254,12 +254,24 @@ impl Journal {
 
 #[async_trait::async_trait]
 impl crate::orchestrator::ActivationJournal for Journal {
-    fn wiring_fence(&self) -> Result<Option<parrot_remote::admin_v2::WiringFence>, String> {
+    async fn wiring_permit(
+        &self,
+        peer: &parrot_remote::system::ComponentPeer,
+    ) -> Result<Option<parrot_remote::admin_v2::WiringPermit>, String> {
         match &self.storage {
-            Storage::Directory(register) => Ok(Some(parrot_remote::admin_v2::WiringFence {
-                attempt: self.record.attempt,
-                epoch: register.current_epoch()?,
-            })),
+            Storage::Directory(register) => {
+                let fence = parrot_remote::admin_v2::WiringFence {
+                    attempt: self.record.attempt,
+                    epoch: register.current_epoch()?,
+                };
+                let permit = peer
+                    .request_wiring_permit(fence)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // The participant's timer must already be running when we attest the lease.
+                register.confirm_wiring_lease()?;
+                Ok(Some(permit))
+            }
             Storage::File { .. } => Ok(None),
         }
     }

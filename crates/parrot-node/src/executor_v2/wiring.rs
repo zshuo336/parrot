@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{failed_v2, v2_err, NodeComponentExecutor, NODE_OWNER, R};
-use parrot_remote::admin_v2::WiringFence;
+use parrot_remote::admin_v2::WiringPermit;
 use parrot_remote::component_instance::{
     ComponentAddress, ComponentInstance, ComponentWire, ComponentWiring, WireTarget,
 };
@@ -204,12 +204,12 @@ impl NodeComponentExecutor {
         sources: &[ComponentWiring],
         decision: [u8; 16],
         phase: parrot_remote::admin_v2::WiringPhase,
-        fence: Option<WiringFence>,
+        permit: Option<WiringPermit>,
     ) -> R {
         use parrot_remote::admin_v2::WiringPhase;
         use sha2::{Digest, Sha256};
         if phase == WiringPhase::Check {
-            return self.group_reply(req_id, sources, Publication::Validate, fence);
+            return self.group_reply(req_id, sources, Publication::Validate, permit);
         }
         let mut hash = Sha256::new();
         hash.update(decision);
@@ -237,7 +237,7 @@ impl NodeComponentExecutor {
             } else {
                 Publication::Hold(sequence, token)
             },
-            fence,
+            permit,
         )
     }
 
@@ -246,9 +246,9 @@ impl NodeComponentExecutor {
         req_id: u64,
         sources: &[ComponentWiring],
         action: Publication,
-        fence: Option<WiringFence>,
+        permit: Option<WiringPermit>,
     ) -> R {
-        match self.update_wires(sources, true, action, fence) {
+        match self.update_wires(sources, true, action, permit) {
             Ok(groups) => R::WiringReconciled {
                 req_id,
                 addresses: groups
@@ -269,7 +269,7 @@ impl NodeComponentExecutor {
         sources: &[ComponentWiring],
         managed: bool,
         action: Publication,
-        fence: Option<WiringFence>,
+        permit: Option<WiringPermit>,
     ) -> Result<BTreeMap<String, Addresses>, &'static str> {
         let mut names = BTreeSet::new();
         let mut total = 0;
@@ -288,6 +288,7 @@ impl NodeComponentExecutor {
             prepared.push((&wiring.source, self.prepare_aliases(wiring)?));
         }
         let mut records = self.owner.records.lock().unwrap();
+        let fence = permit.map(|permit| permit.fence);
         let mut remaining: usize = records.values().map(|r| r.wires.len()).sum();
         let mut updates = Vec::with_capacity(sources.len());
         for (source, aliases) in prepared {
@@ -342,6 +343,18 @@ impl NodeComponentExecutor {
         }
         if remaining + total > super::MAX_OWNED_INSTANCES {
             return Err("component wire limit reached");
+        }
+        // Linearize admission under the same lock as the binding changes.
+        if let Some(permit) = permit {
+            let mut permits = self.owner.wiring_permits.lock().unwrap();
+            if !permits
+                .remove(&permit.ticket)
+                .is_some_and(|(issued, deadline)| {
+                    issued == permit.fence && std::time::Instant::now() < deadline
+                })
+            {
+                return Err("release wiring permit expired or invalid");
+            }
         }
         let mut receipts = BTreeMap::new();
         if !matches!(action, Publication::Validate) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use parrot_remote::{
-    admin_v2::{WiringFence, WiringPhase},
+    admin_v2::{WiringFence, WiringPermit, WiringPhase},
     component_instance::ComponentWiring,
     system::ComponentPeer,
     RemoteError,
@@ -73,6 +73,7 @@ impl Replay {
         pending: &Value,
         revision: u64,
         decision: [u8; 16],
+        held: bool,
     ) -> Self {
         let address = |i: usize, component: &str| ComponentAddress {
             node: WORKERS[i].into(),
@@ -80,21 +81,29 @@ impl Replay {
             generation: serde_json::from_value(pending["generations"][component].clone()).unwrap(),
             path: format!("/user/{component}"),
         };
+        let alpha = address(0, "alpha");
+        let beta = address(1, "beta");
+        let (from, to) = if held { (beta, alpha) } else { (alpha, beta) };
         let source = [ComponentWiring {
-            source: address(0, "alpha"),
-            aliases: BTreeMap::from([("/user/entry".into(), address(1, "beta"))]),
+            source: from,
+            aliases: BTreeMap::from([("/user/entry".into(), to)]),
         }];
         let attempt = serde_json::from_value(pending["attempt"].clone()).unwrap();
         // The journal write follows acquisition. Only the installed epoch may
         // replay Publish. A successful replay also verifies the complete digest.
         for epoch in 1..=revision {
             let fence = WiringFence { attempt, epoch };
+            let permit = peer.request_wiring_permit(fence).await.unwrap();
             match peer
-                .activate_node_wiring_with_fence(
+                .activate_node_wiring_with_permit(
                     &source,
                     decision,
-                    WiringPhase::Publish,
-                    Some(fence),
+                    if held {
+                        WiringPhase::Hold
+                    } else {
+                        WiringPhase::Publish
+                    },
+                    Some(permit),
                 )
                 .await
             {
@@ -114,10 +123,10 @@ impl Replay {
         panic!("no installed epoch before journal revision {revision}");
     }
 
-    async fn rejected(&self, phase: WiringPhase, fence: Option<WiringFence>, expected: &str) {
+    async fn rejected(&self, phase: WiringPhase, permit: Option<WiringPermit>, expected: &str) {
         let result = self
             .peer
-            .activate_node_wiring_with_fence(&self.source, self.decision, phase, fence)
+            .activate_node_wiring_with_permit(&self.source, self.decision, phase, permit)
             .await;
         assert!(
             matches!(&result, Err(RemoteError::AdminRejected { detail, .. }) if detail == expected),
@@ -128,21 +137,20 @@ impl Replay {
     pub(super) async fn queue(
         self,
         delay: Delay,
+        before_hold: bool,
     ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let permit = self.peer.request_wiring_permit(self.fence).await.unwrap();
         delay.pause.send(true).unwrap();
         let task = tokio::spawn(async move {
-            self.rejected(
-                WiringPhase::Publish,
-                Some(self.fence),
-                "stale release controller epoch",
-            )
-            .await;
-            self.rejected(
-                WiringPhase::Hold,
-                Some(self.fence),
-                "stale release controller epoch",
-            )
-            .await;
+            let expected = if before_hold {
+                "release wiring permit expired or invalid"
+            } else {
+                "stale release controller epoch"
+            };
+            self.rejected(WiringPhase::Publish, Some(permit), expected)
+                .await;
+            self.rejected(WiringPhase::Hold, Some(permit), expected)
+                .await;
             for phase in [WiringPhase::Hold, WiringPhase::Publish] {
                 self.rejected(phase, None, "elected wiring requires a controller epoch")
                     .await;

@@ -125,6 +125,17 @@ pub struct WiringFence {
     pub epoch: u64,
 }
 
+/// Single-use permit issued on a participant's monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WiringPermit {
+    pub fence: WiringFence,
+    pub ticket: [u8; 16],
+}
+
+pub const WIRING_PERMIT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+// Outlast a participant's two seconds even at the election's +/-1% drift bound.
+pub const WIRING_MIN_REMAINING_LEASE: std::time::Duration = std::time::Duration::from_millis(2100);
+
 /// admin-v2 四命令（DEV_09 §5.1）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AdminCommandV2 {
@@ -140,13 +151,23 @@ pub enum AdminCommandV2 {
         timeout_ms: u64,
     },
     /// 停组件（立即——路径前缀下全部实例）。
-    StopComponent { req_id: u64, path_prefix: String },
+    StopComponent {
+        req_id: u64,
+        path_prefix: String,
+    },
     /// 查组件状态（路径前缀匹配全部实例）。
-    ComponentStatus { req_id: u64, path_prefix: String },
+    ComponentStatus {
+        req_id: u64,
+        path_prefix: String,
+    },
     /// 采集运行时指标（观测五件套 P1——探针拉取全量快照）。
-    MetricsReport { req_id: u64 },
+    MetricsReport {
+        req_id: u64,
+    },
     /// Availability and counter-owner identity; appended wire discriminant 5.
-    MetricsReportV2 { req_id: u64 },
+    MetricsReportV2 {
+        req_id: u64,
+    },
     /// Negotiated mirror extension; appended wire discriminant 6.
     MirrorControl {
         req_id: u64,
@@ -215,6 +236,17 @@ pub enum AdminCommandV2 {
         phase: WiringPhase,
         fence: WiringFence,
     },
+    RequestWiringPermit {
+        req_id: u64,
+        fence: WiringFence,
+    },
+    ActivatePermittedNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        decision: [u8; 16],
+        phase: WiringPhase,
+        permit: WiringPermit,
+    },
 }
 
 impl AdminCommandV2 {
@@ -236,6 +268,8 @@ impl AdminCommandV2 {
             | Self::ReconcileNodeWiring { req_id, .. }
             | Self::ActivateNodeWiring { req_id, .. }
             | Self::ActivateElectedNodeWiring { req_id, .. }
+            | Self::RequestWiringPermit { req_id, .. }
+            | Self::ActivatePermittedNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
@@ -259,6 +293,8 @@ impl AdminCommandV2 {
             | Self::ReconcileNodeWiring { req_id, .. }
             | Self::ActivateNodeWiring { req_id, .. }
             | Self::ActivateElectedNodeWiring { req_id, .. }
+            | Self::RequestWiringPermit { req_id, .. }
+            | Self::ActivatePermittedNodeWiring { req_id, .. }
             | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
@@ -333,6 +369,10 @@ pub enum AdminReplyV2 {
         req_id: u64,
         addresses: std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
     },
+    WiringPermitIssued {
+        req_id: u64,
+        permit: WiringPermit,
+    },
 }
 
 /// 单节点指标快照（四方言网关同构产出——观测五件套 P1）。
@@ -405,6 +445,7 @@ impl AdminReplyV2 {
             | Self::InstanceResolved { req_id, .. }
             | Self::WireBound { req_id, .. }
             | Self::WiringReconciled { req_id, .. }
+            | Self::WiringPermitIssued { req_id, .. }
             | Self::Failed { req_id, .. } => *req_id,
         }
     }
@@ -495,6 +536,27 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn request_wiring_permit(&self, req_id: u64, _fence: WiringFence) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "release wiring permits are unsupported",
+        )
+    }
+    async fn activate_permitted_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _decision: [u8; 16],
+        _phase: WiringPhase,
+        _permit: WiringPermit,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "release wiring permits are unsupported",
+        )
+    }
     async fn activate_elected_node_wiring(
         &self,
         req_id: u64,
@@ -755,6 +817,24 @@ pub(crate) async fn execute_admin_command_v2(
         ) => {
             unwind::run(cleanup, || {
                 ex.activate_elected_node_wiring(req_id, &sources, decision, phase, fence)
+            })
+            .await
+        }
+        (Some(ex), AdminCommandV2::RequestWiringPermit { req_id, fence }) => {
+            unwind::run(cleanup, || ex.request_wiring_permit(req_id, fence)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ActivatePermittedNodeWiring {
+                req_id,
+                sources,
+                decision,
+                phase,
+                permit,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.activate_permitted_node_wiring(req_id, &sources, decision, phase, permit)
             })
             .await
         }

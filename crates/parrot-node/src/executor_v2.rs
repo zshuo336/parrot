@@ -118,6 +118,8 @@ impl Deployment {
 type Selection = BTreeMap<String, uuid::Uuid>;
 struct Owner {
     records: Mutex<BTreeMap<String, Deployment>>,
+    wiring_permits:
+        Mutex<BTreeMap<[u8; 16], (parrot_remote::admin_v2::WiringFence, std::time::Instant)>>,
     mutations: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>,
     admission: Arc<tokio::sync::Semaphore>,
     spawner: ThreadPropsSpawner,
@@ -143,6 +145,7 @@ impl Owner {
     fn with_spawner(spawner: ThreadPropsSpawner, policy: HostPolicy) -> Self {
         Self {
             records: Mutex::default(),
+            wiring_permits: Mutex::default(),
             mutations: Mutex::default(),
             admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_OPERATIONS)),
             spawner,
@@ -1167,15 +1170,40 @@ impl ComponentExecutor for NodeComponentExecutor {
     ) -> R {
         self.activate_wires(req_id, sources, decision, phase, None)
     }
-    async fn activate_elected_node_wiring(
+    async fn request_wiring_permit(
+        &self,
+        req_id: u64,
+        fence: parrot_remote::admin_v2::WiringFence,
+    ) -> R {
+        let mut permits = self.owner.wiring_permits.lock().unwrap();
+        let now = std::time::Instant::now();
+        permits.retain(|_, (_, until)| *until > now);
+        if fence.epoch == 0 || permits.len() >= MAX_PENDING_OPERATIONS {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "invalid epoch or wiring permit capacity reached",
+            );
+        }
+        let ticket = *uuid::Uuid::new_v4().as_bytes();
+        permits.insert(
+            ticket,
+            (fence, now + parrot_remote::admin_v2::WIRING_PERMIT_LIFETIME),
+        );
+        R::WiringPermitIssued {
+            req_id,
+            permit: parrot_remote::admin_v2::WiringPermit { fence, ticket },
+        }
+    }
+    async fn activate_permitted_node_wiring(
         &self,
         req_id: u64,
         sources: &[parrot_remote::component_instance::ComponentWiring],
         decision: [u8; 16],
         phase: parrot_remote::admin_v2::WiringPhase,
-        fence: parrot_remote::admin_v2::WiringFence,
+        permit: parrot_remote::admin_v2::WiringPermit,
     ) -> R {
-        self.activate_wires(req_id, sources, decision, phase, Some(fence))
+        self.activate_wires(req_id, sources, decision, phase, Some(permit))
     }
     async fn bind_wire(
         &self,
@@ -1442,6 +1470,20 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     }
     let executor = NodeComponentExecutor::new(ts.clone());
     match command {
+        AdminCommandV2::RequestWiringPermit { req_id, fence } => {
+            executor.request_wiring_permit(req_id, fence).await
+        }
+        AdminCommandV2::ActivatePermittedNodeWiring {
+            req_id,
+            sources,
+            decision,
+            phase,
+            permit,
+        } => {
+            executor
+                .activate_permitted_node_wiring(req_id, &sources, decision, phase, permit)
+                .await
+        }
         AdminCommandV2::BindComponentWire { req_id, wire } => {
             executor.bind_wire(req_id, &wire).await
         }
