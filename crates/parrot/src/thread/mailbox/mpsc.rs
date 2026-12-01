@@ -54,7 +54,8 @@ pub struct MpscMailbox {
     /// Normal-lane removals, used to compare arrival order across lanes.
     normal_removed: AtomicU64,
     /// Serializes enqueue/close and capacity decisions across both lanes.
-    enqueue_gate: Mutex<bool>, // true once business admission is sealed
+    enqueue_gate: Mutex<()>,
+    business_sealed: Arc<AtomicBool>,
     capacity_notify: Notify,
     close_state: Arc<crate::thread::mailbox::CloseState>,
 }
@@ -77,6 +78,13 @@ impl Debug for MpscMailbox {
 impl MpscMailbox {
     /// Creates a new MpscMailbox with the specified capacity and actor path.
     pub fn new(capacity: usize, path: ActorPath) -> Self {
+        Self::with_business_seal(capacity, path, Default::default())
+    }
+    pub(crate) fn with_business_seal(
+        capacity: usize,
+        path: ActorPath,
+        business_sealed: Arc<AtomicBool>,
+    ) -> Self {
         let capacity = capacity.max(1);
         let (sender, receiver) = flume::bounded(capacity);
         let is_ready = Arc::new(AtomicBool::new(false));
@@ -98,7 +106,8 @@ impl MpscMailbox {
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
             high_lane: std::sync::Mutex::new(std::collections::VecDeque::new()),
             normal_removed: AtomicU64::new(0),
-            enqueue_gate: Mutex::new(false),
+            enqueue_gate: Mutex::new(()),
+            business_sealed,
             capacity_notify: Notify::new(),
             close_state: Arc::new(crate::thread::mailbox::CloseState::new()),
         }
@@ -160,8 +169,8 @@ impl MpscMailbox {
             tokio::pin!(available);
             available.as_mut().enable();
             let outcome = {
-                let sealed = self.enqueue_gate.lock().unwrap();
-                if self.closed() || (*sealed && !drain_probe) {
+                let _gate = self.enqueue_gate.lock().unwrap();
+                if self.closed() || (!drain_probe && self.business_sealed.load(Ordering::Acquire)) {
                     Some(Err(MailboxError::Closed))
                 } else {
                     let mut high = self.high_lane.lock().unwrap();
@@ -407,7 +416,10 @@ impl Mailbox for MpscMailbox {
     }
 
     async fn seal_business(&self) -> bool {
-        *self.enqueue_gate.lock().unwrap() = true;
+        {
+            let _gate = self.enqueue_gate.lock().unwrap();
+            self.business_sealed.store(true, Ordering::Release);
+        }
         notification::all(&self.capacity_notify);
         true
     }

@@ -31,6 +31,11 @@ impl Actor for Tree {
                 Ok(gate) => {
                     gate.entered.send(()).unwrap();
                     gate.release.await.unwrap();
+                    let spawn = ctx.spawn_named_child_factory("late", || Tree).await;
+                    assert!(
+                        matches!(spawn, Err(ActorError::Stopped)),
+                        "sealed parent accepted a new child or reported an unrelated error"
+                    );
                     return Ok(Box::new(NTotal(37)) as BoxedMessage);
                 }
                 Err(msg) => msg,
@@ -383,7 +388,19 @@ async fn verify_retirement(
         2
     );
     let tree = node.thread.get_actor_ref("/user/tree").unwrap();
-    let worker = tree.clone();
+    let branch = node.thread.get_actor_ref("/user/tree/branch").unwrap();
+    let leaf = node.thread.get_actor_ref("/user/tree/branch/leaf").unwrap();
+    let independent = node
+        .thread
+        .spawn_at(
+            CounterActor::default(),
+            "/user/tree/independent",
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let worker = branch.clone();
     let (entered, started) = oneshot::channel();
     let (release, resume) = oneshot::channel();
     let pending = tokio::spawn(async move {
@@ -412,6 +429,15 @@ async fn verify_retirement(
         .await;
     let generation = pinned.ask(Box::new(NEcho(4)), timeout).await;
     let local = tree.deliver(Box::new(NGetTotal)).await;
+    let branch_delivery = branch.deliver(Box::new(NGetTotal)).await;
+    let leaf_delivery = leaf.deliver(Box::new(NInc(9))).await;
+    let outside = independent
+        .ask(Box::new(NGetTotal))
+        .await
+        .unwrap()
+        .downcast::<NTotal>()
+        .unwrap()
+        .0;
     release.send(()).unwrap();
     assert_eq!(
         pending
@@ -434,12 +460,31 @@ async fn verify_retirement(
         "{failure}"
     );
     assert!(matches!(local, Err(ActorError::Stopped)), "{local:?}");
+    assert!(
+        matches!(branch_delivery, Err(ActorError::Stopped)),
+        "{branch_delivery:?}"
+    );
+    assert!(
+        matches!(leaf_delivery, Err(ActorError::Stopped)),
+        "{leaf_delivery:?}"
+    );
+    assert_eq!(outside, 0);
     assert!(matches!(ordinary, Err(ActorError::Stopped)), "{ordinary:?}");
     assert!(
         matches!(generation, Err(ActorError::ActorNotFound(_))),
         "{generation:?}"
     );
     manifest_wiring::deploy(retire).await.unwrap();
+    assert_eq!(
+        independent
+            .ask(Box::new(NGetTotal))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        0
+    );
     for (host, name) in [(&peer, "reader"), (&primary, "tree"), (&primary, "home")] {
         assert!(matches!(
             host.status(&format!("/user/{name}")).await,

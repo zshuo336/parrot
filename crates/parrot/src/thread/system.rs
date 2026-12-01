@@ -59,6 +59,7 @@ use parrot_api::message::Message;
 #[cfg(test)]
 #[path = "system/last_owner_contracts.rs"]
 mod last_owner_contracts;
+mod retirement;
 
 /// Adapter for the public type-erased actor API.
 ///
@@ -1220,9 +1221,17 @@ impl ThreadActorSystem {
                 .unwrap_or_else(|| self.config.default_scheduling_mode.clone());
             let mailbox: Arc<dyn Mailbox> = match &mode {
                 SchedulingMode::DedicatedThread => {
-                    Arc::new(SpscRingbufMailbox::new(capacity, actor_path.clone()))
+                    Arc::new(SpscRingbufMailbox::with_business_seal(
+                        capacity,
+                        actor_path.clone(),
+                        lifetime.business_seal(),
+                    ))
                 }
-                _ => Arc::new(MpscMailbox::new(capacity, actor_path.clone())),
+                _ => Arc::new(MpscMailbox::with_business_seal(
+                    capacity,
+                    actor_path.clone(),
+                    lifetime.business_seal(),
+                )),
             };
             let mailbox: Arc<dyn Mailbox> = match &thread_config.message_admission {
                 Some(policy) => Arc::new(crate::thread::mailbox::admission::AdmissionMailbox::new(
@@ -1257,6 +1266,7 @@ impl ThreadActorSystem {
             context.set_mailbox(Arc::downgrade(&mailbox) as WeakMailboxRef);
 
             let children = context.owned_children.clone();
+            children.bind_business_seal(lifetime.business_seal());
             let initialization_deadline = if self.operation_timeouts.actor_creation.is_zero() {
                 None
             } else {

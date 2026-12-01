@@ -97,6 +97,7 @@ impl From<Child> for RetiredChild {
 }
 pub(crate) struct ChildScope {
     closed: AtomicBool,
+    business_seal: OnceLock<Arc<AtomicBool>>,
     changed: Notify,
     children: Mutex<HashMap<Uuid, Child>>,
     // Failures during this scope's retirement outlive member removal. Earlier
@@ -126,6 +127,7 @@ impl ChildScope {
     pub(crate) fn new(timeout: Duration, decision_slots: Arc<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
             closed: AtomicBool::new(false),
+            business_seal: OnceLock::new(),
             changed: Notify::new(),
             children: Mutex::new(HashMap::new()),
             retirement_failure: Mutex::new(None),
@@ -179,6 +181,26 @@ impl ChildScope {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+    pub(crate) fn bind_business_seal(&self, seal: Arc<AtomicBool>) {
+        self.business_seal
+            .set(seal)
+            .expect("child scope already bound");
+    }
+    pub(crate) fn drain_members(&self) -> Vec<(String, Arc<ChildLifetime>)> {
+        // A spawn that passed admission holds this lock through registration.
+        // Read paths from the engine handles after releasing the topology lock.
+        let members: Vec<_> = self
+            .children
+            .lock()
+            .unwrap()
+            .values()
+            .map(|child| (child.actor.clone(), child.lifetime.clone()))
+            .collect();
+        members
+            .into_iter()
+            .map(|(actor, life)| (actor.actor.value().path(), life))
+            .collect()
+    }
     pub(crate) fn close(&self) {
         {
             let active = self.active_recovery.lock().unwrap();
@@ -200,7 +222,12 @@ impl ChildScope {
     ) -> ActorResult<()> {
         let permit = self.slots.clone().try_acquire_owned().map_err(|_| ActorError::InternalError("child capacity exhausted (1024 live children or pending termination notifications)".into()))?;
         let mut children = self.children.lock().unwrap();
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire)
+            || self
+                .business_seal
+                .get()
+                .is_some_and(|seal| seal.load(Ordering::Acquire))
+        {
             return Err(ActorError::Stopped);
         }
         if self.group_active.load(Ordering::Acquire) {
@@ -306,6 +333,7 @@ pub(crate) type RetirementReceipt = watch::Receiver<Option<Result<(), ActorRecei
 /// retention, user stop deadlines, and obsolete generation Drop are not receipts.
 pub(crate) struct ChildLifetime {
     pub(crate) id: Uuid,
+    business_seal: OnceLock<Arc<AtomicBool>>,
     recovery: Mutex<Option<Arc<recovery::Recovery>>>,
     stopping: AtomicBool,
     recover: OnceLock<RecoverChild>,
@@ -337,6 +365,7 @@ impl ChildLifetime {
     ) -> Arc<Self> {
         Arc::new(Self {
             id: Uuid::new_v4(),
+            business_seal: OnceLock::new(),
             recovery: Mutex::new(None),
             stopping: AtomicBool::new(false),
             recover: OnceLock::new(),
@@ -356,6 +385,9 @@ impl ChildLifetime {
             self.recover.set(recover).is_ok(),
             "logical recovery endpoint installed twice"
         );
+    }
+    pub(crate) fn business_seal(&self) -> Arc<AtomicBool> {
+        self.business_seal.get_or_init(Default::default).clone()
     }
     pub(crate) fn recovery(&self) -> Option<Arc<recovery::Recovery>> {
         self.recovery

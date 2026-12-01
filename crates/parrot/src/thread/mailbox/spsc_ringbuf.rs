@@ -37,7 +37,7 @@ pub struct SpscRingbufMailbox {
     capacity_notify: Notify,
     /// Flag indicating if this mailbox has been closed
     is_closed: Arc<AtomicBool>,
-    business_sealed: AtomicBool,
+    business_sealed: Arc<AtomicBool>,
     /// Associated processor (interior mutability)
     processor: StdMutex<Option<Arc<dyn ProcessorInterface>>>,
     /// Wake hook fired after a successful push (re-enqueue scheduling).
@@ -63,6 +63,13 @@ impl Debug for SpscRingbufMailbox {
 impl SpscRingbufMailbox {
     /// Create a new SPSC ring buffer mailbox.
     pub fn new(capacity: usize, path: ActorPath) -> Self {
+        Self::with_business_seal(capacity, path, Default::default())
+    }
+    pub(crate) fn with_business_seal(
+        capacity: usize,
+        path: ActorPath,
+        business_sealed: Arc<AtomicBool>,
+    ) -> Self {
         let capacity = capacity.max(1);
         let rb = HeapRb::<BoxedMessage>::new(capacity);
         let (prod, cons) = rb.split();
@@ -75,7 +82,7 @@ impl SpscRingbufMailbox {
             notify: Arc::new(Notify::new()),
             capacity_notify: Notify::new(),
             is_closed: Arc::new(AtomicBool::new(false)),
-            business_sealed: AtomicBool::new(false),
+            business_sealed,
             processor: StdMutex::new(None),
             wake_hook: StdMutex::new(None),
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
@@ -143,7 +150,7 @@ impl SpscRingbufMailbox {
                     return Err(MailboxError::Closed);
                 }
                 let mut producer = notification::lock(&self.producer).await;
-                if self.closed() || (!drain_probe && self.business_sealed.load(Ordering::Relaxed)) {
+                if self.closed() || (!drain_probe && self.business_sealed.load(Ordering::Acquire)) {
                     return Err(MailboxError::Closed);
                 }
                 if producer.is_full() {
@@ -200,7 +207,7 @@ impl Mailbox for SpscRingbufMailbox {
     async fn seal_business(&self) -> bool {
         {
             let _producer = notification::lock(&self.producer).await;
-            self.business_sealed.store(true, Ordering::Relaxed);
+            self.business_sealed.store(true, Ordering::Release);
         }
         notification::all(&self.capacity_notify);
         true

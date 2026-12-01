@@ -1085,9 +1085,10 @@ async fn stop_instance(instance: &Instance) -> Result<(), String> {
 }
 async fn health_check(engine: &ThreadActorSystem, instance: &Instance) -> Result<(), String> {
     if let Some(watch) = instance.actor.root_watch {
-        if let Some(result) = engine.drain_dynamic_generation(&instance.path, watch).await {
-            return result.map_err(|error| error.to_string());
-        }
+        return engine
+            .drain_dynamic_tree(&instance.path, watch)
+            .await
+            .map_err(|error| error.to_string());
     }
     callback::discard(
         || {
@@ -1259,29 +1260,25 @@ impl NodeComponentExecutor {
         if instance.actor.retired_after_barrier() {
             return Ok(());
         }
-        let mailbox = instance
+        let watch = instance
             .actor
             .root_watch
-            .and_then(|watch| self.ts.generation_mailbox(&instance.path, watch))
             .ok_or_else(|| format!("cannot confirm the root mailbox for {}", instance.path))?;
         if phase == ForwardingBarrier::SealRoots {
-            if !mailbox.seal_business().await {
-                return Err(format!(
-                    "root mailbox cannot seal admission for {}",
-                    instance.path
-                ));
-            }
+            self.ts
+                .seal_dynamic_tree(&instance.path, watch)
+                .await
+                .map_err(|error| error.to_string())?;
             instance.actor.close_admission();
             return Ok(());
         }
         if !instance.actor.targets_closed() {
             return Err(format!("root admission is open for {}", instance.path));
         }
-        mailbox
-            .drain_business()
+        self.ts
+            .drain_dynamic_tree(&instance.path, watch)
             .await
-            .ok_or_else(|| format!("root mailbox cannot confirm drain for {}", instance.path))?
-            .map_err(|error| format!("drain {}: {error}", instance.path))?;
+            .map_err(|error| error.to_string())?;
         instance.actor.record_drain_barrier();
         Ok(())
     }
