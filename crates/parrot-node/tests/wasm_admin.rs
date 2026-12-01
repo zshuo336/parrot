@@ -19,11 +19,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 mod descendants;
 #[path = "wasm_admin/manifest_wiring.rs"]
 mod manifest_wiring;
-#[path = "wasm_admin/staging.rs"]
-mod staging;
 #[cfg(unix)]
 #[path = "wasm_admin/recovery.rs"]
 mod recovery;
+#[path = "wasm_admin/staging.rs"]
+mod staging;
 
 struct Empty;
 #[async_trait::async_trait]
