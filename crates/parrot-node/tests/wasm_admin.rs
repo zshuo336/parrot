@@ -35,6 +35,9 @@ mod mirror_generation;
 #[path = "wasm_admin/mirror_ledger.rs"]
 mod mirror_ledger;
 #[cfg(unix)]
+#[path = "wasm_admin/mirror_target_crash.rs"]
+mod mirror_target_crash;
+#[cfg(unix)]
 #[path = "wasm_admin/recovery.rs"]
 mod recovery;
 #[path = "wasm_admin/staging.rs"]

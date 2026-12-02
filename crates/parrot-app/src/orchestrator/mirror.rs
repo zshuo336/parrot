@@ -580,6 +580,7 @@ impl MirrorSupervisor {
                 .target_slots
                 .clone()
                 .ok_or("missing retiring target slots")?;
+            let mut first_error = None;
             for (path, slot) in slots {
                 let address = parrot_remote::mirror::parse_instance_shadow(&path)
                     .ok_or("invalid target instance")?;
@@ -588,7 +589,7 @@ impl MirrorSupervisor {
                     source_session: entry.session,
                     address,
                 };
-                remote
+                if let Err(error) = remote
                     .control_mirror(
                         &target.address.node.clone(),
                         MirrorControl::RetireTarget {
@@ -597,7 +598,11 @@ impl MirrorSupervisor {
                         },
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                {
+                    // Keep the missing receipt in the journal and retire independent targets.
+                    first_error.get_or_insert_with(|| format!("retiring {path}: {error}"));
+                    continue;
+                }
                 entry
                     .target_slots
                     .as_mut()
@@ -610,6 +615,9 @@ impl MirrorSupervisor {
                 {
                     self.save(node, Some(entry.clone()))?;
                 }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             self.save(node, None)?;
             return Ok(false);

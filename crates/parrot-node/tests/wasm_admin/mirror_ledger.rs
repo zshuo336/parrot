@@ -60,6 +60,10 @@ impl Actor for Ledger {
                 .unwrap();
             writeln!(file, "{amount}").unwrap();
             file.sync_data().unwrap();
+            if amount == 41 && self.0.join("hold-after-sync").exists() {
+                fs::write(self.0.join("synced"), []).unwrap();
+                wait_file(&self.0.join("return")).await;
+            }
             Ok(Box::new(NTotal(amount)) as BoxedMessage)
         })
     }
@@ -88,12 +92,18 @@ async fn ledger_node(dir: PathBuf) {
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(dir.join("target.toml").into_os_string()),
         "PARROT_ACTORS" => Some("".into()),
-        "PARROT_ADMIN_NODES" => Some("operator.test,second-node.test,observer.test".into()),
+        "PARROT_ADMIN_NODES" => {
+            Some("operator.test,second-node.test,observer.test,z-source.test".into())
+        }
         _ => None,
     })
     .unwrap();
     let node = RunningNode::start(&settings).await.unwrap();
-    fs::write(dir.join("ledger"), []).unwrap();
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("ledger"))
+        .unwrap();
     fs::write(
         dir.join("ready.tmp"),
         node.remote.local_addr().unwrap().to_string(),
