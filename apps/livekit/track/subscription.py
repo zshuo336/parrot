@@ -21,10 +21,10 @@ def parrot_entry(ctx):
                     room=binding['room'], identity=binding['subscriber']))
                 if not viewer.permission.can_subscribe:
                     return b'denied'
-                publisher = await client.room.get_participant(api.RoomParticipantIdentity(
-                    room=binding['room'], identity=binding['publisher']))
-                if not any(track.sid == binding['track_sid'] for track in publisher.tracks):
-                    return b'track-unavailable'
+            publisher = await client.room.get_participant(api.RoomParticipantIdentity(
+                room=binding['room'], identity=binding['publisher']))
+            if not any(track.sid == binding['track_sid'] for track in publisher.tracks):
+                return b'track-unavailable'
             await client.room.update_subscriptions(api.UpdateSubscriptionsRequest(
                 room=binding['room'], identity=binding['subscriber'],
                 track_sids=[binding['track_sid']], subscribe=subscribe))

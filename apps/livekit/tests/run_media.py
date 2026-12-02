@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -18,7 +18,6 @@ from livekit import api, rtc
 from parrot_protocol import admin_v2, wire
 
 ROOT = Path(__file__).resolve().parents[3]
-PATH = '/user/camera'
 
 
 def require(condition, message):
@@ -90,8 +89,8 @@ async def admin(port, command):
     return result
 
 
-async def subscription(port, cid, value):
-    frame = wire.Frame(wire.FT_ASK, cid, PATH, 'bin:livekit/SetSubscribed',
+async def subscription(port, cid, path, value):
+    frame = wire.Frame(wire.FT_ASK, cid, path, 'bin:livekit/SetSubscribed',
                        wire.with_reply_to_prefix('/reply', bytes([value])))
     reply = await asyncio.wait_for(exchange(port, frame), 12)
     require(reply.ft == wire.FT_REPLY and reply.type_key == 'bin:livekit/SubscriptionResult',
@@ -99,38 +98,35 @@ async def subscription(port, cid, value):
     return reply.payload.decode()
 
 
-async def exercise(port, room, publisher, viewer, service_api):
-    arrivals, departures = asyncio.Queue(), asyncio.Queue()
-    viewer.on('track_subscribed', lambda track, pub, peer: arrivals.put_nowait((track, pub.sid, peer.identity)))
-    viewer.on('track_unsubscribed', lambda track, pub, peer: departures.put_nowait(pub.sid))
-    source = rtc.VideoSource(160, 120)
-    camera = rtc.LocalVideoTrack.create_video_track('camera', source)
-    publication = await publisher.local_participant.publish_track(
-        camera, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA, simulcast=False))
-    binding = dict(room=room, publisher='camera', subscriber='viewer', track_sid=publication.sid)
-    deployment = dict(name='camera', version='1.0.0', instances={'kind': 'singleton'},
+async def deploy_observed(port, cid, room, publications):
+    pub, peer = await asyncio.wait_for(publications.get(), 10)
+    require((pub.name, peer) == ('camera', 'camera'), 'unexpected publication')
+    binding = dict(room=room, publisher=peer, subscriber='viewer', track_sid=pub.sid)
+    deployment = dict(name='camera-' + pub.sid, version='1.0.0', instances={'kind': 'singleton'},
                       artifact=dict(kind='pymodule', module='subscription',
                                     uri=(ROOT / 'apps/livekit/track').as_uri()),
                       config=json.dumps(binding).encode())
-    opened = await admin(port, dict(kind='deploy', req_id=2, component=deployment))
-    require(opened.get('instances') == [PATH], f'deploy failed: {opened}')
-    require(arrivals.empty(), 'viewer subscribed without a command')
-    require(await subscription(port, 3, 1) == 'accepted', 'subscription refused')
-    track, sid, peer = await asyncio.wait_for(arrivals.get(), 10)
-    require((sid, peer) == (publication.sid, 'camera'), 'viewer received another track')
-    colors = []
+    opened = await admin(port, dict(kind='deploy', req_id=cid, component=deployment))
+    paths = opened.get('instances', [])
+    require(len(paths) == 1, f'deploy failed: {opened}')
+    return pub.sid, paths[0]
+
+
+@asynccontextmanager
+async def color_probe(source, track):
     stream = rtc.VideoStream(track, capacity=1, format=rtc.VideoBufferType.RGBA)
 
     frames = [rtc.VideoFrame(160, 120, rtc.VideoBufferType.RGBA, pixel * (160 * 120))
               for pixel in (b'\xff\x00\x00\xff', b'\x00\xff\x00\xff', b'\x00\x00\xff\xff')]
-    channel = 0
+    channel = None
     sent = [0, 0, 0]
     decoded = asyncio.Queue()
 
     async def publish():
         while True:
-            source.capture_frame(frames[channel])
-            sent[channel] += 1
+            if channel is not None:
+                source.capture_frame(frames[channel])
+                sent[channel] += 1
             await asyncio.sleep(.05)
 
     async def read_video():
@@ -142,6 +138,8 @@ async def exercise(port, room, publisher, viewer, service_api):
             decoded.put_nowait((width, height, list(received.data[offset:offset + 3])))
 
     async def observe(expected):
+        nonlocal channel
+        channel = expected
         while True:
             width, height, rgb = await decoded.get()
             if rgb[expected] > 180 and all(rgb[i] < 80 for i in range(3) if i != expected):
@@ -152,16 +150,7 @@ async def exercise(port, room, publisher, viewer, service_api):
     sender = asyncio.create_task(publish())
     receiver = asyncio.create_task(read_video())
     try:
-        for channel in [0, 1]:
-            colors.append(await asyncio.wait_for(observe(channel), 12))
-        require(await subscription(port, 4, 0) == 'accepted', 'unsubscribe refused')
-        channel = 2
-        try:
-            await asyncio.wait_for(observe(2), 2)
-        except asyncio.TimeoutError:
-            require(sent[2] >= 15, 'source stopped during unsubscribe observation')
-        else:
-            raise AssertionError('viewer decoded blue after unsubscribe')
+        yield observe, sent
     finally:
         sender.cancel()
         with suppress(asyncio.CancelledError):
@@ -170,23 +159,77 @@ async def exercise(port, room, publisher, viewer, service_api):
         with suppress(asyncio.CancelledError):
             await receiver
         await stream.aclose()
+
+
+async def exercise(port, room, publisher, viewer, service_api):
+    arrivals, departures = asyncio.Queue(), asyncio.Queue()
+    publications, withdrawals = asyncio.Queue(), asyncio.Queue()
+    viewer.on('track_published', lambda pub, peer: publications.put_nowait((pub, peer.identity)))
+    viewer.on('track_unpublished', lambda pub, peer: withdrawals.put_nowait((pub.sid, peer.identity)))
+    viewer.on('track_subscribed', lambda track, pub, peer: arrivals.put_nowait((track, pub.sid, peer.identity)))
+    viewer.on('track_unsubscribed', lambda track, pub, peer: departures.put_nowait(pub.sid))
+    source = rtc.VideoSource(160, 120)
+    camera = rtc.LocalVideoTrack.create_video_track('camera', source)
+    options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA, simulcast=False)
+    publication = await publisher.local_participant.publish_track(camera, options)
+    sid, path = await deploy_observed(port, 2, room, publications)
+    require(sid == publication.sid, 'consumer discovered a different publication')
+    require(arrivals.empty(), 'viewer subscribed without a command')
+    require(await subscription(port, 3, path, 1) == 'accepted', 'subscription refused')
+    track, received_sid, peer = await asyncio.wait_for(arrivals.get(), 10)
+    require((received_sid, peer) == (sid, 'camera'), 'viewer received another track')
+    colors = []
+    async with color_probe(source, track) as (observe, sent):
+        for channel in (0, 1):
+            colors.append(await asyncio.wait_for(observe(channel), 12))
+        require(await subscription(port, 4, path, 0) == 'accepted', 'unsubscribe refused')
+        try:
+            await asyncio.wait_for(observe(2), 2)
+        except asyncio.TimeoutError:
+            require(sent[2] >= 15, 'source stopped during unsubscribe observation')
+        else:
+            raise AssertionError('viewer decoded blue after unsubscribe')
+    unsubscribe_event = not departures.empty()
+    await publisher.local_participant.unpublish_track(sid)
+    require(await asyncio.wait_for(withdrawals.get(), 10) == (sid, 'camera'),
+            'consumer missed withdrawal of the first publication')
+    replacement_source = rtc.VideoSource(160, 120)
+    replacement = rtc.LocalVideoTrack.create_video_track('camera', replacement_source)
+    republished = await publisher.local_participant.publish_track(replacement, options)
+    new_sid, new_path = await deploy_observed(port, 5, room, publications)
+    require(new_sid == republished.sid and new_sid != sid and new_path != path,
+            'same-name publication reused a retired binding')
+    stale_subscribe = await subscription(port, 6, path, 1)
+    require(stale_subscribe == 'track-unavailable', f'stale subscribe returned {stale_subscribe}')
+    require(await subscription(port, 7, new_path, 1) == 'accepted', 'replacement refused')
+    new_track, received_sid, peer = await asyncio.wait_for(arrivals.get(), 10)
+    require((received_sid, peer) == (new_sid, 'camera'), 'viewer subscribed to the wrong generation')
+    stale_cancel = await subscription(port, 8, path, 0)
+    require(stale_cancel == 'track-unavailable', f'stale cancel returned {stale_cancel}')
+    # Start sending only after the stale command, so a buffered frame cannot pass the check.
+    async with color_probe(replacement_source, new_track) as (observe, _):
+        replacement_rgb = await asyncio.wait_for(observe(1), 12)
+    require(await subscription(port, 9, new_path, 0) == 'accepted', 'replacement unsubscribe refused')
     await service_api.room.update_participant(api.UpdateParticipantRequest(
         room=room, identity='viewer', permission=api.ParticipantPermission(can_subscribe=False)))
-    require(await subscription(port, 5, 1) == 'denied', 'revoked viewer accepted')
+    require(await subscription(port, 10, new_path, 1) == 'denied', 'revoked viewer accepted')
     try:
         await asyncio.wait_for(arrivals.get(), 1)
     except asyncio.TimeoutError:
         pass
     else:
         raise AssertionError('revoked viewer received the track')
-    stopped = await admin(port, dict(kind='stop', req_id=6, path_prefix=PATH))
-    require(stopped['kind'] == 'stopped', f'stop failed: {stopped}')
-    retired = await exchange(port, wire.Frame(wire.FT_ASK, 7, PATH, 'bin:livekit/SetSubscribed',
+    for cid, deployed in enumerate((path, new_path), 11):
+        stopped = await admin(port, dict(kind='stop', req_id=cid, path_prefix=deployed))
+        require(stopped['kind'] == 'stopped', f'stop failed: {stopped}')
+    retired = await exchange(port, wire.Frame(wire.FT_ASK, 13, path, 'bin:livekit/SetSubscribed',
                              wire.with_reply_to_prefix('/reply', b'\x01')))
     require(retired.ft == wire.FT_REPLY_ERR and wire.decode_err_payload(retired.payload)[0] == 1,
             'retired component accepted a request')
-    return dict(room=room, actor=PATH, track=sid, decoded_rgb=colors, sent_after_unsubscribe=sent[2],
-                decoded_blue=False, unsubscribe_event=not departures.empty(), revoked='denied', actor_retired=True)
+    return dict(room=room, actor=path, track=sid, decoded_rgb=colors, sent_after_unsubscribe=sent[2],
+                decoded_blue=False, unsubscribe_event=unsubscribe_event, revoked='denied', actor_retired=True,
+                withdrawn=sid, republished=new_sid, replacement_actor=new_path, replacement_rgb=replacement_rgb,
+                stale_subscribe=stale_subscribe, stale_cancel=stale_cancel)
 
 
 async def run(server, root):
