@@ -448,6 +448,7 @@ impl RemoteActorRef {
         key: &str,
         payload: &[u8],
         deadline: tokio::time::Instant,
+        slot: Option<crate::mirror_control::MirrorSessionId>,
     ) -> ActorResult<()> {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
@@ -467,8 +468,15 @@ impl RemoteActorRef {
                 .map_err(|_| {
                     ActorError::InternalError("component shadow encoding failed".into())
                 })?;
+            let key = if let Some(id) = slot {
+                encoded.extend_from_slice(&id.incarnation);
+                encoded.extend_from_slice(&id.sequence.to_le_bytes());
+                crate::mirror_control::target::KEY
+            } else {
+                crate::component_instance::KEY
+            };
             encoded.extend_from_slice(&bytes);
-            crate::component_instance::KEY
+            key
         } else {
             encoded.extend_from_slice(payload);
             key

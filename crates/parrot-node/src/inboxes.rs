@@ -38,6 +38,12 @@ impl HostedLookup {
 
 #[async_trait::async_trait]
 impl LocalLookup for HostedLookup {
+    fn mirror_mailbox_receipt(
+        &self,
+        address: &parrot_remote::component_instance::ComponentAddress,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), String>>> {
+        crate::executor_v2::NodeComponentExecutor::mirror_mailbox_receipt(address)
+    }
     async fn lookup_wire(
         &self,
         component: &str,

@@ -225,8 +225,73 @@ async fn replacement_requires_a_new_mirror_target_generation() {
     .await
     .unwrap();
     eprintln!("replacement_after_rebind=53");
+    let session = second.session;
+    let signal_target = |signal: &str| {
+        assert!(std::process::Command::new("kill")
+            .args([signal, &target_node.id().unwrap().to_string()])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let mut removed = manifest.clone();
+    removed.mirrors.clear();
+    controller.submit(removed).unwrap();
+    signal_target("-STOP");
+    {
+        let close = controller.reconcile_once(&state, &client);
+        tokio::pin!(close);
+        let source_retired = async {
+            loop {
+                if client
+                    .control_mirror(SOURCE, MirrorControl::Status { session })
+                    .await
+                    .unwrap()
+                    == (MirrorControlReply::Retired { session })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::pin!(source_retired);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut close => source_retired.await,
+                () = &mut source_retired => {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), &mut close).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    drop(controller);
+    let mut recovered = open();
+    eprintln!(
+        "target_suspended=true recovered_responsibilities={}",
+        recovered.responsibilities().len()
+    );
+    assert!(
+        recovered.responsibilities().contains_key(SOURCE),
+        "source receipt erased the pending target obligation"
+    );
+    assert_eq!(
+        format!("{:?}", recovered.responsibilities()[SOURCE].phase),
+        "RetiringTargets"
+    );
+    assert_eq!(recovered.responsibilities()[SOURCE].session, session);
+    stop_node(&mut source_node, "retired source").await;
+    signal_target("-CONT");
+    reconcile(&mut recovered, &state, &client).await;
+    assert!(recovered.responsibilities().is_empty());
+    bump(&target, 7).await;
+    assert_eq!(
+        total(&target).await,
+        60,
+        "retiring the mirror must keep the target serving"
+    );
+    eprintln!("target_resumed=true remaining_responsibilities=0 target_total=60");
     sender.shutdown().await.unwrap();
     client.shutdown().await.unwrap();
-    stop_node(&mut source_node, "source").await;
     stop_node(&mut target_node, "target").await;
 }

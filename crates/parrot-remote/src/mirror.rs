@@ -88,7 +88,7 @@ pub fn instance_shadow(address: &ComponentAddress) -> Result<String, WireMirrorE
     Ok(selector)
 }
 
-fn parse_instance_shadow(selector: &str) -> Option<ComponentAddress> {
+pub fn parse_instance_shadow(selector: &str) -> Option<ComponentAddress> {
     let rest = selector.strip_prefix("parrot-instance://")?;
     if selector.len() > 4096 {
         return None;
@@ -121,8 +121,46 @@ fn parse_instance_shadow(selector: &str) -> Option<ComponentAddress> {
     })
 }
 
+pub fn session_shadow(
+    instance: &str,
+    slot: crate::mirror_control::MirrorSessionId,
+) -> Result<String, WireMirrorError> {
+    if slot.sequence == 0 || parse_instance_shadow(instance).is_none() {
+        return Err(WireMirrorError::InvalidPolicy);
+    }
+    Ok(format!(
+        "parrot-session://{}/{}/{}",
+        uuid::Uuid::from_bytes(slot.incarnation).simple(),
+        slot.sequence,
+        instance
+    ))
+}
+
+fn split_session(selector: &str) -> Option<(crate::mirror_control::MirrorSessionId, &str)> {
+    let rest = selector.strip_prefix("parrot-session://")?;
+    let (inc, rest) = rest.split_once('/')?;
+    let (seq, instance) = rest.split_once('/')?;
+    let sequence = seq.parse::<u64>().ok()?;
+    if inc.len() != 32
+        || seq.len() > 20
+        || sequence == 0
+        || !instance.starts_with("parrot-instance://")
+    {
+        return None;
+    }
+    Some((
+        crate::mirror_control::MirrorSessionId {
+            incarnation: *uuid::Uuid::parse_str(inc).ok()?.as_bytes(),
+            sequence,
+        },
+        instance,
+    ))
+}
+fn bound_instance(path: &str) -> Option<ComponentAddress> {
+    parse_instance_shadow(split_session(path).map_or(path, |(_, instance)| instance))
+}
 pub(crate) fn is_remote_shadow(path: &str) -> bool {
-    remote_shadow(path).is_some() || parse_instance_shadow(path).is_some()
+    remote_shadow(path).is_some() || bound_instance(path).is_some()
 }
 /// Canonical qualified shadow destination. Never accepts network endpoints,
 /// aliases or arbitrary URL schemes; the authenticated node table owns routing.
@@ -523,7 +561,7 @@ impl WireMirrorRegistry {
         *self.remote.lock().unwrap() = system;
     }
     fn check_target(&self, policy: &WireMirrorPolicy) -> Result<(), WireMirrorError> {
-        let instance = parse_instance_shadow(&policy.shadow_path);
+        let instance = bound_instance(&policy.shadow_path);
         if let Some(node) = instance
             .as_ref()
             .map(|a| a.node.as_str())
@@ -592,7 +630,7 @@ impl WireMirrorRegistry {
         let (sender, receiver) = mpsc::channel(options.capacity);
         let (done, closed) = watch::channel(false);
         let entry = Arc::new(Entry {
-            instance: parse_instance_shadow(&policy.shadow_path),
+            instance: bound_instance(&policy.shadow_path),
             policy,
             admission: Mutex::new(Admission {
                 permit: Some(permit),
@@ -953,7 +991,12 @@ async fn deliver(
         // owning node alive, and encoded payloads require no source-side codec.
         drop(system);
         let result = target
-            .deliver_shadow_before(&job.type_key, &job.payload, job.deadline)
+            .deliver_shadow_before(
+                &job.type_key,
+                &job.payload,
+                job.deadline,
+                split_session(path).map(|(slot, _)| slot),
+            )
             .await;
         return match result {
             Ok(()) => Outcome::Delivered,

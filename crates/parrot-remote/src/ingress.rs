@@ -51,6 +51,14 @@ pub static REORDER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 本地 actor 解析出口（trait 倒置：parrot facade 在应用层注入实现）。
 #[async_trait::async_trait]
 pub trait LocalLookup: Send + Sync + 'static {
+    /// Capture a receipt for this exact instance. The returned future is first
+    /// polled after target admissions are fenced, and must await prior handlers.
+    fn mirror_mailbox_receipt(
+        &self,
+        _address: &crate::component_instance::ComponentAddress,
+    ) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
+        None
+    }
     async fn lookup_wire_target(
         &self,
         component: &str,
@@ -411,6 +419,7 @@ pub struct Ingress {
     pub local: Arc<dyn LocalLookup>,
     mirrors: crate::mirror::WireMirrorRegistry,
     mirror_control: crate::mirror_control::MirrorControlStore,
+    mirror_targets: crate::mirror_control::target::Targets,
     pub callbacks: Arc<CallbackRegistry>,
     trace_recorder: crate::trace_attachment::TraceRecorderSlot,
     /// Remote cache keys include authenticated authority identity.
@@ -624,6 +633,7 @@ impl Ingress {
             ask_cancel: tokio_util::sync::CancellationToken::new(),
             mirrors: crate::mirror::WireMirrorRegistry::new(&local),
             mirror_control: crate::mirror_control::MirrorControlStore::new(),
+            mirror_targets: Default::default(),
             local,
             callbacks,
             trace_recorder: crate::trace_attachment::TraceRecorderSlot::default(),
@@ -800,6 +810,7 @@ impl Ingress {
         *self.ask_open.lock().unwrap() = false;
         self.relay_table.close_admission();
         self.mirror_control.close_admission();
+        self.mirror_targets.close_admission();
         self.mirrors.close_admission();
     }
 
@@ -1714,7 +1725,31 @@ impl Ingress {
         &self,
         command: crate::mirror_control::MirrorControl,
     ) -> Result<crate::mirror_control::MirrorControlReply, String> {
-        self.mirror_control.execute(&self.mirrors, command).await
+        use crate::mirror_control::MirrorControl;
+        command.validate()?;
+        match command {
+            MirrorControl::TargetCandidate => self.mirror_targets.candidate(),
+            MirrorControl::InspectTarget { session, target } => {
+                self.mirror_targets.inspect(session, target)
+            }
+            MirrorControl::BindTarget { session, target } => {
+                if !self
+                    .relay
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|r| r.self_node() == target.address.node)
+                {
+                    return Err("foreign target node".into());
+                }
+                self.mirror_targets
+                    .bind(session, target, self.local.as_ref())
+            }
+            MirrorControl::RetireTarget { session, target } => {
+                self.mirror_targets.retire(session, &target).await
+            }
+            other => self.mirror_control.execute(&self.mirrors, other).await,
+        }
     }
 
     /// Atomically install an owned policy group; existing sources are never replaced.
@@ -2004,13 +2039,15 @@ impl Ingress {
         let shadow = frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0;
         let tracked = frame.type_key == receipts::TRACKED;
         let query = frame.type_key == receipts::QUERY;
-        let bound = tracked || query || frame.type_key == crate::component_instance::KEY;
+        let leased = frame.type_key == crate::mirror_control::target::KEY;
+        let bound = leased || tracked || query || frame.type_key == crate::component_instance::KEY;
         if bound
-            && ((shadow
-                && (!back.instance_shadow
-                    || tracked
-                    || query
-                    || !local_path(&frame.path).starts_with("/user/")))
+            && ((leased && !shadow)
+                || (shadow
+                    && (!back.instance_shadow
+                        || tracked
+                        || query
+                        || !local_path(&frame.path).starts_with("/user/")))
                 || ((tracked || query)
                     && (!back.component_receipts
                         || !local_path(&frame.path).starts_with("/user/")))
@@ -2105,6 +2142,26 @@ impl Ingress {
         } else {
             (None, payload)
         };
+        let (slot, payload) = if leased {
+            let Some((bytes, _)) = payload.split_first_chunk::<24>() else {
+                back.send_reply(Frame::reply_err(
+                    cid,
+                    &frame.path,
+                    ErrCode::ProtocolViolation,
+                    "missing mirror target slot",
+                ));
+                return;
+            };
+            (
+                Some(crate::mirror_control::MirrorSessionId {
+                    incarnation: bytes[..16].try_into().unwrap(),
+                    sequence: u64::from_le_bytes(bytes[16..].try_into().unwrap()),
+                }),
+                payload.slice(24..),
+            )
+        } else {
+            (None, payload)
+        };
         let binding = if bound {
             match crate::component_instance::InstanceMessage::decode(&payload) {
                 Ok(message) => Some(message),
@@ -2118,6 +2175,25 @@ impl Ingress {
                     return;
                 }
             }
+        } else {
+            None
+        };
+        let _admission = if let Some(slot) = slot {
+            let Some(permit) = self.mirror_targets.admit(
+                slot,
+                back.node_id(),
+                local_path(&frame.path),
+                binding.as_ref().expect("bound target"),
+            ) else {
+                back.send_reply(Frame::reply_err(
+                    cid,
+                    &frame.path,
+                    ErrCode::Forbidden,
+                    "mirror target is closed or does not match",
+                ));
+                return;
+            };
+            Some(permit)
         } else {
             None
         };
@@ -3146,7 +3222,10 @@ impl Ingress {
         // may otherwise enter the reorder, alias or relay paths.
         if matches!(
             frame.type_key.as_str(),
-            crate::component_instance::KEY | receipts::TRACKED | receipts::QUERY
+            crate::component_instance::KEY
+                | receipts::TRACKED
+                | receipts::QUERY
+                | crate::mirror_control::target::KEY
         ) {
             DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;

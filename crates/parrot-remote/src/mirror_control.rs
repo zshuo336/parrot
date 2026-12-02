@@ -10,6 +10,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub(crate) mod target;
+pub use target::MirrorTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorSessionId {
@@ -72,12 +74,42 @@ pub enum MirrorControl {
         owner: String,
         session: MirrorSessionId,
     },
+    TargetCandidate,
+    BindTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
+    RetireTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
+    InspectTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
 }
 impl MirrorControl {
     /// Reject a reply for another operation or generation. Transport callback
     /// correlation alone cannot prove that a policy revision was applied.
     pub(crate) fn accepts(&self, reply: &MirrorControlReply) -> bool {
         match (self, reply) {
+            (
+                Self::BindTarget { session, .. } | Self::InspectTarget { session, .. },
+                MirrorControlReply::Retired { session: id },
+            ) => session == id,
+            (Self::TargetCandidate, MirrorControlReply::Candidate { session }) => {
+                session.sequence != 0
+            }
+            (
+                Self::BindTarget { session, target } | Self::InspectTarget { session, target },
+                MirrorControlReply::BoundTarget {
+                    session: id,
+                    target: actual,
+                },
+            ) => session == id && target == actual,
+            (Self::RetireTarget { session, .. }, MirrorControlReply::Retired { session: id }) => {
+                session == id
+            }
             (Self::Candidate, MirrorControlReply::Candidate { session }) => session.sequence != 0,
             (
                 Self::Allocate { owner, session },
@@ -135,6 +167,14 @@ impl MirrorControl {
     }
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::BindTarget { session, target }
+            | Self::RetireTarget { session, target }
+            | Self::InspectTarget { session, target } => {
+                if session.sequence == 0 {
+                    return Err("invalid mirror target slot".into());
+                }
+                target.validate()
+            }
             Self::Open { owner } | Self::Allocate { owner, .. }
                 if owner.is_empty() || owner.len() > 128 || owner.chars().any(char::is_control) =>
             {
@@ -183,13 +223,18 @@ pub enum MirrorControlReply {
     Candidate {
         session: MirrorSessionId,
     },
+    BoundTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
 }
 impl MirrorControlReply {
     pub fn session(&self) -> MirrorSessionId {
         match self {
             Self::Session { session, .. }
             | Self::Retired { session }
-            | Self::Candidate { session } => *session,
+            | Self::Candidate { session }
+            | Self::BoundTarget { session, .. } => *session,
         }
     }
 }
@@ -295,6 +340,12 @@ impl MirrorControlStore {
                 return Err("mirror control is shut down".into());
             }
             match command {
+                MirrorControl::TargetCandidate
+                | MirrorControl::BindTarget { .. }
+                | MirrorControl::InspectTarget { .. }
+                | MirrorControl::RetireTarget { .. } => {
+                    return Err("target operation requires target ingress".into())
+                }
                 MirrorControl::Candidate => {
                     return Ok(MirrorControlReply::Candidate {
                         session: MirrorSessionId {
