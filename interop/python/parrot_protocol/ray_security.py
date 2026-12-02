@@ -4,13 +4,15 @@
 import json
 import os
 import selectors
+import signal
 import socket
 import ssl
+import sys
 import threading
 import time
 import unicodedata
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 
@@ -38,29 +40,28 @@ class GatewaySecurity:
     admins: frozenset
     server: ssl.SSLContext
     client: ssl.SSLContext
+    versions: dict
+    paths: tuple
+    outbound: bool
+    require_crl: bool
+    _lock: object = field(default_factory=threading.Lock, init=False)
+    _reload_lock: object = field(default_factory=threading.Lock, init=False)
+    _sockets: set = field(default_factory=set, init=False)
+    _retired: object = field(default_factory=threading.Event, init=False)
 
     @classmethod
-    def from_environment(cls):
+    def from_environment(cls, *, outbound=False):
         mode = os.environ.get('PARROT_SECURITY_MODE', 'insecure-development')
         paths = ('PARROT_TLS_CA', 'PARROT_TLS_CERT', 'PARROT_TLS_KEY')
         if mode == 'insecure-development':
             if any(k in os.environ for k in (*paths, 'PARROT_TLS_PEER', 'PARROT_RAY_ACTOR_ACL',
-                                             'PARROT_ADMIN_NODES')):
+                                             'PARROT_ADMIN_NODES', 'PARROT_TLS_REQUIRE_CRL')):
                 raise ValueError('gateway security options require mtls')
             return None
         if mode != 'mtls':
             raise ValueError('unknown gateway security mode')
         if not all(os.environ.get(k) for k in paths):
             raise ValueError('mtls requires CA, certificate and key files')
-        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        client.hostname_checks_common_name = False
-        for ctx in (server, client):
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ctx.load_verify_locations(cafile=os.environ[paths[0]])
-            ctx.load_cert_chain(os.environ[paths[1]], os.environ[paths[2]],
-                                password=lambda: b'')
         rules = None
         if 'PARROT_RAY_ACTOR_ACL' in os.environ:
             rules = json.loads(os.environ['PARROT_RAY_ACTOR_ACL'], object_pairs_hook=_unique_object)
@@ -76,7 +77,30 @@ class GatewaySecurity:
         admins = frozenset(principal(n.strip()) for n in names.split(',')) if names else frozenset()
         node = principal(os.environ.get('PARROT_NODE_ID', 'ray-gw-1'))
         upstream = principal(os.environ['PARROT_TLS_PEER']) if 'PARROT_TLS_PEER' in os.environ else None
-        return cls(node, upstream, rules, admins, server, client)
+        required = os.environ.get('PARROT_TLS_REQUIRE_CRL', 'false')
+        if required not in ('true', 'false'):
+            raise ValueError('PARROT_TLS_REQUIRE_CRL expects true or false')
+        from . import ray_credentials
+        paths = tuple(os.environ[p] for p in paths)
+        require_crl = required == 'true'
+        server, client, versions = ray_credentials.load(paths, node, outbound, require_crl)
+        return cls(node, upstream, rules, admins, server, client, versions, paths, outbound, require_crl)
+
+    def reload(self):
+        from . import ray_credentials
+        with self._reload_lock:
+            server, client, versions = ray_credentials.load(self.paths, self.node, self.outbound, self.require_crl)
+            with self._lock:
+                ray_credentials.check_successor(self.versions, versions)
+                self.server, self.client, self.versions = server, client, versions
+                self._retired.set()
+                self._retired = threading.Event()
+                for raw in self._sockets:
+                    try:
+                        raw.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                self._sockets = set()
 
     def allows_actor(self, peer, frame, logical):
         if frame.path.startswith('parrot://') and not frame.path.startswith('parrot://' + self.node + '/'):
@@ -84,10 +108,25 @@ class GatewaySecurity:
         return self.actors is None or (frame.hop_count == 0 and peer in self.actors.get(logical, ()))
 
     @contextmanager
-    def connect(self, raw, expected, timeout):
+    def connect(self, raw, expected, timeout, parent=None):
+        with self._lock:
+            generation = self._retired
+            if parent is not None and parent is not generation:
+                raise ValueError('direct link parent credentials retired')
+            context = self.server if expected is None else self.client
+            sockets = self._sockets
+            sockets.add(raw)
+        try:
+            with self._handshake(context, raw, expected, timeout, generation) as authenticated:
+                yield authenticated
+        finally:
+            with self._lock:
+                sockets.discard(raw)
+
+    @contextmanager
+    def _handshake(self, context, raw, expected, timeout, generation):
         # Keep raw owned by the connection driver so shutdown also interrupts
         # a TLS handshake or a writer waiting on the duplicate descriptor.
-        context = self.server if expected is None else self.client
         with raw.dup() as duplicate:
             with context.wrap_socket(duplicate, server_side=expected is None, server_hostname=expected,
                                      do_handshake_on_connect=False) as tls:
@@ -100,7 +139,48 @@ class GatewaySecurity:
                 name = principal(names[0])
                 grants = {v for rdn in subject for k, v in rdn if k == 'organizationalUnitName'}
                 tls.setblocking(False)
-                yield _TLSStream(raw, tls), name, grants
+                if generation.is_set():
+                    raise ValueError('TLS credentials retired during handshake')
+                yield _TLSStream(raw, tls, generation), name, grants
+
+
+@contextmanager
+def reload_on_hup(security):
+    if security is None or not hasattr(signal, 'SIGHUP') or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    # The Python signal handler can interrupt a driver while it holds a lock.
+    # Send a wakeup only; perform validation and retirement on an owned thread.
+    read, write = socket.socketpair()
+    with read, write:
+        write.setblocking(False)
+
+        def wake(_signal, _frame):
+            try:
+                write.send(b'H')
+            except BlockingIOError:
+                pass
+
+        def run():
+            while read.recv(4096):
+                try:
+                    security.reload()
+                except Exception as error:
+                    print(f'[ray-gw] mTLS reload rejected: {error}', file=sys.stderr, flush=True)
+                else:
+                    print('[ray-gw] mTLS credentials reloaded', file=sys.stderr, flush=True)
+
+        thread = threading.Thread(target=run, name='parrot-ray-tls-reload')
+        thread.start()
+        try:
+            previous = signal.signal(signal.SIGHUP, wake)
+            try:
+                yield
+            finally:
+                signal.signal(signal.SIGHUP, previous)
+        finally:
+            write.shutdown(socket.SHUT_WR)
+            thread.join()
 
 
 class _TLSStream:
@@ -110,9 +190,10 @@ class _TLSStream:
     so a quiet reader cannot block an outgoing reply.
     """
 
-    def __init__(self, raw, tls):
+    def __init__(self, raw, tls, generation):
         self.raw = raw
         self.tls = tls
+        self.generation = generation
         self.lock = threading.Lock()
         self.timeout = None
 

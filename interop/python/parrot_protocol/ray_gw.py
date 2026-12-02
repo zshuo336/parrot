@@ -9,7 +9,7 @@ CLI: python3 -m parrot_protocol.ray_gw [port] [parrot=host:port] [--trace-export
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import os
 import queue
 import socket
@@ -1209,7 +1209,7 @@ class _GatewayResources:
 
 def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
           parrot_addr: str | None = None, *, shutdown_timeout=10.0, trace_config=None,
-          owned_workers=False) -> None:
+          owned_workers=False, reload_credentials_on_hup=False) -> None:
     """启动网关（阻塞）。
 
     - ray.init 参数可注入（测试用 num_cpus=2 / include_dashboard=False）
@@ -1230,8 +1230,8 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
         if not isinstance(trace_config, TraceConfig):
             raise TypeError('expected TraceConfig')
 
-    from .ray_security import GatewaySecurity
-    security = GatewaySecurity.from_environment()
+    from .ray_security import GatewaySecurity, reload_on_hup
+    security = GatewaySecurity.from_environment(outbound=bool(parrot_addr))
     from .ray_startup import initialize
     if ray.is_initialized():
         if ray_kwargs:
@@ -1252,7 +1252,8 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
         factory = ray.remote(IsolatedRuntime).options(num_cpus=0)
         worker = factory.remote(dispatch) if trace_config is None else factory.remote(dispatch, trace_config=trace_config)
         owner.worker = worker
-        _serve_network(port, dispatch, worker, ray, admin_state, parrot_addr)
+        with reload_on_hup(security) if reload_credentials_on_hup else nullcontext():
+            _serve_network(port, dispatch, worker, ray, admin_state, parrot_addr)
     finally:
         owner.close(shutdown_timeout)
 
@@ -1473,7 +1474,7 @@ class _DirectLinks:
         self._max_links = max_links
         self._pool = ThreadPoolExecutor(max_workers=max_links, thread_name_prefix="parrot-direct")
 
-    def hint(self, payload):
+    def hint(self, payload, generation=None):
         from urllib.parse import urlsplit
         if not 4 <= len(payload) <= 4096:
             return
@@ -1496,11 +1497,13 @@ class _DirectLinks:
             if self._closed or node in self._links or len(self._links) >= self._max_links:
                 return
             self._links[node] = None
-            self._pool.submit(self._dial, node, host, port)
+            self._pool.submit(self._dial, node, host, port, generation)
 
-    def _dial(self, node, host, port):
+    def _dial(self, node, host, port, generation):
         sock = None
         try:
+            if generation is not None and generation.is_set():
+                return
             sock = socket.create_connection((host, port), timeout=10)
             with self._lock:
                 if self._closed:
@@ -1508,7 +1511,7 @@ class _DirectLinks:
                 self._links[node] = sock
             _serve_connection_guarded(sock, self._dispatch, self._worker, self._ray,
                                       self._admin_state, initiator=True, expected_node=node,
-                                      idle_timeout=10.0)
+                                      idle_timeout=10.0, parent_generation=generation)
         except (OSError, ValueError) as error:
             print(f"[ray-gw] direct dial {node!r} failed: {error!r}", file=sys.stderr, flush=True)
         finally:
@@ -1531,7 +1534,7 @@ class _DirectLinks:
         self._pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, **options) -> None:
+def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, *, parent_generation=None, **options) -> None:
     lease = _ConnectionMetricLease(METRICS)
     try:
         security = admin_state.security if admin_state is not None else None
@@ -1543,7 +1546,7 @@ def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, **o
             expected = options.get('expected_node') if options.get('initiator') else None
             if options.get('initiator') and not expected:
                 raise ValueError('TLS dial requires an expected peer')
-            with security.connect(sock, expected, timeout) as (stream, peer, grants):
+            with security.connect(sock, expected, timeout, parent_generation) as (stream, peer, grants):
                 _serve_connection(stream, dispatch, worker, ray, admin_state, lease=lease,
                                   peer_identity=peer, role_grants=grants,
                                   handshake_timeout=deadline - time.monotonic(), **options)
@@ -1637,6 +1640,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
             last_inbound = time.monotonic()
             decoder.feed(chunk)
             while (frame := decoder.next_frame()) is not None:
+                if security is not None and sock.generation.is_set():
+                    raise ValueError("TLS credentials retired")
                 METRICS.received(frame)
                 if frame.ft == FT_ERROR:
                     # Retire outside the recoverable application-dispatch boundary.
@@ -1730,8 +1735,10 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                     elif frame.ft == FT_HEARTBEAT:
                         out.put(build_frame(FT_HEARTBEAT_ACK, frame.cid, "", "", b""))
                     elif frame.ft == FT_ROUTE_HINT and route_hint is not None:
-                        if security is None or (frame.hop_count == 0 and peer["role"] == 1):
+                        if security is None:
                             route_hint(frame.payload)
+                        elif frame.hop_count == 0 and peer["role"] == 1:
+                            route_hint(frame.payload, sock.generation)
                     elif frame.ft == FT_SYSTEM_EVENT:
                         admin.on_frame(frame.cid, frame.path, frame.payload,
                             authorized=security is None or (frame.hop_count == 0 and peer_identity in security.admins),
@@ -1766,7 +1773,7 @@ def main(argv: list[str], *, ray_kwargs: dict | None = None, owned_workers=False
     with graceful_sigterm():
         try:
             serve(port, d, ray_kwargs=ray_kwargs, parrot_addr=parrot_addr, trace_config=trace_config,
-                  owned_workers=owned_workers)
+                  owned_workers=owned_workers, reload_credentials_on_hup=True)
         except KeyboardInterrupt:
             pass
         finally:

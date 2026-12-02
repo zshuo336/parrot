@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 pub(crate) struct Pki {
     hubs: Vec<&'static str>,
-    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pub(crate) issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
     ca: Vec<u8>,
 }
 impl Pki {
@@ -36,7 +36,18 @@ impl Pki {
         dns: &str,
         grant: Option<&str>,
     ) -> parrot_remote::tls::TlsConfig {
+        self.issue(name, dns, grant, None)
+    }
+
+    pub(crate) fn issue(
+        &self,
+        name: &str,
+        dns: &str,
+        grant: Option<&str>,
+        serial: Option<u64>,
+    ) -> parrot_remote::tls::TlsConfig {
         let mut params = rcgen::CertificateParams::new(vec![dns.into()]).unwrap();
+        params.serial_number = serial.map(Into::into);
         if let Some(grant) = grant {
             params
                 .distinguished_name

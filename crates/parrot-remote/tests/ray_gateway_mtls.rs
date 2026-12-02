@@ -10,7 +10,7 @@ use parrot_remote::{
     handshake::TopologyRole,
     tls::TlsConfig,
 };
-use std::{collections::BTreeSet, path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 use tokio::{
     net::TcpListener,
     process::{Child, Command},
@@ -32,7 +32,7 @@ fn gateway(dir: &Path, creds: &TlsConfig, upstream: Option<&TcpListener>) -> Chi
         .args(["-u", "-m", "parrot_protocol.ray_gw", "0"])
         .kill_on_drop(true)
         .stdout(std::fs::File::create(dir.join("gateway.log")).unwrap())
-        .stderr(Stdio::inherit());
+        .stderr(std::fs::File::create(dir.join("gateway.err")).unwrap());
     for (name, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_"))
     {
         command.env_remove(name);
@@ -82,6 +82,62 @@ async fn stop(mut child: Child) {
         .success());
 }
 
+fn crl(pki: &Pki, number: u64, serials: &[u64]) -> Vec<u8> {
+    use rcgen::{date_time_ymd, CertificateRevocationListParams, KeyIdMethod, RevokedCertParams};
+    let issued = date_time_ymd(2020, 1, 1);
+    CertificateRevocationListParams {
+        this_update: issued,
+        next_update: date_time_ymd(2099, 1, 1),
+        crl_number: number.into(),
+        issuing_distribution_point: None,
+        key_identifier_method: KeyIdMethod::Sha256,
+        revoked_certs: serials
+            .iter()
+            .map(|&serial| RevokedCertParams {
+                serial_number: serial.into(),
+                revocation_time: issued,
+                reason_code: None,
+                invalidity_date: None,
+            })
+            .collect(),
+    }
+    .signed_by(&pki.issuer)
+    .unwrap()
+    .pem()
+    .unwrap()
+    .into_bytes()
+}
+
+async fn reload(dir: &Path, child: &mut Child, success: bool) {
+    let path = dir.join("gateway.err");
+    let offset = std::fs::metadata(&path).unwrap().len() as usize;
+    assert!(Command::new("kill")
+        .arg("-HUP")
+        .arg(child.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap()
+        .success());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let bytes = std::fs::read(&path).unwrap();
+            let tail = String::from_utf8_lossy(&bytes[offset..]);
+            if let Some(line) = tail.lines().find(|l| l.starts_with("[ray-gw] mTLS ")) {
+                eprintln!("{line}");
+                assert_eq!(line.contains("credentials reloaded"), success, "{line}");
+                break;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "Ray exited while reloading: {tail}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Ray did not acknowledge credential reload");
+}
+
 fn ping(cid: u64) -> Frame {
     Frame::ask(
         cid,
@@ -120,7 +176,7 @@ async fn listener_enforces_identity_actor_and_admin_permissions() {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        let reader_cert = pki.node("reader.test");
+        let reader_cert = pki.issue("reader.test", "reader.test", None, Some(13));
         let mut reader = connect(NODE, port, &reader_cert, "reader.test", NORMAL)
             .await
             .unwrap();
@@ -226,6 +282,63 @@ def parrot_entry(ctx):
             (frame_type::REPLY, 6, "count")
         );
         assert_eq!(count.payload.as_ref(), 1u64.to_le_bytes());
+        let next_server = pki.node(NODE);
+        std::fs::write(dir.path().join("PARROT_TLS_KEY"), &next_server.key_pem).unwrap();
+        reload(dir.path(), &mut child, false).await;
+        reader.send(ping(10)).await.unwrap();
+        assert_eq!(pong(reader.next().await.unwrap().unwrap()), 10);
+        std::fs::write(dir.path().join("PARROT_TLS_CERT"), &next_server.cert_pem).unwrap();
+        let ca_path = dir.path().join("PARROT_TLS_CA");
+        std::fs::write(
+            &ca_path,
+            [reader_cert.ca_pem.as_slice(), &crl(&pki, 2, &[13])].concat(),
+        )
+        .unwrap();
+        reload(dir.path(), &mut child, true).await;
+        assert!(!matches!(reader.next().await, Some(Ok(_))));
+        assert!(!matches!(operator.next().await, Some(Ok(_))));
+        assert!(connect(NODE, port, &reader_cert, "reader.test", NORMAL)
+            .await
+            .is_err());
+        let reader_cert = pki.issue("reader.test", "reader.test", None, Some(14));
+        reader = connect(NODE, port, &reader_cert, "reader.test", NORMAL)
+            .await
+            .unwrap();
+        let presented = reader.get_ref().get_ref().1.peer_certificates().unwrap();
+        use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
+        assert_eq!(
+            presented[0],
+            CertificateDer::from_pem_slice(&next_server.cert_pem).unwrap()
+        );
+        reader
+            .send(Frame::ask(11, "/user/state", "count", Bytes::new(), None))
+            .await
+            .unwrap();
+        let preserved = reader.next().await.unwrap().unwrap();
+        assert_eq!(
+            (preserved.header.frame_type, preserved.header.correlation_id),
+            (frame_type::REPLY, 11)
+        );
+        assert_eq!(preserved.payload.as_ref(), 1u64.to_le_bytes());
+        for bad in [
+            reader_cert.ca_pem.clone(),
+            [reader_cert.ca_pem.as_slice(), &crl(&pki, 1, &[])].concat(),
+            [reader_cert.ca_pem.as_slice(), &crl(&pki, 2, &[])].concat(),
+        ] {
+            std::fs::write(&ca_path, bad).unwrap();
+            reload(dir.path(), &mut child, false).await;
+            reader.send(ping(12)).await.unwrap();
+            assert_eq!(pong(reader.next().await.unwrap().unwrap()), 12);
+        }
+        operator = connect(
+            NODE,
+            port,
+            &pki.node("operator.test"),
+            "operator.test",
+            NORMAL,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             admin(
                 &mut operator,
@@ -263,8 +376,8 @@ async fn registration_and_hints_bind_each_dial_to_its_peer() {
         let pki = Pki::new().with_hub("hub.test");
         let hub = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let child = gateway(dir.path(), &pki.node(NODE), Some(&hub));
-        let hub_cert = pki.node("hub.test");
+        let mut child = gateway(dir.path(), &pki.node(NODE), Some(&hub));
+        let hub_cert = pki.issue("hub.test", "hub.test", Some("parrot-role:hub"), Some(13));
         assert!(accept(
             NODE,
             &hub,
@@ -314,16 +427,44 @@ async fn registration_and_hints_bind_each_dial_to_its_peer() {
             .await
             .unwrap();
         assert!(!matches!(wrong.next().await, Some(Ok(_))));
-        hub_link.send(hint).await.unwrap();
-        let mut direct = accept(NODE, &target, &pki.node("reader.test"))
-            .await
-            .unwrap();
+        hub_link.send(hint.clone()).await.unwrap();
+        let old_target = pki.issue("reader.test", "reader.test", None, Some(14));
+        let mut direct = accept(NODE, &target, &old_target).await.unwrap();
         direct
             .send(Frame::handshake_ack(hello("reader.test", NORMAL)))
             .await
             .unwrap();
         direct.send(ping(9)).await.unwrap();
         assert_eq!(pong(direct.next().await.unwrap().unwrap()), 9);
+        std::fs::write(
+            dir.path().join("PARROT_TLS_CA"),
+            [hub_cert.ca_pem.as_slice(), &crl(&pki, 1, &[13, 14])].concat(),
+        )
+        .unwrap();
+        reload(dir.path(), &mut child, true).await;
+        assert!(!matches!(direct.next().await, Some(Ok(_))));
+        assert!(!matches!(hub_link.next().await, Some(Ok(_))));
+        assert!(accept(NODE, &hub, &hub_cert).await.is_err());
+        let mut new_hub = accept(NODE, &hub, &pki.node("hub.test")).await.unwrap();
+        new_hub
+            .send(Frame::handshake_ack(hello("hub.test", TopologyRole::Hub)))
+            .await
+            .unwrap();
+        new_hub.send(hint.clone()).await.unwrap();
+        assert!(accept(NODE, &target, &old_target).await.is_err());
+        new_hub.send(ping(15)).await.unwrap();
+        assert_eq!(pong(new_hub.next().await.unwrap().unwrap()), 15);
+        new_hub.send(hint).await.unwrap();
+        let mut new_direct = accept(NODE, &target, &pki.node("reader.test"))
+            .await
+            .unwrap();
+        new_direct
+            .send(Frame::handshake_ack(hello("reader.test", NORMAL)))
+            .await
+            .unwrap();
+        new_direct.send(ping(16)).await.unwrap();
+        assert_eq!(pong(new_direct.next().await.unwrap().unwrap()), 16);
+        drop((new_hub, new_direct));
         drop((direct, hub_link));
         stop(child).await;
     })
