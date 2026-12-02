@@ -2126,6 +2126,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-cpp-tls"
+version = "0.1.0"
+dependencies = [
+ "parrot-remote",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "parrot-node"
 version = "0.1.0"
 dependencies = [

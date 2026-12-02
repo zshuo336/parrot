@@ -43,6 +43,18 @@
 #include <vector>
 #include <deque>
 
+#ifdef PL_WITH_MTLS
+extern "C" {
+struct PlTlsBridge;
+struct PlTlsCredentials;
+PlTlsCredentials *pl_tls_prepare(const char *, const char *);
+void pl_tls_free(PlTlsCredentials *);
+int pl_tls_start(int, const PlTlsCredentials *, int *, PlTlsBridge **);
+void pl_tls_stop(PlTlsBridge *);
+bool pl_tls_permits_role(const PlTlsBridge *, uint8_t);
+}
+#endif
+
 namespace pl {
 namespace {
 
@@ -90,7 +102,15 @@ struct Conn {
   bool handshake_ok = false;
   parrot::lite::FrameDecoder decoder{PL_MAX_FRAME_LEN};
   uint32_t peer_max_frame_len = PL_MAX_FRAME_LEN;
-  ~Conn() { if (fd >= 0) ::close(fd); }
+#ifdef PL_WITH_MTLS
+  PlTlsBridge *tls = nullptr;
+#endif
+  ~Conn() {
+    if (fd >= 0) ::close(fd);
+#ifdef PL_WITH_MTLS
+    pl_tls_stop(tls);
+#endif
+  }
   pl_on_ask_t on_ask = nullptr;
   void *userdata = nullptr;
 
@@ -167,7 +187,8 @@ size_t payload_budget(const std::string &path, const std::string &key, size_t li
   return remaining - key.size();
 }
 
-bool handshake_ack(const parrot::lite::Frame &frame, uint32_t *peer_limit) {
+bool handshake_ack(const parrot::lite::Frame &frame, uint32_t *peer_limit,
+                   const std::string &expected_peer = {}, uint8_t *role = nullptr) {
   if (frame.ft != PL_FT_HANDSHAKE_ACK || frame.flags != 0 || !frame.path.empty()) return false;
   const auto &body = frame.payload;
   bool seen[10] = {}; uint32_t caps = 0, limit = 0; std::string chosen = "bin";
@@ -183,11 +204,18 @@ bool handshake_ack(const parrot::lite::Frame &frame, uint32_t *peer_limit) {
       if (seen[tag]) return false;
       seen[tag] = true;
       switch (tag) {
-        case 1: if (!length || !utf8(value, length, false)) return false; break;
+        case 1:
+          if (!length || !utf8(value, length, false)) return false;
+          if (!expected_peer.empty() && expected_peer.compare(0, std::string::npos,
+              reinterpret_cast<const char *>(value), length) != 0) return false;
+          break;
         case 2: case 3: case 8: if (!utf8(value, length, false)) return false; break;
         case 4: if (length != 4) return false; caps = read_u32(value); break;
         case 5: if (length != 4) return false; limit = read_u32(value); break;
-        case 6: if (length != 1 || value[0] > 3) return false; break;
+        case 6:
+          if (length != 1 || value[0] > 3) return false;
+          if (role) *role = value[0];
+          break;
         case 7: if (length != 1 || value[0] == 0) return false; break;
         case 9: chosen.assign(reinterpret_cast<const char *>(value), length); break;
       }
@@ -693,14 +721,22 @@ const char *pl_backend_name(void) {
 #endif
 }
 
-int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
-  // The dependency-free client does not implement TLS. Never downgrade a
-  // caller's explicit TLS request into a plaintext connection.
-  if (!url || !node_id || tls_dir || !*node_id || !pl::identity(node_id) || std::strlen(node_id) > 65535) return -1;
+static int connect_client(const char *url, const char *node_id, const char *tls_dir, const char *peer) try {
+  if (!url || !node_id || !*node_id || !pl::identity(node_id) || std::strlen(node_id) > 65535) return -1;
+  if (tls_dir && !*tls_dir) return -1;
+#ifndef PL_WITH_MTLS
+  if (tls_dir) return -1;
+#endif
   const auto deadline = pl::Clock::now() + std::chrono::seconds(5);
   std::string host;
   unsigned port = 0;
   if (!pl::parse_address(url, &host, &port)) return -1;
+  const std::string expected_peer = tls_dir ? (peer ? peer : host) : "";
+#ifdef PL_WITH_MTLS
+  std::unique_ptr<PlTlsCredentials, decltype(&pl_tls_free)> credentials(
+      tls_dir ? pl_tls_prepare(tls_dir, expected_peer.c_str()) : nullptr, pl_tls_free);
+  if (tls_dir && !credentials) return -1;
+#endif
 
   uint64_t gen;
   {
@@ -749,6 +785,16 @@ int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
     }
     int one = 1;
     ::setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef PL_WITH_MTLS
+    if (tls_dir) {
+      int local = -1;
+      if (pl_tls_start(c->fd, credentials.get(), &local, &c->tls) != 0) return -1;
+      std::lock_guard<std::mutex> lock(pl::g_mu);
+      if (pl::g_conn != c || c->closed.load()) { ::close(local); return -2; }
+      ::close(c->fd);
+      c->fd = local;
+    }
+#endif
     const auto body = pl::handshake_body(node_id, false);
     const auto hello = pl::encode_frame(PL_FT_HANDSHAKE, pl::mix64(++pl::g_cid_seed), 0,
                                         "", "", body.data(), body.size());
@@ -764,7 +810,11 @@ int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
       c->decoder.feed(bytes, static_cast<size_t>(n));
       parrot::lite::Frame frame; int error = 0;
       if (c->decoder.next(&frame, &error)) {
-        if (!pl::handshake_ack(frame, &c->peer_max_frame_len)) return -4;
+        uint8_t role = 0;
+        if (!pl::handshake_ack(frame, &c->peer_max_frame_len, expected_peer, &role)) return -4;
+#ifdef PL_WITH_MTLS
+        if (c->tls && !pl_tls_permits_role(c->tls, role)) return -4;
+#endif
         c->peer_max_frame_len = std::min(c->peer_max_frame_len, pl::LOCAL_MAX_FRAME_LEN);
         if (!c->decoder.set_max_frame_len(c->peer_max_frame_len)) return -4;
         std::lock_guard<std::mutex> lock(pl::g_mu);
@@ -779,6 +829,15 @@ int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
   return -2;
 } catch (const std::bad_alloc &) { return -5; }
 catch (const std::exception &) { return -1; }
+
+int pl_connect(const char *url, const char *node_id, const char *tls_dir) {
+  return connect_client(url, node_id, tls_dir, nullptr);
+}
+
+int pl_connect_mtls(const char *url, const char *node_id, const char *peer, const char *tls_dir) {
+  if (!peer || !*peer || !tls_dir) return -1;
+  return connect_client(url, node_id, tls_dir, peer);
+}
 
 int pl_register(const char *key, const char *path, const char *caps_json) try {
   (void)caps_json;

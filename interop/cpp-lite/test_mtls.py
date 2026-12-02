@@ -1,0 +1,185 @@
+"""Exercise the C ABI against a real authenticated Rust node."""
+import concurrent.futures
+import ctypes as c
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from test_interop_cli import frame, receive
+
+
+def openssl(directory, *args):
+    subprocess.run(["openssl", *args], cwd=directory, check=True, capture_output=True, timeout=10)
+
+
+def issue(directory, name, san=None, role=None):
+    target = directory / name
+    target.mkdir()
+    openssl(target, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-subj", "/CN=" + name + ("/OU=parrot-role:" + role if role else ""),
+            "-keyout", "key.pem", "-out", "request.pem")
+    (target / "extensions").write_text("subjectAltName=DNS:" + (san or name) + "\n")
+    openssl(target, "x509", "-req", "-in", "request.pem", "-CA", "../ca.pem",
+            "-CAkey", "../root.key", "-CAcreateserial", "-days", "1",
+            "-extfile", "extensions", "-out", "cert.pem")
+    (target / "ca.pem").write_bytes((directory / "ca.pem").read_bytes())
+    return target
+
+
+class MutualTls(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        openssl(self.root, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-subj", "/CN=Test Root", "-days", "1", "-addext",
+                "basicConstraints=critical,CA:TRUE", "-keyout", "root.key", "-out", "ca.pem")
+        server = issue(self.root, "server.test")
+        self.reader = issue(self.root, "reader.test")
+        self.guest = issue(self.root, "guest.test")
+        config = self.root / "node.toml"
+        config.write_text(
+            '[remote.node]\nnode_id="server.test"\nbind="127.0.0.1:0"\n'
+            '[remote.codec]\nextra_caps=2\n[remote.security]\nmode="mtls"\n' +
+            ''.join(k + '=' + json.dumps(str(server / f)) + '\n' for k, f in [
+                ('ca_path', 'ca.pem'), ('cert_path', 'cert.pem'), ('key_path', 'key.pem')]) +
+            '[remote.security.actor_acl]\n"/user/echo"=["reader.test"]\n')
+        ready = self.root / "ready"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
+        env.update(PARROT_CONFIG=str(config), PARROT_READY_FILE=str(ready), PARROT_ACTORS="echo")
+        self.node = subprocess.Popen([NODE], cwd=self.root, env=env)
+        self.addCleanup(self.stop_node)
+        self.addCleanup(LIB.pl_close)
+        until = time.monotonic() + 8
+        while not ready.exists():
+            self.assertIsNone(self.node.poll(), "Rust node exited before readiness")
+            self.assertLess(time.monotonic(), until, "Rust node readiness deadline")
+            time.sleep(.02)
+        self.url = ("tcp://" + ready.read_text().strip()).encode()
+
+    def stop_node(self):
+        if self.node.poll() is None:
+            self.node.terminate()
+            try:
+                self.node.wait(5)
+            except subprocess.TimeoutExpired:
+                self.node.kill()
+                self.node.wait()
+                self.fail("node failed graceful shutdown")
+
+    def connect(self, name="reader.test", peer="server.test", directory=None, url=None):
+        return LIB.pl_connect_mtls(url or self.url, name.encode(), peer.encode(),
+                                   os.fsencode(directory or self.reader))
+
+    def ask(self, value, expected=0):
+        data = bytes([value])  # standard bincode u64 below 251
+        out, size = c.c_void_p(), c.c_size_t()
+        rc = LIB.pl_ask(b"/user/echo", b"bin:deploy::NEcho#v1", data, 1,
+                        c.byref(out), c.byref(size), 3000)
+        try:
+            self.assertEqual(rc, expected)
+            if expected == 0:
+                self.assertEqual(c.string_at(out, size.value), data)
+            else:
+                self.assertIsNone(out.value)
+                self.assertEqual(size.value, 0)
+        finally:
+            LIB.pl_free(out)
+
+    def test_echo_permissions_and_replacement(self):
+        self.assertEqual(self.connect(), 0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(self.ask, range(32)))
+        self.assertEqual(self.connect(directory=self.root / "missing"), -1)
+        self.ask(33)
+        self.assertEqual(self.connect("guest.test", directory=self.guest), 0)
+        self.ask(1, -113)
+        self.assertNotEqual(self.connect(directory=self.guest), 0)
+        self.assertNotEqual(self.connect(peer="other.test"), 0)
+        self.assertNotEqual(LIB.pl_connect(self.url, b"reader.test", os.fsencode(self.reader)), 0)
+        self.assertEqual(self.connect(), 0)
+        self.ask(41)
+
+    def test_close_cancels_tls_handshake(self):
+        with socket.socket() as listener, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+            url = f"tcp://127.0.0.1:{listener.getsockname()[1]}".encode()
+            result = pool.submit(self.connect, url=url)
+            with listener.accept()[0] as peer:
+                peer.settimeout(2)
+                self.assertEqual(peer.recv(1), b'\x16')  # first TLS handshake record
+                LIB.pl_close()
+                self.assertNotEqual(result.result(timeout=2), 0)
+                while peer.recv(8192):
+                    pass
+        self.assertEqual(self.connect(), 0)
+        self.ask(42)
+
+    def test_certificate_and_wire_identity(self):
+        def tlv(tag, value):
+            return bytes([tag]) + struct.pack("<H", len(value)) + value
+
+        def serve(listener, credential, ack, role, expect_hello):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(credential / "cert.pem", credential / "key.pem")
+            context.load_verify_locations(credential / "ca.pem")
+            context.verify_mode = ssl.CERT_REQUIRED
+            raw, _ = listener.accept()
+            with raw:
+                raw.settimeout(3)
+                try:
+                    with context.wrap_socket(raw, server_side=True) as secure:
+                        if not expect_hello:
+                            return bool(secure.recv(1))
+                        self.assertEqual(receive(secure)[0], 1)
+                        body = (tlv(1, ack.encode()) + tlv(4, struct.pack("<I", 2))
+                                + tlv(5, struct.pack("<I", 65536)) + tlv(6, bytes([role])) + tlv(9, b'pb'))
+                        secure.sendall(frame(2, body))
+                        return True
+                except (ssl.SSLError, EOFError, ConnectionResetError, BrokenPipeError):
+                    if expect_hello:
+                        raise
+                    return False
+
+        alternate = issue(self.root, "different.test", "alias.test")
+        hub = issue(self.root, "hub.test", role="hub")
+        for credential, peer, ack, role, saw_hello, expected in [
+            (self.guest, "guest.test", "guest.test", 0, True, 0),
+            (self.guest, "guest.test", "other.test", 0, True, -4),
+            (self.guest, "guest.test", "guest.test", 1, True, -4),
+            (hub, "hub.test", "hub.test", 1, True, 0),
+            (hub, "hub.test", "hub.test", 2, True, -4),
+            (alternate, "alias.test", "alias.test", 0, False, -2),
+            (alternate, "different.test", "different.test", 0, False, -2),
+        ]:
+            with self.subTest(peer=peer, ack=ack), socket.socket() as listener, \
+                    concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(4)
+                receipt = pool.submit(serve, listener, credential, ack, role, saw_hello)
+                url = f"tcp://127.0.0.1:{listener.getsockname()[1]}".encode()
+                self.assertEqual(self.connect(peer=peer, url=url), expected)
+                self.assertEqual(receipt.result(timeout=4), saw_hello)
+                LIB.pl_close()
+
+
+if __name__ == "__main__":
+    LIB = c.CDLL(str(Path(sys.argv[1]).resolve()))
+    NODE = Path(sys.argv[2]).resolve(strict=True)
+    LIB.pl_connect.argtypes = [c.c_char_p] * 3
+    LIB.pl_connect_mtls.argtypes = [c.c_char_p] * 4
+    LIB.pl_ask.argtypes = [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t,
+                           c.POINTER(c.c_void_p), c.POINTER(c.c_size_t), c.c_int]
+    LIB.pl_free.argtypes = [c.c_void_p]
+    LIB.pl_free.restype = LIB.pl_close.restype = None
+    unittest.main(argv=[sys.argv[0]], verbosity=2)

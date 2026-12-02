@@ -148,6 +148,14 @@ impl TlsConfig {
     /// Read regular files with bounded input. Symlinks to regular files are
     /// accepted so deployment tools can rotate credentials by replacing links.
     pub fn from_paths(cert_path: &str, key_path: &str, ca_path: &str) -> Result<Self, RemoteError> {
+        Self::from_file_paths(cert_path.as_ref(), key_path.as_ref(), ca_path.as_ref())
+    }
+
+    pub fn from_file_paths(
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+        ca_path: &std::path::Path,
+    ) -> Result<Self, RemoteError> {
         Ok(Self {
             cert_pem: read_material(cert_path)?,
             key_pem: read_material(key_path)?,
@@ -172,7 +180,7 @@ fn check_material_size(bytes: u64) -> Result<(), RemoteError> {
     Ok(())
 }
 
-fn read_material(path: &str) -> Result<Vec<u8>, RemoteError> {
+fn read_material(path: &std::path::Path) -> Result<Vec<u8>, RemoteError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -182,12 +190,12 @@ fn read_material(path: &str) -> Result<Vec<u8>, RemoteError> {
         // introducing a stat/open race for symlink-based deployments.
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
-    let file = options
-        .open(path)
-        .map_err(|e| RemoteError::Transport(format!("open TLS material {path}: {e}")))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| RemoteError::Transport(format!("TLS material metadata {path}: {e}")))?;
+    let file = options.open(path).map_err(|e| {
+        RemoteError::Transport(format!("open TLS material {}: {e}", path.display()))
+    })?;
+    let metadata = file.metadata().map_err(|e| {
+        RemoteError::Transport(format!("TLS material metadata {}: {e}", path.display()))
+    })?;
     if !metadata.is_file() {
         return Err(RemoteError::Transport(
             "TLS material must be a regular file".into(),

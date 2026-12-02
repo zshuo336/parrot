@@ -886,6 +886,8 @@ jobs:
         run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
       - name: Isolated C++ release throughput gate
         run: make check-cpp-perf
+      - name: C++ mutual TLS and actor authorization
+        run: make test-cpp-mtls
       - name: Release-only threshold tests
         run: make check-thread-perf
       - name: M4 paired cross-thread release performance gate

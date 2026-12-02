@@ -138,6 +138,22 @@ build-cpp: ## 编译 C++ lite 测试（clang++ -O1，产物在 target/cpp-lite/�
 	clang++ -std=c++17 -O1 -Wall -Wextra parrot_lite.cpp test_vectors.cpp -o "$(CPP_BUILD_DIR)/test_vectors" && \
 	clang++ -std=c++17 -O1 -Wall -Wextra parrot_lite.cpp test_interop.cpp -o "$(CPP_BUILD_DIR)/test_interop"
 
+CPP_TLS_PROFILE ?= release
+CPP_TLS_TARGET = $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(CURDIR)/target)
+CPP_TLS_OUT = $(CPP_TLS_TARGET)/$(if $(filter dev,$(CPP_TLS_PROFILE)),debug,$(CPP_TLS_PROFILE))
+CPP_TLS_EXT = $(if $(filter Darwin,$(shell uname -s)),dylib,so)
+CPP_TLS_RPATH = $(if $(filter Darwin,$(shell uname -s)),@loader_path,$$ORIGIN)
+
+.PHONY: build-cpp-mtls test-cpp-mtls
+build-cpp-mtls: ## Build the authenticated C ABI and its TLS library together
+	$(CARGO) build --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot-cpp-tls
+	$(CXX) -std=c++17 -O2 -fPIC -shared -pthread -DPL_WITH_MTLS $(CPP_DIR)/parrot_lite.cpp $(CPP_DIR)/parrot_poll.cpp \
+	  -L"$(CPP_TLS_OUT)" -lparrot_cpp_tls -Wl,-rpath,'$(CPP_TLS_RPATH)' -o "$(CPP_TLS_OUT)/libparrot_lite.$(CPP_TLS_EXT)"
+
+test-cpp-mtls: build-cpp-mtls ## Authenticate the C ABI against a real Rust node
+	$(CARGO) build --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot-node --bin parrot-node
+	python3 $(CPP_DIR)/test_mtls.py "$(CPP_TLS_OUT)/libparrot_lite.$(CPP_TLS_EXT)" "$(CPP_TLS_OUT)/parrot-node"
+
 build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml package -DskipTests
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -Dmdep.outputFile=target/cp.txt

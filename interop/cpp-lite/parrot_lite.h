@@ -71,10 +71,13 @@ extern "C" {
 /// parrot:// 和 tcp:// 均支持 host:port 或 [IPv6]:port，端口范围 1..65535。
 /// 不接受用户信息、路径、查询、片段、空白或 IPv6 zone；无效 URL 返回 -1，
 /// 不解析域名、不替换已有连接。合法的新连接尝试仍会取消旧连接。
-/// tls_dir 非 NULL 返回 -1，绝不静默降级。建立连接成功须通过完整 Wire 握手。
+/// mTLS 构建从 tls_dir 读取 ca.pem、cert.pem 和 key.pem，以 URL 主机名验证对端。
+/// 无 TLS 构建拒绝证书目录。连接成功须通过完整 Wire 握手。
 /// DNS、所有地址连接和握手共享 5 秒预算；pl_close 或新连接取消旧尝试。
 /// 最多一个 DNS 工作线程；系统解析不可强制取消，退出可能等待它完成。
 int pl_connect(const char *url, const char *node_id, const char *tls_dir);
+/// 以显式节点名验证证书和 Wire ACK，适用于地址和节点名不同的部署。
+int pl_connect_mtls(const char *url, const char *node_id, const char *peer, const char *tls_dir);
 
 /// receptionist 注册（key/path 幂等；caps_json 当前未发送）。
 /// 本客户端不自动重连；显式 pl_connect 后调用方须重新注册。
