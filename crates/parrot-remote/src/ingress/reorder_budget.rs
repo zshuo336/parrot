@@ -1,15 +1,18 @@
 //! One node ledger, retained through queueing, buffering and actual delivery.
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::frame::Frame;
 
 #[derive(Debug)]
 pub(super) struct Budget {
     limits: Usage,
-    used: Mutex<Usage>,
+    streams: Arc<Semaphore>,
+    frames: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Usage {
     streams: usize,
     frames: usize,
@@ -17,15 +20,9 @@ struct Usage {
 }
 
 #[derive(Debug)]
-enum Charge {
-    Stream,
-    Frame(usize),
-}
-
-#[derive(Debug)]
 pub(super) struct Permit {
-    budget: Arc<Budget>,
-    charge: Charge,
+    _bytes: Option<OwnedSemaphorePermit>,
+    _slot: OwnedSemaphorePermit,
 }
 
 #[derive(Debug)]
@@ -52,56 +49,99 @@ impl Budget {
                 frames,
                 bytes,
             },
-            used: Mutex::new(Usage::default()),
+            streams: Arc::new(Semaphore::new(streams)),
+            frames: Arc::new(Semaphore::new(frames)),
+            bytes: Arc::new(Semaphore::new(bytes)),
         }))
     }
 
     pub fn is_empty(&self) -> bool {
-        let used = self.used.lock().unwrap();
-        used.streams == 0 && used.frames == 0 && used.bytes == 0
+        self.usage() == (0, 0, 0)
     }
 
-    #[cfg(test)]
     pub fn usage(&self) -> (usize, usize, usize) {
-        let used = self.used.lock().unwrap();
-        (used.streams, used.frames, used.bytes)
+        (
+            self.limits.streams - self.streams.available_permits(),
+            self.limits.frames - self.frames.available_permits(),
+            self.limits.bytes - self.bytes.available_permits(),
+        )
     }
 
-    pub fn stream(self: &Arc<Self>) -> Option<Permit> {
-        let mut used = self.used.lock().unwrap();
-        if used.streams == self.limits.streams {
-            return None;
-        }
-        used.streams += 1;
+    pub fn stream(&self) -> Option<Permit> {
         Some(Permit {
-            budget: self.clone(),
-            charge: Charge::Stream,
+            _bytes: None,
+            _slot: self.streams.clone().try_acquire_owned().ok()?,
         })
     }
 
-    pub fn frame(self: &Arc<Self>, bytes: usize) -> Option<Permit> {
-        let mut used = self.used.lock().unwrap();
-        if used.frames == self.limits.frames || bytes > self.limits.bytes - used.bytes {
+    pub fn frame(&self, bytes: usize) -> Option<Permit> {
+        let slot = self.frames.clone().try_acquire_owned().ok()?;
+        let bytes = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(bytes.try_into().ok()?)
+            .ok()?;
+        Some(Permit {
+            _bytes: Some(bytes),
+            _slot: slot,
+        })
+    }
+
+    /// A dispatch lane can wait at most once. Take both FIFO semaphores in
+    /// the same order as immediate admissions. Cancellation returns any slot
+    /// reserved while waiting for bytes.
+    pub async fn wait_frame(&self, bytes: usize) -> Option<Permit> {
+        if bytes > self.limits.bytes {
             return None;
         }
-        used.frames += 1;
-        used.bytes += bytes;
+        let slot = self.frames.clone().acquire_owned().await.ok()?;
+        let bytes = self
+            .bytes
+            .clone()
+            .acquire_many_owned(bytes as u32)
+            .await
+            .ok()?;
         Some(Permit {
-            budget: self.clone(),
-            charge: Charge::Frame(bytes),
+            _bytes: Some(bytes),
+            _slot: slot,
         })
     }
 }
 
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let mut used = self.budget.used.lock().unwrap();
-        match self.charge {
-            Charge::Stream => used.streams -= 1,
-            Charge::Frame(bytes) => {
-                used.frames -= 1;
-                used.bytes -= bytes;
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn byte_waiters_keep_their_turn_and_cancel_without_leaking_a_slot() {
+        let budget = Budget::new(1, 4, 10).unwrap();
+        let held = budget.frame(6).unwrap();
+        let mut large = Box::pin(budget.wait_frame(8));
+        let mut small = Box::pin(budget.wait_frame(2));
+        assert!(large.as_mut().now_or_never().is_none());
+        assert!(small.as_mut().now_or_never().is_none());
+        assert!(budget.frame(1).is_none());
+        assert!(budget.wait_frame(11).now_or_never().unwrap().is_none());
+        drop(large);
+        let small = small.now_or_never().unwrap().unwrap();
+        assert_eq!(budget.usage(), (0, 2, 8));
+        drop((held, small));
+        assert!(budget.is_empty());
+    }
+
+    #[tokio::test]
+    async fn frame_waiters_admit_in_order_and_release_all_bytes() {
+        let budget = Budget::new(1, 1, 30).unwrap();
+        let held = budget.frame(10).unwrap();
+        let mut first = Box::pin(budget.wait_frame(20));
+        let mut second = Box::pin(budget.wait_frame(30));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(held);
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(first.now_or_never().unwrap().unwrap());
+        drop(second.now_or_never().unwrap().unwrap());
+        assert!(budget.is_empty());
     }
 }

@@ -854,7 +854,8 @@ impl Ingress {
 
     /// Configure node-wide live workers, retained frames and encoded bytes.
     /// An admitted frame keeps its charge through queueing, gaps and delivery.
-    /// Saturation rejects the frame and closes only its incoming connection.
+    /// Windowed TELL waits for frame and byte capacity on its dispatch lane.
+    /// Legacy and ordered admissions keep their immediate refusal semantics.
     /// This bounds encoded frames, not decoded application allocations.
     pub fn with_reorder_limits(
         mut self,
@@ -3236,7 +3237,7 @@ impl Ingress {
                 return;
             };
             frame.header.flags &= !crate::frame::flags::TELL_WINDOW;
-            Some(credit)
+            Some((credit, body + 4))
         } else {
             None
         };
@@ -3284,12 +3285,28 @@ impl Ingress {
         // An idle worker may retire between sender acquisition and enqueue.
         // Retry through the registered worker, never bypass FIFO via direct delivery.
         let authenticated = source == Some(from_node);
-        let Some(mut pending) = self.charge_reorder(frame) else {
+        let pending = if let Some((credit, bytes)) = credit {
+            let permit = tokio::select! {
+                biased;
+                _ = self.reorder_cancel.cancelled() => return,
+                permit = self.reorder_budget.wait_frame(bytes as usize) => permit,
+            };
+            permit.map(|permit| ReorderPending {
+                frame,
+                permit,
+                credit: Some(credit),
+                direct_source: authenticated,
+            })
+        } else {
+            self.charge_reorder(frame).map(|mut pending| {
+                pending.direct_source = authenticated;
+                pending
+            })
+        };
+        let Some(mut pending) = pending else {
             self.reject_reorder(back, None);
             return;
         };
-        pending.direct_source = authenticated;
-        pending.credit = credit;
         loop {
             let Some(tx) = self.reorder_tx_of(from_node) else {
                 self.reject_reorder(back, None);

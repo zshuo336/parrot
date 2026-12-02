@@ -350,6 +350,10 @@ async fn main() {
 mod multihost;
 
 #[cfg(test)]
+#[path = "remote_bench/shared_budget.rs"]
+mod shared_budget;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
