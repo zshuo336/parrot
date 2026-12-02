@@ -65,6 +65,55 @@ fn deadline_contract(name: &str, body: impl FnOnce() + Send + 'static) {
 }
 
 #[test]
+fn maximum_send_timeout_preserves_message() {
+    deadline_contract("maximum_send_timeout", || {
+        let (tx, rx) = bounded(1);
+        assert_eq!(tx.send_timeout(41, Duration::MAX), Ok(()));
+        let worker = std::thread::spawn(move || {
+            assert_eq!(rx.recv(), Ok(41));
+            assert_eq!(rx.recv(), Ok(42));
+        });
+        assert_eq!(tx.send_timeout(42, Duration::MAX), Ok(()));
+        worker.join().unwrap();
+        assert_eq!(
+            tx.send_timeout(43, Duration::MAX),
+            Err(SendTimeoutError::Disconnected(43))
+        );
+    });
+}
+
+#[test]
+fn maximum_recv_timeout_preserves_message() {
+    deadline_contract("maximum_recv_timeout", || {
+        let (tx, rx) = bounded(0);
+        let worker = std::thread::spawn(move || tx.send(37).unwrap());
+        assert_eq!(rx.recv_timeout(Duration::MAX), Ok(37));
+        worker.join().unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::MAX),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    });
+}
+
+#[cfg(feature = "select")]
+#[test]
+fn maximum_selector_timeout_preserves_message() {
+    deadline_contract("maximum_selector_timeout", || {
+        let (tx, rx) = bounded(0);
+        let worker = std::thread::spawn(move || tx.send(51).unwrap());
+        let receive = || {
+            Selector::new()
+                .recv(&rx, |value| value)
+                .wait_timeout(Duration::MAX)
+        };
+        assert_eq!(receive(), Ok(Ok(51)));
+        worker.join().unwrap();
+        assert_eq!(receive(), Ok(Err(RecvError::Disconnected)));
+    });
+}
+
+#[test]
 fn send_timeout() {
     deadline_contract("timeout_send", || {
         let dur = Duration::from_millis(350);

@@ -91,3 +91,9 @@ and timed-out registrations must not steal later sends or retain queued payloads
 A separate five-second watchdog detects a stuck test. These functional checks
 no longer need the previous macOS/Windows ignore attributes. This does not change
 channel implementation, performance gates, or claim real-time scheduling bounds.
+
+Relative send, receive and selector timeouts accept the full range of
+`Duration`. A deadline beyond the platform monotonic clock's range waits for a
+channel event, including disconnection. Representable deadlines use the same
+timed wait as the absolute-deadline APIs. The maximum-duration contracts cover
+rendezvous, buffered values, and the original payload on failed delivery.

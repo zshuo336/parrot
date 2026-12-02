@@ -395,8 +395,9 @@ impl<'a, T> Selector<'a, T> {
     /// Wait until one of the events associated with this [`Selector`] has completed or the timeout has expired. If the
     /// `eventual-fairness` feature flag is enabled, this method is fair and will handle a random event of those that
     /// are ready.
+    /// If the timeout exceeds the platform clock range, wait for an event.
     pub fn wait_timeout(self, dur: Duration) -> Result<T, SelectError> {
-        self.wait_inner(Some(Instant::now() + dur))
+        self.wait_inner(Instant::now().checked_add(dur))
             .ok_or(SelectError::Timeout)
     }
 
