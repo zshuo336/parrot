@@ -16,6 +16,7 @@ members = [
     "apps/crawler-lab/core",
     "apps/crawler-lab/dylib",
     "apps/websearch",
+    "apps/livekit",
     "tools/federation-lab",
     "tools/parrot-obs"
 ]

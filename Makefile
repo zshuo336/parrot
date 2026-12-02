@@ -289,7 +289,8 @@ LIVEKIT_DIRECTORY := $(or $(CARGO_TARGET_DIR),target)/debug/livekit-directory
 .PHONY: build-livekit-directory
 build-livekit-directory:
 	cargo build --locked -p parrot-remote --bin livekit-directory
-test-livekit-discovery test-livekit-recovery test-livekit-gateway-restart test-livekit-owner-loss: build-livekit-directory
+	cargo build --locked -p livekit-room-host
+test-livekit-discovery test-livekit-recovery test-livekit-gateway-restart test-livekit-owner-loss test-livekit-room-reopen: build-livekit-directory
 endif
 .PHONY: test-livekit-discovery
 test-livekit-discovery: ## LiveKit 轨道经 Parrot Receptionist 注册、调用、撤回及同名重发
@@ -314,6 +315,12 @@ test-livekit-owner-loss: ## LiveKit 部署已提交、回执未送达时同时�
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/owner-loss" && \
 	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_owner_loss.py \
 	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/owner-loss"
+
+.PHONY: test-livekit-room-reopen
+test-livekit-room-reopen: ## LiveKit 删房、旧路由回收与同名新房间播放
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/reopen" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_room_reopen.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/reopen"
 
 test-livekit-media: ## 真实 LiveKit 订阅、媒体解码、取消、撤权及 Actor 退休
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/media" && \

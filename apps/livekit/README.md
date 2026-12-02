@@ -26,7 +26,7 @@ make test-livekit-discovery LIVEKIT_SERVER=/path/to/livekit-server
 使用已运行的 LiveKit 和专用 Ray 网关时，将其 RoomService 凭据设置在桥接器和网关环境中，让网关能读取本机的 `apps/livekit/track`。以下命令跟踪单个房间里一名发布者的所有轨道，订阅操作绑定到指定观众。
 
 ```sh
-cargo build --locked -p parrot-remote --bin livekit-directory
+make build-livekit-directory
 PYTHONPATH=interop/python python3 apps/livekit/track_bridge.py \
   --room "$ROOM" --publisher "$PUBLISHER" --subscriber "$VIEWER" \
   --gateway-port "$RAY_PORT" --directory target/debug/livekit-directory
@@ -46,4 +46,8 @@ target/debug/livekit-directory watch "$ROOM" "$TRACK_DIRECTORY_PORT"
 
 已运行的桥接器每轮向 Ray 查询轨道组件状态。物理连接丢失时撤回路由并保留已承担的清理责任。网关在同一地址恢复后，目录核对网关状态，取得旧组件的停止或不存在回执，再为仍活跃的 SID 部署新路径。外部停止单个轨道组件也会触发此流程。观众应监听注销和新增事件，并向新路径重新请求订阅。运行 `make test-livekit-gateway-restart LIVEKIT_SERVER=/path/to/livekit-server` 可在保留发布和观看会话的条件下验证两类恢复。
 
-此入口使用回环 TCP 和 Parrot 开发模式，适用于同一受信任网络命名空间内的单房间演示。房间监督树、跨集群授权与媒体走向、AI 降采样另行验收。
+桥接器通过 RoomService 读取参与者，并在读取前后核对房间 SID。应用的 `livekit-room-host` 按房间 SID 创建 Thread Actor，由它按参与者 SID 创建、调用及停止 Actix Actor，再将发布者的轨道清单返回给桥接器。参与者离开时停止对应实例。删房或同名换代时先停止旧房间，检查两个引擎的活跃 Actor 数，再接纳新一代。`make build-livekit-directory` 会生成目录与房间宿主两个程序。桥接器默认从目录程序所在位置寻找宿主，也可显式传入 `--room-host`。本机管道每次接收的 UTF-8 房间快照上限为 1 MiB。
+
+运行 `make test-livekit-room-reopen LIVEKIT_SERVER=/path/to/livekit-server` 验证删房前后同一观察者收到注册和注销、房间与参与者实例退休，以及同名新房间的实际播放。`make test-livekit-recovery` 还覆盖单独强杀房间宿主后的组件清理。
+
+此入口使用回环 TCP 和 Parrot 开发模式，适用于同一受信任网络命名空间内的单房间演示。Thread 房间 Actor 显式管理 Actix 实例，各引擎分别维护自己的注册表。轨道注册与 Ray 部署由目录负责，当前订阅权限由轨道组件查询 RoomService。独立 Policy Actor、跨集群授权与媒体走向、AI 降采样仍待验证。

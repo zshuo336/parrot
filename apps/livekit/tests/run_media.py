@@ -207,6 +207,22 @@ async def ray_gateway(log, env, port=0):
 
 
 @asynccontextmanager
+async def participants(room, env):
+    async with AsyncExitStack() as cleanup:
+        sessions = []
+        for identity in ('camera', 'viewer'):
+            token = api.AccessToken(env['LIVEKIT_API_KEY'], env['LIVEKIT_API_SECRET']).with_identity(
+                identity).with_grants(api.VideoGrants(room_join=True, room=room,
+                can_publish=identity == 'camera', can_subscribe=identity == 'viewer')).to_jwt()
+            session = rtc.Room()
+            await session.connect(env['LIVEKIT_URL'].replace('http://', 'ws://', 1), token,
+                                  rtc.RoomOptions(auto_subscribe=False))
+            cleanup.push_async_callback(session.disconnect)
+            sessions.append(session)
+        yield sessions
+
+
+@asynccontextmanager
 async def room_sessions(server, root):
     room = 'media-' + secrets.token_hex(6)
     key, secret = 'rtc-test', secrets.token_hex(32)
@@ -223,16 +239,8 @@ async def room_sessions(server, root):
             async with api.LiveKitAPI(url, key, secret) as client, AsyncExitStack() as cleanup:
                 await client.room.create_room(api.CreateRoomRequest(name=room))
                 cleanup.push_async_callback(client.room.delete_room, api.DeleteRoomRequest(room=room))
-                sessions = []
-                for identity in ('camera', 'viewer'):
-                    token = api.AccessToken(key, secret).with_identity(identity).with_grants(
-                        api.VideoGrants(room_join=True, room=room, can_publish=identity=='camera',
-                                        can_subscribe=identity=='viewer')).to_jwt()
-                    session = rtc.Room()
-                    await session.connect('ws://127.0.0.1:7880', token, rtc.RoomOptions(auto_subscribe=False))
-                    cleanup.push_async_callback(session.disconnect)
-                    sessions.append(session)
-                yield room, *sessions, client, env
+                async with participants(room, env) as sessions:
+                    yield room, *sessions, client, env
 
 
 async def run(server, root, scenario=exercise):

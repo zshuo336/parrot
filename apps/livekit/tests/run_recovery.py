@@ -40,13 +40,14 @@ async def await_retirement(port, path):
             'retired Ray path still accepted a request')
 
 
-def kill_directory(bridge, directory):
+def kill_child(bridge, executable):
     children = Path(f'/proc/{bridge.pid}/task/{bridge.pid}/children').read_text().split()
-    require(len(children) == 1, f'unexpected bridge children: {children}')
-    pid = int(children[0])
+    matches = [int(pid) for pid in children if Path(f'/proc/{pid}/exe').samefile(executable)]
+    require(len(matches) == 1, f'expected one {executable} child, got {matches}')
+    pid = matches[0]
     descriptor = os.pidfd_open(pid)
     try:
-        require(Path(f'/proc/{pid}/exe').samefile(directory), 'child is not the tested directory')
+        require(Path(f'/proc/{pid}/exe').samefile(executable), 'child executable changed')
         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
     finally:
         os.close(descriptor)
@@ -74,7 +75,7 @@ async def scenario(gateway_port, room, publisher, viewer, _client, env, *, direc
     require(opened.get('instances') == [sentinel], 'independent deployment failed')
     paths = []
     try:
-        for generation in range(3):
+        for generation in range(4):
             async with child(bridge_cmd, env, root/f'bridge-{generation}.log') as bridge:
                 ready = await line(bridge)
                 require(ready.startswith('TRACK_DIRECTORY_PORT='), f'bridge startup: {ready}')
@@ -88,18 +89,20 @@ async def scenario(gateway_port, room, publisher, viewer, _client, env, *, direc
                     require(local_path.startswith('/user/lk-') and local_path != sentinel, 'wrong owner')
                     paths.append(local_path)
                     require(local_path not in paths[:-1], 'previous address reused')
-                    if generation < 2:
+                    if generation < 3:
                         require(await subscription(gateway_port, 32, local_path, 0) == 'accepted',
                                 'first component not callable at gateway')
                         if generation == 0:
                             bridge.kill()
+                        elif generation == 1:
+                            kill_child(bridge, directory)
                         else:
-                            kill_directory(bridge, directory)
+                            kill_child(bridge, Path(directory).with_name('livekit-room-host'))
                         await asyncio.wait_for(bridge.wait(), 5)
                         if generation == 0:
                             require(bridge.returncode == -signal.SIGKILL, 'bridge survived SIGKILL')
                         else:
-                            require(bridge.returncode == 1, 'directory failure was not reported')
+                            require(bridge.returncode == 1, 'child failure was not reported')
                         await await_retirement(gateway_port, local_path)
                     else:
                         require(await subscription(port, 33, path, 1) == 'accepted', 'replacement rejected')
@@ -107,7 +110,7 @@ async def scenario(gateway_port, room, publisher, viewer, _client, env, *, direc
                         require((sid, peer) == (publication.sid, 'camera'), 'wrong replacement track')
                         async with color_probe(source, track) as (observe, _):
                             rgb = await asyncio.wait_for(observe(1), 12)
-            if generation == 2:
+            if generation == 3:
                 require(bridge.returncode == 0, 'replacement shutdown failed')
                 await await_retirement(gateway_port, paths[-1])
         manage = [directory, 'manage', room, str(gateway_port), 'camera', 'viewer',
@@ -131,7 +134,7 @@ async def scenario(gateway_port, room, publisher, viewer, _client, env, *, direc
         stopped = await admin(gateway_port, dict(kind='stop', req_id=35, path_prefix=sentinel))
         require(stopped['kind'] == 'stopped', 'independent component stop failed')
     return dict(passed=True, room=room, sid=publication.sid, paths=paths, bridge_signal='SIGKILL',
-                directory_signal='SIGKILL', ray_retired='ActorNotFound',
+                directory_signal='SIGKILL', room_host_signal='SIGKILL', ray_retired='ActorNotFound',
                 unrelated_actor='accepted', collision_rejected=True, recovered_rgb=rgb)
 
 

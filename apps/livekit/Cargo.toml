@@ -1,0 +1,13 @@
+[package]
+name = "livekit-room-host"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[dependencies]
+actix = "0.13"
+parrot = { path = "../../crates/parrot" }
+parrot-api = { path = "../../crates/parrot-api" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

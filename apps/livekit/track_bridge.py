@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import uuid
 
 from livekit import api
+from livekit.api.twirp_client import TwirpError, TwirpErrorCode
 from parrot_protocol.admin_v2 import ERR_COMPONENT_NOT_FOUND
 from track_wire import admin, check
 
@@ -58,6 +61,57 @@ async def reconcile(owner, paths, active):
             return
 
 
+@asynccontextmanager
+async def room_host(args):
+    directory = shutil.which(args.directory) or args.directory
+    executable = args.room_host or Path(directory).resolve().with_name('livekit-room-host')
+    process = await asyncio.create_subprocess_exec(executable, args.publisher,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=1024*1024+1)
+    try:
+        check(await directory_reply(process) == {'ready': True}, 'room host failed to start')
+        yield process
+    finally:
+        process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), 30)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+            raise
+        check(process.returncode == 0, f'room host exit {process.returncode}')
+
+
+async def room_snapshot(client, room):
+    async def room_sid():
+        reply = await client.room.list_rooms(api.ListRoomsRequest(names=[room]))
+        return next((r.sid for r in reply.rooms if r.name == room), None)
+
+    sid = await room_sid()
+    if sid:
+        try:
+            reply = await client.room.list_participants(api.ListParticipantsRequest(room=room))
+        except TwirpError as error:
+            if error.code != TwirpErrorCode.NOT_FOUND:
+                raise
+        else:
+            # RoomService identifies the roster by name; check the generation
+            # again so a replacement's participants never enter the old actor.
+            if await room_sid() == sid:
+                return dict(room_sid=sid, participants=[
+                    dict(sid=p.sid, identity=p.identity, tracks=[t.sid for t in p.tracks])
+                    for p in reply.participants])
+    return dict(room_sid=None, participants=[])
+
+
+async def observed_tracks(host, client, room):
+    snapshot = await asyncio.wait_for(room_snapshot(client, room), 10)
+    host.stdin.write(json.dumps(snapshot, ensure_ascii=False).encode() + b'\n')
+    await host.stdin.drain()
+    tracks = await directory_reply(host)
+    check(isinstance(tracks, list) and all(isinstance(t, str) for t in tracks), 'invalid room host reply')
+    return set(tracks)
+
+
 async def bridge(args):
     closing = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -76,14 +130,11 @@ async def bridge(args):
 
     try:
         ready = await directory_reply(owner)
-        print(f"TRACK_DIRECTORY_PORT={int(ready['port'])}", flush=True)
-        async with api.LiveKitAPI() as client:
+        async with api.LiveKitAPI() as client, room_host(args) as host:
+            print(f"TRACK_DIRECTORY_PORT={int(ready['port'])}", flush=True)
             while not closing.is_set():
                 check(owner.returncode is None, 'directory exited')
-                participants = await asyncio.wait_for(client.room.list_participants(
-                    api.ListParticipantsRequest(room=args.room)), 10)
-                active = {t.sid for p in participants.participants if p.identity == args.publisher
-                          for t in p.tracks}
+                active = await observed_tracks(host, client, args.room)
                 await reconcile(owner, paths, active)
                 try:
                     await asyncio.wait_for(closing.wait(), .5)
@@ -112,4 +163,5 @@ if __name__ == '__main__':
     for field in ('room', 'publisher', 'subscriber', 'directory'):
         parser.add_argument('--' + field, required=True)
     parser.add_argument('--gateway-port', type=int, required=True)
+    parser.add_argument('--room-host', help='room actor host binary (default: sibling of directory)')
     asyncio.run(bridge(parser.parse_args()))

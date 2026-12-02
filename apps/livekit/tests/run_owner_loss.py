@@ -13,7 +13,7 @@ import time
 from livekit import rtc
 from run_discovery import child, line
 from run_media import ROOT, color_probe, ready, require, room_sessions, service, subscription
-from run_recovery import await_retirement, kill_directory
+from run_recovery import await_retirement, kill_child
 
 
 def gateway_with_reply_barrier(root):
@@ -59,7 +59,7 @@ async def exercise(server, directory, root):
                     old = (root/'deployed-path').read_text()
                     require(await subscription(port, 51, old, 0) == 'accepted', 'mount did not commit')
                     bridge.send_signal(signal.SIGSTOP)
-                    kill_directory(bridge, directory)
+                    kill_child(bridge, directory)
                     bridge.kill()
                     await asyncio.wait_for(bridge.wait(), 5)
                     require(bridge.returncode == -signal.SIGKILL, 'bridge ran normal cleanup')
