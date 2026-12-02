@@ -156,7 +156,7 @@ ca_path = "{base}/ca.pem"
         )
     };
     let host_config = temp.0.join("node.toml");
-    std::fs::write(&host_config, format!("{}\n[remote.security.actor_acl]\n\"/wiring/home/count\" = [\"ordinary.test\"]\n\"{LEAF}\" = [\"tree.test\",\"second-node.test\"]\n",config("tree.test"))).unwrap();
+    std::fs::write(&host_config, format!("{}\n[remote.security.actor_acl]\n\"/wiring/home/count\" = [\"ordinary.test\"]\n\"{LEAF}\" = [\"tree.test\",\"second-node.test\"]\n\"/user/custom\" = [\"second-node.test\"]\n",config("tree.test"))).unwrap();
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(host_config.clone().into_os_string()),
         "PARROT_ACTORS" => Some("".into()),
@@ -386,6 +386,15 @@ artifact = { Props = { factory = "deploy.echo" } }
     if typed {
         typed_retirement::verify(&node, &observer, &retire).await;
         custom_retirement::verify(&observer, &args, &manifest).await;
+        custom_retirement::verify_reply_loss(
+            &node,
+            &observer,
+            &client,
+            &source_addr,
+            &args,
+            &manifest,
+        )
+        .await;
     } else {
         verify_retirement(&node, &observer, &retire).await;
     }

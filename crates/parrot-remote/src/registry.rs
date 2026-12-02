@@ -83,6 +83,34 @@ pub(crate) struct PendingCallback<'a> {
     identity: Arc<()>,
 }
 impl PendingCallback<'_> {
+    pub(crate) fn track_instance<'a>(
+        &self,
+        actor: &crate::RemoteActorRef,
+        sender: &FrameSender,
+        key: &'a str,
+        payload: bytes::Bytes,
+    ) -> Result<(&'a str, bytes::Bytes), RemoteError> {
+        use crate::component_instance::{receipts, KEY};
+        let (Some(call), Some(address)) = (&self.wire, &actor.component) else {
+            return Ok((key, payload));
+        };
+        if !sender.component_receipts || key != KEY || !address.path.starts_with("/user/") {
+            return Ok((key, payload));
+        }
+        let id = *uuid::Uuid::new_v4().as_bytes();
+        call.attach(Arc::new(receipts::Probe {
+            id,
+            confirmed: Default::default(),
+            system: actor.component_system.clone(),
+            address: address.clone(),
+            cid: self.cid,
+            callback_identity: self.identity.clone(),
+        }))?;
+        let mut tracked = bytes::BytesMut::with_capacity(id.len() + payload.len());
+        tracked.extend_from_slice(&id);
+        tracked.extend_from_slice(&payload);
+        Ok((receipts::TRACKED, tracked.freeze()))
+    }
     pub(crate) fn mark_queued(&self) {
         if let Some(call) = &self.wire {
             call.mark_queued();
@@ -94,22 +122,11 @@ impl Drop for PendingCallback<'_> {
     fn drop(&mut self) {
         // The caller can stop waiting while the target still owns the work.
         // Keep its bounded slot until a physical reply or disconnect.
-        if self.wire.as_ref().is_some_and(|call| call.queued()) {
+        if let Some(call) = self.wire.as_ref().filter(|call| call.queued()) {
+            call.detached();
             return;
         }
-        let mut slots = self.registry.slots.lock().unwrap();
-        let removed = if slots
-            .get(&self.cid)
-            .is_some_and(|slot| Arc::ptr_eq(&slot.identity, &self.identity))
-        {
-            slots.remove(&self.cid)
-        } else {
-            None
-        };
-        drop(slots);
-        if let Some(slot) = removed {
-            slot.notify(None);
-        }
+        self.registry.remove_owned(self.cid, &self.identity);
     }
 }
 
@@ -120,6 +137,17 @@ impl Default for CallbackRegistry {
 }
 
 impl CallbackRegistry {
+    pub(crate) fn remove_owned(&self, cid: u64, identity: &Arc<()>) {
+        let mut slots = self.slots.lock().unwrap();
+        let removed = slots
+            .get(&cid)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.identity, identity))
+            .then(|| slots.remove(&cid).expect("slot checked under lock"));
+        drop(slots);
+        if let Some(slot) = removed {
+            slot.notify(None);
+        }
+    }
     pub fn new(capacity: usize) -> Self {
         Self {
             next_cid: AtomicU64::new(1),

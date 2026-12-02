@@ -54,6 +54,7 @@ pub struct FrameSender {
     pub(crate) send_actor_origin: bool,
     pub(crate) receive_actor_origin: bool,
     pub(crate) direct_serial: bool,
+    pub(crate) component_receipts: bool,
     pub(crate) prefix_routes: Option<Arc<crate::system::prefix_routes::PeerRoutes>>,
     /// Immutable bound negotiated by this connection, shared by sender clones.
     max_frame_len: u32,
@@ -122,6 +123,7 @@ impl FrameSender {
             send_actor_origin: false,
             receive_actor_origin: false,
             direct_serial: false,
+            component_receipts: false,
             prefix_routes: None,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
@@ -887,6 +889,9 @@ where
                 if owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                 }
+                if mtls && owner.is_some() {
+                    crate::handshake::offer_component_receipts(&mut body);
+                }
                 if local_routes {
                     crate::handshake::offer_prefix_routes(&mut body);
                 }
@@ -983,6 +988,9 @@ where
                 if extensions.direct_serial && owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                 }
+                if extensions.component_receipts && mtls && owner.is_some() {
+                    crate::handshake::offer_component_receipts(&mut body);
+                }
                 if local_routes
                     && extensions.prefix_routes
                     && supports_routes(
@@ -1020,12 +1028,21 @@ where
             mtls && extensions.actor_origin,
             receive_origin,
             extensions.direct_serial && owner.is_some(),
+            extensions.component_receipts && mtls && owner.is_some(),
             extensions.replicas,
             prefix_routes,
         ))
     };
     let connection_token = peer.connection_token();
-    let (peer_body, send_origin, receive_origin, direct_serial, peer_replicas, prefix_routes) = tokio::select! {
+    let (
+        peer_body,
+        send_origin,
+        receive_origin,
+        direct_serial,
+        component_receipts,
+        peer_replicas,
+        prefix_routes,
+    ) = tokio::select! {
         biased;
         _ = connection_token.cancelled() => return Err(RemoteError::Transport("TLS credentials retired during handshake".into())),
         _ = wait_shutdown(&mut shutdown) => return Err(RemoteError::Transport("connection shut down during handshake".into())),
@@ -1063,6 +1080,7 @@ where
     back_sender.send_actor_origin = send_origin;
     back_sender.receive_actor_origin = receive_origin;
     back_sender.direct_serial = direct_serial;
+    back_sender.component_receipts = component_receipts;
     back_sender.prefix_routes = prefix_routes.then(Default::default);
     back_sender.peer_role = peer_role;
     if let Some(replicas) = peer_replicas {

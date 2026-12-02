@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::codec_registry::CodecRegistry;
+use crate::component_instance::receipts;
 use crate::durable::timing::{Phase, TARGET};
 use crate::error::{decode_err_payload, ErrCode};
 use crate::frame::{frame_type, Frame};
@@ -393,6 +394,7 @@ const ROUTE_HINT_MAX_ENTRIES: usize = 4096;
 const ROUTE_HINT_MAX_BYTES: usize = 1024 * 1024;
 
 pub struct Ingress {
+    component_receipts: receipts::History,
     control_policy: crate::security::ControlPolicy,
     actor_acl: Option<parrot_config::actor_acl::ActorAcl>,
     /// Optional application route policy. When installed, every relay path
@@ -617,6 +619,7 @@ impl Ingress {
             durable_relays: Default::default(),
             ask_open: std::sync::Mutex::new(true),
             ask_budget: request_budget::Budget::new(capacity, bytes, source_capacity, source_bytes),
+            component_receipts: Default::default(),
             ask_tasks: tokio_util::task::TaskTracker::new(),
             ask_cancel: tokio_util::sync::CancellationToken::new(),
             mirrors: crate::mirror::WireMirrorRegistry::new(&local),
@@ -1993,9 +1996,14 @@ impl Ingress {
             return;
         }
         let shadow = frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0;
-        let bound = frame.type_key == crate::component_instance::KEY;
+        let tracked = frame.type_key == receipts::TRACKED;
+        let query = frame.type_key == receipts::QUERY;
+        let bound = tracked || query || frame.type_key == crate::component_instance::KEY;
         if bound {
             if shadow
+                || ((tracked || query)
+                    && (!back.component_receipts || !local_path(&frame.path).starts_with("/user/")))
+                || (query && frame.header.frame_type != frame_type::ASK)
                 || back.authentication() != crate::PeerAuthentication::MutualTls
                 || frame.header.hop_count != 0
                 || !crate::actor_path::split(&frame.path).is_some_and(|(node, path)| {
@@ -2072,6 +2080,20 @@ impl Ingress {
                 return;
             }
         };
+        let (id, payload) = if tracked {
+            let Some((id, _)) = payload.split_first_chunk::<16>() else {
+                back.send_reply(Frame::reply_err(
+                    cid,
+                    &frame.path,
+                    ErrCode::ProtocolViolation,
+                    "missing call identity",
+                ));
+                return;
+            };
+            (Some(*id), payload.slice(16..))
+        } else {
+            (None, payload)
+        };
         let binding = if bound {
             match crate::component_instance::InstanceMessage::decode(&payload) {
                 Ok(message) => Some(message),
@@ -2088,6 +2110,35 @@ impl Ingress {
         } else {
             None
         };
+        if query {
+            let message = binding.as_ref().expect("bound query");
+            let Ok(id) = <&[u8; 16]>::try_from(message.payload) else {
+                back.send_reply(Frame::reply_err(
+                    cid,
+                    &frame.path,
+                    ErrCode::ProtocolViolation,
+                    "invalid call identity",
+                ));
+                return;
+            };
+            let path = local_path(&frame.path);
+            let scope = receipts::scope(back.node_id(), path, message);
+            let mut status = self.component_receipts.status(id, scope);
+            if message.key != receipts::QUERY
+                || (status != receipts::Status::Unknown
+                    && self
+                        .local
+                        .lookup_component(message.component, message.generation, path)
+                        .await
+                        .is_none())
+            {
+                status = receipts::Status::Unknown;
+            }
+            let _ = back
+                .send(Frame::reply(cid, "", receipts::STATUS, status.response(id)))
+                .await;
+            return;
+        }
         let (key, data) = binding
             .as_ref()
             .map_or((frame.type_key.as_str(), payload.as_ref()), |m| {
@@ -2193,6 +2244,30 @@ impl Ingress {
         }
         // Construct, poll and retire the user future independently. Both owners
         // also remain guarded if connection or system cancellation drops us.
+        let execution = if let Some(id) = id {
+            let scope = receipts::scope(
+                back.node_id(),
+                path,
+                binding.as_ref().expect("tracked component"),
+            );
+            match self.component_receipts.begin(id, scope) {
+                Ok(execution) => {
+                    local_delivery.store(true, Ordering::Relaxed);
+                    Some(execution)
+                }
+                Err(code) => {
+                    back.send_reply(Frame::reply_err(
+                        cid,
+                        &frame.path,
+                        code,
+                        "component receipt admission failed",
+                    ));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let outcome = unwind::run(&cleanup, || {
             let target = match target.value() {
                 Destination::Actor(actor) => actor,
@@ -2277,6 +2352,13 @@ impl Ingress {
             }
         })
         .await;
+        // A successful business result is terminal even if encoding or sending
+        // its reply subsequently fails. An ambiguous actor error stays unknown.
+        if outcome.as_ref().is_ok_and(|result| result.is_ok()) {
+            if let Some(execution) = execution {
+                execution.finish();
+            }
+        }
         let mut response = match outcome {
             Ok(Ok(reply)) => {
                 let mut reply = cleanup.owned(reply);
@@ -3033,7 +3115,10 @@ impl Ingress {
     async fn on_tell(self: &Arc<Self>, frame: Frame, back: &FrameSender, from_node: &str) {
         // Instance calls require a correlated terminal result. Ordinary TELL
         // may otherwise enter the reorder, alias or relay paths.
-        if frame.type_key == crate::component_instance::KEY {
+        if matches!(
+            frame.type_key.as_str(),
+            crate::component_instance::KEY | receipts::TRACKED | receipts::QUERY
+        ) {
             DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }

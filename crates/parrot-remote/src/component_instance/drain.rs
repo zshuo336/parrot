@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use super::receipts::{Probe, Status, LIMIT};
 use crate::RemoteError;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -11,6 +13,7 @@ struct State {
     closed: bool,
     pending: usize,
     uncertain: bool,
+    probes: HashMap<[u8; 16], Arc<Probe>>,
 }
 
 /// Admission and target completion receipts shared by every alias of a source instance.
@@ -31,21 +34,58 @@ impl WireDrain {
     /// Once this is true, the sealed source can never admit another call.
     pub fn is_drained(&self) -> bool {
         let state = self.0.borrow();
-        state.closed && state.pending == 0 && !state.uncertain
+        state.closed && state.pending == 0 && state.probes.is_empty() && !state.uncertain
     }
 
     pub fn close(&self) {
         self.0.send_modify(|s| s.closed = true);
     }
 
-    /// Returns false when a queued call lost its connection before a target receipt.
+    /// Wait for live calls and query detached, tracked calls on the current direct link.
     pub async fn wait(&self) -> bool {
+        use futures::{stream, StreamExt};
         let mut updates = self.0.subscribe();
-        let state = updates
-            .wait_for(|s| s.closed && (s.pending == 0 || s.uncertain))
-            .await
-            .expect("source owns watch sender");
-        !state.uncertain
+        loop {
+            let probes = {
+                let state = updates
+                    .wait_for(|s| {
+                        s.closed && (s.uncertain || s.pending == 0 || !s.probes.is_empty())
+                    })
+                    .await
+                    .expect("source owns watch sender");
+                if state.uncertain {
+                    return false;
+                }
+                if state.probes.is_empty() {
+                    return true;
+                }
+                state.probes.values().cloned().collect::<Vec<_>>()
+            };
+            let mut results = stream::iter(probes)
+                .map(|probe| async move {
+                    let status = probe.status().await;
+                    (probe, status)
+                })
+                .buffer_unordered(8);
+            let mut unknown = false;
+            while let Some((probe, status)) = results.next().await {
+                match status {
+                    Status::Complete => {
+                        probe.confirmed.store(true, Ordering::Release);
+                        self.0
+                            .send_if_modified(|s| s.probes.remove(&probe.id).is_some());
+                    }
+                    Status::Unknown => unknown |= self.0.borrow().probes.contains_key(&probe.id),
+                    Status::Running => {}
+                }
+            }
+            if unknown {
+                return false;
+            }
+            if !self.0.borrow().probes.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
     }
 
     pub(crate) fn admit(&self, completion_tell: bool) -> Result<Arc<WireCall>, RemoteError> {
@@ -63,6 +103,7 @@ impl WireDrain {
             completion_tell,
             queued: AtomicBool::new(false),
             received: AtomicBool::new(false),
+            probe: Default::default(),
         }))
     }
 }
@@ -72,9 +113,29 @@ pub(crate) struct WireCall {
     completion_tell: bool,
     queued: AtomicBool,
     received: AtomicBool,
+    probe: std::sync::OnceLock<Arc<Probe>>,
 }
 
 impl WireCall {
+    pub(crate) fn attach(&self, probe: Arc<Probe>) -> Result<(), RemoteError> {
+        let state = self.drain.0.borrow();
+        if state.pending.saturating_add(state.probes.len()) > LIMIT {
+            return Err(RemoteError::OutboundFull);
+        }
+        self.probe.set(probe).ok().expect("one receipt per call");
+        Ok(())
+    }
+    pub(crate) fn detached(&self) {
+        if let Some(probe) = self.probe.get() {
+            self.drain.0.send_if_modified(|s| {
+                if self.received.load(Ordering::Acquire) || probe.confirmed.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                s.probes.insert(probe.id, probe.clone()).is_none()
+            });
+        }
+    }
     pub(crate) fn queued(&self) -> bool {
         self.queued.load(Ordering::Acquire)
     }
@@ -109,7 +170,16 @@ impl Drop for WireCall {
     fn drop(&mut self) {
         self.drain.0.send_modify(|s| {
             s.pending -= 1;
-            s.uncertain |= self.queued() && !self.received.load(Ordering::Acquire);
+            let lost = self.queued() && !self.received.load(Ordering::Acquire);
+            if let Some(probe) = self.probe.get() {
+                if lost && !probe.confirmed.load(Ordering::Acquire) {
+                    s.probes.insert(probe.id, probe.clone());
+                } else {
+                    s.probes.remove(&probe.id);
+                }
+            } else {
+                s.uncertain |= lost;
+            }
         });
     }
 }

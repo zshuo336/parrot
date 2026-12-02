@@ -16,6 +16,8 @@ struct CustomRef {
     drain: BusinessDrain,
     expose_drain: bool,
     sender: Arc<Mutex<Option<mpsc::Sender<Work>>>>,
+    increments: Arc<tokio::sync::watch::Sender<u64>>,
+    release_increment: Arc<tokio::sync::Semaphore>,
 }
 
 impl CustomRef {
@@ -110,7 +112,11 @@ fn spawn(
             expose_drain,
             drain: Default::default(),
             sender: Arc::new(Mutex::new(Some(sender))),
+            increments: Arc::new(tokio::sync::watch::channel(0).0),
+            release_increment: Arc::new(tokio::sync::Semaphore::new(0)),
         };
+        let increments = reference.increments.clone();
+        let release = reference.release_increment.clone();
         tokio::spawn(async move {
             while let Some(work) = receiver.recv().await {
                 let result: ActorResult<BoxedMessage> = match work.msg.downcast::<Pause>() {
@@ -123,6 +129,12 @@ fn spawn(
                         Ok(done) => {
                             let _ = done.send(43);
                             Ok(Box::new(NTotal(43)))
+                        }
+                        Err(msg) if msg.is::<NInc>() => {
+                            increments
+                                .send_modify(|sum| *sum += msg.downcast_ref::<NInc>().unwrap().0);
+                            let _permit = release.acquire().await.unwrap();
+                            Ok(Box::new(NTotal(*increments.borrow())))
                         }
                         Err(msg) if msg.is::<parrot::thread::envelope::ControlMessage>() => {
                             Ok(Box::new(NTotal(0)))
@@ -137,6 +149,100 @@ fn spawn(
         *PUBLISHED.lock().unwrap() = Some(reference.clone());
         Ok(parrot_app::host::shared_actor_ref(Arc::new(reference)))
     })
+}
+
+pub(super) async fn verify_reply_loss(
+    node: &RunningNode,
+    observer: &Arc<RemoteActorSystem>,
+    client: &Arc<RemoteActorSystem>,
+    source: &NodeAddr,
+    args: &[OsString],
+    manifest: &std::path::Path,
+) {
+    std::fs::write(
+        manifest,
+        r#"
+name = "wire-receipt-retirement"
+version = "1.0.0"
+[[components]]
+name = "custom"
+engine = "parrot"
+placement = { role = "primary" }
+artifact = { Props = { factory = "contract.custom" } }
+[[components]]
+name = "reader"
+engine = "parrot"
+deps = ["custom"]
+placement = { role = "secondary" }
+artifact = { Props = { factory = "deploy.echo" } }
+[[wiring]]
+from = "reader:/user/count"
+to = "custom:/user/custom"
+qos = "lan"
+"#,
+    )
+    .unwrap();
+    manifest_wiring::deploy(args).await.unwrap();
+    let reference = PUBLISHED.lock().unwrap().take().unwrap();
+    let mut increments = reference.increments.subscribe();
+    let reader = observer.component_peer("second-node.test").unwrap();
+    let address = reader
+        .resolve_instance(
+            ComponentDeploy {
+                name: "reader".into(),
+                version: "1.0.0".into(),
+                instances: AdminInstancePolicy::Singleton,
+                artifact: AdminArtifactRef::Props {
+                    factory: "deploy.echo".into(),
+                },
+                config: None,
+            },
+            "/wiring/reader/count",
+        )
+        .await
+        .unwrap();
+    let alias = address.connect(client).unwrap();
+    let pending =
+        tokio::spawn(async move { alias.tell(Box::new(NInc(5)), Duration::from_secs(10)).await });
+    tokio::time::timeout(Duration::from_secs(5), increments.wait_for(|v| *v == 5))
+        .await
+        .unwrap()
+        .unwrap();
+    let links = node.remote.links_snapshot().await;
+    for (_, link, _) in links.iter().filter(|(id, _, _)| id == "second-node.test") {
+        link.close();
+        link.closed().await;
+    }
+    assert!(pending.await.unwrap().is_err());
+    node.remote.connect(source).await.unwrap();
+    let mut retire = args.to_vec();
+    retire[0] = "retire".into();
+    let err = manifest_wiring::deploy(&retire).await.unwrap_err();
+    assert!(
+        err.contains("forwarding retirement deadline expired"),
+        "{err}"
+    );
+    let primary = observer.component_peer("tree.test").unwrap();
+    for (peer, path) in [(&reader, "/user/reader"), (&primary, "/user/custom")] {
+        let rows = peer.status(path).await.unwrap();
+        assert!(
+            matches!(rows.as_slice(), [row] if row.state == "forwarding_sealed" || row.state == "draining"),
+            "{rows:?}"
+        );
+    }
+    reference.release_increment.add_permits(1);
+    manifest_wiring::deploy(&retire).await.unwrap();
+    for (peer, path) in [(&reader, "/user/reader"), (&primary, "/user/custom")] {
+        assert!(matches!(
+            peer.status(path).await,
+            Err(parrot_remote::RemoteError::AdminRejected {
+                code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                ..
+            })
+        ));
+    }
+    assert_eq!(*increments.borrow(), 5);
+    println!("lost forwarding receipt recovered after reconnection; CLI retired both generations; increment applied once");
 }
 parrot_api::message::inventory::submit! {
     parrot_app::host::ThreadPropsFactory { name: "contract.custom", spawn }

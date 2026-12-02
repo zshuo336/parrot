@@ -131,6 +131,7 @@ pub struct RemoteActorRef {
     inner: Arc<RemoteInner>,
     pub(crate) component: Option<Arc<crate::component_instance::ComponentAddress>>,
     pub(crate) source_drain: Option<crate::component_instance::WireDrain>,
+    pub(crate) component_system: std::sync::Weak<crate::RemoteActorSystem>,
 }
 
 impl std::fmt::Debug for RemoteActorRef {
@@ -164,6 +165,7 @@ impl RemoteActorRef {
             inner,
             component: None,
             source_drain: None,
+            component_system: Default::default(),
         }
     }
 
@@ -551,6 +553,9 @@ impl RemoteActorRef {
                 )
                 .map_err(|e| e.to_actor_error())?;
             let sending = Phase::new(span.clone(), "completion.queue_admission");
+            let (key, payload) = pending
+                .track_instance(self, &sender, key, payload)
+                .map_err(|e| e.to_actor_error())?;
             let mut frame = self
                 .inner
                 .outgoing(Frame::tell_with_ack(cid, &self.path, key, payload));
@@ -685,10 +690,12 @@ impl ActorRef for RemoteActorRef {
                     .register_forward_on(cid, self.node_id.clone(), &sender, self.source_drain.as_ref().map(|gate| (gate, false)))
                     .map_err(|e| e.to_actor_error())?;
                 let reply_to = format!("parrot://{}/_remote/reply", self.inner.self_node);
+                let (key, payload) = pending.track_instance(self, &sender, &key, payload)
+                    .map_err(|e| e.to_actor_error())?;
                 let mut frame = self.inner.outgoing(Frame::ask(
                     cid,
                     &self.path,
-                    &key,
+                    key,
                     payload,
                     Some(&reply_to),
                 ));

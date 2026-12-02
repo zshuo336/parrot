@@ -29,6 +29,7 @@ pub mod tlv_tag {
     pub const DIRECT_SERIAL: u8 = 11;
     pub const DIRECTORY_REPLICAS: u8 = 12;
     pub const PREFIX_ROUTES: u8 = 13;
+    pub const COMPONENT_RECEIPTS: u8 = 14;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -315,10 +316,10 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::PREFIX_ROUTES as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::COMPONENT_RECEIPTS as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
-    let mut out = [TlvField::default(); tlv_tag::PREFIX_ROUTES as usize + 1];
+    let mut out = TlvFields::default();
     let mut i = 0usize;
     while i < payload.len() {
         let tag = payload[i];
@@ -330,8 +331,7 @@ fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
         if start + len > payload.len() {
             return Err(HandshakeError::Truncated(tag, len, payload.len() - start));
         }
-        if (tlv_tag::NODE_ID..=tlv_tag::PREFIX_ROUTES).contains(&tag) {
-            let field = &mut out[tag as usize];
+        if let Some(field) = out.get_mut(tag as usize) {
             if field.value.is_some() {
                 field.duplicate = true;
             } else {
@@ -375,8 +375,13 @@ pub(crate) fn offer_prefix_routes(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::PREFIX_ROUTES, 1, 0, 1]);
 }
 
+pub(crate) fn offer_component_receipts(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::COMPONENT_RECEIPTS, 1, 0, 1]);
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Extensions {
+    pub component_receipts: bool,
     pub actor_origin: bool,
     pub direct_serial: bool,
     pub replicas: Option<DirectoryReplicas>,
@@ -386,6 +391,7 @@ pub(crate) struct Extensions {
 impl Extensions {
     fn decode(tlvs: &TlvFields<'_>, common: &HandshakeBody) -> Result<Self, HandshakeError> {
         Ok(Self {
+            component_receipts: version_one(tlvs, tlv_tag::COMPONENT_RECEIPTS)?,
             actor_origin: actor_origin(tlvs)?,
             direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
             replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,
@@ -716,6 +722,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn component_receipt_hello_and_ack_require_one_version_one_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.component_receipts)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.component_receipts)
+                }
+            };
+            assert_eq!(decode(&body), Ok(false));
+            offer_component_receipts(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::COMPONENT_RECEIPTS))
+            );
+            offer_component_receipts(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::COMPONENT_RECEIPTS))
+            );
+        }
+    }
     #[test]
     fn prefix_route_hello_and_ack_require_one_version_one_offer() {
         for ack in [false, true] {

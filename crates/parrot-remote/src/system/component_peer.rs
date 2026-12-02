@@ -130,6 +130,9 @@ impl RemoteActorSystem {
 }
 
 impl ComponentPeer {
+    pub(crate) fn receipt_sender(&self) -> Option<&FrameSender> {
+        self.sender.component_receipts.then_some(&self.sender)
+    }
     /// Check or replace a node's managed wiring sets in one operation. Receipts
     /// use manifest-qualified aliases; validation does not issue addresses.
     pub async fn reconcile_node_wiring(
@@ -490,6 +493,7 @@ impl ComponentPeer {
         };
         let mut actor = crate::RemoteActorRef::new(path, &self.node, Arc::new(inner));
         actor.component = Some(Arc::new(address.clone()));
+        actor.component_system = Arc::downgrade(&self.system);
         Ok(crate::component_instance::ComponentInstance(actor))
     }
     /// A missing exact component is idempotent absence. Any spec mismatch, timeout

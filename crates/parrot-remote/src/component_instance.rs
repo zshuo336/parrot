@@ -7,6 +7,7 @@ use parrot_api::{
 };
 use std::time::Duration;
 mod drain;
+pub(crate) mod receipts;
 pub(crate) use drain::WireCall;
 pub use drain::WireDrain;
 
