@@ -79,4 +79,18 @@ livekit-directory relay first.toml second.test "$SECOND_ADDRESS"
 livekit-directory subscribe viewer.toml first.test "$FIRST_ADDRESS" "$TRACK_SID" true
 ```
 
-地址采用 `IP:PORT`。中继退出时输出实际转发的 ASK 数量。Linux 回归需要 OpenSSL、LiveKit Server 与本页列出的 Python 依赖。运行 `make test-livekit-federation LIVEKIT_SERVER=/path/to/livekit-server` 验证两种证书对同一 SID 的授权结果、视频解码、取消和撤回。跨网络命名空间的媒体走向和 AI 降采样仍待验证。
+地址采用 `IP:PORT`。中继退出时输出实际转发的 ASK 数量。Linux 回归需要 OpenSSL、LiveKit Server 与本页列出的 Python 依赖。运行 `make test-livekit-federation LIVEKIT_SERVER=/path/to/livekit-server` 验证两种证书对同一 SID 的授权结果、视频解码、取消和撤回。跨网络命名空间的媒体走向仍待验证。
+
+## AI 视频采样
+
+旁挂 worker 使用 Python 3.11+，一次跟踪一个房间、发布者和视频 SID。部署接收 `bin:livekit/Rgb2x2` 的组件后，用独立 RTC 身份启动 worker。环境变量 `LIVEKIT_URL` 指向 SFU，`LIVEKIT_AI_TOKEN` 是具有该房间加入和订阅权限的参与者令牌。将桥接器的 `--subscriber` 设为该身份，在收到 worker 的 ready 回执后通过轨道 Actor 申请订阅。
+
+```sh
+PYTHONPATH=interop/python python3 apps/livekit/ai_worker.py \
+  --room "$ROOM" --publisher "$PUBLISHER" --track-sid "$TRACK_SID" \
+  --gateway-port "$RAY_PORT" --target /user/analysis --fps 5
+```
+
+worker 关闭自动订阅，按单调时钟限速，解码缓冲最多保留一帧。每条 Wire TELL 的 UTF-8 JSON 包含 `room`、`sid`、RTC 帧的 `timestamp_us`、原始 `width` 和 `height`，以及 `rgb` 中的 12 个字节值。RGB 张量按从上至下、从左至右的顺序取四个象限的中心像素。支持 1 至 10 fps，默认 5 fps，实际频率受源视频及处理速度限制。普通 TELL 不提供送达回执。撤回、取消订阅、发布者离开或房间断开会结束此次观察，新的 SID 需要新的 worker。
+
+运行 `make test-livekit-ai LIVEKIT_SERVER=/path/to/livekit-server`，用真实目标 Actor 的收件时间核对滑动一秒窗口，验证实际张量跟随发布者的画面变化。

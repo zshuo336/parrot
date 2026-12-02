@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""One Wire request on a trusted loopback TCP connection."""
+"""Handshaken Wire sessions on trusted loopback TCP connections."""
 import asyncio
+from contextlib import asynccontextmanager
 
 from . import wire
 
@@ -10,7 +11,8 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-async def exchange(port, request, *, node_id='livekit-client'):
+@asynccontextmanager
+async def session(port, *, node_id):
     reader, writer = await asyncio.open_connection('127.0.0.1', port)
     decoder = wire.FrameDecoder()
 
@@ -30,12 +32,17 @@ async def exchange(port, request, *, node_id='livekit-client'):
     try:
         writer.write(wire.build_frame(wire.FT_HANDSHAKE, 1, '', '', wire.handshake_body(node_id)))
         check((await receive()).ft == wire.FT_HANDSHAKE_ACK, 'handshake failed')
+        yield writer, receive
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def exchange(port, request, *, node_id='livekit-client'):
+    async with session(port, node_id=node_id) as (writer, receive):
         writer.write(request.encode())
         await writer.drain()
         reply = await receive()
         check(reply.cid == request.cid,
               f'expected correlation {request.cid}, received {reply.cid} in frame {reply.ft:#x}')
         return reply
-    finally:
-        writer.close()
-        await writer.wait_closed()

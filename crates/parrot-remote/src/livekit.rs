@@ -3,9 +3,8 @@
 //! This module creates no engine actors, receptionist registrations, Wire or
 //! LiveKit network connections. Hosts supply a trusted LiveKitSignal adapter;
 //! InMemSignal is only a local fixture. The actor supervision tree, real server
-//! adapter and media-plane integration described in DEV_05 / 07 remain separate
-//! implementation work. Track keys and downsample FPS are metadata, not evidence
-//! of actual registration or video processing.
+//! adapter and media worker live in the LiveKit application. Track keys and
+//! downsample FPS here describe configuration for the room model.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -187,9 +186,10 @@ impl RoomSupervisor {
             .tracks
             .get_mut(track_sid)
             .ok_or_else(|| BridgeError::NotFound(track_sid.into()))?;
-        if fps > 10 {
+        if !(1..=10).contains(&fps) || t.kind != TrackKind::Video {
             return Err(BridgeError::Policy(format!(
-                "downsample fps {fps} > 10 hard gate"
+                "video downsample requires 1..=10 fps, got {:?} at {fps} fps",
+                t.kind
             )));
         }
         t.downstream_fps = Some(fps);
@@ -517,6 +517,11 @@ mod tests {
         let mut sup = RoomSupervisor::new("r1");
         sup.join("w", true, true).unwrap();
         sup.publish_track("w", "cam", TrackKind::Video).unwrap();
+        sup.publish_track("w", "mic", TrackKind::Audio).unwrap();
+        assert!(sup.ai_downsample("mic", 5).is_err());
+        assert!(sup.ai_downsample("cam", 0).is_err());
+        assert_eq!(sup.tracks["cam"].downstream_fps, None);
+        assert!(sup.ai_downsample("cam", 1).is_ok());
         assert!(sup.ai_downsample("cam", 25).is_err(), "25fps 拒");
         assert!(sup.ai_downsample("cam", 10).is_ok());
         assert_eq!(sup.tracks["cam"].downstream_fps, Some(10));
