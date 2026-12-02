@@ -22,12 +22,16 @@ pub enum MirrorIntentPhase {
     PreparingTargets,
     RetiringTargets,
     CapturingLegacyTargets,
+    ClosingConfirmed,
 }
 impl MirrorIntentPhase {
     fn retiring(self) -> bool {
         matches!(
             self,
-            Self::Closing | Self::RetiringTargets | Self::CapturingLegacyTargets
+            Self::Closing
+                | Self::RetiringTargets
+                | Self::CapturingLegacyTargets
+                | Self::ClosingConfirmed
         )
     }
 }
@@ -111,6 +115,7 @@ pub(super) fn validate_journal(
             MirrorIntentPhase::PreparingTargets
                 | MirrorIntentPhase::RetiringTargets
                 | MirrorIntentPhase::CapturingLegacyTargets
+                | MirrorIntentPhase::ClosingConfirmed
         ) {
             return Err("missing target journal".into());
         }
@@ -485,7 +490,17 @@ impl MirrorSupervisor {
             entry.phase = MirrorIntentPhase::Closing;
             self.save(node, Some(entry.clone()))?;
         }
-        if legacy_remote && entry.phase == MirrorIntentPhase::Closing {
+        // Authenticated controllers can also reopen path-only journals from
+        // before instance tracking, including records with an empty slot map.
+        let untracked_path = matches!(
+            remote.config.security,
+            parrot_remote::RemoteSecurity::MutualTls { .. }
+        ) && entry.target_slots.as_ref().is_none_or(BTreeMap::is_empty)
+            && entry
+                .policies
+                .iter()
+                .any(|p| parrot_remote::mirror::parse_instance_shadow(&p.shadow_path).is_none());
+        if (legacy_remote || untracked_path) && entry.phase == MirrorIntentPhase::Closing {
             let reply = remote
                 .control_mirror(
                     node,
@@ -501,9 +516,16 @@ impl MirrorSupervisor {
                 return Err("missing legacy source admission receipt".into());
             };
             entry.target_slots = Some(BTreeMap::new());
-            if applied {
-                entry.phase = MirrorIntentPhase::CapturingLegacyTargets;
-            }
+            entry.phase = if applied
+                && entry
+                    .policies
+                    .iter()
+                    .any(|p| parrot_remote::mirror::parse_instance_shadow(&p.shadow_path).is_some())
+            {
+                MirrorIntentPhase::CapturingLegacyTargets
+            } else {
+                MirrorIntentPhase::ClosingConfirmed
+            };
             self.save(node, Some(entry))?;
             return Ok(false);
         }
@@ -565,10 +587,13 @@ impl MirrorSupervisor {
                 self.save(node, Some(entry))?;
                 return Ok(false);
             }
-            entry.phase = MirrorIntentPhase::Closing;
+            entry.phase = MirrorIntentPhase::ClosingConfirmed;
             self.save(node, Some(entry.clone()))?;
         }
-        if entry.phase == MirrorIntentPhase::Closing {
+        if matches!(
+            entry.phase,
+            MirrorIntentPhase::Closing | MirrorIntentPhase::ClosingConfirmed
+        ) {
             let reply = remote
                 .control_mirror(
                     node,

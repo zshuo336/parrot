@@ -288,6 +288,7 @@ struct Entry {
 struct Admission {
     closed: bool,
     sealed: bool,
+    published: bool,
     encoders: usize,
     worker_done: bool,
     permit: Option<OwnedSemaphorePermit>,
@@ -399,7 +400,7 @@ impl WireMirrorHandle {
             return;
         };
         drop(bytes.split(entry.options.max_message_bytes - size));
-        let gate = entry.admission.lock().unwrap();
+        let mut gate = entry.admission.lock().unwrap();
         if gate.closed || gate.sealed {
             return;
         }
@@ -413,6 +414,7 @@ impl WireMirrorHandle {
         };
         let (result, wakes) = entry.sender.try_send_deferred(job);
         if result.is_ok() {
+            gate.published = true;
             entry.counters.enqueued.fetch_add(1, Ordering::Relaxed);
         } else {
             entry.counters.full.fetch_add(1, Ordering::Relaxed);
@@ -476,6 +478,16 @@ impl WireMirrorGroup {
         }
         for handle in &self.handles {
             let entry = &handle.0;
+            // A path can refer to different mailboxes over the lifetime of the
+            // policy. Once sealed, only a never-published path needs no receipt.
+            if entry.instance.is_none() {
+                if entry.admission.lock().unwrap().published {
+                    return Err(
+                        "legacy mirror published to a path without a target generation".into(),
+                    );
+                }
+                continue;
+            }
             // Each encoder, queued copy and active delivery owns a slot until
             // its outcome is recorded. Let pending receipts arrive before close.
             let _idle = entry
@@ -828,7 +840,7 @@ impl WireMirrorRegistry {
         else {
             return;
         };
-        let gate = entry.admission.lock().unwrap();
+        let mut gate = entry.admission.lock().unwrap();
         if source == entry.policy.shadow_path || gate.closed || gate.sealed {
             return;
         }
@@ -870,6 +882,7 @@ impl WireMirrorRegistry {
         };
         let (result, wakes) = entry.sender.try_send_deferred(job);
         if result.is_ok() {
+            gate.published = true;
             entry.counters.enqueued.fetch_add(1, Ordering::Relaxed);
         } else {
             entry.counters.full.fetch_add(1, Ordering::Relaxed);

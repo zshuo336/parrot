@@ -190,11 +190,14 @@ impl MirrorControl {
                     || owner.chars().any(char::is_control)
                     || policies.is_empty()
                     || policies.len() > 64
-                    || policies
-                        .iter()
-                        .any(|p| crate::mirror::parse_instance_shadow(&p.shadow_path).is_none())
                 {
                     return Err("invalid legacy mirror confirmation".into());
+                }
+                for policy in policies {
+                    policy.expand()?;
+                    if policy.shadow_path.starts_with("parrot-session://") {
+                        return Err("legacy mirror confirmation requires unleased policies".into());
+                    }
                 }
                 Ok(())
             }
