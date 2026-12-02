@@ -21,10 +21,14 @@ pub enum MirrorIntentPhase {
     Closing,
     PreparingTargets,
     RetiringTargets,
+    CapturingLegacyTargets,
 }
 impl MirrorIntentPhase {
     fn retiring(self) -> bool {
-        matches!(self, Self::Closing | Self::RetiringTargets)
+        matches!(
+            self,
+            Self::Closing | Self::RetiringTargets | Self::CapturingLegacyTargets
+        )
     }
 }
 
@@ -104,7 +108,9 @@ pub(super) fn validate_journal(
             }
         } else if matches!(
             entry.phase,
-            MirrorIntentPhase::PreparingTargets | MirrorIntentPhase::RetiringTargets
+            MirrorIntentPhase::PreparingTargets
+                | MirrorIntentPhase::RetiringTargets
+                | MirrorIntentPhase::CapturingLegacyTargets
         ) {
             return Err("missing target journal".into());
         }
@@ -429,11 +435,11 @@ impl MirrorSupervisor {
                 } if session == entry.session && owner == entry.owner && policies.is_empty() => {
                     // An empty allocation has never published a policy. Old
                     // journals can start target tracking here before Apply.
+                    entry.target_slots.get_or_insert_with(BTreeMap::new);
                     entry.phase = if current
                         && entry.policies.iter().any(|p| {
                             parrot_remote::mirror::parse_instance_shadow(&p.shadow_path).is_some()
                         }) {
-                        entry.target_slots.get_or_insert_with(BTreeMap::new);
                         MirrorIntentPhase::PreparingTargets
                     } else if current {
                         MirrorIntentPhase::Applying
@@ -448,7 +454,100 @@ impl MirrorSupervisor {
                 _ => return Err("allocation receipt does not match empty owned session".into()),
             }
         }
-        if !current && !entry.phase.retiring() {
+        let legacy_remote = entry.target_slots.is_none()
+            && entry
+                .policies
+                .iter()
+                .any(|p| !p.shadow_path.starts_with('/'));
+        let migrate = legacy_remote
+            && entry
+                .policies
+                .iter()
+                .all(|p| parrot_remote::mirror::parse_instance_shadow(&p.shadow_path).is_some());
+        if (!current || migrate) && !entry.phase.retiring() {
+            entry.phase = MirrorIntentPhase::Closing;
+            self.save(node, Some(entry.clone()))?;
+        }
+        if legacy_remote && entry.phase == MirrorIntentPhase::Closing {
+            let reply = remote
+                .control_mirror(
+                    node,
+                    MirrorControl::ConfirmLegacyAdmissions {
+                        session: entry.session,
+                        owner: entry.owner.clone(),
+                        policies: entry.policies.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let MirrorControlReply::LegacyAdmissions { applied, .. } = reply else {
+                return Err("missing legacy source admission receipt".into());
+            };
+            entry.target_slots = Some(BTreeMap::new());
+            if applied {
+                entry.phase = MirrorIntentPhase::CapturingLegacyTargets;
+            }
+            self.save(node, Some(entry))?;
+            return Ok(false);
+        }
+        if matches!(
+            entry.phase,
+            MirrorIntentPhase::PreparingTargets | MirrorIntentPhase::CapturingLegacyTargets
+        ) {
+            for policy in entry.policies.clone() {
+                let path = policy.shadow_path;
+                let Some(address) = parrot_remote::mirror::parse_instance_shadow(&path) else {
+                    continue;
+                };
+                let target_node = address.node.clone();
+                let slots = entry
+                    .target_slots
+                    .as_mut()
+                    .ok_or("missing target journal")?;
+                let slot = match slots.get(&path).copied() {
+                    Some(slot) => slot,
+                    None => {
+                        let slot = remote
+                            .control_mirror(&target_node, MirrorControl::TargetCandidate)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .session();
+                        slots.insert(path.clone(), slot);
+                        self.save(node, Some(entry.clone()))?;
+                        slot
+                    }
+                };
+                let target = MirrorTarget {
+                    source: node.into(),
+                    source_session: entry.session,
+                    address,
+                };
+                let reply = remote
+                    .control_mirror(
+                        &target_node,
+                        MirrorControl::BindTarget {
+                            session: slot,
+                            target,
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let MirrorControlReply::Retired { .. } = reply {
+                    // A competing controller consumed this never-bound slot.
+                    entry
+                        .target_slots
+                        .as_mut()
+                        .ok_or("missing target journal")?
+                        .remove(&path);
+                    self.save(node, Some(entry))?;
+                    return Ok(false);
+                }
+            }
+            if entry.phase == MirrorIntentPhase::PreparingTargets {
+                entry.phase = MirrorIntentPhase::Applying;
+                self.save(node, Some(entry))?;
+                return Ok(false);
+            }
             entry.phase = MirrorIntentPhase::Closing;
             self.save(node, Some(entry.clone()))?;
         }
@@ -513,60 +612,6 @@ impl MirrorSupervisor {
                 }
             }
             self.save(node, None)?;
-            return Ok(false);
-        }
-        if entry.phase == MirrorIntentPhase::PreparingTargets {
-            for policy in entry.policies.clone() {
-                let path = policy.shadow_path;
-                let Some(address) = parrot_remote::mirror::parse_instance_shadow(&path) else {
-                    continue;
-                };
-                let target_node = address.node.clone();
-                let slots = entry
-                    .target_slots
-                    .as_mut()
-                    .ok_or("missing target journal")?;
-                let slot = match slots.get(&path).copied() {
-                    Some(slot) => slot,
-                    None => {
-                        let slot = remote
-                            .control_mirror(&target_node, MirrorControl::TargetCandidate)
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .session();
-                        slots.insert(path.clone(), slot);
-                        self.save(node, Some(entry.clone()))?;
-                        slot
-                    }
-                };
-                let target = MirrorTarget {
-                    source: node.into(),
-                    source_session: entry.session,
-                    address,
-                };
-                let reply = remote
-                    .control_mirror(
-                        &target_node,
-                        MirrorControl::BindTarget {
-                            session: slot,
-                            target,
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let MirrorControlReply::Retired { .. } = reply {
-                    // A competing controller consumed this never-bound slot.
-                    entry
-                        .target_slots
-                        .as_mut()
-                        .ok_or("missing target journal")?
-                        .remove(&path);
-                    self.save(node, Some(entry))?;
-                    return Ok(false);
-                }
-            }
-            entry.phase = MirrorIntentPhase::Applying;
-            self.save(node, Some(entry))?;
             return Ok(false);
         }
         if entry.phase == MirrorIntentPhase::Applying {

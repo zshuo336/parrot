@@ -287,6 +287,7 @@ struct Entry {
 #[derive(Default)]
 struct Admission {
     closed: bool,
+    sealed: bool,
     encoders: usize,
     worker_done: bool,
     permit: Option<OwnedSemaphorePermit>,
@@ -352,7 +353,7 @@ impl WireMirrorHandle {
         }
         let (_encoding, slot, mut bytes) = {
             let mut gate = entry.admission.lock().unwrap();
-            if gate.closed {
+            if gate.closed || gate.sealed {
                 return;
             }
             let permits = entry
@@ -399,7 +400,7 @@ impl WireMirrorHandle {
         };
         drop(bytes.split(entry.options.max_message_bytes - size));
         let gate = entry.admission.lock().unwrap();
-        if gate.closed {
+        if gate.closed || gate.sealed {
             return;
         }
         let job = Job {
@@ -469,6 +470,27 @@ pub struct WireMirrorGroup {
     handles: Vec<WireMirrorHandle>,
 }
 impl WireMirrorGroup {
+    pub(crate) async fn confirm_legacy_admissions(&self) -> Result<(), String> {
+        for handle in &self.handles {
+            handle.0.admission.lock().unwrap().sealed = true;
+        }
+        for handle in &self.handles {
+            let entry = &handle.0;
+            // Each encoder, queued copy and active delivery owns a slot until
+            // its outcome is recorded. Let pending receipts arrive before close.
+            let _idle = entry
+                .slots
+                .clone()
+                .acquire_many_owned(entry.options.capacity as u32)
+                .await
+                .map_err(|_| "mirror admissions abandoned")?;
+            let stats = handle.stats();
+            if stats.enqueued != stats.delivered {
+                return Err("legacy mirror delivery lacks a target admission receipt".into());
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn is_finished(&self) -> bool {
         self.handles.iter().all(|handle| *handle.0.closed.borrow())
     }
@@ -794,7 +816,7 @@ impl WireMirrorRegistry {
             return;
         };
         let gate = entry.admission.lock().unwrap();
-        if source == entry.policy.shadow_path || gate.closed {
+        if source == entry.policy.shadow_path || gate.closed || gate.sealed {
             return;
         }
         let size = payload

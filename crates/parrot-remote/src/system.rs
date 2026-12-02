@@ -2342,9 +2342,24 @@ impl RemoteActorSystem {
         command: crate::mirror_control::MirrorControl,
     ) -> Result<crate::mirror_control::MirrorControlReply, RemoteError> {
         command.validate().map_err(RemoteError::Transport)?;
+        let peer;
+        let destination = if matches!(
+            command,
+            crate::mirror_control::MirrorControl::ConfirmLegacyAdmissions { .. }
+        ) {
+            peer = self.component_peer(node)?;
+            if !peer.sender.legacy_mirror_confirmation {
+                return Err(RemoteError::Transport(
+                    "peer lacks legacy mirror confirmation".into(),
+                ));
+            }
+            AdminTarget::Pinned(&peer)
+        } else {
+            AdminTarget::Node(node)
+        };
         let reply = self
-            .admin_roundtrip_v2(
-                node,
+            .admin_roundtrip_at(
+                destination,
                 crate::admin_v2::AdminCommandV2::MirrorControl {
                     req_id: 0,
                     command: command.clone(),
@@ -2790,6 +2805,10 @@ impl crate::ingress::SysEventHook for AdminHook {
                 if let crate::admin_v2::AdminCommandV2::MirrorControl { req_id, command } = cmd {
                     let result = if back.peer_capabilities() & command.required_capabilities()
                         != command.required_capabilities()
+                        || (matches!(
+                            command,
+                            crate::mirror_control::MirrorControl::ConfirmLegacyAdmissions { .. }
+                        ) && !back.legacy_mirror_confirmation)
                     {
                         Err("mirror control capability was not negotiated".into())
                     } else if let Some(system) = self.system.upgrade() {

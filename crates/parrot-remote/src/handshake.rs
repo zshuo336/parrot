@@ -31,6 +31,7 @@ pub mod tlv_tag {
     pub const PREFIX_ROUTES: u8 = 13;
     pub const COMPONENT_RECEIPTS: u8 = 14;
     pub const INSTANCE_SHADOW: u8 = 15;
+    pub const LEGACY_MIRROR_CONFIRMATION: u8 = 16;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -317,7 +318,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::INSTANCE_SHADOW as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::LEGACY_MIRROR_CONFIRMATION as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -384,8 +385,13 @@ pub(crate) fn offer_instance_shadow(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::INSTANCE_SHADOW, 1, 0, 1]);
 }
 
+pub(crate) fn offer_legacy_mirror_confirmation(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::LEGACY_MIRROR_CONFIRMATION, 1, 0, 1]);
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Extensions {
+    pub legacy_mirror_confirmation: bool,
     pub instance_shadow: bool,
     pub component_receipts: bool,
     pub actor_origin: bool,
@@ -399,6 +405,7 @@ impl Extensions {
         Ok(Self {
             component_receipts: version_one(tlvs, tlv_tag::COMPONENT_RECEIPTS)?,
             instance_shadow: version_one(tlvs, tlv_tag::INSTANCE_SHADOW)?,
+            legacy_mirror_confirmation: version_one(tlvs, tlv_tag::LEGACY_MIRROR_CONFIRMATION)?,
             actor_origin: actor_origin(tlvs)?,
             direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
             replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,

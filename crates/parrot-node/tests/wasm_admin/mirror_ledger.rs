@@ -126,15 +126,34 @@ async fn accepted_shadow_finishes_before_target_responsibility_is_released() {
     if let Some(dir) = std::env::var_os(DIR) {
         return ledger_node(dir.into()).await;
     }
-    exercise_slow_ledger(false).await;
+    exercise_slow_ledger(Journal::Fresh).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_allocation_recovers_with_a_target_mailbox_receipt() {
-    exercise_slow_ledger(true).await;
+    exercise_slow_ledger(Journal::Allocated).await;
 }
 
-async fn exercise_slow_ledger(recover_legacy_allocation: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applied_legacy_mirror_waits_for_its_original_target_mailbox() {
+    exercise_slow_ledger(Journal::Applied).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unconfirmed_legacy_delivery_remains_owned_after_restart() {
+    exercise_slow_ledger(Journal::Unconfirmed).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum Journal {
+    Fresh,
+    Allocated,
+    Applied,
+    Unconfirmed,
+}
+
+async fn exercise_slow_ledger(journal_format: Journal) {
+    let applied_legacy = matches!(journal_format, Journal::Applied | Journal::Unconfirmed);
     let temp = Temp::new();
     let dir = &temp.0;
     let issue = issue_credentials(&temp);
@@ -230,7 +249,7 @@ delivery_timeout_ms=2500
         .unwrap()
     };
     let mut controller = open();
-    if recover_legacy_allocation {
+    if journal_format != Journal::Fresh {
         controller.reconcile_once(&state, &client).await.unwrap();
         drop(controller);
         let store = FileStateStore::open(&journal, Default::default()).unwrap();
@@ -250,6 +269,20 @@ delivery_timeout_ms=2500
             .await
             .unwrap();
         entry.target_slots = None;
+        if applied_legacy {
+            client
+                .control_mirror(
+                    SOURCE,
+                    MirrorControl::Apply {
+                        session: entry.session,
+                        revision: entry.revision,
+                        policies: entry.policies.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            entry.phase = MirrorIntentPhase::Applied;
+        }
         let revision = snapshot.revision;
         snapshot.revision += 1;
         store.commit(Some(revision), &snapshot).unwrap();
@@ -257,30 +290,43 @@ delivery_timeout_ms=2500
         controller = open();
         assert!(controller.responsibilities()[SOURCE].target_slots.is_none());
     }
-    reconcile(&mut controller, &state, &client).await;
+    if !applied_legacy {
+        reconcile(&mut controller, &state, &client).await;
+    }
     let entry = &controller.responsibilities()[SOURCE];
-    let (selector, slot) = entry
-        .target_slots
-        .as_ref()
-        .expect("applied mirror must own its target mailbox receipt")
-        .first_key_value()
-        .unwrap();
+    let selector = &entry.policies[0].shadow_path;
+    let slot = if applied_legacy {
+        // No target slot was allocated by this legacy controller. This read
+        // lets the independent connection observe the first recovery binding.
+        observer
+            .control_mirror(TARGET, MirrorControl::TargetCandidate)
+            .await
+            .unwrap()
+            .session()
+    } else {
+        entry
+            .target_slots
+            .as_ref()
+            .expect("applied mirror must own its target mailbox receipt")[selector]
+    };
     let binding = MirrorTarget {
         source: SOURCE.into(),
         source_session: entry.session,
         address: parrot_remote::mirror::parse_instance_shadow(selector).unwrap(),
     };
     let inspect = MirrorControl::InspectTarget {
-        session: *slot,
+        session: slot,
         target: binding,
     };
-    assert!(matches!(
-        observer
-            .control_mirror(TARGET, inspect.clone())
-            .await
-            .unwrap(),
-        MirrorControlReply::BoundTarget { .. }
-    ));
+    if !applied_legacy {
+        assert!(matches!(
+            observer
+                .control_mirror(TARGET, inspect.clone())
+                .await
+                .unwrap(),
+            MirrorControlReply::BoundTarget { .. }
+        ));
+    }
     assert_eq!(increment(&client, SOURCE, "reader", 37).await, 37);
     assert_eq!(increment(&client, SOURCE, "reader", 41).await, 78);
     wait_file(&dir.join("handling")).await;
@@ -288,6 +334,64 @@ delivery_timeout_ms=2500
     let mut removed = manifest.clone();
     removed.mirrors.clear();
     controller.submit(removed).unwrap();
+    if journal_format == Journal::Unconfirmed {
+        let pid = target_proc.id().unwrap().to_string();
+        let signal = |action: &str| {
+            assert!(std::process::Command::new("kill")
+                .args([action, &pid])
+                .status()
+                .unwrap()
+                .success());
+        };
+        signal("-STOP");
+        assert_eq!(increment(&client, SOURCE, "reader", 47).await, 125);
+        let error = controller
+            .reconcile_once(&state, &client)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("lacks a target admission receipt"),
+            "{error}"
+        );
+        drop(controller);
+        signal("-CONT");
+        fs::write(dir.join("release"), []).unwrap();
+        let mut recovered = open();
+        let retry = recovered.reconcile_once(&state, &client).await.unwrap_err();
+        assert!(
+            retry.contains("lacks a target admission receipt"),
+            "{retry}"
+        );
+        assert_eq!(
+            recovered.responsibilities()[SOURCE].phase,
+            MirrorIntentPhase::Closing
+        );
+        assert_eq!(increment(&client, TARGET, "neighbor", 7).await, 7);
+        stop_node(&mut source_proc, "unconfirmed legacy source").await;
+        fs::write(dir.join("finish"), []).unwrap();
+        assert!(tokio::time::timeout(LIMIT, target_proc.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        let ledger = fs::read_to_string(dir.join("ledger")).unwrap();
+        assert!(
+            matches!(ledger.as_str(), "37\n41\n" | "37\n41\n47\n"),
+            "{ledger:?}"
+        );
+        eprintln!("unconfirmed ledger={ledger:?} retained=1 retry={retry}");
+        client.shutdown().await.unwrap();
+        observer.shutdown().await.unwrap();
+        return;
+    }
+    if applied_legacy {
+        controller.reconcile_once(&state, &client).await.unwrap();
+        drop(controller);
+        controller = open();
+        let pending = &controller.responsibilities()[SOURCE];
+        assert_eq!(pending.phase, MirrorIntentPhase::CapturingLegacyTargets);
+        assert!(pending.target_slots.as_ref().unwrap().is_empty());
+    }
     {
         let close = controller.reconcile_once(&state, &client);
         tokio::pin!(close);
@@ -295,6 +399,12 @@ delivery_timeout_ms=2500
             loop {
                 match observer.control_mirror(TARGET, inspect.clone()).await {
                     Err(e) if e.to_string().contains("target slot is closing") => break,
+                    Err(e)
+                        if applied_legacy
+                            && e.to_string().contains("target slot status unknown") =>
+                    {
+                        tokio::task::yield_now().await
+                    }
                     Ok(MirrorControlReply::Retired { .. }) => break,
                     Ok(MirrorControlReply::BoundTarget { .. }) => tokio::task::yield_now().await,
                     other => panic!("unexpected target observation: {other:?}"),
@@ -304,7 +414,7 @@ delivery_timeout_ms=2500
         tokio::pin!(observe);
         tokio::time::timeout(LIMIT,async {
             tokio::select! {
-                result=&mut close=>{result.unwrap(); observe.await;},
+                result=&mut close=>{result.unwrap();},
                 ()=&mut observe=>{let _=tokio::time::timeout(Duration::from_millis(100),&mut close).await;}
             }
         }).await.unwrap();

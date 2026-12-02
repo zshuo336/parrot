@@ -87,12 +87,24 @@ pub enum MirrorControl {
         session: MirrorSessionId,
         target: MirrorTarget,
     },
+    /// Fence new copies and verify the admissions of an unleased revision.
+    ConfirmLegacyAdmissions {
+        session: MirrorSessionId,
+        owner: String,
+        policies: Vec<MirrorPolicySpec>,
+    },
 }
 impl MirrorControl {
     /// Reject a reply for another operation or generation. Transport callback
     /// correlation alone cannot prove that a policy revision was applied.
     pub(crate) fn accepts(&self, reply: &MirrorControlReply) -> bool {
         match (self, reply) {
+            (
+                Self::ConfirmLegacyAdmissions { session, .. },
+                MirrorControlReply::LegacyAdmissions {
+                    session: actual, ..
+                },
+            ) => session == actual,
             (
                 Self::BindTarget { session, .. } | Self::InspectTarget { session, .. },
                 MirrorControlReply::Retired { session: id },
@@ -167,6 +179,25 @@ impl MirrorControl {
     }
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::ConfirmLegacyAdmissions {
+                session,
+                owner,
+                policies,
+            } => {
+                if session.sequence == 0
+                    || owner.is_empty()
+                    || owner.len() > 128
+                    || owner.chars().any(char::is_control)
+                    || policies.is_empty()
+                    || policies.len() > 64
+                    || policies
+                        .iter()
+                        .any(|p| crate::mirror::parse_instance_shadow(&p.shadow_path).is_none())
+                {
+                    return Err("invalid legacy mirror confirmation".into());
+                }
+                Ok(())
+            }
             Self::BindTarget { session, target }
             | Self::RetireTarget { session, target }
             | Self::InspectTarget { session, target } => {
@@ -227,6 +258,10 @@ pub enum MirrorControlReply {
         session: MirrorSessionId,
         target: MirrorTarget,
     },
+    LegacyAdmissions {
+        session: MirrorSessionId,
+        applied: bool,
+    },
 }
 impl MirrorControlReply {
     pub fn session(&self) -> MirrorSessionId {
@@ -234,7 +269,8 @@ impl MirrorControlReply {
             Self::Session { session, .. }
             | Self::Retired { session }
             | Self::Candidate { session }
-            | Self::BoundTarget { session, .. } => *session,
+            | Self::BoundTarget { session, .. }
+            | Self::LegacyAdmissions { session, .. } => *session,
         }
     }
 }
@@ -332,6 +368,44 @@ impl MirrorControlStore {
         command: MirrorControl,
     ) -> Result<MirrorControlReply, String> {
         command.validate()?;
+        if let MirrorControl::ConfirmLegacyAdmissions {
+            session,
+            owner,
+            policies,
+        } = &command
+        {
+            let group = {
+                let mut state = self.state.lock().unwrap();
+                self.check(&state, *session)?;
+                if !state.open {
+                    return Err("mirror control is shut down".into());
+                }
+                let value = state
+                    .sessions
+                    .get_mut(&session.sequence)
+                    .ok_or("legacy source admissions are unknown for a retired session")?;
+                if value.owner != *owner
+                    || !value.retiring.is_empty()
+                    || !(value.revision == 0 && value.group.is_none()
+                        || value.revision == 1
+                            && value.group.is_some()
+                            && value.policies == *policies)
+                {
+                    return Err("legacy mirror ownership or revision changed".into());
+                }
+                value.closing = true;
+                value.group.clone()
+            };
+            if let Some(group) = &group {
+                tokio::time::timeout(Duration::from_secs(10), group.confirm_legacy_admissions())
+                    .await
+                    .map_err(|_| "legacy mirror admissions still pending")??;
+            }
+            return Ok(MirrorControlReply::LegacyAdmissions {
+                session: *session,
+                applied: group.is_some(),
+            });
+        }
         let mut retiring = RetireMirrors::default();
         let mut finished_groups = Vec::new();
         let (id, groups) = {
@@ -340,6 +414,7 @@ impl MirrorControlStore {
                 return Err("mirror control is shut down".into());
             }
             match command {
+                MirrorControl::ConfirmLegacyAdmissions { .. } => unreachable!(),
                 MirrorControl::TargetCandidate
                 | MirrorControl::BindTarget { .. }
                 | MirrorControl::InspectTarget { .. }
