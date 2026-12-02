@@ -3963,6 +3963,8 @@ parrot_api::message::inventory::submit! {
 
 #[cfg(test)]
 mod tests {
+    mod shared_budget_tcp;
+
     use super::*;
     use crate::registry::CallbackRegistry;
     use async_trait::async_trait;
