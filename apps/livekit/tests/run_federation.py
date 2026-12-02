@@ -16,7 +16,7 @@ from run_media import ROOT, color_probe, require, run
 from run_policy import no_subscription
 
 
-def identities(keys):
+def identities(keys, binds=None):
     def openssl(*args):
         subprocess.run(['openssl', *args], cwd=keys, check=True, capture_output=True)
 
@@ -35,7 +35,8 @@ def identities(keys):
                 '-CAcreateserial', '-days', '1', '-extfile', 'extensions', '-out', node+'.pem')
         quote = json.dumps
         config = keys/(node+'.toml')
-        config.write_text(f'[remote.node]\nnode_id = "{node}"\nbind = "127.0.0.1:0"\n'
+        bind = (binds or {}).get(node, '127.0.0.1:0')
+        config.write_text(f'[remote.node]\nnode_id = "{node}"\nbind = "{bind}"\n'
                           f'[remote.security]\nmode = "mtls"\ncert_path = {quote(str(keys/(node+".pem")))}\n'
                           f'key_path = {quote(str(keys/(node+".key")))}\nca_path = {quote(str(keys/"ca.pem"))}\n'
                           f'actor_relays = {quote(relays)}\n[remote.security.actor_acl]\n'

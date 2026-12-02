@@ -79,7 +79,16 @@ livekit-directory relay first.toml second.test "$SECOND_ADDRESS"
 livekit-directory subscribe viewer.toml first.test "$FIRST_ADDRESS" "$TRACK_SID" true
 ```
 
-地址采用 `IP:PORT`。中继退出时输出实际转发的 ASK 数量。Linux 回归需要 OpenSSL、LiveKit Server 与本页列出的 Python 依赖。运行 `make test-livekit-federation LIVEKIT_SERVER=/path/to/livekit-server` 验证两种证书对同一 SID 的授权结果、视频解码、取消和撤回。跨网络命名空间的媒体走向仍待验证。
+地址采用 `IP:PORT`。中继退出时输出实际转发的 ASK 数量。Linux 回归需要 OpenSSL、LiveKit Server 与本页列出的 Python 依赖。运行 `make test-livekit-federation LIVEKIT_SERVER=/path/to/livekit-server` 验证两种证书对同一 SID 的授权结果、视频解码、取消和撤回。
+
+Linux Docker 主机还可验证信令与媒体的实际网络路径。测试镜像需要 Python 3.11+、项目的 Ray 网关与 LiveKit Python 依赖、LiveKit Server 1.13.11、OpenSSL、tcpdump 和 nsenter。将与镜像架构兼容的 `livekit-directory` 和 `livekit-room-host` 放在同一目录。wc-pc 上的复跑命令如下。
+
+```sh
+make test-livekit-network-paths LIVEKIT_PATH_IMAGE=parrot-livekit-paths:20261203 \
+  LIVEKIT_BIN_DIR=/data/labs/parrot-livekit-paths-20261203/bin
+```
+
+入口自动创建四个内部 Docker 网络以及六个网络命名空间。测试进程使用 `SYS_ADMIN` 切换到本批命名空间，tcpdump 只记录测试地址间的 IPv4 流量并排除 RoomService 端口。输出目录保留可用 Wireshark 打开的六份 PCAP 和配套的 `result.json`，记录三跳 TLS 数据、视频 SSRC、两端各自的包数以及停中继后的画面。结束后回收本批容器与网络。
 
 ## AI 视频采样
 

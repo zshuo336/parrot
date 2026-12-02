@@ -334,6 +334,12 @@ test-livekit-federation: ## 验证两个独立中继的 mTLS 订阅、身份鉴�
 	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_federation.py \
 	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/federation"
 
+LIVEKIT_PATH_IMAGE ?= parrot-livekit-paths:local
+LIVEKIT_BIN_DIR ?= $(or $(CARGO_TARGET_DIR),target)/debug
+.PHONY: test-livekit-network-paths
+test-livekit-network-paths: ## Linux 隔离网络抓包验证三跳订阅和 SFU 媒体路径
+	python3 apps/livekit/tests/path_lab.py --image "$(LIVEKIT_PATH_IMAGE)" --bin-dir "$(LIVEKIT_BIN_DIR)"
+
 .PHONY: test-livekit-ai
 test-livekit-ai: ## 真实视频采样并核对接收 Actor 的 TELL 频率
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/ai" && \
