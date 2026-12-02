@@ -49,9 +49,24 @@ pub enum TrackKind {
 }
 
 impl Track {
-    pub fn receptionist_key(room: &str, sid: &str) -> String {
-        format!("media/track/{room}/{sid}")
+    /// Encode each identity as one ACL segment, preserving ordinary identifiers.
+    pub fn room_key(room: &str) -> String {
+        format!("media/track/{}", service_segment(room))
     }
+
+    pub fn receptionist_key(room: &str, sid: &str) -> String {
+        format!("{}/{}", Self::room_key(room), service_segment(sid))
+    }
+}
+
+fn service_segment(value: &str) -> String {
+    if !value.starts_with('~')
+        && !value.contains('/')
+        && parrot_api::receptionist::ReceptionistKey::new(value).is_ok()
+    {
+        return value.to_owned();
+    }
+    format!("~{}", hex::encode(value))
 }
 
 // ── 房间监督树 ───────────────────────────────────────────
@@ -362,6 +377,25 @@ impl<S: LiveKitSignal> ParrotLiveKitBridge<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_keys_preserve_acl_segment_boundaries_and_literal_escape_prefix() {
+        use parrot_api::receptionist::ReceptionistKey;
+        let identifiers = [
+            "", "normal", "会场", "/", ".", "..", "~", "~2f", "a/b", "a b", "#",
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for room in identifiers {
+            for sid in identifiers {
+                let key = Track::receptionist_key(room, sid);
+                assert!(ReceptionistKey::new(&key).is_ok());
+                assert_eq!(key.split('/').count(), 4);
+                assert!(key.starts_with(&format!("{}/", Track::room_key(room))));
+                assert!(keys.insert(key));
+            }
+        }
+        assert_eq!(Track::receptionist_key("r1", "t1"), "media/track/r1/t1");
+    }
 
     #[test]
     fn livekit_room_model_open_close_and_join_acknowledgement() {

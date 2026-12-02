@@ -15,9 +15,11 @@ import sys
 import tempfile
 
 from livekit import api, rtc
-from parrot_protocol import admin_v2, wire
+from parrot_protocol import wire
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'apps/livekit'))
+from track_wire import admin, exchange
 
 
 def require(condition, message):
@@ -51,42 +53,6 @@ async def ready(process, probe):
             await asyncio.sleep(.1)
         raise RuntimeError(f'service exited during startup: {process.returncode}')
     return await asyncio.wait_for(check(), 45)
-
-
-async def exchange(port, request):
-    reader, writer = await asyncio.open_connection('127.0.0.1', port)
-    decoder = wire.FrameDecoder()
-
-    async def receive():
-        while True:
-            frame = decoder.next_frame()
-            if frame is not None:
-                return frame
-            chunk = await reader.read(65536)
-            require(chunk, 'gateway closed before reply')
-            decoder.feed(chunk)
-
-    try:
-        writer.write(wire.build_frame(wire.FT_HANDSHAKE, 1, '', '', wire.handshake_body('rtc-test')))
-        require((await receive()).ft == wire.FT_HANDSHAKE_ACK, 'handshake failed')
-        writer.write(request.encode())
-        await writer.drain()
-        reply = await receive()
-        require(reply.cid == request.cid, 'wrong reply correlation')
-        return reply
-    finally:
-        writer.close()
-        await writer.wait_closed()
-
-
-async def admin(port, command):
-    frame = wire.Frame(wire.FT_SYSTEM_EVENT, command['req_id'], '/reply', '',
-                       admin_v2.encode_admin_cmd_v2(command))
-    reply = await asyncio.wait_for(exchange(port, frame), 50)
-    require(reply.ft == wire.FT_SYSTEM_EVENT, 'missing admin reply')
-    result = admin_v2.decode_admin_reply_v2(reply.payload)
-    require(result['req_id'] == command['req_id'], 'wrong admin receipt')
-    return result
 
 
 async def subscription(port, cid, path, value):
@@ -161,7 +127,7 @@ async def color_probe(source, track):
         await stream.aclose()
 
 
-async def exercise(port, room, publisher, viewer, service_api):
+async def exercise(port, room, publisher, viewer, service_api, env):
     arrivals, departures = asyncio.Queue(), asyncio.Queue()
     publications, withdrawals = asyncio.Queue(), asyncio.Queue()
     viewer.on('track_published', lambda pub, peer: publications.put_nowait((pub, peer.identity)))
@@ -232,7 +198,7 @@ async def exercise(port, room, publisher, viewer, service_api):
                 stale_subscribe=stale_subscribe, stale_cancel=stale_cancel)
 
 
-async def run(server, root):
+async def run(server, root, scenario=exercise):
     room = 'media-' + secrets.token_hex(6)
     key, secret = 'rtc-test', secrets.token_hex(32)
     url = 'http://127.0.0.1:7880'
@@ -261,7 +227,7 @@ async def run(server, root):
                         await session.connect('ws://127.0.0.1:7880', token, rtc.RoomOptions(auto_subscribe=False))
                         cleanup.push_async_callback(session.disconnect)
                         sessions.append(session)
-                    return await exercise(int(match[1]), room, *sessions, client)
+                    return await scenario(int(match[1]), room, *sessions, client, env)
 
 
 if __name__ == '__main__':

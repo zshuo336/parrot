@@ -284,6 +284,19 @@ test-polyglot: check-ts check-py check-jvm check-erl check-cpp test-jvm-gateway 
 LAB_SCRIPT := apps/crawler-lab/deploy/run-lab.sh
 .PHONY: test-livekit-media
 LIVEKIT_SERVER ?= livekit-server
+ifndef LIVEKIT_DIRECTORY
+LIVEKIT_DIRECTORY := $(or $(CARGO_TARGET_DIR),target)/debug/livekit-directory
+.PHONY: build-livekit-directory
+build-livekit-directory:
+	cargo build --locked -p parrot-remote --bin livekit-directory
+test-livekit-discovery: build-livekit-directory
+endif
+.PHONY: test-livekit-discovery
+test-livekit-discovery: ## LiveKit 轨道经 Parrot Receptionist 注册、调用、撤回及同名重发
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/discovery" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_discovery.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/discovery"
+
 test-livekit-media: ## 真实 LiveKit 订阅、媒体解码、取消、撤权及 Actor 退休
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/media" && \
 	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_media.py \

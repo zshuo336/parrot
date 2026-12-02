@@ -13,4 +13,31 @@ python3 -m pip install -e './interop/python[ray]' -r apps/livekit/requirements.t
 make test-livekit-media LIVEKIT_SERVER=/path/to/livekit-server
 ```
 
-测试启动私有 SFU 和 Parrot Ray 网关，用 admin-v2 部署并停止组件。独立的观众 RTC 会话关闭自动订阅，通过发布与撤回事件识别 SID。同名重发后测试向仍在运行的旧 Actor 请求订阅和取消，再向新轨道发送画面并检查接收端像素。启动日志、两代 SID、像素和撤权回执保存在命令打印的目录。当前用例覆盖一台机器内的 WebRTC 和 Actor 控制。跨集群路由、房间监督树、Receptionist 自动发现和 AI 降采样另行验收。
+测试启动私有 SFU 和 Parrot Ray 网关，用 admin-v2 部署并停止组件。独立的观众 RTC 会话关闭自动订阅，通过发布与撤回事件识别 SID。同名重发后测试向仍在运行的旧 Actor 请求订阅和取消，再向新轨道发送画面并检查接收端像素。启动日志、两代 SID、像素和撤权回执保存在命令打印的目录。
+
+## 通过 Receptionist 发现轨道
+
+在相同的 Linux 环境运行以下命令。它会编译目录程序，启动独立的发布节点和查询节点，检查房间级发现、按 SID 接收当前快照、实际播放、注销和旧地址失效。
+
+```sh
+make test-livekit-discovery LIVEKIT_SERVER=/path/to/livekit-server
+```
+
+使用已运行的 LiveKit 和专用 Ray 网关时，将其 RoomService 凭据设置在桥接器和网关环境中，让网关能读取本机的 `apps/livekit/track`。以下命令跟踪单个房间里一名发布者的所有轨道，订阅操作绑定到指定观众。
+
+```sh
+cargo build --locked -p parrot-remote --bin livekit-directory
+PYTHONPATH=interop/python python3 apps/livekit/track_bridge.py \
+  --room "$ROOM" --publisher "$PUBLISHER" --subscriber "$VIEWER" \
+  --gateway-port "$RAY_PORT" --directory target/debug/livekit-directory
+```
+
+把输出的 `TRACK_DIRECTORY_PORT` 传给独立消费者。命令逐行输出注册与注销事件，每个事件含可发送 Wire ASK 的完整 Parrot URI。传入可选的最后一个参数 `TRACK_SID` 可精确订阅一条轨道。
+
+```sh
+target/debug/livekit-directory watch "$ROOM" "$TRACK_DIRECTORY_PORT"
+```
+
+桥接器每轮完成后等待半秒再读取 RoomService；短于两次观测间隔的发布可能未被看到。每次部署分配独立 Actor 路径，确认部署成功后才登记房间级与 SID 级服务。SID 消失后先撤回路由与注册，再停止组件。普通标识保留 `media/track/{room}/{sid}` 拼写，含路径分隔符、非法字符或以 `~` 开头的标识编码为 `~` 加 UTF-8 十六进制。正常退出会清理本进程创建的组件。进程强杀、网关被外部重启或手工停止组件后的恢复仍待实现。
+
+此入口使用回环 TCP 和 Parrot 开发模式，适用于同一受信任网络命名空间内的单房间演示。房间监督树、跨集群授权与媒体走向、AI 降采样另行验收。

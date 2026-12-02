@@ -64,6 +64,10 @@ path = "src/bin/interop_ray.rs"
 name = "interop-erl"
 path = "src/bin/interop_erl.rs"
 
+[[bin]]
+name = "livekit-directory"
+path = "src/bin/livekit_directory.rs"
+
 [[test]]
 name = "raft_callback_fork"
 harness = false
