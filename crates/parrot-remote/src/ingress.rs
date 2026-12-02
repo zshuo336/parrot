@@ -2005,10 +2005,15 @@ impl Ingress {
         let tracked = frame.type_key == receipts::TRACKED;
         let query = frame.type_key == receipts::QUERY;
         let bound = tracked || query || frame.type_key == crate::component_instance::KEY;
-        if bound {
-            if shadow
+        if bound
+            && ((shadow
+                && (!back.instance_shadow
+                    || tracked
+                    || query
+                    || !local_path(&frame.path).starts_with("/user/")))
                 || ((tracked || query)
-                    && (!back.component_receipts || !local_path(&frame.path).starts_with("/user/")))
+                    && (!back.component_receipts
+                        || !local_path(&frame.path).starts_with("/user/")))
                 || (query && frame.header.frame_type != frame_type::ASK)
                 || back.authentication() != crate::PeerAuthentication::MutualTls
                 || frame.header.hop_count != 0
@@ -2021,17 +2026,17 @@ impl Ingress {
                             .unwrap()
                             .as_ref()
                             .is_some_and(|r| node == r.self_node())
-                })
-            {
-                back.send_reply(Frame::reply_err(
-                    frame.header.correlation_id,
-                    &frame.path,
-                    ErrCode::Forbidden,
-                    "component calls require a direct authenticated destination",
-                ));
-                return;
-            }
-        } else if shadow {
+                }))
+        {
+            back.send_reply(Frame::reply_err(
+                frame.header.correlation_id,
+                &frame.path,
+                ErrCode::Forbidden,
+                "component calls require a direct authenticated destination",
+            ));
+            return;
+        }
+        if shadow {
             let path = local_path(&frame.path);
             let local = target_node(&frame.path).is_none_or(|node| {
                 self.relay
@@ -2053,7 +2058,7 @@ impl Ingress {
                 ));
                 return;
             }
-        } else {
+        } else if !bound {
             self.mirror_application(&frame);
             self.resolve_application_path(&mut frame);
         }

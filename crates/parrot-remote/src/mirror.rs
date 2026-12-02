@@ -69,7 +69,61 @@ pub enum WireMirrorError {
     #[error("mirror group contains a duplicate or already registered source prefix")]
     Conflict,
 }
+use crate::component_instance::ComponentAddress;
 pub(crate) use parrot_config::actor_acl::canonical_actor_path as canonical;
+
+/// A management-only selector. The actual frame retains its normal qualified
+/// actor path for ACL checks. Legacy policy registries reject this scheme.
+pub fn instance_shadow(address: &ComponentAddress) -> Result<String, WireMirrorError> {
+    let selector = format!(
+        "parrot-instance://{}/{}/{}{}",
+        address.node,
+        uuid::Uuid::from_bytes(address.generation).simple(),
+        address.component,
+        address.path
+    );
+    if parse_instance_shadow(&selector).as_ref() != Some(address) {
+        return Err(WireMirrorError::InvalidPolicy);
+    }
+    Ok(selector)
+}
+
+fn parse_instance_shadow(selector: &str) -> Option<ComponentAddress> {
+    let rest = selector.strip_prefix("parrot-instance://")?;
+    if selector.len() > 4096 {
+        return None;
+    }
+    let (node, rest) = rest.split_once('/')?;
+    parrot_config::endpoint::validate_node_id(node).ok()?;
+    let (generation, rest) = rest.split_once('/')?;
+    if generation.len() != 32
+        || !generation
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let (component, _) = rest.split_once('/')?;
+    let path = &rest[component.len()..];
+    if component.is_empty()
+        || component.len() > 1024
+        || !canonical(&format!("/{component}"))
+        || !path.starts_with("/user/")
+        || !canonical(path)
+    {
+        return None;
+    }
+    Some(ComponentAddress {
+        node: node.into(),
+        generation: *uuid::Uuid::parse_str(generation).ok()?.as_bytes(),
+        component: component.into(),
+        path: path.into(),
+    })
+}
+
+pub(crate) fn is_remote_shadow(path: &str) -> bool {
+    remote_shadow(path).is_some() || parse_instance_shadow(path).is_some()
+}
 /// Canonical qualified shadow destination. Never accepts network endpoints,
 /// aliases or arbitrary URL schemes; the authenticated node table owns routing.
 pub(crate) fn remote_shadow(path: &str) -> Option<(&str, &str)> {
@@ -101,7 +155,7 @@ impl WireMirrorPolicy {
     }
     pub fn validate(&self) -> Result<(), WireMirrorError> {
         if !canonical(&self.source_prefix)
-            || (!canonical(&self.shadow_path) && remote_shadow(&self.shadow_path).is_none())
+            || (!canonical(&self.shadow_path) && !is_remote_shadow(&self.shadow_path))
             || self.shadow_path == "/"
             || self.source_prefix == self.shadow_path
         {
@@ -179,6 +233,7 @@ struct Job {
 }
 struct Entry {
     policy: WireMirrorPolicy,
+    instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
     options: WireMirrorOptions,
     sender: mpsc::Sender<Job>,
@@ -468,7 +523,12 @@ impl WireMirrorRegistry {
         *self.remote.lock().unwrap() = system;
     }
     fn check_target(&self, policy: &WireMirrorPolicy) -> Result<(), WireMirrorError> {
-        if let Some((node, _)) = remote_shadow(&policy.shadow_path) {
+        let instance = parse_instance_shadow(&policy.shadow_path);
+        if let Some(node) = instance
+            .as_ref()
+            .map(|a| a.node.as_str())
+            .or_else(|| remote_shadow(&policy.shadow_path).map(|(node, _)| node))
+        {
             let system = self
                 .remote
                 .lock()
@@ -477,6 +537,12 @@ impl WireMirrorRegistry {
                 .ok_or(WireMirrorError::RemoteUnavailable)?;
             if node == system.config.node_id {
                 return Err(WireMirrorError::RemoteUnavailable);
+            }
+            if let Some(address) = &instance {
+                system
+                    .component_peer(node)
+                    .and_then(|peer| peer.connect_shadow(address))
+                    .map_err(|_| WireMirrorError::RemoteUnavailable)?;
             }
         }
         Ok(())
@@ -526,6 +592,7 @@ impl WireMirrorRegistry {
         let (sender, receiver) = mpsc::channel(options.capacity);
         let (done, closed) = watch::channel(false);
         let entry = Arc::new(Entry {
+            instance: parse_instance_shadow(&policy.shadow_path),
             policy,
             admission: Mutex::new(Admission {
                 permit: Some(permit),
@@ -869,11 +936,17 @@ async fn deliver(
     cleanup: &Cleanup,
 ) -> Outcome {
     let path = &entry.policy.shadow_path;
-    if remote_shadow(path).is_some() {
+    if entry.instance.is_some() || remote_shadow(path).is_some() {
         let Some(system) = remote.upgrade() else {
             return Outcome::Failed;
         };
-        let Ok(target) = system.shadow_ref(path) else {
+        let target = match &entry.instance {
+            Some(address) => system
+                .component_peer(&address.node)
+                .and_then(|peer| peer.connect_shadow(address)),
+            None => system.shadow_ref(path),
+        };
+        let Ok(target) = target else {
             return Outcome::Failed;
         };
         // The reference retains only a weak system. A policy cannot keep its

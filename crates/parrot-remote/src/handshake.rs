@@ -30,6 +30,7 @@ pub mod tlv_tag {
     pub const DIRECTORY_REPLICAS: u8 = 12;
     pub const PREFIX_ROUTES: u8 = 13;
     pub const COMPONENT_RECEIPTS: u8 = 14;
+    pub const INSTANCE_SHADOW: u8 = 15;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -316,7 +317,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::COMPONENT_RECEIPTS as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::INSTANCE_SHADOW as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -379,8 +380,13 @@ pub(crate) fn offer_component_receipts(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::COMPONENT_RECEIPTS, 1, 0, 1]);
 }
 
+pub(crate) fn offer_instance_shadow(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::INSTANCE_SHADOW, 1, 0, 1]);
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Extensions {
+    pub instance_shadow: bool,
     pub component_receipts: bool,
     pub actor_origin: bool,
     pub direct_serial: bool,
@@ -392,6 +398,7 @@ impl Extensions {
     fn decode(tlvs: &TlvFields<'_>, common: &HandshakeBody) -> Result<Self, HandshakeError> {
         Ok(Self {
             component_receipts: version_one(tlvs, tlv_tag::COMPONENT_RECEIPTS)?,
+            instance_shadow: version_one(tlvs, tlv_tag::INSTANCE_SHADOW)?,
             actor_origin: actor_origin(tlvs)?,
             direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
             replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,
@@ -722,6 +729,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn instance_shadow_offer_is_independent_of_component_receipts() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.instance_shadow)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.instance_shadow)
+                }
+            };
+            offer_component_receipts(&mut body);
+            assert_eq!(decode(&body), Ok(false));
+            offer_instance_shadow(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::INSTANCE_SHADOW))
+            );
+            offer_instance_shadow(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::INSTANCE_SHADOW))
+            );
+        }
+    }
     #[test]
     fn component_receipt_hello_and_ack_require_one_version_one_offer() {
         for ack in [false, true] {

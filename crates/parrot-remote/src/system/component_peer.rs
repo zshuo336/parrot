@@ -130,6 +130,17 @@ impl RemoteActorSystem {
 }
 
 impl ComponentPeer {
+    pub(crate) fn connect_shadow(
+        &self,
+        address: &crate::component_instance::ComponentAddress,
+    ) -> Result<crate::RemoteActorRef, RemoteError> {
+        if !self.sender.instance_shadow || !self.sender.supports_mirror_shadow() {
+            return Err(RemoteError::Transport(
+                "peer does not support generation-bound mirrors".into(),
+            ));
+        }
+        Ok(self.connect_instance(address)?.0)
+    }
     pub(crate) fn receipt_sender(&self) -> Option<&FrameSender> {
         self.sender.component_receipts.then_some(&self.sender)
     }

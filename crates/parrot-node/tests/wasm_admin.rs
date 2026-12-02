@@ -26,6 +26,9 @@ mod descendants;
 #[path = "wasm_admin/manifest_wiring.rs"]
 mod manifest_wiring;
 #[cfg(unix)]
+#[path = "wasm_admin/mirror_generation.rs"]
+mod mirror_generation;
+#[cfg(unix)]
 #[path = "wasm_admin/recovery.rs"]
 mod recovery;
 #[path = "wasm_admin/staging.rs"]
@@ -233,6 +236,16 @@ async fn start_node(
     scheme: &str,
     seed: Option<&NodeAddr>,
 ) -> (tokio::process::Child, NodeAddr) {
+    start_node_with_admins(temp, node, scheme, seed, "operator.test,deploy.test").await
+}
+
+async fn start_node_with_admins(
+    temp: &Temp,
+    node: &str,
+    scheme: &str,
+    seed: Option<&NodeAddr>,
+    admins: &str,
+) -> (tokio::process::Child, NodeAddr) {
     let policy = temp.0.join("node-acl.toml");
     std::fs::write(
         &policy,
@@ -273,7 +286,7 @@ async fn start_node(
         .env("PARROT_SCHEME", scheme)
         .env("PARROT_SECURITY_MODE", "mtls")
         .env("PARROT_WASM_EPOCH_TICKS", "1000")
-        .env("PARROT_ADMIN_NODES", "operator.test,deploy.test")
+        .env("PARROT_ADMIN_NODES", admins)
         .env("PARROT_TLS_CERT", temp.0.join(format!("{node}.crt")))
         .env("PARROT_TLS_KEY", temp.0.join(format!("{node}.key")))
         .env("PARROT_TLS_CA", temp.0.join("ca.pem"))

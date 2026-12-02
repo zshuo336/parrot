@@ -75,12 +75,14 @@ fn desired_key(manifest: &AppManifest, limits: &ApplicationLimits) -> Result<Str
         )
     ))
 }
-fn project(
+async fn project(
     manifest: &AppManifest,
     observed: &ObservedState,
     limits: &ApplicationLimits,
+    remote: &Arc<RemoteActorSystem>,
 ) -> Result<BTreeMap<String, Vec<MirrorPolicySpec>>, String> {
     let mut nodes = BTreeMap::<String, Vec<MirrorPolicySpec>>::new();
+    let mut instances = BTreeMap::<_, String>::new();
     for mirror in &manifest.mirrors {
         if !observed.links_known {
             return Err("mirror placement needs authenticated live-node observations".into());
@@ -118,6 +120,29 @@ fn project(
                     let path = &shadows[if shadows.len() == 1 { 0 } else { index }];
                     if shadow_node == node {
                         path.clone()
+                    } else if matches!(
+                        remote.config.security,
+                        parrot_remote::RemoteSecurity::MutualTls { .. }
+                    ) {
+                        match instances.entry((shadow_node, &shadow.name, path.clone())) {
+                            std::collections::btree_map::Entry::Occupied(slot) => {
+                                slot.get().clone()
+                            }
+                            std::collections::btree_map::Entry::Vacant(slot) => {
+                                let peer = remote
+                                    .component_peer(shadow_node)
+                                    .map_err(|e| e.to_string())?;
+                                let expected =
+                                    shadow.deployment_with_limits(&manifest.version, limits)?;
+                                let address = peer
+                                    .resolve_instance(expected, path)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                let selector = parrot_remote::mirror::instance_shadow(&address)
+                                    .map_err(|e| e.to_string())?;
+                                slot.insert(selector).clone()
+                            }
+                        }
                     } else {
                         format!("parrot://{shadow_node}{path}")
                     }
@@ -214,7 +239,7 @@ impl MirrorSupervisor {
         let components = self.inner.reconcile_components(observed);
         let desired = desired_key(self.desired(), &self.inner.limits)?;
         let projection = if components.converged {
-            project(self.desired(), observed, &self.inner.limits)
+            project(self.desired(), observed, &self.inner.limits, remote).await
         } else {
             Ok(BTreeMap::new())
         };

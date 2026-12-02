@@ -121,7 +121,7 @@ impl MirrorControl {
     }
     pub(crate) fn required_capabilities(&self) -> u32 {
         crate::handshake::caps::MIRROR_CONTROL
-            | if matches!(self, Self::Apply {policies,..} if policies.iter().any(|p| crate::mirror::remote_shadow(&p.shadow_path).is_some()))
+            | if matches!(self, Self::Apply {policies,..} if policies.iter().any(|p| crate::mirror::is_remote_shadow(&p.shadow_path)))
             {
                 crate::handshake::caps::MIRROR_SHADOW | crate::handshake::caps::TELL_COMPLETION
             } else {

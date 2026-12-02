@@ -456,7 +456,23 @@ impl RemoteActorRef {
         let millis = remaining.as_millis().clamp(1, 60_000) as u32;
         let mut encoded = bytes::BytesMut::with_capacity(4 + payload.len());
         encoded.extend_from_slice(&millis.to_le_bytes());
-        encoded.extend_from_slice(payload);
+        let key = if let Some(address) = &self.component {
+            let instance = crate::component_instance::InstanceMessage {
+                generation: address.generation,
+                component: &address.component,
+                key,
+                payload,
+            };
+            let bytes = bincode::serde::encode_to_vec(&instance, bincode::config::standard())
+                .map_err(|_| {
+                    ActorError::InternalError("component shadow encoding failed".into())
+                })?;
+            encoded.extend_from_slice(&bytes);
+            crate::component_instance::KEY
+        } else {
+            encoded.extend_from_slice(payload);
+            key
+        };
         self.deliver_receipted_before(
             key,
             encoded.freeze(),

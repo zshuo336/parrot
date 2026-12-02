@@ -55,6 +55,7 @@ pub struct FrameSender {
     pub(crate) receive_actor_origin: bool,
     pub(crate) direct_serial: bool,
     pub(crate) component_receipts: bool,
+    pub(crate) instance_shadow: bool,
     pub(crate) prefix_routes: Option<Arc<crate::system::prefix_routes::PeerRoutes>>,
     /// Immutable bound negotiated by this connection, shared by sender clones.
     max_frame_len: u32,
@@ -124,6 +125,7 @@ impl FrameSender {
             receive_actor_origin: false,
             direct_serial: false,
             component_receipts: false,
+            instance_shadow: false,
             prefix_routes: None,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
@@ -891,6 +893,7 @@ where
                 }
                 if mtls && owner.is_some() {
                     crate::handshake::offer_component_receipts(&mut body);
+                    crate::handshake::offer_instance_shadow(&mut body);
                 }
                 if local_routes {
                     crate::handshake::offer_prefix_routes(&mut body);
@@ -991,6 +994,9 @@ where
                 if extensions.component_receipts && mtls && owner.is_some() {
                     crate::handshake::offer_component_receipts(&mut body);
                 }
+                if extensions.instance_shadow && mtls && owner.is_some() {
+                    crate::handshake::offer_instance_shadow(&mut body);
+                }
                 if local_routes
                     && extensions.prefix_routes
                     && supports_routes(
@@ -1029,6 +1035,7 @@ where
             receive_origin,
             extensions.direct_serial && owner.is_some(),
             extensions.component_receipts && mtls && owner.is_some(),
+            extensions.instance_shadow && mtls && owner.is_some(),
             extensions.replicas,
             prefix_routes,
         ))
@@ -1040,6 +1047,7 @@ where
         receive_origin,
         direct_serial,
         component_receipts,
+        instance_shadow,
         peer_replicas,
         prefix_routes,
     ) = tokio::select! {
@@ -1081,6 +1089,7 @@ where
     back_sender.receive_actor_origin = receive_origin;
     back_sender.direct_serial = direct_serial;
     back_sender.component_receipts = component_receipts;
+    back_sender.instance_shadow = instance_shadow;
     back_sender.prefix_routes = prefix_routes.then(Default::default);
     back_sender.peer_role = peer_role;
     if let Some(replicas) = peer_replicas {
