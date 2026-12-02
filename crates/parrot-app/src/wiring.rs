@@ -17,8 +17,8 @@ use std::time::Duration;
 
 #[derive(Debug)]
 pub(crate) struct WiredRef {
-    source: String,
-    target: BoxedActorRef,
+    source: Option<String>,
+    target: Arc<dyn ActorRef>,
     admitted: Arc<AtomicBool>,
     access: Access,
 }
@@ -34,8 +34,8 @@ impl WiredRef {
         admitted: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            source,
-            target,
+            source: Some(source),
+            target: target.into(),
             admitted,
             access: Access::Connection,
         }
@@ -46,7 +46,15 @@ impl WiredRef {
         admitted: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            source,
+            source: Some(source),
+            target: target.into(),
+            admitted,
+            access: Access::Component,
+        }
+    }
+    pub(crate) fn owned_component(target: Arc<dyn ActorRef>, admitted: Arc<AtomicBool>) -> Self {
+        Self {
+            source: None,
             target,
             admitted,
             access: Access::Component,
@@ -130,7 +138,7 @@ impl ActorRef for WiredRef {
         }))
     }
     fn path(&self) -> String {
-        self.source.clone()
+        self.source.clone().unwrap_or_else(|| self.target.path())
     }
     fn is_alive<'a>(&'a self) -> BoxedFuture<'a, bool> {
         Box::pin(async move {
@@ -140,7 +148,7 @@ impl ActorRef for WiredRef {
     fn clone_boxed(&self) -> BoxedActorRef {
         Box::new(Self {
             source: self.source.clone(),
-            target: self.target.clone_boxed(),
+            target: self.target.clone_boxed().into(),
             admitted: self.admitted.clone(),
             access: self.access,
         })

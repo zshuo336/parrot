@@ -921,7 +921,12 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
     use parrot_app::assemble::ParrotAppHook;
     let fixture = ProcessFixture::new();
     let mut app = manifest();
-    app.components = vec![ledger_component(&fixture, 1)];
+    let peer_fixture = ProcessFixture::new();
+    let mut peer = ledger_component(&peer_fixture, 1);
+    peer.name = "other".into();
+    let mut ledger = ledger_component(&fixture, 1);
+    ledger.deps.push(peer.name.clone());
+    app.components = vec![peer, ledger];
     let mut child = fixture
         .command()
         .args(["run", "--manifest"])
@@ -946,6 +951,13 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
     let actor = client
         .remote_ref("parrot://app-host/user/ledger-0")
         .unwrap();
+    let peer = client.remote_ref("parrot://app-host/user/other-0").unwrap();
+    let probe_peer =
+        || peer.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
+    assert_eq!(
+        probe_peer().await.unwrap().downcast_ref::<ParrotAppHook>(),
+        Some(&ParrotAppHook(0))
+    );
     let probe =
         || actor.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
     assert_eq!(
@@ -980,6 +992,13 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
         }
     }
     let error = probe().await.unwrap_err();
+    let peer_error = probe_peer()
+        .await
+        .expect_err("dependency still accepted work while its dependent was draining");
+    assert!(
+        matches!(peer_error, parrot_api::errors::ActorError::ActorNotFound(_)),
+        "{peer_error}"
+    );
     assert!(
         matches!(error, parrot_api::errors::ActorError::ActorNotFound(_)),
         "{error}"
@@ -995,7 +1014,7 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
         .await
         .unwrap();
     let late_error = late_client
-        .remote_ref("parrot://app-host/user/ledger-0")
+        .remote_ref("parrot://app-host/user/other-0")
         .unwrap()
         .send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)))
         .await
@@ -1016,7 +1035,7 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
         .unwrap()
         .success());
     assert_eq!(std::fs::read(fixture.0.join("ledger")).unwrap(), [37]);
-    eprintln!("JVM accepted TELL before SIGTERM, retained and fresh clients returned {error} and {late_error}, ledger after host exit = [37]");
+    eprintln!("JVM accepted TELL before SIGTERM; ledger, dependency and fresh client returned {error}, {peer_error}, {late_error}; ledger after host exit = [37]");
     late_client.shutdown().await.unwrap();
     client.shutdown().await.unwrap();
     engine.shutdown_internal().await.unwrap();
@@ -1270,6 +1289,53 @@ async fn declared_wire_sends_to_target_and_does_not_grant_stop_ownership() {
     release.notify_one();
     context.teardown(&deployer).await.unwrap();
     assert!(!wire.is_alive().await);
+    engine.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn drain_revokes_public_component_refs_before_teardown_and_across_reassembly() {
+    use parrot_api::errors::ActorError;
+
+    let manifest = manifest();
+    let engine = engine(&manifest);
+    let spawner = ThreadPropsSpawner::new(engine.clone());
+    let deployer = LocalDeployer {
+        topology: &LocalTopology,
+        gateway_factory: &NoGateway,
+        parrot_spawner: &spawner,
+    };
+    let plan = plan(&manifest, &LocalTopology).unwrap();
+    let mut context = AssemblingContext::new();
+    context
+        .assemble(&plan, &deployer, &manifest, &Default::default())
+        .await
+        .unwrap();
+    let retained = context.component_ref("configured").unwrap().clone_boxed();
+    assert!(retained.send(Box::new(())).await.is_ok());
+    let pending_send = retained.send(Box::new(()));
+    let pending_stop = retained.stop();
+
+    context.drain(&deployer).await.unwrap();
+    assert!(matches!(pending_send.await, Err(ActorError::Stopped)));
+    assert!(matches!(pending_stop.await, Err(ActorError::Stopped)));
+    let during_drain = &context.component_refs("configured").unwrap()[0];
+    assert!(matches!(
+        during_drain.deliver(Box::new(())).await,
+        Err(ActorError::Stopped)
+    ));
+    context.teardown(&deployer).await.unwrap();
+    context
+        .assemble(&plan, &deployer, &manifest, &Default::default())
+        .await
+        .unwrap();
+    let fresh = context.component_ref("configured").unwrap();
+    assert_eq!(fresh.path(), retained.path());
+    assert!(matches!(
+        retained.deliver(Box::new(())).await,
+        Err(ActorError::Stopped)
+    ));
+    assert!(fresh.send(Box::new(())).await.is_ok());
+    context.teardown(&deployer).await.unwrap();
     engine.shutdown_internal().await.unwrap();
 }
 

@@ -98,6 +98,25 @@ impl DeployError {
     }
 }
 
+/// Admission for the business routes of one assembly attempt. Reassembling
+/// creates another handle; a closed generation never reopens.
+#[derive(Clone, Debug)]
+pub struct ApplicationAdmission(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ApplicationAdmission {
+    pub(crate) fn open() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))
+    }
+    pub fn is_open(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn close(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// 本地网关工厂（A4 的四引擎内嵌实现点；测试替身 = memory transport 对）。
 #[async_trait::async_trait]
 pub trait GatewayFactory: Send + Sync {
@@ -110,6 +129,17 @@ pub trait GatewayFactory: Send + Sync {
         paths: &[String],
         version: &str,
     ) -> Result<Vec<BoxedActorRef>, DeployError>;
+    /// Factories publishing application routes can capture this lifetime at
+    /// deployment. Standalone factories retain their original start protocol.
+    fn start_application_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        paths: &'a [String],
+        version: &'a str,
+        _admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        self.start_gateway(comp, paths, version)
+    }
     /// Resolve a child hook within this component's owned gateway.
     async fn hook_target(
         &self,
@@ -196,8 +226,9 @@ pub trait ParrotSpawner: Send + Sync {
 
 /// 装配上下文：registry + started 逆序停用栈。
 pub struct AssemblingContext {
+    admission: ApplicationAdmission,
     limits: crate::limits::ApplicationLimits,
-    registry: HashMap<String, Vec<BoxedActorRef>>,
+    registry: HashMap<String, Vec<std::sync::Arc<dyn parrot_api::address::ActorRef>>>,
     wires: HashMap<String, BoxedActorRef>,
     public_refs: HashMap<String, Vec<BoxedActorRef>>,
     mirror_host: Option<std::sync::Weak<parrot_remote::system::RemoteActorSystem>>,
@@ -242,6 +273,7 @@ impl AssemblingContext {
     /// relax it; each assembly rechecks this policy before any host side effect.
     pub fn new_with_limits(limits: crate::limits::ApplicationLimits) -> Self {
         Self {
+            admission: ApplicationAdmission::open(),
             limits,
             registry: HashMap::new(),
             wires: HashMap::new(),
@@ -312,6 +344,7 @@ impl AssemblingContext {
             ));
         }
         aggregate(self.close_wires())?;
+        self.admission = ApplicationAdmission::open();
         self.wire_admission = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if self.hooks_timeout.is_zero()
             || tokio::time::Instant::now()
@@ -429,6 +462,7 @@ impl AssemblingContext {
                 &paths,
                 &manifest.version,
                 deployer,
+                self.admission.clone(),
             ))
             .catch_unwind()
             .await
@@ -443,8 +477,8 @@ impl AssemblingContext {
                 Ok(refs) => refs,
                 Err(error) => {
                     if !error.retained_actors().is_empty() {
-                        self.registry.insert(
-                            comp.name.clone(),
+                        self.register_instances(
+                            &comp.name,
                             error
                                 .retained_actors()
                                 .iter()
@@ -470,7 +504,7 @@ impl AssemblingContext {
                 }
             };
             let valid_count = refs.len() == paths.len() && !refs.is_empty();
-            self.registry.insert(comp.name.clone(), refs);
+            self.register_instances(&comp.name, refs);
             self.paths.insert(comp.name.clone(), paths);
             self.specs.insert(comp.name.clone(), comp.clone());
             self.started.push(comp.name.clone());
@@ -507,7 +541,9 @@ impl AssemblingContext {
 
     /// Cooperative drain in reverse dependency order. A successful acknowledgement
     /// is remembered per instance; hooks must quiesce their own business work.
-    /// This does not independently fence arbitrary actor references or network ingress.
+    /// Application component references, wiring, and process gateway routes
+    /// close before the first await. Independently obtained raw actor refs and
+    /// operations already admitted require their own retirement semantics.
     pub async fn drain(&mut self, deployer: &LocalDeployer<'_>) -> Result<(), DeployError> {
         let mut errors = self.close_wires();
         if let Err(error) = self.close_mirrors().await {
@@ -817,6 +853,22 @@ impl AssemblingContext {
         aggregate(errors)
     }
 
+    fn register_instances(&mut self, name: &str, actors: Vec<BoxedActorRef>) {
+        let owned: Vec<std::sync::Arc<dyn parrot_api::address::ActorRef>> =
+            actors.into_iter().map(std::sync::Arc::from).collect();
+        let public = owned
+            .iter()
+            .map(|actor| {
+                Box::new(crate::wiring::WiredRef::owned_component(
+                    actor.clone(),
+                    self.admission.0.clone(),
+                )) as BoxedActorRef
+            })
+            .collect();
+        self.registry.insert(name.to_owned(), owned);
+        self.public_refs.insert(name.to_owned(), public);
+    }
+
     // Detach all metadata before invoking arbitrary user destructors. Retirement
     // has already been confirmed; a disposal failure must not re-run stop/hooks.
     fn release_component(&mut self, name: &str) -> Vec<DeployError> {
@@ -832,7 +884,7 @@ impl AssemblingContext {
         self.started.retain(|component| component != name);
         let mut errors = Vec::new();
         for actor in public {
-            release_reference(actor, "mirror component", &mut errors);
+            release_reference(actor, "public component", &mut errors);
         }
         for (index, actor) in actors.into_iter().enumerate() {
             release_reference(actor, &format!("component {name}[{index}]"), &mut errors);
@@ -930,6 +982,7 @@ impl AssemblingContext {
         Ok(())
     }
     fn close_wires(&mut self) -> Vec<DeployError> {
+        self.admission.close();
         if let Some(group) = &self.mirror_group {
             group.cancel();
         }
@@ -1024,17 +1077,11 @@ impl AssemblingContext {
 
     /// 组件入口 ref 快查（wiring 解析面）。
     pub fn component_ref(&self, name: &str) -> Option<&BoxedActorRef> {
-        self.public_refs
-            .get(name)
-            .or_else(|| self.registry.get(name))
-            .and_then(|v| v.first())
+        self.public_refs.get(name).and_then(|v| v.first())
     }
 
     pub fn component_refs(&self, name: &str) -> Option<&[BoxedActorRef]> {
-        self.public_refs
-            .get(name)
-            .or_else(|| self.registry.get(name))
-            .map(|v| v.as_slice())
+        self.public_refs.get(name).map(|v| v.as_slice())
     }
 
     pub fn component_paths(&self, name: &str) -> Option<&[String]> {
@@ -1065,7 +1112,7 @@ impl Drop for AssemblingContext {
 
 // Catch each reference independently, never an entire owning container: a second
 // destructor panicking while the first unwinds would otherwise abort the process.
-fn release_reference(actor: BoxedActorRef, owner: &str, errors: &mut Vec<DeployError>) {
+fn release_reference(actor: impl Sized, owner: &str, errors: &mut Vec<DeployError>) {
     if !crate::disposal::drop_catching(actor) {
         errors.push(DeployError::Engine(format!(
             "release {owner} reference panicked"
@@ -1098,6 +1145,7 @@ async fn spawn_component(
     paths: &[String],
     version: &str,
     deployer: &LocalDeployer<'_>,
+    admission: ApplicationAdmission,
 ) -> Result<Vec<BoxedActorRef>, DeployError> {
     let stage = format!("spawn component {}", comp.name);
     match comp.engine {
@@ -1111,7 +1159,9 @@ async fn spawn_component(
         }
         _ => {
             guarded_spawn(&stage, paths, || {
-                deployer.gateway_factory.start_gateway(comp, paths, version)
+                deployer
+                    .gateway_factory
+                    .start_application_gateway(comp, paths, version, admission)
             })
             .await
         }

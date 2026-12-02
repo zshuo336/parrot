@@ -16,7 +16,7 @@ use parrot_api::types::BoxedActorRef;
 use parrot_remote::system::RemoteActorSystem;
 use parrot_remote::LocalLookup;
 
-use crate::assemble::{DeployError, GatewayFactory, ParrotSpawner};
+use crate::assemble::{ApplicationAdmission, DeployError, GatewayFactory, ParrotSpawner};
 use crate::limits::ApplicationLimits;
 use crate::manifest::{ArtifactRef, ComponentSpec, EngineKind};
 
@@ -541,8 +541,12 @@ impl LocalLookup for HostLookup {
 /// Exact application paths published by successfully deployed gateways.
 #[derive(Default)]
 pub struct GatewayRoutes {
-    forwarding: std::sync::RwLock<std::collections::HashMap<String, String>>,
+    forwarding: std::sync::RwLock<std::collections::HashMap<String, GatewayRoute>>,
     inboxes: inbox::Routes,
+}
+struct GatewayRoute {
+    target: String,
+    admission: ApplicationAdmission,
 }
 
 /// Host-local actors and opaque gateway routes share the application's address.
@@ -560,7 +564,13 @@ impl LocalLookup for ApplicationLookup {
         .await
     }
     fn forwarding_target(&self, path: &str) -> Option<String> {
-        self.routes.forwarding.read().unwrap().get(path).cloned()
+        self.routes
+            .forwarding
+            .read()
+            .unwrap()
+            .get(path)
+            .filter(|route| route.admission.is_open())
+            .map(|route| route.target.clone())
     }
     fn durable_receiver(
         &self,
@@ -682,6 +692,7 @@ impl GatewayProcesses {
                 procs.values().map(|owned| owned.node.as_str()).collect();
             routes.retain(|_, target| {
                 let owner = target
+                    .target
                     .strip_prefix("parrot://")
                     .and_then(|target| target.split_once('/'));
                 owner.is_none_or(|(node, _)| !nodes.contains(node))
@@ -715,7 +726,7 @@ impl GatewayProcesses {
         let child = self.procs.lock().unwrap().remove(name);
         if let Some(owned) = &child {
             let prefix = format!("parrot://{}/", owned.node);
-            routes.retain(|_, target| !target.starts_with(&prefix));
+            routes.retain(|_, route| !route.target.starts_with(&prefix));
         }
         child
     }
@@ -1109,9 +1120,20 @@ impl GatewayFactory for ProcessGatewayFactory {
         paths: &[String],
         version: &str,
     ) -> Result<Vec<BoxedActorRef>, DeployError> {
-        self.procs
-            .while_open(self.start_component(comp, paths, version))
+        self.start_application_gateway(comp, paths, version, ApplicationAdmission::open())
             .await
+    }
+    fn start_application_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        paths: &'a [String],
+        version: &'a str,
+        admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        Box::pin(
+            self.procs
+                .while_open(self.start_component(comp, paths, version, admission)),
+        )
     }
     async fn stop_gateway(&self, comp: &ComponentSpec) -> Result<(), DeployError> {
         let _operation = self.procs.operation.lock().await;
@@ -1159,7 +1181,7 @@ impl ProcessGatewayFactory {
             let processes = self.procs.procs.lock().unwrap();
             processes.get(&comp.name).map(|owned| {
                 let prefix = format!("parrot://{}/", owned.node);
-                routes.retain(|_, target| !target.starts_with(&prefix));
+                routes.retain(|_, route| !route.target.starts_with(&prefix));
                 (owned.node.clone(), owned.pending_instances)
             })
         };
@@ -1208,6 +1230,7 @@ impl ProcessGatewayFactory {
         comp: &ComponentSpec,
         paths: &[String],
         version: &str,
+        admission: ApplicationAdmission,
     ) -> Result<Vec<BoxedActorRef>, DeployError> {
         self.application_limits
             .check_host_request(&comp.artifact, paths, comp.config.as_ref())
@@ -1302,7 +1325,13 @@ impl ProcessGatewayFactory {
                     DeployError::Config("gateway application path already deployed".into())
                 } else {
                     for path in paths {
-                        routes.insert(path.clone(), format!("parrot://{node_id}{path}"));
+                        routes.insert(
+                            path.clone(),
+                            GatewayRoute {
+                                target: format!("parrot://{node_id}{path}"),
+                                admission: admission.clone(),
+                            },
+                        );
                     }
                     self.procs.procs.lock().unwrap().insert(
                         comp.name.clone(),
