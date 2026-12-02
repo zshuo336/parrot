@@ -37,13 +37,10 @@ def connection(monkeypatch, *, initiator=False, ready=None, tcp=False, reply_pay
         deliver=types.SimpleNamespace(remote=lambda path, key, payload: calls.append(('tell', key, payload))))
     ray = types.SimpleNamespace(get=lambda ref: ref())
 
-    class AdminSpy:
-        def __init__(self, out, **_):
-            self.out = out
-
+    class AdminSpy(gateway.RayAdminExecutor):
         def on_frame(self, cid, path, payload, **_):
             calls.append(('admin', path, payload))
-            self.out.put(wire.build_frame(wire.FT_SYSTEM_EVENT, cid, path, '', b'\x04\x02\x01'))
+            self._out.put(wire.build_frame(wire.FT_SYSTEM_EVENT, cid, path, '', b'\x04\x02\x01'))
 
     monkeypatch.setattr(gateway, 'RayAdminExecutor', AdminSpy)
     failures = []

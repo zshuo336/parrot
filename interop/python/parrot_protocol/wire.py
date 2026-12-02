@@ -364,5 +364,6 @@ def decode_handshake(body: bytes, *, acknowledgement: bool = False) -> dict:
         "bin" if common & 1 else "pb")
     if chosen not in ("bin", "pb") or not common & {"bin": 1, "pb": 2}[chosen]:
         raise ValueError("invalid chosen codec")
-    return {"node_id": node, "capabilities": capabilities, "chosen_codec": chosen,
+    return {"node_id": node, "role": fields[TLV_TOPOLOGY_ROLE][0],
+            "capabilities": capabilities, "chosen_codec": chosen,
             "max_frame_len": limit}

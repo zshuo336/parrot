@@ -475,6 +475,10 @@ check-py:
 		echo "==> [python3] ERROR：未安装 python3" >&2; exit 1; \
 	fi
 
+.PHONY: test-ray-mtls
+test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorization
+	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1
+
 check-jvm:
 	@if command -v mvn >/dev/null 2>&1; then \
 		echo "==> [mvn] JVM 协议测试"; \

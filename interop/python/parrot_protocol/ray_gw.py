@@ -22,6 +22,7 @@ import uuid
 from .wire import (
     BODY_FIXED_OVERHEAD,
     ERR_PROTOCOL_VIOLATION,
+    ERR_FORBIDDEN,
     ERR_OVERLOADED,
     MAX_FRAME_LEN,
     DEFAULT_HANDSHAKE_FRAME_LEN,
@@ -343,7 +344,8 @@ class RayAdminState:
     into the Ray worker; this lock never crosses the Ray process boundary.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, security=None) -> None:
+        self.security = security
         self.components: dict[str, dict] = {}
         self.lock = threading.RLock()
         self.ask_admission = _AskAdmission()
@@ -434,7 +436,8 @@ class RayAdminExecutor:
         )
 
     # ---- SYSTEM_EVENT 入口（serve 帧循环调用）----
-    def on_frame(self, cid: int, reply_to: str, payload: bytes, *, encoded_size=None) -> bool:
+    def on_frame(self, cid: int, reply_to: str, payload: bytes, *, encoded_size=None,
+                 authorized=True) -> bool:
         """SYSTEM_EVENT 帧 → admin v2 命令处理。返回 True = 已消费。"""
         from .admin_v2 import (
             TAG_ADMIN_CMD_V2,
@@ -448,6 +451,10 @@ class RayAdminExecutor:
             return False  # 非 admin-v2（gossip 等）——原路透传给调用方忽略
         if tag != TAG_ADMIN_CMD_V2:
             return False  # 回执帧不落在网关侧（发起方 pending 表消费）
+        if not authorized:
+            self._send_reply(cid, dict(kind='failed', req_id=cid, code=ERR_FORBIDDEN,
+                                       detail='administrator access denied'), reply_to)
+            return True
         try:
             cmd = decode_admin_cmd_v2(payload)
             if cmd['req_id'] != cid:
@@ -1223,6 +1230,8 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
         if not isinstance(trace_config, TraceConfig):
             raise TypeError('expected TraceConfig')
 
+    from .ray_security import GatewaySecurity
+    security = GatewaySecurity.from_environment()
     from .ray_startup import initialize
     if ray.is_initialized():
         if ray_kwargs:
@@ -1237,7 +1246,7 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
     dispatch = dispatcher or ParrotDispatcher()
 
     from .ray_hosts import IsolatedRuntime
-    admin_state = RayAdminState()
+    admin_state = RayAdminState(security)
     owner = _GatewayResources(ray, admin_state)
     try:
         factory = ray.remote(IsolatedRuntime).options(num_cpus=0)
@@ -1282,6 +1291,8 @@ def _serve_network(port, dispatch, worker, ray, admin_state, parrot_addr):
                 connection.callback(links.close)
                 _serve_connection_guarded(sock, dispatch, worker, ray, admin_state,
                                           initiator=True, ready=ready, route_hint=links.hint,
+                                          expected_node=(admin_state.security.upstream or host
+                                                         if admin_state.security else None),
                                           idle_timeout=10.0)
             attempt = 1 if established else attempt + 1
         return
@@ -1523,7 +1534,19 @@ class _DirectLinks:
 def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, **options) -> None:
     lease = _ConnectionMetricLease(METRICS)
     try:
-        _serve_connection(sock, dispatch, worker, ray, admin_state, lease=lease, **options)
+        security = admin_state.security if admin_state is not None else None
+        if security is None:
+            _serve_connection(sock, dispatch, worker, ray, admin_state, lease=lease, **options)
+        else:
+            timeout = options.pop('handshake_timeout', 10.0)
+            deadline = time.monotonic() + timeout
+            expected = options.get('expected_node') if options.get('initiator') else None
+            if options.get('initiator') and not expected:
+                raise ValueError('TLS dial requires an expected peer')
+            with security.connect(sock, expected, timeout) as (stream, peer, grants):
+                _serve_connection(stream, dispatch, worker, ray, admin_state, lease=lease,
+                                  peer_identity=peer, role_grants=grants,
+                                  handshake_timeout=deadline - time.monotonic(), **options)
     except (OSError, ValueError) as error:
         print(f"[ray-gw] connection retired: {error!r}", file=sys.stderr, flush=True)
     finally:
@@ -1536,13 +1559,16 @@ def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, **o
 
 def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                       initiator=False, ready=None, expected_node=None,
-                      route_hint=None, handshake_timeout=10.0, idle_timeout=None) -> None:
+                      route_hint=None, handshake_timeout=10.0, idle_timeout=None,
+                      peer_identity=None, role_grants=()) -> None:
     """One Wire driver for listen, registration and owned direct connections."""
     from concurrent.futures import ThreadPoolExecutor
 
     with ExitStack() as connection:
         if admin_state is None:
             admin_state = RayAdminState()
+        security = admin_state.security
+        node = security.node if security else os.environ.get("PARROT_NODE_ID", "ray-gw-1")
         out = _ConnectionOutbox(sock)
         connection.callback(out.close)
         pool = ThreadPoolExecutor(max_workers=RAY_GW_ASK_WORKERS)
@@ -1589,8 +1615,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         if initiator:
             sock.settimeout(max(0.001, deadline - time.monotonic()))
             encoded = build_frame(FT_HANDSHAKE, 1, "", "__handshake__",
-                                  handshake_body(os.environ.get("PARROT_NODE_ID", "ray-gw-1"),
-                                                 _GATEWAY_CAPABILITIES))
+                                  handshake_body(node, _GATEWAY_CAPABILITIES))
             # Before handshake admission no business/admin task can enqueue a
             # frame; the outbox is idle, so there is exactly one socket writer.
             sock.sendall(encoded)
@@ -1632,12 +1657,16 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                     if frame.ft != expected:
                         raise ValueError("unexpected frame before Wire handshake")
                     peer = decode_handshake(frame.payload, acknowledgement=initiator)
+                    if security is not None:
+                        role = peer["role"]
+                        grants = (None, 'parrot-role:hub', 'parrot-role:border', 'parrot-role:directory')
+                        if peer["node_id"] != peer_identity or (role and grants[role] not in role_grants):
+                            raise ValueError("Wire identity or role disagrees with peer certificate")
                     if expected_node is not None and peer["node_id"] != expected_node:
                         raise ValueError("direct link peer identity mismatch")
                     if not initiator:
                         encoded = build_frame(FT_HANDSHAKE_ACK, frame.cid, "", "__handshake__",
-                            handshake_ack_body(os.environ.get("PARROT_NODE_ID", "ray-gw-1"),
-                                               _GATEWAY_CAPABILITIES, peer["chosen_codec"]))
+                            handshake_ack_body(node, _GATEWAY_CAPABILITIES, peer["chosen_codec"]))
                         sock.sendall(encoded)
                         METRICS.transmitted(encoded)
                     # Activate only after ACK has been fully written/validated,
@@ -1665,6 +1694,10 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                                 encode_err_payload(ERR_PROTOCOL_VIOLATION, "invalid ASK reply_to prefix")))
                             continue
                         reply_to, payload = request
+                        if security and not security.allows_actor(peer_identity, frame, _logical_path(frame.path)):
+                            out.put(build_frame(FT_REPLY_ERR, frame.cid, reply_to, "",
+                                                encode_err_payload(ERR_FORBIDDEN, "actor access denied")))
+                            continue
                         permit = admin_state.ask_admission.acquire(encoded_size)
                         if permit is None:
                             out.put(build_frame(FT_REPLY_ERR, frame.cid, reply_to, "",
@@ -1683,6 +1716,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                         # closure that could release another request's charge.
                         pending.add_done_callback(permit.release)
                     elif frame.ft == FT_TELL:
+                        if security and not security.allows_actor(peer_identity, frame, _logical_path(frame.path)):
+                            continue
                         if admin_state.route_error(frame.path) is not None:
                             continue
                         with transferred_scope(parent):
@@ -1695,9 +1730,11 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                     elif frame.ft == FT_HEARTBEAT:
                         out.put(build_frame(FT_HEARTBEAT_ACK, frame.cid, "", "", b""))
                     elif frame.ft == FT_ROUTE_HINT and route_hint is not None:
-                        route_hint(frame.payload)
+                        if security is None or (frame.hop_count == 0 and peer["role"] == 1):
+                            route_hint(frame.payload)
                     elif frame.ft == FT_SYSTEM_EVENT:
                         admin.on_frame(frame.cid, frame.path, frame.payload,
+                            authorized=security is None or (frame.hop_count == 0 and peer_identity in security.admins),
                             encoded_size=4 + BODY_FIXED_OVERHEAD + len(frame.path.encode('utf-8')) +
                                          len(frame.type_key.encode('utf-8')) + len(frame.payload))
                 except Exception as error:  # noqa: BLE001

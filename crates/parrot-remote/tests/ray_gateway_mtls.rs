@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Rust TLS and Wire peers against the stock Python gateway and a real Ray worker.
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use parrot_remote::{
+    admin_v2::{
+        AdminArtifactRef, AdminCommandV2, AdminInstancePolicy, AdminReplyV2, ComponentDeploy,
+    },
+    frame::{frame_type, Frame},
+    handshake::TopologyRole,
+    tls::TlsConfig,
+};
+use std::{collections::BTreeSet, path::Path, process::Stdio, time::Duration};
+use tokio::{
+    net::TcpListener,
+    process::{Child, Command},
+};
+
+mod gateway_mtls;
+#[path = "ordered_sessions/pki.rs"]
+mod pki;
+use gateway_mtls::{accept, admin, connect, forbidden, hello};
+use pki::Pki;
+
+const NODE: &str = "ray.test";
+const ACTOR: &str = "parrot://ray.test/user/probe";
+const NORMAL: TopologyRole = TopologyRole::Normal;
+
+fn gateway(dir: &Path, creds: &TlsConfig, upstream: Option<&TcpListener>) -> Child {
+    let mut command = Command::new("python3");
+    command
+        .args(["-u", "-m", "parrot_protocol.ray_gw", "0"])
+        .kill_on_drop(true)
+        .stdout(std::fs::File::create(dir.join("gateway.log")).unwrap())
+        .stderr(Stdio::inherit());
+    for (name, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_"))
+    {
+        command.env_remove(name);
+    }
+    for (name, pem) in [
+        ("PARROT_TLS_CA", &creds.ca_pem),
+        ("PARROT_TLS_CERT", &creds.cert_pem),
+        ("PARROT_TLS_KEY", &creds.key_pem),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, pem).unwrap();
+        command.env(name, path);
+    }
+    if let Some(listener) = upstream {
+        command
+            .env("PARROT_TLS_PEER", "hub.test")
+            .arg(format!("parrot={}", listener.local_addr().unwrap()));
+    }
+    command
+        .env(
+            "PYTHONPATH",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python"),
+        )
+        .env("PARROT_NODE_ID", NODE)
+        .env("PARROT_SECURITY_MODE", "mtls")
+        .env("PARROT_ADMIN_NODES", "operator.test")
+        .env(
+            "PARROT_RAY_ACTOR_ACL",
+            r#"{"/user/probe":["reader.test","hub.test"],"/user/state":["reader.test"]}"#,
+        )
+        .spawn()
+        .unwrap()
+}
+
+async fn stop(mut child: Child) {
+    assert!(Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap()
+        .success());
+    assert!(tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}
+
+fn ping(cid: u64) -> Frame {
+    Frame::ask(
+        cid,
+        ACTOR,
+        "bin:u:Ping",
+        Bytes::copy_from_slice(&40u64.to_le_bytes()),
+        None,
+    )
+}
+
+fn pong(reply: Frame) -> u64 {
+    assert_eq!(reply.header.frame_type, frame_type::REPLY);
+    assert_eq!(reply.type_key, "bin:u:Pong");
+    assert_eq!(reply.payload.as_ref(), 42u64.to_le_bytes());
+    reply.header.correlation_id
+}
+
+#[tokio::test]
+#[ignore = "requires real Ray; run make test-ray-mtls"]
+async fn listener_enforces_identity_actor_and_admin_permissions() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = Pki::new().with_hub("hub.test");
+        let mut child = gateway(dir.path(), &pki.node(NODE), None);
+        let port = loop {
+            let log = std::fs::read_to_string(dir.path().join("gateway.log")).unwrap();
+            if let Some(port) = log
+                .lines()
+                .find_map(|line| line.strip_prefix("RAY_GW_PORT="))
+            {
+                break port.parse().unwrap();
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "gateway exited before listen"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let reader_cert = pki.node("reader.test");
+        let mut reader = connect(NODE, port, &reader_cert, "reader.test", NORMAL)
+            .await
+            .unwrap();
+        let mut operator = connect(
+            NODE,
+            port,
+            &pki.node("operator.test"),
+            "operator.test",
+            NORMAL,
+        )
+        .await
+        .unwrap();
+        // Exercise concurrent TLS reads and outbox writes. ASK replies may complete out of order.
+        for cid in 100..148 {
+            reader.send(ping(cid)).await.unwrap();
+        }
+        let mut ids = BTreeSet::new();
+        for _ in 100..148 {
+            assert!(ids.insert(pong(reader.next().await.unwrap().unwrap())));
+        }
+        assert_eq!(ids, (100..148).collect());
+        operator.send(ping(1)).await.unwrap();
+        forbidden(operator.next().await.unwrap().unwrap(), 1);
+        let mut wrong = ping(2);
+        wrong.path = "parrot://other.test/user/probe".into();
+        reader.send(wrong).await.unwrap();
+        forbidden(reader.next().await.unwrap().unwrap(), 2);
+        let mut forwarded = ping(3);
+        forwarded.header.hop_count = 1;
+        reader.send(forwarded).await.unwrap();
+        forbidden(reader.next().await.unwrap().unwrap(), 3);
+        assert!(matches!(
+            admin(&mut reader, AdminCommandV2::MetricsReport { req_id: 4 }).await,
+            AdminReplyV2::Failed { code: 13, .. }
+        ));
+        let artifact = dir.path().join("artifact");
+        std::fs::create_dir(&artifact).unwrap();
+        std::fs::write(
+            artifact.join("counter.py"),
+            r#"from parrot_protocol.ray_gw import ParrotDispatcher
+
+def parrot_entry(ctx):
+    dispatch = ParrotDispatcher()
+    count = 0
+    @dispatch.handler('inc')
+    def increment(key, payload):
+        nonlocal count
+        count += 1
+        return 'count', count.to_bytes(8, 'little')
+    @dispatch.handler('count')
+    def read(key, payload):
+        return 'count', count.to_bytes(8, 'little')
+    return dispatch
+"#,
+        )
+        .unwrap();
+        let deployed = admin(
+            &mut operator,
+            AdminCommandV2::DeployComponent {
+                req_id: 5,
+                component: ComponentDeploy {
+                    name: "state".into(),
+                    version: "1".into(),
+                    instances: AdminInstancePolicy::Singleton,
+                    config: None,
+                    artifact: AdminArtifactRef::PyModule {
+                        module: "counter".into(),
+                        runtime_env: None,
+                        uri: Some(format!("file://{}", artifact.display())),
+                    },
+                },
+            },
+        )
+        .await;
+        assert!(
+            matches!(deployed, AdminReplyV2::Deployed { .. }),
+            "{deployed:?}"
+        );
+        operator
+            .send(Frame::tell("/user/state", "inc", Bytes::new()))
+            .await
+            .unwrap();
+        operator.send(Frame::heartbeat()).await.unwrap();
+        assert_eq!(
+            operator.next().await.unwrap().unwrap().header.frame_type,
+            frame_type::HEARTBEAT_ACK
+        );
+        reader
+            .send(Frame::tell("/ray/user/state", "inc", Bytes::new()))
+            .await
+            .unwrap();
+        reader
+            .send(Frame::ask(6, "/user/state", "count", Bytes::new(), None))
+            .await
+            .unwrap();
+        let count = reader.next().await.unwrap().unwrap();
+        assert_eq!(
+            (
+                count.header.frame_type,
+                count.header.correlation_id,
+                count.type_key.as_str()
+            ),
+            (frame_type::REPLY, 6, "count")
+        );
+        assert_eq!(count.payload.as_ref(), 1u64.to_le_bytes());
+        assert!(matches!(
+            admin(
+                &mut operator,
+                AdminCommandV2::StopComponent {
+                    req_id: 7,
+                    path_prefix: "/user/state".into()
+                }
+            )
+            .await,
+            AdminReplyV2::Stopped { .. }
+        ));
+        for (name, role) in [
+            ("operator.test", NORMAL),
+            ("reader.test", TopologyRole::Hub),
+        ] {
+            assert!(connect(NODE, port, &reader_cert, name, role).await.is_err());
+        }
+        let mut untrusted = Pki::new().node("reader.test");
+        untrusted.ca_pem = reader_cert.ca_pem.clone();
+        assert!(connect(NODE, port, &untrusted, "reader.test", NORMAL)
+            .await
+            .is_err());
+        drop((reader, operator));
+        stop(child).await;
+    })
+    .await
+    .expect("Ray listener exceeded deadline")
+}
+
+#[tokio::test]
+#[ignore = "requires real Ray; run make test-ray-mtls"]
+async fn registration_and_hints_bind_each_dial_to_its_peer() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = Pki::new().with_hub("hub.test");
+        let hub = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let child = gateway(dir.path(), &pki.node(NODE), Some(&hub));
+        let hub_cert = pki.node("hub.test");
+        assert!(accept(
+            NODE,
+            &hub,
+            &pki.node_with_san("hub.test", "wrong.test", None)
+        )
+        .await
+        .is_err());
+        let hint = Frame::try_route_hint("reader.test", &target.local_addr().unwrap().to_string())
+            .unwrap();
+        let mut upstream = accept(NODE, &hub, &hub_cert).await.unwrap();
+        upstream
+            .send(Frame::handshake_ack(hello("hub.test", NORMAL)))
+            .await
+            .unwrap();
+        upstream.send(hint.clone()).await.unwrap();
+        upstream.send(ping(8)).await.unwrap();
+        assert_eq!(pong(upstream.next().await.unwrap().unwrap()), 8);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), target.accept())
+                .await
+                .is_err()
+        );
+        drop(upstream);
+        let mut hub_link = accept(NODE, &hub, &hub_cert).await.unwrap();
+        hub_link
+            .send(Frame::handshake_ack(hello("hub.test", TopologyRole::Hub)))
+            .await
+            .unwrap();
+        for (cn, san) in [("reader.test", "wrong.test"), ("wrong.test", "reader.test")] {
+            hub_link.send(hint.clone()).await.unwrap();
+            assert!(accept(NODE, &target, &pki.node_with_san(cn, san, None))
+                .await
+                .is_err());
+            // Each Ray hint owns one dial attempt. Wait for its link to retire.
+            hub_link.send(Frame::heartbeat()).await.unwrap();
+            assert_eq!(
+                hub_link.next().await.unwrap().unwrap().header.frame_type,
+                frame_type::HEARTBEAT_ACK
+            );
+        }
+        hub_link.send(hint.clone()).await.unwrap();
+        let mut wrong = accept(NODE, &target, &pki.node("reader.test"))
+            .await
+            .unwrap();
+        wrong
+            .send(Frame::handshake_ack(hello("wrong.test", NORMAL)))
+            .await
+            .unwrap();
+        assert!(!matches!(wrong.next().await, Some(Ok(_))));
+        hub_link.send(hint).await.unwrap();
+        let mut direct = accept(NODE, &target, &pki.node("reader.test"))
+            .await
+            .unwrap();
+        direct
+            .send(Frame::handshake_ack(hello("reader.test", NORMAL)))
+            .await
+            .unwrap();
+        direct.send(ping(9)).await.unwrap();
+        assert_eq!(pong(direct.next().await.unwrap().unwrap()), 9);
+        drop((direct, hub_link));
+        stop(child).await;
+    })
+    .await
+    .expect("Ray registration exceeded deadline")
+}

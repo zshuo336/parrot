@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Rust TLS and Wire endpoints exercise the stock Erlang escript.
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
+use gateway_mtls::{admin, forbidden, hello, Client};
 use parrot_remote::{
-    admin::{decode_sys_event, SysEvent},
     admin_v2::{
-        encode_admin_cmd_v2, AdminArtifactRef, AdminCommandV2, AdminInstancePolicy, AdminReplyV2,
-        ComponentDeploy,
+        AdminArtifactRef, AdminCommandV2, AdminInstancePolicy, AdminReplyV2, ComponentDeploy,
     },
-    error::{decode_err_payload, ErrCode},
     frame::{frame_type, Frame},
-    handshake::{HandshakeAckBody, HandshakeBody, TopologyRole},
-    tls::{self, TlsConfig},
-    transport::FrameCodec,
+    handshake::TopologyRole,
+    tls::TlsConfig,
 };
+mod gateway_mtls;
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -21,11 +19,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     process::{Child, Command},
 };
-use tokio_rustls::{client, server};
-use tokio_util::codec::Framed;
 
 #[path = "ordered_sessions/pki.rs"]
 mod pki;
@@ -33,10 +29,6 @@ use pki::Pki;
 
 const GATEWAY: &str = "erlang.test";
 const ACTOR: &str = "parrot://erlang.test/user/probe";
-type Error = Box<dyn std::error::Error>;
-type Client = Framed<client::TlsStream<TcpStream>, FrameCodec>;
-type Server = Framed<server::TlsStream<TcpStream>, FrameCodec>;
-
 async fn gateway(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> (Child, u16) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/erlang/parrot_gw.es");
     let mut command = Command::new("escript");
@@ -93,51 +85,6 @@ async fn gateway(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> (C
     (child, port)
 }
 
-fn hello(name: &str, role: TopologyRole) -> Bytes {
-    let mut body = BytesMut::new();
-    HandshakeBody {
-        node_id: name.into(),
-        topology_role: role,
-        ..Default::default()
-    }
-    .encode_tlv(&mut body)
-    .unwrap();
-    body.freeze()
-}
-
-async fn connect(
-    port: u16,
-    creds: &TlsConfig,
-    name: &str,
-    role: TopologyRole,
-) -> Result<Client, Error> {
-    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
-    let tls = tls::client_connector(creds)?
-        .connect(GATEWAY.try_into()?, tcp)
-        .await?;
-    tls::verify_node_identity(tls.get_ref().1.peer_certificates().unwrap(), GATEWAY)?;
-    let mut io = Framed::new(tls, FrameCodec);
-    io.send(Frame::handshake(hello(name, role))).await?;
-    let ack = io.next().await.ok_or("closed before ACK")??;
-    assert_eq!(ack.header.frame_type, frame_type::HANDSHAKE_ACK);
-    assert_eq!(HandshakeAckBody::decode_tlv(&ack.payload)?.node_id, GATEWAY);
-    Ok(io)
-}
-
-async fn accept(listener: &TcpListener, creds: &TlsConfig) -> Result<Server, Error> {
-    let (tcp, _) = listener.accept().await?;
-    let stream = tls::server_acceptor(creds)?.accept(tcp).await?;
-    tls::verify_node_identity(stream.get_ref().1.peer_certificates().unwrap(), GATEWAY)?;
-    let mut peer = Framed::new(stream, FrameCodec);
-    let request = peer.next().await.ok_or("closed before HELLO")??;
-    assert_eq!(request.header.frame_type, frame_type::HANDSHAKE);
-    assert_eq!(
-        HandshakeBody::decode_tlv(&request.payload)?.node_id,
-        GATEWAY
-    );
-    Ok(peer)
-}
-
 fn ping(cid: u64) -> Frame {
     Frame::ask(
         cid,
@@ -155,17 +102,6 @@ fn pong(reply: Frame, cid: u64) {
     assert_eq!(reply.type_key, "bin:u:Pong");
     assert_eq!(reply.payload.as_ref(), 42u64.to_le_bytes());
 }
-fn forbidden(reply: Frame, cid: u64) {
-    assert_eq!(
-        (reply.header.frame_type, reply.header.correlation_id),
-        (frame_type::REPLY_ERR, cid)
-    );
-    assert_eq!(
-        decode_err_payload(&reply.payload).unwrap().0,
-        ErrCode::Forbidden
-    );
-}
-
 async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Client) {
     let artifact = dir.join("artifact");
     std::fs::create_dir(&artifact).unwrap();
@@ -248,25 +184,6 @@ async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Clie
     .await;
     assert!(matches!(stopped, AdminReplyV2::Stopped { .. }));
 }
-async fn admin(io: &mut Client, command: AdminCommandV2) -> AdminReplyV2 {
-    let cid = command.req_id();
-    let mut f = Frame::handshake(encode_admin_cmd_v2(&command));
-    f.header.frame_type = frame_type::SYSTEM_EVENT;
-    f.header.correlation_id = cid;
-    f.path = "/_admin".into();
-    io.send(f).await.unwrap();
-    let reply = io.next().await.unwrap().unwrap();
-    assert_eq!(
-        (reply.header.frame_type, reply.header.correlation_id),
-        (frame_type::SYSTEM_EVENT, cid)
-    );
-    let SysEvent::AdminReplyV2(out) = decode_sys_event(&reply.payload).unwrap() else {
-        panic!("expected admin-v2")
-    };
-    assert_eq!(out.req_id(), cid);
-    out
-}
-
 #[tokio::test]
 #[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
 async fn listener_authenticates_and_applies_separate_permissions() {
@@ -275,12 +192,24 @@ async fn listener_authenticates_and_applies_separate_permissions() {
         let pki = Pki::new().with_hub("hub.test");
         let (mut gateway, port) = gateway(dir.path(), &pki.node(GATEWAY), None).await;
         let normal = TopologyRole::Normal;
-        let mut reader = connect(port, &pki.node("reader.test"), "reader.test", normal)
-            .await
-            .unwrap();
-        let mut operator = connect(port, &pki.node("operator.test"), "operator.test", normal)
-            .await
-            .unwrap();
+        let mut reader = gateway_mtls::connect(
+            GATEWAY,
+            port,
+            &pki.node("reader.test"),
+            "reader.test",
+            normal,
+        )
+        .await
+        .unwrap();
+        let mut operator = gateway_mtls::connect(
+            GATEWAY,
+            port,
+            &pki.node("operator.test"),
+            "operator.test",
+            normal,
+        )
+        .await
+        .unwrap();
         reader.send(ping(31)).await.unwrap();
         pong(reader.next().await.unwrap().unwrap(), 31);
         operator.send(ping(32)).await.unwrap();
@@ -317,9 +246,11 @@ async fn listener_authenticates_and_applies_separate_permissions() {
         forbidden(operator.next().await.unwrap().unwrap(), 39);
         check_tell_effects(dir.path(), &mut reader, &mut operator).await;
         let hub = pki.node("hub.test");
-        assert!(connect(port, &hub, "hub.test", TopologyRole::Hub)
-            .await
-            .is_ok());
+        assert!(
+            gateway_mtls::connect(GATEWAY, port, &hub, "hub.test", TopologyRole::Hub)
+                .await
+                .is_ok()
+        );
         let mut foreign = Pki::new().node("reader.test");
         foreign.ca_pem = hub.ca_pem.clone();
         for (cert, claim, role) in [
@@ -330,7 +261,7 @@ async fn listener_authenticates_and_applies_separate_permissions() {
         ] {
             assert!(tokio::time::timeout(
                 Duration::from_secs(3),
-                connect(port, &cert, claim, role)
+                gateway_mtls::connect(GATEWAY, port, &cert, claim, role)
             )
             .await
             .unwrap()
@@ -353,14 +284,17 @@ async fn registration_and_hinted_link_authenticate_their_own_peer() {
         let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (mut gateway, port) = gateway(dir.path(), &pki.node(GATEWAY), Some(&hub)).await;
-        let mut registration = accept(&hub, &pki.node("hub.test")).await.unwrap();
+        let mut registration = gateway_mtls::accept(GATEWAY, &hub, &pki.node("hub.test"))
+            .await
+            .unwrap();
         registration
             .send(Frame::handshake_ack(hello("hub.test", TopologyRole::Hub)))
             .await
             .unwrap();
         registration.send(ping(41)).await.unwrap();
         pong(registration.next().await.unwrap().unwrap(), 41);
-        let mut incoming = connect(
+        let mut incoming = gateway_mtls::connect(
+            GATEWAY,
             port,
             &pki.node("reader.test"),
             "reader.test",
@@ -375,9 +309,11 @@ async fn registration_and_hinted_link_authenticate_their_own_peer() {
         registration.send(hint).await.unwrap();
         // Both the SAN and the unique subject CN must identify the named direct peer.
         for (cn, san) in [("reader.test", "other.test"), ("other.test", "reader.test")] {
-            assert!(accept(&target, &pki.node_with_san(cn, san, None))
-                .await
-                .is_err());
+            assert!(
+                gateway_mtls::accept(GATEWAY, &target, &pki.node_with_san(cn, san, None))
+                    .await
+                    .is_err()
+            );
             registration.send(Frame::heartbeat()).await.unwrap();
             assert_eq!(
                 registration
@@ -390,7 +326,9 @@ async fn registration_and_hinted_link_authenticate_their_own_peer() {
                 frame_type::HEARTBEAT_ACK
             );
         }
-        let mut wrong_ack = accept(&target, &pki.node("reader.test")).await.unwrap();
+        let mut wrong_ack = gateway_mtls::accept(GATEWAY, &target, &pki.node("reader.test"))
+            .await
+            .unwrap();
         wrong_ack
             .send(Frame::handshake_ack(hello(
                 "hub.test",
@@ -410,7 +348,9 @@ async fn registration_and_hinted_link_authenticate_their_own_peer() {
                 .frame_type,
             frame_type::HEARTBEAT_ACK
         );
-        let mut direct = accept(&target, &pki.node("reader.test")).await.unwrap();
+        let mut direct = gateway_mtls::accept(GATEWAY, &target, &pki.node("reader.test"))
+            .await
+            .unwrap();
         direct
             .send(Frame::handshake_ack(hello(
                 "reader.test",
