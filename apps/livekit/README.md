@@ -50,4 +50,16 @@ target/debug/livekit-directory watch "$ROOM" "$TRACK_DIRECTORY_PORT"
 
 运行 `make test-livekit-room-reopen LIVEKIT_SERVER=/path/to/livekit-server` 验证删房前后同一观察者收到注册和注销、房间与参与者实例退休，以及同名新房间的实际播放。`make test-livekit-recovery` 还覆盖单独强杀房间宿主后的组件清理。
 
-此入口使用回环 TCP 和 Parrot 开发模式，适用于同一受信任网络命名空间内的单房间演示。Thread 房间 Actor 显式管理 Actix 实例，各引擎分别维护自己的注册表。轨道注册与 Ray 部署由目录负责，当前订阅权限由轨道组件查询 RoomService。独立 Policy Actor、跨集群授权与媒体走向、AI 降采样仍待验证。
+每代房间有一个独立的 Actix Policy Actor。受管轨道通过 Parrot Wire 查询它，同时读取 SFU 的实时观众权限与发布轨道。策略根据当前观众 SID、轨道 SID 和 F8 RouteAcl 决定是否允许订阅。策略拒绝返回 `denied`，策略无响应或回执无效时调用返回错误。取消订阅仍可独立执行。手工部署的四字段轨道组件沿用 RoomService 权限模型。
+
+桥接器的 `--subscription-policy FILE` 参数从宿主加载配置。以下示例允许来自 `media/cn-1` 的已配置观众订阅 `quant/eu-1` 中 meeting 房间的轨道。
+
+```json
+{
+  "source_realm": "media/cn-1",
+  "target_realm": "quant/eu-1",
+  "acl": {"routes": {"parrot://quant/eu-1/media/track/meeting": ["media/cn-1"]}}
+}
+```
+
+省略文件时两个域均为 `local`。策略在桥接器启动时读取，变更文件后需要重启。源域与目标域由部署者绑定，真实联邦对端身份仍需由跨集群传输认证。回环 TCP 和 Parrot 开发模式适用于同一受信任网络命名空间。运行 `make test-livekit-policy LIVEKIT_SERVER=/path/to/livekit-server` 可核对跨域默认拒绝、显式授权播放、策略暂停和 SFU 撤权。跨集群三跳信令、媒体流向和 AI 降采样仍待验证。

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Drive one room's actor lifetimes from authoritative RoomService snapshots.
+mod policy;
 use parrot::{
     actix::{ActixActor, ActixActorSystem, ActixContext},
     thread::{context::ThreadContext, system::ThreadActorSystem},
@@ -34,6 +35,8 @@ struct Member {
     sid: String,
     identity: String,
     tracks: Vec<String>,
+    #[serde(default)]
+    can_subscribe: bool,
 }
 
 struct Participant {
@@ -81,6 +84,7 @@ struct Room {
     publisher: String,
     engine: ActixActorSystem,
     members: BTreeMap<String, BoxedActorRef>,
+    policy: Option<(String, BoxedActorRef)>,
 }
 
 impl Room {
@@ -110,8 +114,17 @@ impl Room {
             self.remove(&sid).await?;
         }
         let mut tracks = Vec::new();
+        let mut viewer_sid = None;
         for member in members {
             let sid = member.sid.clone();
+            if member.can_subscribe
+                && self
+                    .policy
+                    .as_ref()
+                    .is_some_and(|(viewer, _)| viewer == &member.identity)
+            {
+                viewer_sid = Some(sid.clone());
+            }
             if !self.members.contains_key(&sid) {
                 let actor = self
                     .engine
@@ -136,6 +149,14 @@ impl Room {
                     .downcast::<Vec<String>>()
                     .map_err(|_| invalid("invalid participant reply"))?,
             );
+        }
+        if let Some((_, policy)) = &self.policy {
+            policy
+                .send(Box::new(policy::Roster {
+                    viewer_sid,
+                    tracks: tracks.iter().cloned().collect(),
+                }))
+                .await?;
         }
         Ok(tracks)
     }
@@ -174,12 +195,19 @@ struct Host {
     participants: ActixActorSystem,
     current: Option<(String, BoxedActorRef)>,
     publisher: String,
+    policy_config: Option<(String, String, Arc<policy::Binding>)>,
+    policies: Arc<policy::Directory>,
+    policy_port: Option<u16>,
 }
 
 impl Host {
     async fn retire(&mut self) -> Result<()> {
         if let Some((sid, actor)) = &self.current {
+            let policy = self.policies.0.lock().unwrap().take();
             actor.stop().await?;
+            if let Some((_, policy)) = policy {
+                policy.stop().await?;
+            }
             let rooms = self.rooms.status().active_actors;
             let members = self.participants.status().active_actors;
             if rooms != 0 || members != 0 {
@@ -205,11 +233,30 @@ impl Host {
             return Ok(vec![]);
         };
         if self.current.is_none() {
+            let policy = if let Some((name, subscriber, binding)) = &self.policy_config {
+                let actor = self
+                    .participants
+                    .spawn_root_typed(
+                        policy::Policy {
+                            room: name.clone(),
+                            binding: binding.clone(),
+                            roster: Default::default(),
+                        },
+                        EmptyConfig,
+                    )
+                    .await?;
+                let path = format!("/user/lk-policy-{}", uuid::Uuid::new_v4().simple());
+                *self.policies.0.lock().unwrap() = Some((path, actor.clone_boxed()));
+                Some((subscriber.clone(), actor))
+            } else {
+                None
+            };
             let room = Room {
                 sid: sid.clone(),
                 publisher: self.publisher.clone(),
                 engine: self.participants.clone(),
                 members: BTreeMap::new(),
+                policy,
             };
             let actor: BoxedActorRef = Box::new(
                 self.rooms
@@ -234,7 +281,11 @@ impl Host {
         let mut line = Vec::new();
         {
             let mut output = io::stdout().lock();
-            writeln!(output, "{{\"ready\":true}}")?;
+            let ready = match self.policy_port {
+                Some(port) => json!({"ready":true, "policy_port":port}),
+                None => json!({"ready":true}),
+            };
+            writeln!(output, "{ready}")?;
             output.flush()?;
         }
         loop {
@@ -251,7 +302,13 @@ impl Host {
             }
             let tracks = self.apply(serde_json::from_slice(&line)?).await?;
             let mut output = io::stdout().lock();
-            serde_json::to_writer(&mut output, &tracks)?;
+            if self.policy_port.is_some() {
+                let directory = self.policies.0.lock().unwrap();
+                let path = directory.as_ref().map(|(path, _)| path);
+                serde_json::to_writer(&mut output, &json!({"tracks":tracks,"policy":path}))?;
+            } else {
+                serde_json::to_writer(&mut output, &tracks)?;
+            }
             writeln!(output)?;
             output.flush()?;
         }
@@ -260,17 +317,47 @@ impl Host {
 
 #[actix::main]
 async fn main() -> Result<()> {
-    let publisher = std::env::args()
-        .nth(1)
-        .ok_or("expected publisher identity")?;
+    use parrot_remote::{RemoteActorSystem, RemoteConfig};
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let publisher = args.first().ok_or("expected publisher identity")?.clone();
+    let policy_config = match args.as_slice() {
+        [_] => None,
+        [_, room, subscriber, ..] if args.len() <= 4 => Some((
+            room.clone(),
+            subscriber.clone(),
+            Arc::new(policy::Binding::load(args.get(3))?),
+        )),
+        _ => {
+            return Err("usage: livekit-room-host PUBLISHER [ROOM SUBSCRIBER [POLICY_FILE]]".into())
+        }
+    };
+    let policies = Arc::new(policy::Directory::default());
+    let node = if policy_config.is_some() {
+        let config = RemoteConfig::tcp("livekit-policy", Some(([127, 0, 0, 1], 0).into()))
+            .with_insecure_development();
+        let node = RemoteActorSystem::new(config, policies.clone())?;
+        node.start().await?;
+        Some(node)
+    } else {
+        None
+    };
     let mut host = Host {
         rooms: ThreadActorSystem::try_shared(Default::default())?,
         participants: ActixActorSystem::with_arbiter_count(1).await?,
         current: None,
         publisher,
+        policies,
+        policy_config,
+        policy_port: node
+            .as_ref()
+            .and_then(|node| node.local_addr())
+            .map(|addr| addr.port()),
     };
     let result = host.serve().await;
     let retired = host.retire().await;
+    if let Some(node) = node {
+        node.shutdown().await?;
+    }
     let thread = host.rooms.shutdown_internal().await;
     host.participants.shutdown().await?;
     thread?;

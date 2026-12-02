@@ -22,8 +22,11 @@ async def directory_reply(owner):
     return json.loads(line)
 
 
-async def announce(owner, paths, sid, path, published):
+async def announce(owner, paths, sid, path, published, policy=None):
     command = dict(sid=sid, path=path, published=published)
+    if published:
+        check(policy is not None, 'missing policy for managed publication')
+        command['policy'] = policy
     owner.stdin.write(json.dumps(command).encode() + b'\n')
     await owner.stdin.drain()
     reply = await directory_reply(owner)
@@ -49,7 +52,7 @@ async def refresh(owner, paths):
         del paths[by_path.pop(reply['released'])]
 
 
-async def reconcile(owner, paths, active):
+async def reconcile(owner, paths, active, policy):
     if not await refresh(owner, paths):
         return
     for sid in sorted(paths.keys() - active):
@@ -57,7 +60,7 @@ async def reconcile(owner, paths, active):
             return
         del paths[sid]
     for sid in sorted(active - paths.keys()):
-        if not await announce(owner, paths, sid, '/user/lk-' + uuid.uuid4().hex, True):
+        if not await announce(owner, paths, sid, '/user/lk-' + uuid.uuid4().hex, True, policy):
             return
 
 
@@ -65,11 +68,13 @@ async def reconcile(owner, paths, active):
 async def room_host(args):
     directory = shutil.which(args.directory) or args.directory
     executable = args.room_host or Path(directory).resolve().with_name('livekit-room-host')
-    process = await asyncio.create_subprocess_exec(executable, args.publisher,
+    extra = [args.subscription_policy] if args.subscription_policy else []
+    process = await asyncio.create_subprocess_exec(executable, args.publisher, args.room, args.subscriber, *extra,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=1024*1024+1)
     try:
-        check(await directory_reply(process) == {'ready': True}, 'room host failed to start')
-        yield process
+        ready = await directory_reply(process)
+        check(ready.get('ready') is True and 0 < ready['policy_port'] <= 65535, 'room policy failed to start')
+        yield process, ready['policy_port']
     finally:
         process.stdin.close()
         try:
@@ -98,7 +103,8 @@ async def room_snapshot(client, room):
             # again so a replacement's participants never enter the old actor.
             if await room_sid() == sid:
                 return dict(room_sid=sid, participants=[
-                    dict(sid=p.sid, identity=p.identity, tracks=[t.sid for t in p.tracks])
+                    dict(sid=p.sid, identity=p.identity, can_subscribe=p.permission.can_subscribe,
+                         tracks=[t.sid for t in p.tracks])
                     for p in reply.participants])
     return dict(room_sid=None, participants=[])
 
@@ -107,9 +113,10 @@ async def observed_tracks(host, client, room):
     snapshot = await asyncio.wait_for(room_snapshot(client, room), 10)
     host.stdin.write(json.dumps(snapshot, ensure_ascii=False).encode() + b'\n')
     await host.stdin.drain()
-    tracks = await directory_reply(host)
+    observation = await directory_reply(host)
+    tracks = observation['tracks']
     check(isinstance(tracks, list) and all(isinstance(t, str) for t in tracks), 'invalid room host reply')
-    return set(tracks)
+    return set(tracks), observation['policy']
 
 
 async def bridge(args):
@@ -130,12 +137,18 @@ async def bridge(args):
 
     try:
         ready = await directory_reply(owner)
-        async with api.LiveKitAPI() as client, room_host(args) as host:
+        async with api.LiveKitAPI() as client, room_host(args) as (host, policy_port):
             print(f"TRACK_DIRECTORY_PORT={int(ready['port'])}", flush=True)
+            previous_policy = None
             while not closing.is_set():
                 check(owner.returncode is None, 'directory exited')
-                active = await observed_tracks(host, client, args.room)
-                await reconcile(owner, paths, active)
+                active, policy_path = await observed_tracks(host, client, args.room)
+                if previous_policy != policy_path and paths:
+                    await reconcile(owner, paths, set(), None)
+                if previous_policy == policy_path or not paths:
+                    previous_policy = policy_path
+                    endpoint = dict(port=policy_port, path=policy_path) if policy_path else None
+                    await reconcile(owner, paths, active, endpoint)
                 try:
                     await asyncio.wait_for(closing.wait(), .5)
                 except asyncio.TimeoutError:
@@ -164,4 +177,5 @@ if __name__ == '__main__':
         parser.add_argument('--' + field, required=True)
     parser.add_argument('--gateway-port', type=int, required=True)
     parser.add_argument('--room-host', help='room actor host binary (default: sibling of directory)')
+    parser.add_argument('--subscription-policy', help='host-configured source realm, target realm and RouteAcl JSON')
     asyncio.run(bridge(parser.parse_args()))

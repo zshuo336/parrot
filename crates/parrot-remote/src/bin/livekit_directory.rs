@@ -78,6 +78,14 @@ struct Publication {
     sid: String,
     path: String,
     published: bool,
+    policy: Option<PolicyEndpoint>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyEndpoint {
+    port: u16,
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -190,13 +198,27 @@ impl Deployments<'_> {
         room: &str,
         sid: &str,
         path: &str,
+        policy: Option<&PolicyEndpoint>,
     ) -> Result<()> {
         match node.component_status(RAY, path).await {
             Err(error) if absent(&error) => (),
             Err(error) => return Err(error.into()),
             Ok(_) => return Err("deployment path already in use".into()),
         }
-        let config = json!({"room":room, "publisher":self.publisher, "subscriber":self.subscriber, "track_sid":sid});
+        let mut config = json!({"room":room, "publisher":self.publisher, "subscriber":self.subscriber, "track_sid":sid});
+        if let Some(endpoint) = policy {
+            if endpoint.port == 0
+                || !endpoint
+                    .path
+                    .strip_prefix("/user/lk-policy-")
+                    .is_some_and(|suffix| {
+                        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            {
+                return Err("invalid room policy endpoint".into());
+            }
+            config["policy"] = serde_json::to_value(endpoint)?;
+        }
         let component = ComponentDeploy {
             name: path
                 .strip_prefix("/user/")
@@ -325,7 +347,10 @@ async fn serve(
         if item.published {
             if !leases.contains_key(&path) {
                 if let Some(owned) = deployments.as_deref_mut() {
-                    if let Err(error) = owned.mount(node, room, &item.sid, &path).await {
+                    if let Err(error) = owned
+                        .mount(node, room, &item.sid, &path, item.policy.as_ref())
+                        .await
+                    {
                         if !retryable(error.as_ref()) {
                             return Err(error);
                         }

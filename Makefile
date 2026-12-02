@@ -290,7 +290,7 @@ LIVEKIT_DIRECTORY := $(or $(CARGO_TARGET_DIR),target)/debug/livekit-directory
 build-livekit-directory:
 	cargo build --locked -p parrot-remote --bin livekit-directory
 	cargo build --locked -p livekit-room-host
-test-livekit-discovery test-livekit-recovery test-livekit-gateway-restart test-livekit-owner-loss test-livekit-room-reopen: build-livekit-directory
+test-livekit-discovery test-livekit-recovery test-livekit-gateway-restart test-livekit-owner-loss test-livekit-room-reopen test-livekit-policy: build-livekit-directory
 endif
 .PHONY: test-livekit-discovery
 test-livekit-discovery: ## LiveKit 轨道经 Parrot Receptionist 注册、调用、撤回及同名重发
@@ -321,6 +321,12 @@ test-livekit-room-reopen: ## LiveKit 删房、旧路由回收与同名新房间�
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/reopen" && \
 	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_room_reopen.py \
 	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/reopen"
+
+.PHONY: test-livekit-policy
+test-livekit-policy: ## 验证房间策略授权、策略不可用与 SFU 撤权
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/policy" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_policy.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/policy"
 
 test-livekit-media: ## 真实 LiveKit 订阅、媒体解码、取消、撤权及 Actor 退休
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/media" && \

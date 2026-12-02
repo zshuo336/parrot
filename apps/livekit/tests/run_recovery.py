@@ -40,7 +40,7 @@ async def await_retirement(port, path):
             'retired Ray path still accepted a request')
 
 
-def kill_child(bridge, executable):
+def signal_child(bridge, executable, sig):
     children = Path(f'/proc/{bridge.pid}/task/{bridge.pid}/children').read_text().split()
     matches = [int(pid) for pid in children if Path(f'/proc/{pid}/exe').samefile(executable)]
     require(len(matches) == 1, f'expected one {executable} child, got {matches}')
@@ -48,9 +48,13 @@ def kill_child(bridge, executable):
     descriptor = os.pidfd_open(pid)
     try:
         require(Path(f'/proc/{pid}/exe').samefile(executable), 'child executable changed')
-        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        signal.pidfd_send_signal(descriptor, sig)
     finally:
         os.close(descriptor)
+
+
+def kill_child(bridge, executable):
+    signal_child(bridge, executable, signal.SIGKILL)
 
 
 async def scenario(gateway_port, room, publisher, viewer, _client, env, *, directory, root):
