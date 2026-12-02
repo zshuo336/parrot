@@ -118,7 +118,9 @@ handle_info({instance_reply,Ref,Reply},#{active:={Ref,From,Size},queue:=Q,count:
         {empty,_} -> {noreply,Next}
     end;
 handle_info(_,State) -> {noreply,State}.
-terminate(_,#{worker:=Pid}) -> kill_wait(Pid),ok;
+%% The intentional worker kill must not terminate this linked gate before
+%% gen_server sends its final idle-retirement reply.
+terminate(_,#{worker:=Pid}) -> unlink(Pid),kill_wait(Pid),ok;
 terminate(_,registry) ->
     {links,Links}=process_info(self(),links),[kill_wait(P) || P <- Links,is_pid(P)],ok;
 terminate(_,_) -> ok.

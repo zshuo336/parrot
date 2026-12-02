@@ -657,11 +657,16 @@ impl parrot_api::address::ActorRef for ArcActorRef {
 #[derive(Default)]
 pub struct GatewayProcesses {
     budget: Arc<GatewayProcessBudget>,
-    procs: std::sync::Mutex<std::collections::HashMap<String, (String, OwnedGateway)>>,
+    procs: std::sync::Mutex<std::collections::HashMap<String, GatewayDeployment>>,
     retirements: std::sync::Mutex<Vec<(String, gateway_process::Completion)>>,
     operation: tokio::sync::Mutex<()>,
     closed: tokio::sync::watch::Sender<bool>,
     routes: Arc<GatewayRoutes>,
+}
+struct GatewayDeployment {
+    node: String,
+    process: OwnedGateway,
+    pending_instances: usize,
 }
 impl GatewayProcesses {
     pub fn budget(&self) -> Arc<GatewayProcessBudget> {
@@ -674,7 +679,7 @@ impl GatewayProcesses {
             self.closed.send_replace(true);
             let procs = self.procs.lock().unwrap();
             let nodes: std::collections::HashSet<_> =
-                procs.values().map(|(node, _)| node.as_str()).collect();
+                procs.values().map(|owned| owned.node.as_str()).collect();
             routes.retain(|_, target| {
                 let owner = target
                     .strip_prefix("parrot://")
@@ -705,11 +710,11 @@ impl GatewayProcesses {
             Err(DeployError::Engine(errors.join("; ")))
         }
     }
-    fn take_component(&self, name: &str) -> Option<(String, OwnedGateway)> {
+    fn take_component(&self, name: &str) -> Option<GatewayDeployment> {
         let mut routes = self.routes.forwarding.write().unwrap();
         let child = self.procs.lock().unwrap().remove(name);
-        if let Some((node, _)) = &child {
-            let prefix = format!("parrot://{node}/");
+        if let Some(owned) = &child {
+            let prefix = format!("parrot://{}/", owned.node);
             routes.retain(|_, target| !target.starts_with(&prefix));
         }
         child
@@ -833,7 +838,7 @@ impl ProcessGatewayFactory {
             .lock()
             .unwrap()
             .get(name)
-            .map(|(node, _)| node.clone())
+            .map(|owned| owned.node.clone())
     }
 
     fn spawn_owned(
@@ -1112,29 +1117,92 @@ impl GatewayFactory for ProcessGatewayFactory {
         let _operation = self.procs.operation.lock().await;
         // Take ownership before the first RPC await: cancellation drops this
         // handle and requests retirement even if the remote stop never replies.
-        let Some((node, mut child)) = self.procs.take_component(&comp.name) else {
+        let Some(mut child) = self.procs.take_component(&comp.name) else {
             return self.procs.wait_component(&comp.name).await;
         };
         let stopped = self
             .procs
             .while_open(async {
                 self.remote
-                    .stop_component(&node, &format!("/user/{}", comp.name))
+                    .stop_component(&child.node, &format!("/user/{}", comp.name))
                     .await
                     .map(|_| ())
                     .map_err(|e| DeployError::Engine(e.to_string()))
             })
             .await;
-        let reaped = reap(&mut child).await;
+        let reaped = reap(&mut child.process).await;
         match (stopped, reaped) {
             (Err(stop), Err(reap)) => Err(DeployError::Engine(format!("{stop}; cleanup: {reap}"))),
             (Err(error), _) | (_, Err(error)) => Err(error),
             _ => Ok(()),
         }
     }
+
+    fn shutdown_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        timeout: std::time::Duration,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<(), DeployError>> {
+        Box::pin(self.drain_gateway(comp, timeout))
+    }
 }
 
 impl ProcessGatewayFactory {
+    async fn drain_gateway(
+        &self,
+        comp: &ComponentSpec,
+        timeout: std::time::Duration,
+    ) -> Result<(), DeployError> {
+        let _operation = self.procs.operation.lock().await;
+        let deployment = {
+            let mut routes = self.procs.routes.forwarding.write().unwrap();
+            let processes = self.procs.procs.lock().unwrap();
+            processes.get(&comp.name).map(|owned| {
+                let prefix = format!("parrot://{}/", owned.node);
+                routes.retain(|_, target| !target.starts_with(&prefix));
+                (owned.node.clone(), owned.pending_instances)
+            })
+        };
+        let Some((node, pending)) = deployment else {
+            return self.procs.wait_component(&comp.name).await;
+        };
+        let (drained, aborted) = self
+            .procs
+            .while_open(async {
+                self.remote
+                    .drain_component(
+                        &node,
+                        &format!("/user/{}", comp.name),
+                        timeout.min(std::time::Duration::from_secs(60)),
+                    )
+                    .await
+                    .map_err(|e| DeployError::Engine(e.to_string()))
+            })
+            .await?;
+        if drained.checked_add(aborted) != Some(pending) {
+            return Err(DeployError::Engine(format!("drain {}: expected {pending} instances, received {drained} drained and {aborted} aborted", comp.name)));
+        }
+        if aborted != 0 {
+            // The peer already retired the successful subset. Keep ownership
+            // and require a receipt for the remaining instances on retry.
+            self.procs
+                .procs
+                .lock()
+                .unwrap()
+                .get_mut(&comp.name)
+                .expect("serialized deployment")
+                .pending_instances = aborted;
+            return Err(DeployError::Engine(format!(
+                "drain {}: {aborted} instance(s) without confirmed business completion",
+                comp.name
+            )));
+        }
+        let mut child = self
+            .procs
+            .take_component(&comp.name)
+            .expect("serialized deployment");
+        reap(&mut child.process).await
+    }
     async fn start_component(
         &self,
         comp: &ComponentSpec,
@@ -1236,11 +1304,14 @@ impl ProcessGatewayFactory {
                     for path in paths {
                         routes.insert(path.clone(), format!("parrot://{node_id}{path}"));
                     }
-                    self.procs
-                        .procs
-                        .lock()
-                        .unwrap()
-                        .insert(comp.name.clone(), (node_id, child));
+                    self.procs.procs.lock().unwrap().insert(
+                        comp.name.clone(),
+                        GatewayDeployment {
+                            node: node_id,
+                            process: child,
+                            pending_instances: paths.len(),
+                        },
+                    );
                     return Ok(refs);
                 }
             }

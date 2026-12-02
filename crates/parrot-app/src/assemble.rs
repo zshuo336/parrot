@@ -123,6 +123,15 @@ pub trait GatewayFactory: Send + Sync {
     }
     /// 停网关（回滚/teardown 用）。
     async fn stop_gateway(&self, comp: &ComponentSpec) -> Result<(), DeployError>;
+    /// Retire a ready component during teardown. Factories with a distinct
+    /// graceful protocol can await its business receipts before releasing it.
+    fn shutdown_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        _timeout: Duration,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<(), DeployError>> {
+        self.stop_gateway(comp)
+    }
 }
 
 /// parrot 组件 spawn 面（host 通过 ThreadPropsFactory 注入引擎与组件配置；
@@ -575,9 +584,16 @@ impl AssemblingContext {
                     }
                     aggregate(failures)
                 } else {
+                    let stop = if self.ready.contains(&name) {
+                        deployer
+                            .gateway_factory
+                            .shutdown_gateway(spec, self.cleanup_timeout)
+                    } else {
+                        deployer.gateway_factory.stop_gateway(spec)
+                    };
                     match tokio::time::timeout(
                         self.cleanup_timeout,
-                        crate::disposal::catch_future(deployer.gateway_factory.stop_gateway(spec)),
+                        crate::disposal::catch_future(stop),
                     )
                     .await
                     {

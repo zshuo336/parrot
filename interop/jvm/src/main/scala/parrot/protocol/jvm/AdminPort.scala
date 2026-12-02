@@ -168,12 +168,12 @@ object AdminPort {
         if (matched.isEmpty) throw new AdminException(ErrComponentNotFound, "no component under " + prefix)
         val millis = if (java.lang.Long.compareUnsigned(timeoutMs, 60000L) > 0) 60000L else timeoutMs
         val deadline = System.nanoTime() + millis * 1000000L
+        routes.withdraw(matched.flatMap(_.instances).filter(h => matchesPrefix(h.path, prefix)))
         var next = state; var drained = 0L; var aborted = 0L
         matched.foreach { entry =>
           val kept = entry.instances.flatMap { h =>
             if (!matchesPrefix(h.path, prefix)) Some(h)
             else {
-              routes.removeOwned(actorNameOf(h.path), h.ref)
               val finished = Try {
                 if (h.spi.isDefined) h.drainer(remaining(deadline))
                 h.stopper(remaining(deadline))
@@ -236,11 +236,18 @@ object AdminPort {
         val ref = context.spawn(wrappingBehavior(() => constructor.newInstance().asInstanceOf[ComponentSpi],
           ComponentContext(path, component.version, component.config), ready, canceled, alive, context.self),
           "component-" + java.util.UUID.randomUUID(), DispatcherSelector.default())
+        // A timed-out waiter leaves the SPI's work running. All retries for
+        // this instance await the same result, including a terminal failure.
+        lazy val drained = {
+          val done = Promise[Unit]()
+          ref ! DrainRequest(done)
+          done.future
+        }
         val handle = InstanceHandle(path, None, ref,
           nanos => { canceled.set(true); stopAndAwait(ref, nanos) },
           nanos => {
             if (nanos <= 0) throw new java.util.concurrent.TimeoutException("drain deadline elapsed")
-            val done = Promise[Unit](); ref ! DrainRequest(done); Await.result(done.future, nanos.nanos)
+            Await.result(drained, nanos.nanos)
           }, alive, "starting")
         handles += handle
         val time = remaining(startupDeadline)

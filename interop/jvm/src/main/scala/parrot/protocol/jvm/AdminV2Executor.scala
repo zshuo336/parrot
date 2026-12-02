@@ -107,6 +107,12 @@ object AdminV2Executor {
     def removeOwned(path: String, ref: akka.actor.typed.ActorRef[Any]): Unit = synchronized {
       if (routes.get(path).exists(_.ref == ref)) routes = routes - path
     }
+    def withdraw(instances: Vector[InstanceHandle]): Unit = synchronized {
+      routes = routes -- instances.collect {
+        case h if routes.get(h.path.stripPrefix("/user/")).exists(_.ref == h.ref) =>
+          h.path.stripPrefix("/user/")
+      }
+    }
     /** Retirement and publication share the same lock, including pre-publication death. */
     def retired(path: String, ref: akka.actor.typed.ActorRef[Any], alive: AtomicBoolean): Unit = synchronized {
       alive.set(false)

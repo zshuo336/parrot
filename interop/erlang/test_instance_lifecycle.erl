@@ -17,6 +17,11 @@ run() ->
       {"stop joins a busy instance and removes its tables",fun(_) ->
         {Pid,Tab,Task}=busy(),stopped=parrot_gw:admin_stop(<<"/user/work">>),
         dead(Pid,Tab),task_error(Task),{failed,16#0A03,_}=parrot_gw:admin_status(<<"/user/work">>) end},
+      {"idle drain confirms retirement after the last business reply",fun(_) ->
+        {deployed,_}=deploy(<<"idle">>,singleton,undefined),[{_,Pid,Tab}]=created(1),
+        {<<"count">>,<<1:64/little>>}=call(<<"/user/idle">>,<<"inc">>),
+        {drained_reply,1,0}=parrot_gw:admin_drain(<<"/user/idle">>,2000),
+        dead(Pid,Tab),{failed,16#0A03,_}=parrot_gw:admin_status(<<"/user/idle">>) end},
       {"drain closes admission and waits for accepted work",fun(_) ->
         {Pid,Tab,Task}=busy(),D=async(fun() -> parrot_gw:admin_drain(<<"/user/work">>,2000) end),
         until(fun() -> parrot_gw:admin_status(<<"/user/work">>)=:=

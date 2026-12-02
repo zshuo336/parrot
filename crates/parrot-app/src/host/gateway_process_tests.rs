@@ -408,11 +408,14 @@ async fn gateway_cancelled_cleanup_is_awaited_again_and_preserves_peer() {
         .lock()
         .unwrap()
         .push(("first".into(), child.completion()));
-    processes
-        .procs
-        .lock()
-        .unwrap()
-        .insert("first".into(), ("node".into(), child));
+    processes.procs.lock().unwrap().insert(
+        "first".into(),
+        GatewayDeployment {
+            node: "node".into(),
+            process: child,
+            pending_instances: 1,
+        },
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(100), processes.kill_all())
             .await

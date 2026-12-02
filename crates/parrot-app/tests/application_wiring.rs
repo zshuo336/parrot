@@ -899,6 +899,199 @@ async fn actual_cli_consumes_file_overlay_and_serves_then_shuts_down() {
     );
 }
 
+fn ledger_component(fixture: &ProcessFixture, count: usize) -> ComponentSpec {
+    let mut component = jvm_component("ledger", count);
+    component.artifact = parrot_app::ArtifactRef::Jvm {
+        main_class: "parrot.protocol.jvm.RustAsyncDrainFixture".into(),
+        coords: None,
+        uri: None,
+    };
+    component.config = Some(toml::Table::from_iter([(
+        "directory".into(),
+        fixture.0.to_str().unwrap().into(),
+    )]));
+    component
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
+async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
+    use parrot_api::address::ActorRef;
+    use parrot_app::assemble::ParrotAppHook;
+    let fixture = ProcessFixture::new();
+    let mut app = manifest();
+    app.components = vec![ledger_component(&fixture, 1)];
+    let mut child = fixture
+        .command()
+        .args(["run", "--manifest"])
+        .arg(fixture.manifest(&app))
+        .args(["--bind", "127.0.0.1:0"])
+        .env("PARROT_REPO_ROOT", repo_root())
+        .env("PARROT_JVM_CLASSPATH", jvm_classpath())
+        .spawn()
+        .unwrap();
+    let endpoint = ready(&mut child).await.parse().unwrap();
+    let engine = ThreadActorSystem::shared(Default::default());
+    let client = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("drain-client", None),
+        Arc::new(parrot_app::host::HostLookup { ts: engine.clone() }),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    client
+        .connect(&parrot_remote::NodeAddr::tcp("app-host", endpoint))
+        .await
+        .unwrap();
+    let actor = client
+        .remote_ref("parrot://app-host/user/ledger-0")
+        .unwrap();
+    let probe =
+        || actor.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
+    assert_eq!(
+        probe()
+            .await
+            .unwrap()
+            .downcast_ref::<ParrotAppHook>()
+            .unwrap()
+            .0,
+        0
+    );
+    actor.deliver(Box::new(WireConfig(vec![37]))).await.unwrap();
+    for marker in ["accepted", "draining"] {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !fixture.0.join(marker).exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "host exited before {marker}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if marker == "accepted" {
+            assert!(tokio::process::Command::new("kill")
+                .args(["-TERM", &child.id().unwrap().to_string()])
+                .status()
+                .await
+                .unwrap()
+                .success());
+        }
+    }
+    let error = probe().await.unwrap_err();
+    assert!(
+        matches!(error, parrot_api::errors::ActorError::ActorNotFound(_)),
+        "{error}"
+    );
+    let late_client = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("late-client", None),
+        Arc::new(parrot_app::host::HostLookup { ts: engine.clone() }),
+    )
+    .unwrap();
+    late_client.start().await.unwrap();
+    late_client
+        .connect(&parrot_remote::NodeAddr::tcp("app-host", endpoint))
+        .await
+        .unwrap();
+    let late_error = late_client
+        .remote_ref("parrot://app-host/user/ledger-0")
+        .unwrap()
+        .send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(late_error, parrot_api::errors::ActorError::ActorNotFound(_)),
+        "{late_error}"
+    );
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "host exited with an accepted write outstanding"
+    );
+    assert!(!fixture.0.join("ledger").exists());
+    std::fs::write(fixture.0.join("release"), []).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(12), child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert_eq!(std::fs::read(fixture.0.join("ledger")).unwrap(), [37]);
+    eprintln!("JVM accepted TELL before SIGTERM, retained and fresh clients returned {error} and {late_error}, ledger after host exit = [37]");
+    late_client.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
+async fn gateway_shutdown_retries_only_unfinished_pool_work() {
+    use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
+    use parrot_remote::LocalLookup;
+    let fixture = ProcessFixture::new();
+    let component = ledger_component(&fixture, 2);
+    let routes = Arc::new(GatewayRoutes::default());
+    let engine = ThreadActorSystem::shared(Default::default());
+    let lookup = Arc::new(ApplicationLookup {
+        ts: engine.clone(),
+        routes: routes.clone(),
+    });
+    let remote = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("pool-host", Some("127.0.0.1:0".parse().unwrap())),
+        lookup.clone(),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    let gateway = ProcessGatewayFactory::new_with_routes(repo_root(), remote.clone(), routes)
+        .with_jvm_classpath(jvm_classpath());
+    let paths = ["/user/ledger-0".into(), "/user/ledger-1".into()];
+    let refs = gateway
+        .start_gateway(&component, &paths, "1.0.0")
+        .await
+        .unwrap();
+    refs[1]
+        .deliver(Box::new(WireConfig(vec![41])))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fixture.0.join("accepted").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let error = gateway
+        .shutdown_gateway(&component, Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("1 instance(s) without confirmed business completion"),
+        "{error}"
+    );
+    assert!(paths
+        .iter()
+        .all(|path| lookup.forwarding_target(path).is_none()));
+    let node = gateway.component_node("ledger").unwrap();
+    let status = remote
+        .component_status(&node, "/user/ledger")
+        .await
+        .unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].path, paths[1]);
+    assert_eq!(status[0].state, "draining");
+    std::fs::write(fixture.0.join("release"), []).unwrap();
+    gateway
+        .shutdown_gateway(&component, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(fixture.0.join("ledger")).unwrap(), [41]);
+    assert!(gateway.component_node("ledger").is_none());
+    assert_eq!(gateway.procs().budget().in_use(), 0);
+    remote.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
+
 #[tokio::test]
 async fn cli_recording_never_overwrites_existing_evidence_or_starts_components() {
     let fixture = ProcessFixture::new();
