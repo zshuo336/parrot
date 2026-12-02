@@ -282,6 +282,13 @@ test-polyglot: check-ts check-py check-jvm check-erl check-cpp test-jvm-gateway 
 # ---- 五运行时全链集成场景（crawler-lab：大规模爬虫+索引+Web 检索）----------
 # 验收入口：依赖缺失即失败，不把未执行当作通过。
 LAB_SCRIPT := apps/crawler-lab/deploy/run-lab.sh
+.PHONY: test-livekit-media
+LIVEKIT_SERVER ?= livekit-server
+test-livekit-media: ## 真实 LiveKit 订阅、媒体解码、取消、撤权及 Actor 退休
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/media" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_media.py \
+	 --server "$(LIVEKIT_SERVER)" --output "$$directory/media"
+
 check-crawler-launcher: ## 真实子进程故障、信号、后代清理与并发隔离契约
 	python3 -m unittest discover -s apps/crawler-lab/tests -p 'test_*.py' -v
 
