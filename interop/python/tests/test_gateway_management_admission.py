@@ -41,10 +41,12 @@ class Client:
             self.decoder.feed(data)
 
     def send(self, req_id, *, name=None, path='/reply', wire_size=None, header_size=0, kind='deploy'):
-        if kind == 'deploy':
+        if kind in ('deploy', 'deploy_connection'):
             command = dict(kind=kind, req_id=req_id, component=dict(name=name or f'item{req_id}', version='1',
                 artifact=dict(kind='pymodule', module='management_contract'),
                 instances=dict(kind='singleton'), config=b''))
+        elif kind == 'stop':
+            command = dict(kind=kind, req_id=req_id, path_prefix='/user/' + name)
         else:
             command = dict(kind=kind, req_id=req_id)
         key = 'k' * header_size
@@ -203,6 +205,47 @@ def test_disconnect_keeps_accepted_management_owned_and_reconnect_cannot_bypass(
         assert reply['kind'] == 'metrics' and reply['snapshot']['components'] == 256
         second.send(302)
         assert second.reply()['kind'] == 'deployed'
+
+
+def test_disconnect_during_mount_retires_only_owned_work_even_at_capacity(monkeypatch):
+    with fixture(monkeypatch) as (connect, entered, release, calls, threads):
+        state = gateway.RayAdminState()
+        owner, other = connect(state), connect(state)
+        other.send(1, name='blocked-sibling', kind='deploy_connection')
+        assert other.reply()['kind'] == 'deployed'
+        owner.send(2, name='blocked', kind='deploy_connection')
+        assert entered.wait(3)
+        for cid in range(3, 258):
+            owner.send(cid, kind='deploy_connection')
+        owner.barrier()
+        other.send(258, kind='metrics')
+        overload(other, 258)
+        owner.close()
+        release.set()
+        for thread in threads:
+            if thread.name.startswith('parrot-management-'):
+                thread.join(5)
+        other.send(259, kind='metrics')
+        states = other.reply()['snapshot']['component_states']
+        assert [s['path'] for s in states] == ['/user/blocked-sibling']
+        assert calls == ['/user/blocked-sibling', '/user/blocked']
+
+
+def test_disconnect_after_redeployment_preserves_new_owner_of_same_name(monkeypatch):
+    with fixture(monkeypatch) as (connect, _, _, calls, _threads):
+        state = gateway.RayAdminState()
+        old, current = connect(state), connect(state)
+        old.send(1, name='track', kind='deploy_connection')
+        assert old.reply()['kind'] == 'deployed'
+        current.send(2, name='track', kind='stop')
+        assert current.reply()['kind'] == 'stopped'
+        current.send(3, name='track', kind='deploy_connection')
+        assert current.reply()['kind'] == 'deployed'
+        old.close()
+        current.send(4, kind='metrics')
+        states = current.reply()['snapshot']['component_states']
+        assert [(s['path'], s['state']) for s in states] == [('/user/track', 'running')]
+        assert calls == ['/user/track', '/user/track']
 
 
 def test_worker_start_failure_returns_overload_and_restores_full_capacity(monkeypatch):

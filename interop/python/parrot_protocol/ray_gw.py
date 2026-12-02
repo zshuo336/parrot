@@ -254,6 +254,27 @@ class _ManagementQueue:
         self._bytes = 0
         self._thread = None
         self._closed = False
+        self._sweep = None
+
+    def _start_locked(self):
+        if self._thread is None:
+            thread = threading.Thread(target=self._run, name=f'parrot-management-{id(self):x}', daemon=True)
+            thread.start()
+            self._thread = thread
+
+    def request_sweep(self, sweep):
+        # One reserved cleanup slot for all disconnected owners. A full
+        # command queue cannot discard a physical connection's retirement.
+        with self._lock:
+            if self._closed:
+                return  # Gateway shutdown retires the entire runtime.
+            self._sweep = sweep
+            try:
+                self._start_locked()
+                return
+            except RuntimeError:
+                self._sweep = None
+        sweep()
 
     def submit(self, action, args, size):
         with self._lock:
@@ -262,22 +283,19 @@ class _ManagementQueue:
             self._queue.append((action, args, size))
             self._count += 1
             self._bytes += size
-            if self._thread is None:
-                thread = threading.Thread(target=self._run, name=f'parrot-management-{id(self):x}', daemon=True)
-                self._thread = thread
-                try:
-                    thread.start()
-                except Exception:
-                    self._thread = None
-                    self._queue.pop()
-                    self._count -= 1
-                    self._bytes -= size
-                    return False
+            try:
+                self._start_locked()
+            except Exception:
+                self._queue.pop()
+                self._count -= 1
+                self._bytes -= size
+                return False
             return True
 
     def close(self, deadline):
         with self._lock:
             self._closed = True
+            self._sweep = None
             discarded = list(self._queue)
             self._queue.clear()
             self._count -= len(discarded)
@@ -292,10 +310,14 @@ class _ManagementQueue:
     def _run(self):
         while True:
             with self._lock:
-                if not self._queue:
+                if self._sweep is not None:
+                    action, args, size = self._sweep, (), None
+                    self._sweep = None
+                elif self._queue:
+                    action, args, size = self._queue.popleft()
+                else:
                     self._thread = None
                     return
-                action, args, size = self._queue.popleft()
             try:
                 action(*args)
             except BaseException as error:
@@ -306,9 +328,10 @@ class _ManagementQueue:
                 except BaseException:
                     pass  # Diagnostic output cannot break ownership of the queue.
             finally:
-                with self._lock:
-                    self._count -= 1
-                    self._bytes -= size
+                if size is not None:
+                    with self._lock:
+                        self._count -= 1
+                        self._bytes -= size
                 del action, args
 
 
@@ -380,6 +403,8 @@ class RayAdminExecutor:
         if on_reply_failure is not None and not callable(on_reply_failure):
             raise TypeError('on_reply_failure must be callable')
         self._on_reply_failure = on_reply_failure
+        self._owner_closed = threading.Event()
+        self._received_scoped_deploy = False
         self._out = out_queue          # 回帧队列（writer 线程消费）
         self._ray = ray_module         # 可注入（测试桩）；None → import ray
         self._state = state if state is not None else RayAdminState()
@@ -434,6 +459,8 @@ class RayAdminExecutor:
             return True
         minimum_size = 4 + BODY_FIXED_OVERHEAD + len(reply_to.encode('utf-8')) + len(payload)
         size = minimum_size if encoded_size is None else max(minimum_size, encoded_size)
+        if cmd['kind'] == 'deploy_connection':
+            self._received_scoped_deploy = True
         if not self._state.management.submit(self._dispatch, (cmd, reply_to), size):
             self._send_reply(cmd['req_id'], dict(kind='failed', req_id=cmd['req_id'],
                 code=ERR_OVERLOADED, detail='gateway management capacity or scheduler unavailable'), reply_to)
@@ -452,6 +479,8 @@ class RayAdminExecutor:
         try:
             if kind == "deploy":
                 reply = self.deploy(cmd["component"])
+            elif kind == "deploy_connection":
+                reply = self.deploy(cmd["component"], owner=self._owner_closed)
             elif kind == "drain":
                 d, a = self.drain(cmd["path_prefix"], cmd["timeout_ms"])
                 reply = {"kind": "drained", "drained": d, "aborted": a}
@@ -535,9 +564,11 @@ class RayAdminExecutor:
                                    for info in self._components.values() for p in info['paths']}
 
     @_registry_operation
-    def deploy(self, comp):
+    def deploy(self, comp, *, owner=None):
         from .admin_v2 import ERR_DIALECT_MISMATCH, ERR_ARTIFACT_FETCH, ERR_SPAWN_FAILED
         name = comp['name']
+        if owner is not None and owner.is_set():
+            return dict(kind='failed', code=ERR_SPAWN_FAILED, detail='deploying connection closed')
         if name in self._components:
             return dict(kind='failed', code=ERR_ARTIFACT_FETCH, detail=f'component {name} already deployed; stop it first')
         art = comp['artifact']
@@ -559,6 +590,8 @@ class RayAdminExecutor:
         except Exception as error:
             return dict(kind='failed', code=ERR_SPAWN_FAILED, detail=_detail(error))
         info = dict(version=comp['version'], paths=paths, handles=[], states={p:'starting' for p in paths})
+        if owner is not None:
+            info['owner_closed'] = owner
         self._components[name] = info
         self._publish_path_states()
         try:
@@ -581,6 +614,24 @@ class RayAdminExecutor:
             self._set_paths(name, info, paths, {p:'deploy_failed' for p in paths})
             return dict(kind='failed', code=ERR_SPAWN_FAILED, detail=_detail(error))
         return dict(kind='deployed', instances=paths)
+
+    def close_connection(self):
+        self._owner_closed.set()
+        if self._received_scoped_deploy:
+            self._state.management.request_sweep(self._retire_disconnected)
+
+    @_registry_operation
+    def _retire_disconnected(self):
+        for name, info in list(self._components.items()):
+            owner = info.get('owner_closed')
+            if owner is not None and owner.is_set():
+                # Match the current deployment object, never a name prefix.
+                try:
+                    _, remaining = self._retire_selected(name, info, list(info['paths']))
+                    if remaining:
+                        raise RuntimeError('component retirement incomplete')
+                except Exception as error:
+                    print(f'[ray-gw] retirement of {name} failed: {_detail(error)}', file=sys.stderr, flush=True)
 
     def _retire_selected(self, name, info, selected, deadline=None):
         info['states'].update({p: 'retiring' if deadline is None else 'draining' for p in selected})
@@ -1528,6 +1579,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         admin = RayAdminExecutor(out, ray_module=ray, gateway_dispatcher=dispatch,
                                 worker_ref=worker, state=admin_state,
                                 on_reply_failure=out._finish)
+        connection.callback(admin.close_connection)
         # Both handshake frames use the global bound, before negotiation.
         decoder = FrameDecoder()
         deadline = time.monotonic() + handshake_timeout

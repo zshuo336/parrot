@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 pub(super) enum AdminTarget<'a> {
     Node(&'a str),
+    Direct(&'a str),
     Pinned(&'a ComponentPeer),
 }
 

@@ -40,7 +40,9 @@ target/debug/livekit-directory watch "$ROOM" "$TRACK_DIRECTORY_PORT"
 
 桥接器每轮完成后等待半秒再读取 RoomService；短于两次观测间隔的发布可能未被看到。目录进程检查独立生成的 Actor 路径，向控制器确认预留后在 Ray 部署组件，收到成功回执才登记房间级与 SID 级服务。SID 消失后先撤回路由与注册，再停止组件。普通标识保留 `media/track/{room}/{sid}` 拼写，含路径分隔符、非法字符或以 `~` 开头的标识编码为 `~` 加 UTF-8 十六进制。
 
-控制器被强杀后，目录进程通过控制管道 EOF 回收自己的 Ray 组件。目录进程单独异常退出时，控制器按已获预留的路径尝试补偿停止，并返回错误。重新启动桥接器会为仍在房间里的轨道部署新地址。可在同一 Linux 环境运行 `make test-livekit-recovery LIVEKIT_SERVER=/path/to/livekit-server` 检查两种强杀、已占用路径、独立组件和恢复播放。两个进程同时丢失时没有持久的部署账本。
+控制器被强杀后，目录进程通过控制管道 EOF 回收自己的 Ray 组件。目录进程单独异常退出时，控制器按已获预留的路径尝试补偿停止，并返回错误。重新启动桥接器会为仍在房间里的轨道部署新地址。可在同一 Linux 环境运行 `make test-livekit-recovery LIVEKIT_SERVER=/path/to/livekit-server` 检查两种强杀、已占用路径、独立组件和恢复播放。
+
+目录通过直连向支持 admin-v2 命令 21 的 Ray 网关申请随连接回收的部署。网关观察到该连接关闭后，跳过尚未开始的部署，并回收该连接已启动的组件。两个控制进程在部署回执送达前同时退出也适用。普通 Deploy 继续由网关持有。使用匹配版本的目录和网关，运行 `make test-livekit-owner-loss LIVEKIT_SERVER=/path/to/livekit-server` 可验证旧路径失效及同一 SID 恢复播放。
 
 已运行的桥接器每轮向 Ray 查询轨道组件状态。物理连接丢失时撤回路由并保留已承担的清理责任。网关在同一地址恢复后，目录核对网关状态，取得旧组件的停止或不存在回执，再为仍活跃的 SID 部署新路径。外部停止单个轨道组件也会触发此流程。观众应监听注销和新增事件，并向新路径重新请求订阅。运行 `make test-livekit-gateway-restart LIVEKIT_SERVER=/path/to/livekit-server` 可在保留发布和观看会话的条件下验证两类恢复。
 

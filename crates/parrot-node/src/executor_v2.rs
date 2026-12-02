@@ -1790,6 +1790,11 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
             req_id,
             metrics: executor.measured_metrics().await,
         },
+        AdminCommandV2::DeployConnectionComponent { req_id, .. } => failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "connection-owned deployments require a supporting gateway",
+        ),
         AdminCommandV2::MirrorControl { req_id, .. } => failed_v2(
             req_id,
             v2_err::DIALECT_MISMATCH,

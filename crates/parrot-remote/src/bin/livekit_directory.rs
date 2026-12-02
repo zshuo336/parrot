@@ -214,7 +214,7 @@ impl Deployments<'_> {
         // The deployment can be committed even when its reply is lost.
         self.paths.insert(path.into());
         emit(json!({"reserved":path}))?;
-        if node.deploy_component(RAY, component).await? != [path] {
+        if node.deploy_connection_owned(RAY, component).await? != [path] {
             return Err("unexpected deployment paths".into());
         }
         Ok(())

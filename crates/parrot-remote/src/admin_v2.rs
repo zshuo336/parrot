@@ -264,12 +264,18 @@ pub enum AdminCommandV2 {
         phase: ForwardingBarrier,
         timeout_ms: u64,
     },
+    /// Ray extension (wire discriminant 21). Retire on loss of the deploying link.
+    DeployConnectionComponent {
+        req_id: u64,
+        component: ComponentDeploy,
+    },
 }
 
 impl AdminCommandV2 {
     pub fn req_id(&self) -> u64 {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::DeployConnectionComponent { req_id, .. }
             | Self::StageComponent { req_id, .. }
             | Self::StageAttempt { req_id, .. }
             | Self::DrainComponent { req_id, .. }
@@ -296,6 +302,7 @@ impl AdminCommandV2 {
     pub fn set_req_id(&mut self, id: u64) {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::DeployConnectionComponent { req_id, .. }
             | Self::StageComponent { req_id, .. }
             | Self::StageAttempt { req_id, .. }
             | Self::DrainComponent { req_id, .. }
@@ -924,6 +931,11 @@ pub(crate) async fn execute_admin_command_v2(
                 .await
                 .map(|metrics| AdminReplyV2::MeasuredMetrics { req_id, metrics })
         }
+        (Some(_), AdminCommandV2::DeployConnectionComponent { .. }) => Ok(failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "connection-owned deployments require a supporting gateway",
+        )),
         (Some(_), AdminCommandV2::MirrorControl { .. }) => Ok(failed_v2(
             req_id,
             v2_err::DIALECT_MISMATCH,

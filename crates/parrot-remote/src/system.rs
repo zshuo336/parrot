@@ -2216,6 +2216,9 @@ impl RemoteActorSystem {
                 AdminTarget::Node(node) => Self::resolve_sender(&Arc::downgrade(self), node, false)
                     .await
                     .ok_or_else(|| RemoteError::UnknownNode(node.into()))?,
+                AdminTarget::Direct(node) => self
+                    .direct_sender_of(node)
+                    .ok_or_else(|| RemoteError::UnknownNode(node.into()))?,
                 AdminTarget::Pinned(peer) => peer.sender.clone(),
             };
             let frame = if frame.payload.first() == Some(&crate::admin::sys_event_tag::ADMIN_CMD_V2)
@@ -2396,15 +2399,39 @@ impl RemoteActorSystem {
         target: AdminTarget<'_>,
         c: crate::admin_v2::ComponentDeploy,
     ) -> Result<Vec<String>, RemoteError> {
-        let reply = self
-            .admin_roundtrip_at(
-                target,
-                crate::admin_v2::AdminCommandV2::DeployComponent {
-                    req_id: 0,
-                    component: c,
-                },
-            )
-            .await?;
+        self.deploy_roundtrip(
+            target,
+            crate::admin_v2::AdminCommandV2::DeployComponent {
+                req_id: 0,
+                component: c,
+            },
+        )
+        .await
+    }
+
+    /// Deploy on a direct link to a supporting Ray gateway. The gateway
+    /// retires this deployment when that physical connection ends.
+    pub async fn deploy_connection_owned(
+        self: &Arc<Self>,
+        node: &str,
+        component: crate::admin_v2::ComponentDeploy,
+    ) -> Result<Vec<String>, RemoteError> {
+        self.deploy_roundtrip(
+            AdminTarget::Direct(node),
+            crate::admin_v2::AdminCommandV2::DeployConnectionComponent {
+                req_id: 0,
+                component,
+            },
+        )
+        .await
+    }
+
+    async fn deploy_roundtrip(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
+        command: crate::admin_v2::AdminCommandV2,
+    ) -> Result<Vec<String>, RemoteError> {
+        let reply = self.admin_roundtrip_at(target, command).await?;
         match reply {
             crate::admin_v2::AdminReplyV2::Deployed { instances, .. } => Ok(instances),
             crate::admin_v2::AdminReplyV2::Failed { code, detail, .. } => {
