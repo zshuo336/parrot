@@ -177,9 +177,7 @@ async fn project(
                 source_prefix,
                 shadow_path: {
                     let path = &shadows[if shadows.len() == 1 { 0 } else { index }];
-                    if shadow_node == node {
-                        path.clone()
-                    } else if matches!(
+                    if matches!(
                         remote.config.security,
                         parrot_remote::RemoteSecurity::MutualTls { .. }
                     ) {
@@ -202,6 +200,8 @@ async fn project(
                                 slot.insert(selector).clone()
                             }
                         }
+                    } else if shadow_node == node {
+                        path.clone()
                     } else {
                         format!("parrot://{shadow_node}{path}")
                     }

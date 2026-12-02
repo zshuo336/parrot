@@ -596,7 +596,20 @@ impl WireMirrorRegistry {
                 .upgrade()
                 .ok_or(WireMirrorError::RemoteUnavailable)?;
             if node == system.config.node_id {
-                return Err(WireMirrorError::RemoteUnavailable);
+                let address = instance
+                    .as_ref()
+                    .ok_or(WireMirrorError::RemoteUnavailable)?;
+                if matches(&policy.source_prefix, &address.path) {
+                    return Err(WireMirrorError::InvalidPolicy);
+                }
+                let (slot, _) =
+                    split_session(&policy.shadow_path).ok_or(WireMirrorError::InvalidPolicy)?;
+                return system
+                    .ingress
+                    .mirror_targets
+                    .has_local_binding(slot, address)
+                    .then_some(())
+                    .ok_or(WireMirrorError::RemoteUnavailable);
             }
             if let Some(address) = &instance {
                 system
@@ -1000,6 +1013,21 @@ async fn deliver(
         let Some(system) = remote.upgrade() else {
             return Outcome::Failed;
         };
+        if let Some(address) = entry
+            .instance
+            .as_ref()
+            .filter(|a| a.node == system.config.node_id)
+        {
+            let Some(permit) = split_session(path)
+                .and_then(|(slot, _)| system.ingress.mirror_targets.admit_local(slot, address))
+            else {
+                return Outcome::Failed;
+            };
+            drop(system);
+            let result = deliver_local(local, entry, job, cleanup, Some(address)).await;
+            drop(permit);
+            return result;
+        }
         let target = match &entry.instance {
             Some(address) => system
                 .component_peer(&address.node)
@@ -1028,6 +1056,17 @@ async fn deliver(
             }
         };
     }
+    deliver_local(local, entry, job, cleanup, None).await
+}
+
+async fn deliver_local(
+    local: &Weak<dyn LocalLookup>,
+    entry: &Entry,
+    job: &Job,
+    cleanup: &Cleanup,
+    instance: Option<&ComponentAddress>,
+) -> Outcome {
+    let path = instance.map_or(entry.policy.shadow_path.as_str(), |a| a.path.as_str());
     let Some(local) = local.upgrade() else {
         return Outcome::Failed;
     };
@@ -1039,7 +1078,16 @@ async fn deliver(
     ) {
         return Outcome::Failed;
     }
-    let target = match unwind::run(cleanup, || local.value().lookup(path)).await {
+    let target = match unwind::run(cleanup, || match instance {
+        Some(address) => {
+            local
+                .value()
+                .lookup_component(&address.component, address.generation, path)
+        }
+        None => local.value().lookup(path),
+    })
+    .await
+    {
         Ok(Some(target)) => cleanup.owned(target),
         _ => return Outcome::Failed,
     };

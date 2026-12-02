@@ -23,7 +23,7 @@ use std::{fs, io::Write, path::Path};
 const DIR: &str = "PARROT_TEST_MIRROR_LEDGER_NODE";
 const LIMIT: Duration = Duration::from_secs(30);
 
-async fn wait_file(path: &Path) {
+pub(super) async fn wait_file(path: &Path) {
     tokio::time::timeout(LIMIT, async {
         while !path.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -104,7 +104,7 @@ async fn ledger_node(dir: PathBuf) {
     node.shutdown().await.unwrap();
 }
 
-async fn increment(
+pub(super) async fn increment(
     client: &Arc<RemoteActorSystem>,
     node: &str,
     component: &str,
@@ -152,19 +152,7 @@ enum Journal {
     Unconfirmed,
 }
 
-async fn exercise_slow_ledger(journal_format: Journal) {
-    let applied_legacy = matches!(journal_format, Journal::Applied | Journal::Unconfirmed);
-    let temp = Temp::new();
-    let dir = &temp.0;
-    let issue = issue_credentials(&temp);
-    issue(TARGET);
-    issue(SOURCE);
-    let operator = issue("operator.test");
-    let observer = RemoteActorSystem::new(
-        RemoteConfig::tcp("observer.test", None).with_mtls(issue("observer.test"), []),
-        Arc::new(Empty),
-    )
-    .unwrap();
+pub(super) async fn start_ledger_node(dir: &Path) -> (tokio::process::Child, NodeAddr) {
     fs::write(
         dir.join("target.toml"),
         format!(
@@ -183,7 +171,7 @@ ca_path = "{d}/ca.pem"
         ),
     )
     .unwrap();
-    let mut target_proc = tokio::process::Command::new(std::env::current_exe().unwrap())
+    let target_proc = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "mirror_ledger::accepted_shadow_finishes_before_target_responsibility_is_released",
@@ -201,19 +189,11 @@ ca_path = "{d}/ca.pem"
             .parse()
             .unwrap(),
     );
-    let (mut source_proc, source_addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
-    let client = RemoteActorSystem::new(
-        RemoteConfig::tcp("operator.test", None).with_mtls(operator, []),
-        Arc::new(Empty),
-    )
-    .unwrap();
-    client.start().await.unwrap();
-    for addr in [&source_addr, &target_addr] {
-        client.connect(addr).await.unwrap();
-    }
-    observer.start().await.unwrap();
-    observer.connect(&target_addr).await.unwrap();
-    let manifest = AppManifest::from_toml(
+    (target_proc, target_addr)
+}
+
+pub(super) fn ledger_manifest() -> AppManifest {
+    AppManifest::from_toml(
         r#"
 name='slow-ledger'
 version='1.0.0'
@@ -235,7 +215,36 @@ shadow='ledger'
 delivery_timeout_ms=2500
 "#,
     )
+    .unwrap()
+}
+
+async fn exercise_slow_ledger(journal_format: Journal) {
+    let applied_legacy = matches!(journal_format, Journal::Applied | Journal::Unconfirmed);
+    let temp = Temp::new();
+    let dir = &temp.0;
+    let issue = issue_credentials(&temp);
+    issue(TARGET);
+    issue(SOURCE);
+    let operator = issue("operator.test");
+    let observer = RemoteActorSystem::new(
+        RemoteConfig::tcp("observer.test", None).with_mtls(issue("observer.test"), []),
+        Arc::new(Empty),
+    )
     .unwrap();
+    let (mut target_proc, target_addr) = start_ledger_node(dir).await;
+    let (mut source_proc, source_addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
+    let client = RemoteActorSystem::new(
+        RemoteConfig::tcp("operator.test", None).with_mtls(operator, []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    for addr in [&source_addr, &target_addr] {
+        client.connect(addr).await.unwrap();
+    }
+    observer.start().await.unwrap();
+    observer.connect(&target_addr).await.unwrap();
+    let manifest = ledger_manifest();
     let state = deploy_and_observe(&client, &manifest, &[SOURCE, TARGET, TARGET]).await;
     let journal = dir.join("journal");
     fs::create_dir(&journal).unwrap();

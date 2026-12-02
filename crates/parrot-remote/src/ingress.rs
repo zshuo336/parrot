@@ -419,7 +419,7 @@ pub struct Ingress {
     pub local: Arc<dyn LocalLookup>,
     mirrors: crate::mirror::WireMirrorRegistry,
     mirror_control: crate::mirror_control::MirrorControlStore,
-    mirror_targets: crate::mirror_control::target::Targets,
+    pub(crate) mirror_targets: crate::mirror_control::target::Targets,
     pub callbacks: Arc<CallbackRegistry>,
     trace_recorder: crate::trace_attachment::TraceRecorderSlot,
     /// Remote cache keys include authenticated authority identity.

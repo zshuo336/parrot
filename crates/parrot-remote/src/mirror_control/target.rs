@@ -45,7 +45,7 @@ pub struct MirrorTarget {
 impl MirrorTarget {
     pub(super) fn validate(&self) -> Result<(), String> {
         parrot_config::endpoint::validate_node_id(&self.source).map_err(|e| e.to_string())?;
-        if self.source == self.address.node || self.source_session.sequence == 0 {
+        if self.source_session.sequence == 0 {
             return Err("invalid mirror source identity".into());
         }
         crate::mirror::instance_shadow(&self.address)
@@ -190,19 +190,50 @@ impl Targets {
         message: &crate::component_instance::InstanceMessage<'_>,
     ) -> Option<OwnedSemaphorePermit> {
         let state = self.state.lock().unwrap();
-        let entry = state.bindings.get(&id.sequence)?;
-        let address = &entry.target.address;
-        if state.closed
-            || id.incarnation != self.incarnation
-            || entry.closing
-            || source != entry.target.source
-            || path != address.path
-            || message.component != address.component
-            || message.generation != address.generation
+        let entry = self.open_binding(&state, id)?;
+        let target = &entry.target;
+        if source == target.address.node
+            || source != target.source
+            || path != target.address.path
+            || message.component != target.address.component
+            || message.generation != target.address.generation
         {
             return None;
         }
         entry.admissions.clone().try_acquire_owned().ok()
+    }
+
+    pub fn admit_local(
+        &self,
+        id: MirrorSessionId,
+        address: &ComponentAddress,
+    ) -> Option<OwnedSemaphorePermit> {
+        let state = self.state.lock().unwrap();
+        self.local_binding(&state, id, address)?
+            .admissions
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+
+    pub fn has_local_binding(&self, id: MirrorSessionId, address: &ComponentAddress) -> bool {
+        let state = self.state.lock().unwrap();
+        self.local_binding(&state, id, address).is_some()
+    }
+
+    fn local_binding<'a>(
+        &self,
+        state: &'a State,
+        id: MirrorSessionId,
+        address: &ComponentAddress,
+    ) -> Option<&'a Binding> {
+        self.open_binding(state, id)
+            .filter(|entry| entry.target.source == address.node && entry.target.address == *address)
+    }
+
+    fn open_binding<'a>(&self, state: &'a State, id: MirrorSessionId) -> Option<&'a Binding> {
+        let entry = state.bindings.get(&id.sequence)?;
+        (!state.closed && id.incarnation == self.incarnation && !entry.closing).then_some(entry)
     }
 
     pub async fn retire(
@@ -333,6 +364,37 @@ mod tests {
         assert!(admit().is_none());
         assert_eq!(local.waits.load(Ordering::SeqCst), 1);
     }
+    #[tokio::test]
+    async fn colocated_binding_admits_only_its_local_instance() {
+        let targets = Targets::default();
+        let local = Mailbox::default();
+        let mut binding = target();
+        binding.source.clone_from(&binding.address.node);
+        let slot = targets.candidate().unwrap().session();
+        targets.bind(slot, binding.clone(), &local).unwrap();
+        let original = &binding.address;
+        let message = crate::component_instance::InstanceMessage {
+            generation: original.generation,
+            component: &original.component,
+            key: "work",
+            payload: &[],
+        };
+        assert!(targets
+            .admit(slot, &binding.source, &original.path, &message)
+            .is_none());
+        let mut replaced = original.clone();
+        replaced.generation[0] ^= 1;
+        assert!(targets.admit_local(slot, &replaced).is_none());
+        let permit = targets.admit_local(slot, original).unwrap();
+        let mut close = Box::pin(targets.retire(slot, &binding));
+        assert!(futures::poll!(&mut close).is_pending());
+        assert!(targets.admit_local(slot, original).is_none());
+        drop(permit);
+        local.done.notify_one();
+        close.await.unwrap();
+        assert!(targets.admit_local(slot, original).is_none());
+    }
+
     #[tokio::test]
     async fn close_before_bind_consumes_only_the_requested_slot() {
         let targets = Targets::default();

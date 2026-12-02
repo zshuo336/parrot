@@ -26,6 +26,9 @@ mod descendants;
 #[path = "wasm_admin/manifest_wiring.rs"]
 mod manifest_wiring;
 #[cfg(unix)]
+#[path = "wasm_admin/mirror_colocated.rs"]
+mod mirror_colocated;
+#[cfg(unix)]
 #[path = "wasm_admin/mirror_generation.rs"]
 mod mirror_generation;
 #[cfg(unix)]
