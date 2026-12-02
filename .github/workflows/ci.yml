@@ -751,6 +751,8 @@ jobs:
           cargo install wasm-tools --version 1.261.0 --locked
       - name: Python, Erlang and component business contracts
         run: make check-py check-erl test-app-polyglot test-crawler-app test-crawler-business test-crawler-manifest
+      - name: Crawler direct and registry launcher contracts
+        run: python3 apps/crawler-lab/tests/run_launcher_integration.py
       - name: Generic CLI startup signal and retirement contracts
         run: CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py --output /tmp/parrot-cli-shutdown
       - name: Retain generic CLI startup signal evidence
