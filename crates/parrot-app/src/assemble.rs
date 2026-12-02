@@ -112,7 +112,16 @@ impl ApplicationAdmission {
     pub fn is_open(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire)
     }
-    fn close(&self) {
+    pub(crate) fn component_ref(
+        &self,
+        actor: std::sync::Arc<dyn parrot_api::address::ActorRef>,
+    ) -> BoxedActorRef {
+        Box::new(crate::wiring::WiredRef::owned_component(
+            actor,
+            self.0.clone(),
+        ))
+    }
+    pub(crate) fn close(&self) {
         self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
@@ -317,6 +326,18 @@ impl AssemblingContext {
         manifest: &AppManifest,
         cfg: &parrot_config::ParrotConfig,
     ) -> Result<(), DeployError> {
+        self.assemble_with_admission(plan, deployer, manifest, cfg, ApplicationAdmission::open())
+            .await
+    }
+
+    pub(crate) async fn assemble_with_admission(
+        &mut self,
+        plan: &Plan,
+        deployer: &LocalDeployer<'_>,
+        manifest: &AppManifest,
+        cfg: &parrot_config::ParrotConfig,
+        admission: ApplicationAdmission,
+    ) -> Result<(), DeployError> {
         if !self.started.is_empty() || self.mirror_group.is_some() {
             return Err(DeployError::Engine(
                 "context is already assembled; teardown before reusing it".into(),
@@ -344,7 +365,7 @@ impl AssemblingContext {
             ));
         }
         aggregate(self.close_wires())?;
-        self.admission = ApplicationAdmission::open();
+        self.admission = admission;
         self.wire_admission = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if self.hooks_timeout.is_zero()
             || tokio::time::Instant::now()
@@ -858,12 +879,7 @@ impl AssemblingContext {
             actors.into_iter().map(std::sync::Arc::from).collect();
         let public = owned
             .iter()
-            .map(|actor| {
-                Box::new(crate::wiring::WiredRef::owned_component(
-                    actor.clone(),
-                    self.admission.0.clone(),
-                )) as BoxedActorRef
-            })
+            .map(|actor| self.admission.component_ref(actor.clone()))
             .collect();
         self.registry.insert(name.to_owned(), owned);
         self.public_refs.insert(name.to_owned(), public);

@@ -11,7 +11,7 @@ use parrot_api::{
     errors::ActorError,
     types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
 };
-use parrot_remote::durable::{DurableReceiver, TransactionalInbox};
+use parrot_remote::durable::{DurableEnvelope, DurableReceiver, InboxError, TransactionalInbox};
 use std::{
     collections::{hash_map::Entry, HashMap},
     sync::{Arc, Mutex, OnceLock},
@@ -19,8 +19,23 @@ use std::{
 
 #[cfg(feature = "postgres")]
 mod postgres;
+#[cfg(test)]
+mod admission_tests;
 
 type Slot = Arc<OnceLock<Arc<dyn DurableReceiver>>>;
+struct ApplicationReceiver {
+    admission: crate::assemble::ApplicationAdmission,
+    receiver: Arc<dyn DurableReceiver>,
+}
+#[async_trait::async_trait]
+impl DurableReceiver for ApplicationReceiver {
+    async fn receive(&self, message: DurableEnvelope) -> Result<(), InboxError> {
+        if !self.admission.is_open() {
+            return Err(InboxError::Closed);
+        }
+        self.receiver.receive(message).await
+    }
+}
 #[derive(Default)]
 pub(super) struct Routes(Mutex<HashMap<String, Slot>>);
 impl Routes {
@@ -111,7 +126,13 @@ pub(super) async fn spawn(
         )
         .await
         .map_err(|e| DeployError::Engine(e.to_string()))?;
-    slot.get_or_init(|| handle);
+    slot.get_or_init(|| match &routes.host_admission {
+        Some(admission) => Arc::new(ApplicationReceiver {
+            admission: admission.clone(),
+            receiver: handle,
+        }),
+        None => handle,
+    });
     Ok(Box::new(actor))
 }
 

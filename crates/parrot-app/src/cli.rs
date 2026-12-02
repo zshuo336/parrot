@@ -1,6 +1,6 @@
 //! Application runner: validate/resolve first, then build and own host resources.
 use crate::{
-    assemble::{effective_config, AssemblingContext, LocalDeployer},
+    assemble::{effective_config, ApplicationAdmission, AssemblingContext, LocalDeployer},
     host::{
         ApplicationLookup, GatewayProcessBudget, GatewayRoutes, ProcessGatewayFactory,
         ThreadPropsSpawner,
@@ -448,7 +448,8 @@ async fn cmd_run(
         remote_config = remote_config.with_capture(recording.capture());
     }
     let thread = ThreadActorSystem::shared(ThreadActorSystemConfig::from_resolved(&resolved));
-    let routes = Arc::new(GatewayRoutes::default());
+    let admission = ApplicationAdmission::open();
+    let routes = Arc::new(GatewayRoutes::for_run(admission.clone()));
     let remote = match RemoteActorSystem::new(
         remote_config,
         Arc::new(ApplicationLookup {
@@ -561,7 +562,7 @@ async fn cmd_run(
                 result = async {
             let startup = async {
                 remote.start().await?;
-                context.assemble(&plan, &deployer, &manifest, &base).await?;
+                context.assemble_with_admission(&plan, &deployer, &manifest, &base, admission.clone()).await?;
                 if replay.is_none() {
                     let endpoint = if resolved.remote.node.scheme == "mem" {
                         format!("mem://{}", remote.config.node_id)
@@ -593,6 +594,7 @@ async fn cmd_run(
             }
         } => result,
     };
+    admission.close();
     let mut errors = Vec::new();
     if let Err(error) = result {
         errors.push(error.to_string());

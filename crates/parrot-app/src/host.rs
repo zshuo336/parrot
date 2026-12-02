@@ -541,8 +541,24 @@ impl LocalLookup for HostLookup {
 /// Exact application paths published by successfully deployed gateways.
 #[derive(Default)]
 pub struct GatewayRoutes {
+    // A standalone CLI owns its entire listener. Embedded hosts can share
+    // routes across independent assemblies and gate each gateway separately.
+    host_admission: Option<ApplicationAdmission>,
     forwarding: std::sync::RwLock<std::collections::HashMap<String, GatewayRoute>>,
     inboxes: inbox::Routes,
+}
+impl GatewayRoutes {
+    pub(crate) fn for_run(admission: ApplicationAdmission) -> Self {
+        Self {
+            host_admission: Some(admission),
+            ..Self::default()
+        }
+    }
+    fn host_open(&self) -> bool {
+        self.host_admission
+            .as_ref()
+            .is_none_or(ApplicationAdmission::is_open)
+    }
 }
 struct GatewayRoute {
     target: String,
@@ -557,13 +573,19 @@ pub struct ApplicationLookup {
 #[async_trait::async_trait]
 impl LocalLookup for ApplicationLookup {
     async fn lookup(&self, path: &str) -> Option<BoxedActorRef> {
-        HostLookup {
-            ts: self.ts.clone(),
+        if !self.routes.host_open() {
+            return None;
         }
-        .lookup(path)
-        .await
+        let actor = self.ts.get_actor_ref(path)?;
+        Some(match &self.routes.host_admission {
+            Some(admission) => admission.component_ref(Arc::new(ArcActorRef(actor))),
+            None => shared_actor_ref(actor),
+        })
     }
     fn forwarding_target(&self, path: &str) -> Option<String> {
+        if !self.routes.host_open() {
+            return None;
+        }
         self.routes
             .forwarding
             .read()
@@ -576,7 +598,11 @@ impl LocalLookup for ApplicationLookup {
         &self,
         path: &str,
     ) -> Option<Arc<dyn parrot_remote::durable::DurableReceiver>> {
-        self.routes.inboxes.get(path)
+        if self.routes.host_open() {
+            self.routes.inboxes.get(path)
+        } else {
+            None
+        }
     }
 }
 

@@ -924,9 +924,17 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
     let peer_fixture = ProcessFixture::new();
     let mut peer = ledger_component(&peer_fixture, 1);
     peer.name = "other".into();
+    let mut inbox_manifest =
+        AppManifest::from_toml(include_str!("../examples/transactional-inbox.app.toml")).unwrap();
+    let mut orders = inbox_manifest.components.remove(0);
+    orders.config.as_mut().unwrap().insert(
+        "directory".into(),
+        fixture.0.join("orders").to_str().unwrap().into(),
+    );
     let mut ledger = ledger_component(&fixture, 1);
     ledger.deps.push(peer.name.clone());
-    app.components = vec![peer, ledger];
+    ledger.deps.push(orders.name.clone());
+    app.components = vec![orders, peer, ledger];
     let mut child = fixture
         .command()
         .args(["run", "--manifest"])
@@ -952,6 +960,16 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
         .remote_ref("parrot://app-host/user/ledger-0")
         .unwrap();
     let peer = client.remote_ref("parrot://app-host/user/other-0").unwrap();
+    let native = client.remote_ref("parrot://app-host/user/orders").unwrap();
+    let probe_native =
+        || native.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
+    assert_eq!(
+        probe_native()
+            .await
+            .unwrap()
+            .downcast_ref::<ParrotAppHook>(),
+        Some(&ParrotAppHook(0))
+    );
     let probe_peer =
         || peer.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
     assert_eq!(
@@ -992,6 +1010,13 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
         }
     }
     let error = probe().await.unwrap_err();
+    assert!(
+        matches!(
+            probe_native().await,
+            Err(parrot_api::errors::ActorError::ActorNotFound(_))
+        ),
+        "native dependency accepted a new request while JVM drain was pending"
+    );
     let peer_error = probe_peer()
         .await
         .expect_err("dependency still accepted work while its dependent was draining");
@@ -1023,6 +1048,15 @@ async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
         matches!(late_error, parrot_api::errors::ActorError::ActorNotFound(_)),
         "{late_error}"
     );
+    let fresh_native = late_client
+        .remote_ref("parrot://app-host/user/orders")
+        .unwrap();
+    assert!(matches!(
+        fresh_native
+            .send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)))
+            .await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
     assert!(
         child.try_wait().unwrap().is_none(),
         "host exited with an accepted write outstanding"
