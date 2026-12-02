@@ -1007,7 +1007,8 @@ impl RemoteActorSystem {
         // K1/S1：成员表挂系统（钩子合并 + 驱动读取同一实例）
         let membership = Arc::new(tokio::sync::Mutex::new(crate::swim::Membership::new(0)));
         let metrics = Arc::new(crate::metrics::TransportMetrics::default());
-        let admission = crate::transport::ConnectionAdmission::new(knobs);
+        let mut admission = crate::transport::ConnectionAdmission::new(knobs);
+        admission.system_tell_window = true;
         let transport: Box<dyn OwnedTransport> = match config.scheme {
             "mem" => Box::new(
                 crate::transport::memory::MemoryTransport::new(

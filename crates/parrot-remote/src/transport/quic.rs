@@ -55,7 +55,6 @@ impl Drop for QuicTransport {
         // Explicitly close Quinn endpoints as well as cancelling Parrot's
         // drivers; external signal/sender clones must not extend IO ownership.
         self.close();
-        self.stop_drivers.cancel();
     }
 }
 
@@ -392,20 +391,13 @@ impl Transport for QuicTransport {
             }
         }
         let _ = cleanup.call(|| self.runtime_tasks.close());
+        self.stop_drivers.cancel();
     }
 
     async fn shutdown(&self) {
         self.close();
         self.tasks.wait().await;
-        // Parrot has retired application I/O. Give Quinn time to transmit
-        // CONNECTION_CLOSE, then release drivers still waiting on peer timers.
-        if tokio::time::timeout(std::time::Duration::from_secs(1), self.runtime_tasks.wait())
-            .await
-            .is_err()
-        {
-            self.stop_drivers.cancel();
-            self.runtime_tasks.wait().await;
-        }
+        self.runtime_tasks.wait().await;
     }
 
     fn scheme(&self) -> &'static str {
@@ -432,7 +424,12 @@ impl quinn::Runtime for OwnedRuntime {
         self.0.spawn(async move {
             tokio::select! {
                 biased;
-                _ = stop.cancelled() => (),
+                // Poll Quinn while the endpoint transmits CONNECTION_CLOSE.
+                // Bound the drain even when Drop is the only shutdown signal.
+                _ = async {
+                    stop.cancelled().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                } => (),
                 _ = future => (),
             }
         });

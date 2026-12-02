@@ -2254,24 +2254,24 @@ impl Ingress {
             Actor(parrot_api::types::BoxedActorRef),
             Wire(crate::component_instance::WireTarget),
         }
-        let target = unwind::run(&cleanup, || {
-            Box::pin(async {
-                match &binding {
-                    Some(m) if path.starts_with("/wiring/") => self
-                        .local
-                        .lookup_wire_target(m.component, m.generation, path)
-                        .await
-                        .map(Destination::Wire),
-                    Some(m) => self
-                        .local
-                        .lookup_component(m.component, m.generation, path)
-                        .await
-                        .map(Destination::Actor),
-                    None => self.local.lookup(path).await.map(Destination::Actor),
-                }
+        // Poll and drop the lookup future independently, before mapping the
+        // returned reference. A wrapper awaiting it could unwind through both.
+        let target = match &binding {
+            Some(m) if path.starts_with("/wiring/") => unwind::run(&cleanup, || {
+                self.local
+                    .lookup_wire_target(m.component, m.generation, path)
             })
-        })
-        .await;
+            .await
+            .map(|target| target.map(Destination::Wire)),
+            Some(m) => unwind::run(&cleanup, || {
+                self.local.lookup_component(m.component, m.generation, path)
+            })
+            .await
+            .map(|target| target.map(Destination::Actor)),
+            None => unwind::run(&cleanup, || self.local.lookup(path))
+                .await
+                .map(|target| target.map(Destination::Actor)),
+        };
         let target = match target {
             Ok(Some(target)) => target,
             Ok(None) => {
@@ -3216,8 +3216,30 @@ impl Ingress {
     /// 重排任务冷启动：首帧 seq=N>1（切换后直连新流）→ 缓冲等 250ms——
     /// 超时放行 N。Wire 1.0 未带原始发送方/会话标识，当前不能保证
     /// hub/直连切换的端到端 FIFO；等待窗口不能替代此保证。
-    /// 背压：bounded channel 满则 dispatch 挂起 → 读循环挂起（RC8 贯通）。
-    async fn on_tell(self: &Arc<Self>, frame: Frame, back: &FrameSender, from_node: &str) {
+    /// 协商接收窗口的直连 TELL 在实际投递退出后归还额度；等待期间连接可继续处理心跳及 ASK。
+    async fn on_tell(self: &Arc<Self>, mut frame: Frame, back: &FrameSender, from_node: &str) {
+        let credit = if frame.header.flags & crate::frame::flags::TELL_WINDOW != 0 {
+            let Some(window) = &back.tell_window else {
+                back.close();
+                return;
+            };
+            let Ok(body) = frame.validate_size(back.max_frame_len()) else {
+                back.close();
+                return;
+            };
+            if self.is_remote_target(&frame.path) {
+                back.close();
+                return;
+            }
+            let Some(credit) = window.accept(body + 4) else {
+                back.close();
+                return;
+            };
+            frame.header.flags &= !crate::frame::flags::TELL_WINDOW;
+            Some(credit)
+        } else {
+            None
+        };
         // Instance calls require a correlated terminal result. Ordinary TELL
         // may otherwise enter the reorder, alias or relay paths.
         if matches!(
@@ -3267,6 +3289,7 @@ impl Ingress {
             return;
         };
         pending.direct_source = authenticated;
+        pending.credit = credit;
         loop {
             let Some(tx) = self.reorder_tx_of(from_node) else {
                 self.reject_reorder(back, None);
@@ -3292,6 +3315,7 @@ impl Ingress {
         Some(ReorderPending {
             frame,
             permit,
+            credit: None,
             direct_source: false,
         })
     }
@@ -3548,6 +3572,7 @@ impl Ingress {
             mut frame,
             permit,
             direct_source,
+            credit,
         } = pending;
         if frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0 {
             frame.header.flags &= !crate::frame::flags::DIRECT_SERIAL;
@@ -3561,6 +3586,7 @@ impl Ingress {
         )
         .await;
         drop(permit);
+        drop(credit);
     }
 
     async fn tell_deliver_or_relay(&self, frame: Frame, back: &FrameSender) {

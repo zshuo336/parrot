@@ -32,6 +32,7 @@ pub mod tlv_tag {
     pub const COMPONENT_RECEIPTS: u8 = 14;
     pub const INSTANCE_SHADOW: u8 = 15;
     pub const LEGACY_MIRROR_CONFIRMATION: u8 = 16;
+    pub const TELL_WINDOW: u8 = 17;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -318,7 +319,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::LEGACY_MIRROR_CONFIRMATION as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::TELL_WINDOW as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -391,6 +392,7 @@ pub(crate) fn offer_legacy_mirror_confirmation(buf: &mut BytesMut) {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Extensions {
+    pub tell_window: Option<crate::transport::tell_window::Limits>,
     pub legacy_mirror_confirmation: bool,
     pub instance_shadow: bool,
     pub component_receipts: bool,
@@ -403,6 +405,7 @@ pub(crate) struct Extensions {
 impl Extensions {
     fn decode(tlvs: &TlvFields<'_>, common: &HandshakeBody) -> Result<Self, HandshakeError> {
         Ok(Self {
+            tell_window: decode_tell_window(tlvs)?,
             component_receipts: version_one(tlvs, tlv_tag::COMPONENT_RECEIPTS)?,
             instance_shadow: version_one(tlvs, tlv_tag::INSTANCE_SHADOW)?,
             legacy_mirror_confirmation: version_one(tlvs, tlv_tag::LEGACY_MIRROR_CONFIRMATION)?,
@@ -420,6 +423,36 @@ fn version_one(tlvs: &TlvFields<'_>, tag: u8) -> Result<bool, HandshakeError> {
         Some([1]) => Ok(true),
         _ => Err(HandshakeError::InvalidValue(tag)),
     }
+}
+
+pub(crate) fn offer_tell_window(buf: &mut BytesMut, limits: crate::transport::tell_window::Limits) {
+    buf.put_slice(&[tlv_tag::TELL_WINDOW, 9, 0, 1]);
+    buf.put_u32_le(limits.frames);
+    buf.put_u32_le(limits.bytes);
+}
+
+fn decode_tell_window(
+    tlvs: &TlvFields<'_>,
+) -> Result<Option<crate::transport::tell_window::Limits>, HandshakeError> {
+    let tag = tlv_tag::TELL_WINDOW;
+    let Some(data) = take_one(tlvs, tag)? else {
+        return Ok(None);
+    };
+    if data.len() != 9 || data[0] != 1 {
+        return Err(HandshakeError::InvalidValue(tag));
+    }
+    let frames = u32::from_le_bytes(data[1..5].try_into().unwrap());
+    let bytes = u32::from_le_bytes(data[5..9].try_into().unwrap());
+    if !(1..=32).contains(&frames)
+        || bytes == 0
+        || bytes as usize > tokio::sync::Semaphore::MAX_PERMITS
+    {
+        return Err(HandshakeError::InvalidValue(tag));
+    }
+    Ok(Some(crate::transport::tell_window::Limits {
+        frames,
+        bytes,
+    }))
 }
 
 fn decode_common(tlvs: &TlvFields<'_>) -> Result<HandshakeBody, HandshakeError> {

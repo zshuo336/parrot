@@ -344,6 +344,17 @@ impl RemoteActorRef {
                     frame = sender
                         .trace_request(frame)
                         .map_err(|error| error.to_actor_error())?;
+                    let peer = sender.known_node_id().unwrap_or(&self.node_id);
+                    let direct = crate::ingress::target_node(&frame.path)
+                        .is_none_or(|target| target == peer);
+                    let credit = if direct {
+                        sender
+                            .reserve_tell_window(&frame)
+                            .await
+                            .map_err(|error| error.to_actor_error())?
+                    } else {
+                        None
+                    };
                     let permit = sender
                         .reserve(&frame)
                         .await
@@ -351,21 +362,17 @@ impl RemoteActorRef {
                     if actor.as_ref().is_some_and(|sender| sender.is_retired()) {
                         return Err(ActorError::Stopped);
                     }
-                    let peer = sender.known_node_id().unwrap_or(&self.node_id);
                     // Relayed Wire 1 TELL bypasses the direct receiver's
                     // reorder stream at every hop. Keep that stream contiguous.
-                    if crate::ingress::target_node(&frame.path).is_none_or(|target| target == peer)
-                    {
-                        let serial = self
-                            .inner
-                            .seq_counters
-                            .lock()
-                            .unwrap()
-                            .next_wire(peer, sender.direct_serial)
-                            .ok_or_else(|| {
-                                ErrCode::Overloaded
-                                    .to_actor_error("no safe direct sequence available".into())
-                            })?;
+                    if direct {
+                        let mut sequences = self.inner.seq_counters.lock().unwrap();
+                        let serial =
+                            sequences
+                                .next_wire(peer, sender.direct_serial)
+                                .ok_or_else(|| {
+                                    ErrCode::Overloaded
+                                        .to_actor_error("no safe direct sequence available".into())
+                                })?;
                         match u32::try_from(serial) {
                             Ok(narrow) => frame.header.seq = narrow,
                             Err(_) => {
@@ -373,6 +380,13 @@ impl RemoteActorRef {
                                 frame.header.seq = 1;
                                 frame.header.correlation_id = serial;
                             }
+                        }
+                        if let Some(credit) = credit {
+                            frame.header.flags |= crate::frame::flags::TELL_WINDOW;
+                            credit.publish();
+                            // The managed physical writer sees concurrent publications in serial order.
+                            permit.send(frame);
+                            return Ok(());
                         }
                     }
                     permit.send(frame);

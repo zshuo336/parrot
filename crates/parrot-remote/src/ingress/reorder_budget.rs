@@ -30,6 +30,7 @@ pub(super) struct Permit {
 
 #[derive(Debug)]
 pub(super) struct Pending {
+    pub credit: Option<crate::transport::tell_window::ReturnCredit>,
     pub frame: Frame,
     pub permit: Permit,
     /// The registered source matched the direct mTLS connection at admission.

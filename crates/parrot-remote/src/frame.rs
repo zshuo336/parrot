@@ -48,6 +48,7 @@ pub mod frame_type {
     pub const HANDSHAKE_ACK: u8 = 0x02;
     pub const HEARTBEAT: u8 = 0x03;
     pub const HEARTBEAT_ACK: u8 = 0x04;
+    pub const TELL_CREDIT: u8 = 0x05;
     pub const ASK: u8 = 0x10;
     pub const REPLY: u8 = 0x11;
     pub const REPLY_ERR: u8 = 0x12;
@@ -78,6 +79,7 @@ pub mod flags {
     pub const ACTOR_ORIGIN: u16 = 1 << 8;
     /// Negotiated ordinary direct TELL serial in the otherwise unused correlation field.
     pub const DIRECT_SERIAL: u16 = 1 << 9;
+    pub const TELL_WINDOW: u16 = 1 << 10;
 }
 
 /// 端到端序列号哨兵：0 = 本帧不参与重排（旧实现/异构网关发的帧——
@@ -555,6 +557,7 @@ impl Frame {
                 | frame_type::HANDSHAKE_ACK
                 | frame_type::HEARTBEAT
                 | frame_type::HEARTBEAT_ACK
+                | frame_type::TELL_CREDIT
                 | frame_type::ASK
                 | frame_type::REPLY
                 | frame_type::REPLY_ERR
@@ -735,14 +738,33 @@ impl Frame {
             | flags::TRACE_CONTEXT
             | flags::MIRROR_SHADOW
             | flags::ACTOR_ORIGIN
-            | flags::DIRECT_SERIAL;
+            | flags::DIRECT_SERIAL
+            | flags::TELL_WINDOW;
+        if self.header.flags & flags::TELL_WINDOW != 0
+            && (self.header.frame_type != frame_type::TELL
+                || self.header.hop_count != 0
+                || self.header.seq == SEQ_NONE
+                || self.header.flags
+                    & !(flags::TELL_WINDOW
+                        | flags::DIRECT_SERIAL
+                        | flags::URGENT
+                        | flags::TRACE_CONTEXT)
+                    != 0)
+        {
+            return Err(FrameError::UnsupportedFlags {
+                flags: self.header.flags,
+            });
+        }
         if self.header.flags & flags::DIRECT_SERIAL != 0
             && (self.header.frame_type != frame_type::TELL
                 || self.header.hop_count != 0
                 || self.header.seq != 1
                 || !(u64::from(u32::MAX) + 1..u64::MAX).contains(&self.header.correlation_id)
                 || self.header.flags
-                    & !(flags::DIRECT_SERIAL | flags::URGENT | flags::TRACE_CONTEXT)
+                    & !(flags::DIRECT_SERIAL
+                        | flags::URGENT
+                        | flags::TRACE_CONTEXT
+                        | flags::TELL_WINDOW)
                     != 0)
         {
             return Err(FrameError::UnsupportedFlags {

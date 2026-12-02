@@ -15,6 +15,7 @@ use frame_reader::FrameReader;
 mod heartbeat_rtt;
 mod lifecycle;
 mod outbound_queue;
+pub(crate) mod tell_window;
 use outbound_queue::{Budget as OutboundBudget, Queued, Writer};
 #[cfg(test)]
 mod notification_contracts;
@@ -54,6 +55,7 @@ pub struct FrameSender {
     pub(crate) send_actor_origin: bool,
     pub(crate) receive_actor_origin: bool,
     pub(crate) direct_serial: bool,
+    pub(crate) tell_window: Option<Arc<tell_window::Window>>,
     pub(crate) component_receipts: bool,
     pub(crate) instance_shadow: bool,
     pub(crate) legacy_mirror_confirmation: bool,
@@ -125,6 +127,7 @@ impl FrameSender {
             send_actor_origin: false,
             receive_actor_origin: false,
             direct_serial: false,
+            tell_window: None,
             component_receipts: false,
             instance_shadow: false,
             legacy_mirror_confirmation: false,
@@ -216,6 +219,24 @@ impl FrameSender {
 
     pub(crate) fn max_frame_len(&self) -> u32 {
         self.max_frame_len
+    }
+
+    pub(crate) async fn reserve_tell_window(
+        &self,
+        frame: &Frame,
+    ) -> Result<Option<tell_window::Reservation<'_>>, RemoteError> {
+        let Some(window) = &self.tell_window else {
+            return Ok(None);
+        };
+        let size = frame.validate_size(self.max_frame_len)? + 4;
+        lifecycle::notify_safely(async {
+            tokio::select! {
+                biased;
+                _ = self.closed_inner() => Err(RemoteError::Transport("TELL window closed".into())),
+                result = window.reserve(size) => result.map(Some),
+            }
+        })
+        .await
     }
 
     pub(crate) fn supports_receptionist_segments(&self) -> bool {
@@ -332,6 +353,14 @@ impl FrameSender {
     }
 
     fn check_member_features(&self, frame: &Frame) -> Result<(), RemoteError> {
+        if (frame.header.flags & crate::frame::flags::TELL_WINDOW != 0
+            || frame.header.frame_type == frame_type::TELL_CREDIT)
+            && self.tell_window.is_none()
+        {
+            return Err(RemoteError::Transport(
+                "TELL window was not negotiated".into(),
+            ));
+        }
         if frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0 && !self.direct_serial {
             return Err(FrameError::UnsupportedFlags {
                 flags: frame.header.flags,
@@ -867,6 +896,9 @@ where
     let (tx, rx) = mpsc::channel::<Queued>(knobs.outbound_queue);
 
     // ---- 握手阶段 ----
+    let local_window = owner
+        .filter(|o| o.admission.system_tell_window)
+        .map(|_| tell_window::Limits::configured(knobs));
     let handshake = async {
         let mtls = peer.authentication() == crate::PeerAuthentication::MutualTls;
         let requests_origin =
@@ -887,6 +919,9 @@ where
                     .encode_tlv(&mut body)
                     .map_err(|e| RemoteError::Handshake(format!("local encode: {e}")))?;
                 let receive_origin = peer.expected_node().is_some_and(requests_origin);
+                if let Some(window) = local_window {
+                    crate::handshake::offer_tell_window(&mut body, window);
+                }
                 if let Some(replicas) = replicas {
                     replicas.encode(&mut body);
                 }
@@ -994,6 +1029,9 @@ where
                 if extensions.direct_serial && owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                 }
+                if let (Some(local), Some(_)) = (local_window, extensions.tell_window) {
+                    crate::handshake::offer_tell_window(&mut body, local);
+                }
                 if extensions.component_receipts && mtls && owner.is_some() {
                     crate::handshake::offer_component_receipts(&mut body);
                 }
@@ -1040,6 +1078,7 @@ where
             mtls && extensions.actor_origin,
             receive_origin,
             extensions.direct_serial && owner.is_some(),
+            local_window.zip(extensions.tell_window),
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
             extensions.legacy_mirror_confirmation && mtls && owner.is_some(),
@@ -1053,6 +1092,7 @@ where
         send_origin,
         receive_origin,
         direct_serial,
+        tell_window,
         component_receipts,
         instance_shadow,
         legacy_mirror_confirmation,
@@ -1096,6 +1136,8 @@ where
     back_sender.send_actor_origin = send_origin;
     back_sender.receive_actor_origin = receive_origin;
     back_sender.direct_serial = direct_serial;
+    back_sender.tell_window =
+        tell_window.map(|(local, peer)| Arc::new(tell_window::Window::new(local, peer)));
     back_sender.component_receipts = component_receipts;
     back_sender.instance_shadow = instance_shadow;
     back_sender.legacy_mirror_confirmation = legacy_mirror_confirmation;
@@ -1183,6 +1225,22 @@ where
                         Some("unsupported payload flags")
                     } else {
                         match frame.header.frame_type {
+                            frame_type::TELL_CREDIT => {
+                                let id = frame.header.correlation_id;
+                                if frame.header.flags == 0
+                                    && frame.header.seq == 0
+                                    && frame.header.hop_count == 0
+                                    && frame.path.is_empty()
+                                    && frame.type_key.is_empty()
+                                    && frame.payload.is_empty()
+                                    && back_sender.tell_window.as_ref().is_some_and(|window| {
+                                        window.acknowledge((id >> 32) as u32, id as u32)
+                                    })
+                                {
+                                    continue;
+                                }
+                                Some("invalid TELL credit")
+                            }
                             frame_type::HEARTBEAT => {
                                 ack_cid.store(
                                     frame.header.correlation_id,
@@ -1231,6 +1289,12 @@ where
                     match inbound.try_send((frame, back_sender.clone(), from_node.clone())) {
                         Ok(()) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Full((frame, back, _))) => {
+                            if frame.header.flags & crate::frame::flags::TELL_WINDOW != 0 {
+                                // No credit can be returned for a discarded frame.
+                                // Retire this link so waiting senders observe the refusal.
+                                back.close();
+                                return;
+                            }
                             tracing::warn!(
                                 node = %node_id_cb,
                                 "inbound dispatch queue full; dropping one application frame"
@@ -1295,6 +1359,12 @@ where
                                     Some(frame.into())
                                 }
                                 frame = batch.recv(&mut rx) => frame,
+                                credit = async {
+                                    match &back_sender.tell_window {
+                                        Some(window) => window.credit_frame().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => Some(credit.into()),
                             }
                         } => match frame {
                             Some(frame) => (frame, false),
