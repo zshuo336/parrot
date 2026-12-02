@@ -6,10 +6,10 @@ import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import io.netty.channel.socket.SocketChannel
 import io.netty.handler.ssl.{ClientAuth, SslContext, SslContextBuilder, SslHandler, SslProvider}
 import io.netty.util.AttributeKey
-import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
-import java.security.cert.{CertificateFactory, X509Certificate}
+import java.security.cert.X509Certificate
+import javax.net.ssl.X509TrustManager
 import javax.naming.ldap.LdapName
 import scala.jdk.CollectionConverters._
 import scala.util.Using
@@ -17,8 +17,16 @@ import scala.util.Using
 /** Immutable TLS contexts and authorization rules shared by a gateway's channels. */
 final class GatewayTls private (
     server: SslContext, client: SslContext, val expectedPeer: Option[String],
-    actors: Option[Map[String, Set[String]]], admins: Set[String]
+    actors: Option[Map[String, Set[String]]], admins: Set[String],
+    private[jvm] val node: String, private[jvm] val crls: GatewayTrust.Lists,
+    local: Vector[X509Certificate], trust: X509TrustManager
 ) {
+  private[jvm] def checkLocalUsage(outbound: Boolean): Unit = {
+    local.head.checkValidity()
+    if (outbound) trust.checkClientTrusted(local.toArray, local.head.getPublicKey.getAlgorithm)
+    else trust.checkServerTrusted(local.toArray, "UNKNOWN")
+  }
+
   private[jvm] def install(channel: SocketChannel, target: Option[(String, Int)]): Unit = {
     val ssl = target match {
       case Some((host, port)) =>
@@ -97,7 +105,7 @@ object GatewayTls {
 
   def fromEnvironment(node: String, env: Map[String, String] = sys.env): Option[GatewayTls] = {
     val options = Seq("PARROT_TLS_CA", "PARROT_TLS_CERT", "PARROT_TLS_KEY", "PARROT_TLS_PEER",
-      "PARROT_JVM_ACTOR_ACL", "PARROT_ADMIN_NODES")
+      "PARROT_JVM_ACTOR_ACL", "PARROT_ADMIN_NODES", "PARROT_TLS_REQUIRE_CRL")
     env.get("PARROT_SECURITY_MODE") match {
       case None | Some("insecure-development") =>
         require(!options.exists(env.contains), "JVM gateway security options require PARROT_SECURITY_MODE=mtls")
@@ -110,11 +118,8 @@ object GatewayTls {
           bytes
         }
         val ca = read("PARROT_TLS_CA")
-        require(!new String(ca, StandardCharsets.US_ASCII).contains("BEGIN X509 CRL"),
-          "JVM gateway does not yet support CA bundles with CRLs")
-        val chain = read("PARROT_TLS_CERT")
-        val leaf = CertificateFactory.getInstance("X.509")
-          .generateCertificate(new ByteArrayInputStream(chain)).asInstanceOf[X509Certificate]
+        val chain = GatewayTrust.chain(read("PARROT_TLS_CERT"))
+        val leaf = chain.head
         requireIdentity(leaf, node, 0)
         val peer = env.get("PARROT_TLS_PEER")
         require(peer.forall(validNode), "invalid expected TLS peer")
@@ -123,13 +128,21 @@ object GatewayTls {
           .map(_.split(",", -1).map(_.trim).toSet).getOrElse(Set.empty[String])
         require(admins.forall(validNode), "invalid administrator identity")
         val key = read("PARROT_TLS_KEY")
-        def stream(bytes: Array[Byte]) = new ByteArrayInputStream(bytes)
-        def build(builder: SslContextBuilder) = builder.sslProvider(SslProvider.JDK)
-          .protocols("TLSv1.3", "TLSv1.2").trustManager(stream(ca)).build()
-        try Some(new GatewayTls(
-          build(SslContextBuilder.forServer(stream(chain), stream(key)).clientAuth(ClientAuth.REQUIRE)),
-          build(SslContextBuilder.forClient().keyManager(stream(chain), stream(key))), peer, actors, admins))
-        finally java.util.Arrays.fill(key, 0.toByte)
+        try {
+          val (trust, crls) = GatewayTrust.load(ca, chain)
+          env.get("PARROT_TLS_REQUIRE_CRL") match {
+            case None | Some("false") => ()
+            case Some("true") => require(crls.nonEmpty, "required CRL missing from trust bundle")
+            case _ => throw new IllegalArgumentException("PARROT_TLS_REQUIRE_CRL expects true or false")
+          }
+          val privateKey = GatewayTrust.privateKey(key, leaf)
+          def build(builder: SslContextBuilder) = builder.sslProvider(SslProvider.JDK)
+            .protocols("TLSv1.3", "TLSv1.2").trustManager(trust).build()
+          Some(new GatewayTls(
+            build(SslContextBuilder.forServer(privateKey, chain: _*).clientAuth(ClientAuth.REQUIRE)),
+            build(SslContextBuilder.forClient().keyManager(privateKey, chain: _*)), peer, actors, admins, node, crls,
+            chain, trust.getTrustManagers.collectFirst { case manager: X509TrustManager => manager }.get))
+        } finally java.util.Arrays.fill(key, 0.toByte)
       case Some(_) => throw new IllegalArgumentException("unsupported JVM gateway security mode")
     }
   }

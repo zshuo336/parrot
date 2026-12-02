@@ -15,6 +15,28 @@ import scala.concurrent.duration._
   */
 object ParrotGatewayMain {
 
+  private def onReload(nodeId: String, ext: ParrotTransportExtension, sys: ActorSystem[_]): Unit = {
+    // Only the standalone Unix CLI owns process signals. Embedded transports
+    // use reloadTls directly and keep their host application's signal policy.
+    try {
+      val signal = new sun.misc.Signal("HUP")
+      val handler = new sun.misc.SignalHandler {
+        override def handle(ignored: sun.misc.Signal): Unit = synchronized {
+          try {
+            ext.reloadTls(GatewayTls.fromEnvironment(nodeId).get).join()
+            System.err.println("[parrot-jvm] mTLS credentials reloaded")
+          } catch { case scala.util.control.NonFatal(error) =>
+            System.err.println("[parrot-jvm] mTLS reload rejected: " + error.getMessage)
+          }
+        }
+      }
+      val previous = sun.misc.Signal.handle(signal, handler)
+      sys.whenTerminated.foreach(_ => sun.misc.Signal.handle(signal, previous))(scala.concurrent.ExecutionContext.parasitic)
+    } catch { case _: IllegalArgumentException =>
+      System.err.println("[parrot-jvm] SIGHUP unavailable for credential reload")
+    }
+  }
+
   def echoAny: Behavior[Any] = Behaviors.receiveMessage {
     case BridgeAsk(_, payload, replyTo) =>
       // 回包 type_key 用 Rust 注册的 reply 键（codec 按回包 key 解码）
@@ -53,6 +75,7 @@ object ParrotGatewayMain {
     // 等语义名；缺省 jvm-gw-1）
     val nodeId = args.find(_.startsWith("node=")).map(_.stripPrefix("node=")).getOrElse("jvm-gw-1")
     val tls = GatewayTls.fromEnvironment(nodeId)
+    tls.foreach(_.checkLocalUsage(outbound = parrotReg.isDefined))
     val idle = args
       .drop(1)
       .find(_.forall(_.isDigit))
@@ -77,6 +100,7 @@ object ParrotGatewayMain {
       // B5（DEV_09）：admin-v2 AdminPort（deploy/drain/stop/status）
       val admin = ctx.spawn(AdminPort(ctx.system), "admin-port")
       val ext = new ParrotTransportExtension(ctx.system, bridge, nodeId, Some(admin), traceContext = true, tls = tls)
+      if (tls.isDefined) onReload(nodeId, ext, ctx.system)
       akka.actor.CoordinatedShutdown(ctx.system).addTask(
         akka.actor.CoordinatedShutdown.PhaseServiceUnbind, "parrot-netty-retirement") { () =>
         import scala.jdk.FutureConverters._

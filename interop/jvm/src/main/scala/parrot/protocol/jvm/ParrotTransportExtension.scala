@@ -40,6 +40,8 @@ final class ParrotTransportExtension(
   private[jvm] def pendingAsks: (Int, Long) = askBudget.snapshot
   private val scheduler = Option(system).map(_.scheduler).orNull
   private var group: NioEventLoopGroup = _
+  private var currentTls = tls
+  private var registering = false
   private val channels = new io.netty.channel.group.DefaultChannelGroup(io.netty.util.concurrent.ImmediateEventExecutor.INSTANCE)
   private val stopped = new java.util.concurrent.atomic.AtomicBoolean(false)
   private val retired = new java.util.concurrent.CompletableFuture[Void]()
@@ -64,7 +66,7 @@ final class ParrotTransportExtension(
 
   private def pipeline(ch: SocketChannel, target: Option[(String, Int)]): Unit = {
     channels.add(ch)
-    tls.foreach(_.install(ch, target))
+    currentTls.foreach(_.install(ch, target))
     ch.pipeline()
       .addLast(new io.netty.handler.timeout.IdleStateHandler(10, 0, 0))
       .addLast(new WireDecoder())
@@ -72,6 +74,35 @@ final class ParrotTransportExtension(
       .addLast(if (target.isDefined) new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
         else new ParrotServerHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext))
     if (stopped.get()) { WireConnection.mark(ch); ch.close() }
+  }
+
+  /** Serialize admission and replacement on the single Netty event loop.
+    * The bound server channel stays open; pending handshakes and established
+    * data channels from the previous credential generation are retired. */
+  def reloadTls(replacement: GatewayTls): java.util.concurrent.CompletableFuture[Void] = synchronized {
+    val done = new java.util.concurrent.CompletableFuture[Void]()
+    require(group != null && !stopped.get() && tls.isDefined, "no running TLS transport")
+    require(replacement.node == nodeId, "TLS reload cannot change gateway identity")
+    replacement.checkLocalUsage(outbound = registering)
+    group.next().execute(() => {
+      try {
+        require(!stopped.get(), "transport stopped")
+        GatewayTrust.checkSuccessor(currentTls.get.crls, replacement.crls)
+        currentTls = Some(replacement)
+        val sockets = io.netty.channel.group.ChannelMatchers.isInstanceOf(classOf[SocketChannel])
+        val iter = channels.iterator()
+        while (iter.hasNext) {
+          val ch = iter.next()
+          if (sockets.matches(ch)) WireConnection.mark(ch)
+        }
+        channels.close(sockets).addListener { (f: io.netty.channel.group.ChannelGroupFuture) =>
+          if (f.isSuccess) done.complete(null) else done.completeExceptionally(f.cause())
+          ()
+        }
+      } catch { case scala.util.control.NonFatal(error) => done.completeExceptionally(error) }
+      ()
+    })
+    done
   }
 
   def listen(port0: Int): Unit = listenWithPortAllocator(port0, () => {
@@ -85,6 +116,7 @@ final class ParrotTransportExtension(
 
   private[jvm] def listenWithPortAllocator(port0: Int, allocatePort: () => Int): Unit = synchronized {
     require(port0 >= 0 && port0 <= 65535, "invalid listener port")
+    tls.foreach(_.checkLocalUsage(outbound = false))
     val owner = startGroup()
     try {
       val bootstrap = new ServerBootstrap().group(owner).channel(classOf[NioServerSocketChannel])
@@ -121,7 +153,9 @@ final class ParrotTransportExtension(
     * including a failed connect; retries reset only after a valid Wire handshake. */
   def registerTo(parrotHost: String, parrotPort: Int): Unit = synchronized {
     require(parrotHost.nonEmpty && parrotPort > 0 && parrotPort <= 65535, "invalid registration address")
+    tls.foreach(_.checkLocalUsage(outbound = true))
     val owner = startGroup()
+    registering = true
     val loop = owner.next()
     var attempt = 0
     def dial(): Unit = if (!stopped.get()) {
