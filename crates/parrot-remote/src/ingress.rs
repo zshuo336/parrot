@@ -1932,10 +1932,12 @@ impl Ingress {
             frame.payload = frame.payload.slice(4..);
             let cid = frame.header.correlation_id;
             let path = frame.path.clone();
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(millis.into());
             parrot_api::trace::scope(context, async {
-                if tokio::time::timeout(
-                    std::time::Duration::from_millis(millis.into()),
-                    self.on_request_scoped(frame, back, local_delivery),
+                if tokio::time::timeout_at(
+                    deadline,
+                    self.on_request_scoped(frame, back, local_delivery, Some(deadline)),
                 )
                 .await
                 .is_err()
@@ -1950,8 +1952,11 @@ impl Ingress {
             })
             .await;
         } else {
-            parrot_api::trace::scope(context, self.on_request_scoped(frame, back, local_delivery))
-                .await;
+            parrot_api::trace::scope(
+                context,
+                self.on_request_scoped(frame, back, local_delivery, None),
+            )
+            .await;
         }
     }
 
@@ -1960,6 +1965,7 @@ impl Ingress {
         mut frame: Frame,
         back: &FrameSender,
         local_delivery: &std::sync::atomic::AtomicBool,
+        shadow_deadline: Option<tokio::time::Instant>,
     ) {
         if frame.type_key == crate::roles::directory::membership::KEY {
             self.on_directory_membership(frame, back).await;
@@ -2329,10 +2335,28 @@ impl Ingress {
                     );
                 }
             };
-            if shadow {
-                let admission = target.deliver(decoded.take());
+            if let Some(deadline) = shadow_deadline {
+                // A synchronous decoder, lookup or future constructor can
+                // outlast the outer timeout or the connection in a single poll.
+                let check = move || {
+                    if back.is_closed() || self.ask_cancel.is_cancelled() {
+                        Err(parrot_api::errors::ActorError::Stopped)
+                    } else if tokio::time::Instant::now() >= deadline {
+                        Err(parrot_api::errors::ActorError::Timeout)
+                    } else {
+                        Ok(())
+                    }
+                };
+                if let Err(error) = check() {
+                    return Box::pin(async move { Err(error) });
+                }
+                let mut admission = target.deliver(decoded.take());
                 Box::pin(async move {
-                    admission.await?;
+                    std::future::poll_fn(|cx| {
+                        check()?;
+                        admission.as_mut().poll(cx)
+                    })
+                    .await?;
                     Ok(Box::new(()) as parrot_api::types::BoxedMessage)
                 })
                     as parrot_api::types::BoxedFuture<

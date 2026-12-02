@@ -1,5 +1,7 @@
 #![cfg(unix)]
 //! Persistent ownership exercised over actual transports and Thread actors.
+#[path = "mirror_orchestration/remote_retirement.rs"]
+mod remote_retirement;
 use parrot::thread::{context::ThreadContext, system::ThreadActorSystem};
 use parrot_api::{
     actor::{Actor, ActorState, EmptyConfig},
@@ -30,7 +32,7 @@ parrot_api::message::inventory::submit! {
         encode: |message| parrot_api::message::serde_remote_serialize(message.downcast_ref::<Work>().ok_or("Work required")?),
         decode: |bytes| {
             if std::env::var_os("PARROT_MIRROR_SOURCE_NO_DECODER").is_some() { return Err("source process has no business decoder".into()); }
-            Ok(Box::new(parrot_api::message::serde_remote_deserialize::<Work>(bytes)?) as BoxedMessage)
+            remote_retirement::decode_work(parrot_api::message::serde_remote_deserialize::<Work>(bytes)?)
         },
     }
 }
@@ -930,8 +932,11 @@ impl LocalLookup for ForwardTo {
         (path == "/user/primary").then(|| format!("parrot://{}/user/primary", self.0))
     }
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_process_fixture() {
+    if std::env::var_os(remote_retirement::FIXTURE).is_some() {
+        return remote_retirement::ledger_node().await;
+    }
     let Some(ready) = std::env::var_os("PARROT_MIRROR_SOURCE_READY") else {
         let bytes = parrot_api::message::serde_remote_serialize(&Work(41)).unwrap();
         let decoded = parrot_remote::codec_registry::CodecRegistry::global()
