@@ -121,7 +121,19 @@ async fn manifest_wasm_pool_is_really_assembled_and_retired() {
     }
     context.drain(&deployer).await.unwrap();
     context.drain(&deployer).await.unwrap();
-    for actor in context.component_refs("guest").unwrap() {
+    for (index, public) in context.component_refs("guest").unwrap().iter().enumerate() {
+        assert!(matches!(
+            public
+                .ask(WasmAsk {
+                    type_key: "echo".into(),
+                    payload: vec![]
+                })
+                .await,
+            Err(parrot_api::errors::ActorError::Stopped)
+        ));
+        let actor = engine
+            .get_actor_ref(&format!("/user/guest-{index}"))
+            .unwrap();
         let error = actor
             .ask(WasmAsk {
                 type_key: "echo".into(),

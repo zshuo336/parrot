@@ -448,8 +448,16 @@ async fn real_jvm_child_hooks_round_trip_every_phase_for_every_instance() {
     }
     context.drain(&deployer).await.unwrap();
     context.drain(&deployer).await.unwrap();
-    for actor in context.component_refs("worker").unwrap() {
-        assert_eq!(phases(actor).await, vec![0, 2]);
+    for (index, actor) in context.component_refs("worker").unwrap().iter().enumerate() {
+        assert!(matches!(
+            actor.send(Box::new(WireState(vec![]))).await,
+            Err(parrot_api::errors::ActorError::Stopped)
+        ));
+        let owned = gateway
+            .hook_target(&manifest.components[0], &format!("/user/worker-{index}"))
+            .await
+            .unwrap();
+        assert_eq!(phases(&owned).await, vec![0, 2]);
     }
     context.teardown(&deployer).await.unwrap();
     assert_eq!(
