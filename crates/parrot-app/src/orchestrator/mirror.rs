@@ -427,11 +427,13 @@ impl MirrorSupervisor {
                     phase: MirrorSessionPhase::Empty,
                     policies,
                 } if session == entry.session && owner == entry.owner && policies.is_empty() => {
+                    // An empty allocation has never published a policy. Old
+                    // journals can start target tracking here before Apply.
                     entry.phase = if current
-                        && entry.target_slots.is_some()
                         && entry.policies.iter().any(|p| {
                             parrot_remote::mirror::parse_instance_shadow(&p.shadow_path).is_some()
                         }) {
+                        entry.target_slots.get_or_insert_with(BTreeMap::new);
                         MirrorIntentPhase::PreparingTargets
                     } else if current {
                         MirrorIntentPhase::Applying

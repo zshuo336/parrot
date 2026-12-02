@@ -11,7 +11,9 @@ use parrot_api::{
     types::{ActorResult, BoxedFuture, BoxedMessage},
 };
 use parrot_app::{
-    orchestrator::{MirrorSupervisor, SystemClock},
+    orchestrator::{
+        mirror::MirrorIntentPhase, DesiredStateStore, FileStateStore, MirrorSupervisor, SystemClock,
+    },
     AppManifest,
 };
 use parrot_node::{configuration::NodeSettings, runtime::RunningNode, NInc, NTotal};
@@ -124,6 +126,15 @@ async fn accepted_shadow_finishes_before_target_responsibility_is_released() {
     if let Some(dir) = std::env::var_os(DIR) {
         return ledger_node(dir.into()).await;
     }
+    exercise_slow_ledger(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_allocation_recovers_with_a_target_mailbox_receipt() {
+    exercise_slow_ledger(true).await;
+}
+
+async fn exercise_slow_ledger(recover_legacy_allocation: bool) {
     let temp = Temp::new();
     let dir = &temp.0;
     let issue = issue_credentials(&temp);
@@ -219,12 +230,39 @@ delivery_timeout_ms=2500
         .unwrap()
     };
     let mut controller = open();
+    if recover_legacy_allocation {
+        controller.reconcile_once(&state, &client).await.unwrap();
+        drop(controller);
+        let store = FileStateStore::open(&journal, Default::default()).unwrap();
+        let mut snapshot = store.latest().unwrap().unwrap();
+        let entry = snapshot.mirrors.get_mut(SOURCE).unwrap();
+        assert_eq!(entry.phase, MirrorIntentPhase::Allocating);
+        // The old controller recorded its candidate before sending Allocate.
+        // Simulate a restart after the source accepted it, before the next commit.
+        client
+            .control_mirror(
+                SOURCE,
+                MirrorControl::Allocate {
+                    owner: entry.owner.clone(),
+                    session: entry.session,
+                },
+            )
+            .await
+            .unwrap();
+        entry.target_slots = None;
+        let revision = snapshot.revision;
+        snapshot.revision += 1;
+        store.commit(Some(revision), &snapshot).unwrap();
+        drop(store);
+        controller = open();
+        assert!(controller.responsibilities()[SOURCE].target_slots.is_none());
+    }
     reconcile(&mut controller, &state, &client).await;
     let entry = &controller.responsibilities()[SOURCE];
     let (selector, slot) = entry
         .target_slots
         .as_ref()
-        .unwrap()
+        .expect("applied mirror must own its target mailbox receipt")
         .first_key_value()
         .unwrap();
     let binding = MirrorTarget {
