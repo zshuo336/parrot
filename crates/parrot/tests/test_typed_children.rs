@@ -27,6 +27,10 @@ mod isolated;
 type Ref = TypedActorRef<Family, Op>;
 enum Op {
     Info,
+    PauseThenFail(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
     Spawn(usize),
     Context,
     Fail,
@@ -142,6 +146,13 @@ impl ParrotTypedDispatch for Family {
     ) -> BoxedFuture<'a, ActorResult<Reply>> {
         Box::pin(async move {
             match msg {
+                Op::PauseThenFail(entered, resume) => {
+                    entered.send(()).unwrap();
+                    resume.await.unwrap();
+                    Err(ActorError::MessageHandlingError(
+                        "restart after drain seal".into(),
+                    ))
+                }
                 Op::Info => Ok(Reply::Info(
                     ctx.path().to_owned(),
                     ctx.parent().map(|p| p.path().to_string()),
@@ -580,6 +591,74 @@ async fn typed_explicit_child_policy_overrides_parent_and_escalation_reaches_act
 #[tokio::test]
 async fn typed_root_restart_retires_old_children_and_old_context_cannot_stop_replacement() {
     restart_with_live_child(system(), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_drain_releases_waiting_sender_and_survives_restart() {
+    use parrot::thread::config::SchedulingMode;
+    for mode in [
+        SchedulingMode::SharedPool {
+            max_messages_per_run: 2,
+        },
+        SchedulingMode::DedicatedThread,
+        SchedulingMode::Sharded {
+            affinity_key: "sealed".into(),
+        },
+    ] {
+        let system = ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+            default_scheduling_mode: mode,
+            default_mailbox_capacity: 1,
+            ..Default::default()
+        });
+        let stats = Arc::new(Stats::default());
+        let made = stats.clone();
+        let root = system
+            .spawn_typed_factory::<_, Op, _>(move || Family::new(made.clone(), 0), "/sealed")
+            .await
+            .unwrap();
+        let watch = root.clone().into_dyn().death_watch().unwrap().id();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        root.tell(Op::PauseThenFail(entered, resume)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut queued = Box::pin(root.ask(Op::Info));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut waiting = Box::pin(root.tell(Op::Info));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        system.seal_dynamic_tree("/sealed", watch).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .unwrap(),
+            Err(ActorError::Stopped)
+        ));
+        release.send(()).unwrap();
+        assert!(matches!(queued.await.unwrap(), Reply::Info(_, _, 0)));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            system.drain_dynamic_tree("/sealed", watch),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let generation = {
+            let contexts = stats.contexts.lock().unwrap();
+            assert_eq!(contexts.len(), 2);
+            contexts[1].clone()
+        };
+        assert!(matches!(
+            generation
+                .spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0))
+                .await,
+            Err(ActorError::Stopped)
+        ));
+        assert!(matches!(root.ask(Op::Info).await, Err(ActorError::Stopped)));
+        root.stop().await.unwrap();
+        system.shutdown_internal().await.unwrap();
+    }
 }
 
 #[tokio::test]

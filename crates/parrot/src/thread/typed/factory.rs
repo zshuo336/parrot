@@ -496,7 +496,7 @@ pub(super) async fn run<A: ParrotTypedDispatch>(
             control.finish_initialization();
             drop(initialization_context);
             loop {
-                let message=match control.wait_typed_stage(inputs.receiver.as_ref().expect("typed mailbox").recv_async(), &runtime).await {
+                let message=match control.wait_typed_stage(control.receive(inputs.receiver.as_ref().expect("typed mailbox")), &runtime).await {
                     Step::Stopped=>break 'generation,
                     Step::Recovery(group)=>{if rebuild_group(&mut inputs,group,&runtime).await? {continue 'generation;} return Ok(());},
                     Step::Escalated(error)=>{let deadline=control.deadline();match restart(&mut inputs,error.clone(),deadline,&runtime).await? { Restart::Ready=>continue 'generation, Restart::Stopped=>return Ok(()), Restart::Declined=>return Err(actor_error(&error)), }},

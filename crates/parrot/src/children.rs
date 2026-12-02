@@ -201,6 +201,11 @@ impl ChildScope {
             .map(|(actor, life)| (actor.actor.value().path(), life))
             .collect()
     }
+    pub(crate) fn inherit_business_seal(&self, previous: &Self) {
+        if let Some(seal) = previous.business_seal.get() {
+            self.bind_business_seal(seal.clone());
+        }
+    }
     pub(crate) fn close(&self) {
         {
             let active = self.active_recovery.lock().unwrap();

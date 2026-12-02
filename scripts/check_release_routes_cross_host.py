@@ -26,6 +26,7 @@ from check_inbox_cross_host import require, run, terminate
 
 SWITCH_TEST = "activation::switch::cross_host::fixed_entry_switches_between_physical_hosts"
 RETIRE_TEST = "descendants::physical_root_retirement_waits_for_the_busy_dependency"
+TYPED_RETIRE_TEST = "descendants::physical_manifest_waits_for_typed_child"
 
 
 def until_ready(check, process):
@@ -38,8 +39,8 @@ def until_ready(check, process):
 
 
 def exercise(args, root):
-    retirement = args.scenario == "retirement"
-    test_name = RETIRE_TEST if retirement else SWITCH_TEST
+    retirement = args.scenario != "switch"
+    test_name = {"retirement": RETIRE_TEST, "typed-retirement": TYPED_RETIRE_TEST, "switch": SWITCH_TEST}[args.scenario]
     node = "second-node.test" if retirement else "wasm-node.test"
     ssh = ["ssh", "-T", "-S", str(root / "mux"), "-o", "BatchMode=yes", "-p", str(args.port)]
     if args.identity:
@@ -110,10 +111,13 @@ def exercise(args, root):
             log.seek(0)
             output = log.read()
             sys.stderr.buffer.write(output)
-        markers = ([b"three roots on two hosts remained sealed after drain timeout",
-                    b"pending handler returned 37; retry retired all roots"] if retirement else
-                   [b"conflicting rollback refused",
-                    b"native increment=41; unaffected counter=17; rollback up=8; native resume=41; replaced candidate refused"])
+        markers = {
+            "switch": [b"conflicting rollback refused",
+                       b"native increment=41; unaffected counter=17; rollback up=8; native resume=41; replaced candidate refused"],
+            "retirement": [b"three roots on two hosts remained sealed after drain timeout",
+                           b"pending handler returned 37; retry retired all roots"],
+            "typed-retirement": [b"typed child returned 37; queued message returned 41; retry retired all roots"],
+        }[args.scenario]
         for marker in [b"test result: ok. 1 passed; 0 failed", *markers]:
             require(marker in output, marker)
         return dict(passed=True, **report, transport="mTLS/TCP over SSH", test=test_name)
@@ -129,6 +133,6 @@ if __name__ == "__main__":
     parser.add_argument("--build", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--fixture", required=True)
-    parser.add_argument("--scenario", choices=("switch", "retirement"), default="switch")
+    parser.add_argument("--scenario", choices=("switch", "retirement", "typed-retirement"), default="switch")
     with tempfile.TemporaryDirectory(prefix="parrot-release-", dir="/tmp") as directory:
         print(json.dumps(exercise(parser.parse_args(), Path(directory)), indent=2))

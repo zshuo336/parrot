@@ -12,6 +12,9 @@ use parrot_node::{
 use std::ffi::OsString;
 use tokio::sync::oneshot;
 
+#[path = "typed_retirement.rs"]
+mod typed_retirement;
+
 struct Pause {
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
@@ -77,16 +80,55 @@ parrot_api::message::inventory::submit! {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manifest_targets_only_current_owned_descendants() {
-    exercise(false).await
+    exercise(false, false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires scripts/check_release_routes_cross_host.py --scenario retirement and a second host"]
 async fn physical_root_retirement_waits_for_the_busy_dependency() {
-    exercise(true).await
+    exercise(true, false).await
 }
 
-async fn exercise(physical: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manifest_waits_for_typed_child_and_queued_work() {
+    const CASE: &str = "descendants::manifest_waits_for_typed_child_and_queued_work";
+    const CHILD: &str = "PARROT_TYPED_RETIREMENT_CHILD";
+    // RunningNode owns a process-wide registration for its entire lifetime.
+    if std::env::var(CHILD).as_deref() == Ok(CASE) {
+        exercise(false, true).await;
+        return;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env(CHILD, CASE)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains("test result: ok. 1 passed;")
+            && stdout.contains(
+                "typed child returned 37; queued message returned 41; retry retired all roots"
+            ),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    print!("{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires scripts/check_release_routes_cross_host.py --scenario typed-retirement"]
+async fn physical_manifest_waits_for_typed_child() {
+    exercise(true, true).await
+}
+
+async fn exercise(physical: bool, typed: bool) {
     use parrot_remote::component_instance::ComponentInstance;
     const LEAF: &str = "/user/tree/branch/leaf";
     let temp = Temp::new();
@@ -184,7 +226,12 @@ deps = ["tree"]
 placement = { role = "secondary" }
 artifact = { Props = { factory = "deploy.echo" } }
 "#;
-    std::fs::write(&manifest, initial).unwrap();
+    let initial = if typed {
+        initial.replacen("deploy.echo", "contract.typed", 1)
+    } else {
+        initial.to_owned()
+    };
+    std::fs::write(&manifest, &initial).unwrap();
     let args: [OsString; 7] = [
         "deploy".into(),
         "--config".into(),
@@ -215,7 +262,9 @@ artifact = { Props = { factory = "deploy.echo" } }
         args.to_vec()
     };
     #[cfg(unix)]
-    super::recovery::exercise(&args, &temp.0, &node).await;
+    if !typed {
+        super::recovery::exercise(&args, &temp.0, &node).await;
+    }
     node.thread
         .get_actor_ref("/user/tree")
         .unwrap()
@@ -332,7 +381,11 @@ artifact = { Props = { factory = "deploy.echo" } }
         .unwrap();
     let mut retire = publish.clone();
     retire[0] = "retire".into();
-    verify_retirement(&node, &observer, &retire).await;
+    if typed {
+        typed_retirement::verify(&node, &observer, &retire).await;
+    } else {
+        verify_retirement(&node, &observer, &retire).await;
+    }
     observer.shutdown().await.unwrap();
     client.shutdown().await.unwrap();
     if let Some(source) = &mut source {

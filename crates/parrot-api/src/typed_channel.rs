@@ -117,11 +117,18 @@ pub fn reply_channel<A: ParrotTypedDispatch>() -> (ReplyTx<A>, ReplyRx<A>) {
 #[derive(Default)]
 pub struct TypedChannelState {
     sealed: AtomicBool,
-    admission: std::sync::Mutex<()>,
+    // True after business admission closes. Lifecycle stop is independent.
+    admission: std::sync::Mutex<bool>,
     available: tokio::sync::Notify,
     closed: tokio::sync::Notify,
 }
 impl TypedChannelState {
+    /// Reject new sends and wake senders blocked on capacity, keeping the
+    /// receiver alive to finish work already admitted under this same lock.
+    pub fn seal_business(&self) {
+        *self.admission.lock().unwrap() = true;
+        self.available.notify_waiters();
+    }
     pub fn is_sealed(&self) -> bool {
         // Lifecycle observation remains independent of the admission mutex.
         // Receiver notifications may query this state or call seal reentrantly.
@@ -155,7 +162,7 @@ impl TypedChannelState {
             {
                 // Keep checking and sending atomic with respect to seal.
                 let admission = self.admission.lock().unwrap();
-                if self.is_sealed() {
+                if *admission || self.is_sealed() {
                     drop(admission);
                     return message.finish(Err(ActorError::Stopped));
                 }

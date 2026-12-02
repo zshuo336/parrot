@@ -127,6 +127,8 @@ pub(crate) struct TypedControl {
     explicit_stop: std::sync::atomic::AtomicBool,
     stop_context: crate::stop_context::StopContext,
     channel: TypedChannelState,
+    drain_requested: tokio::sync::Notify,
+    drain_receipt: tokio::sync::watch::Sender<()>,
     lifetime: Arc<crate::children::ChildLifetime>,
     deadline: Mutex<Option<tokio::time::Instant>>,
     deadline_changed: tokio::sync::Notify,
@@ -143,6 +145,42 @@ pub(crate) struct TypedControl {
     pub(crate) legacy_watch: parrot_api::death_watch::DeathWatch,
 }
 impl TypedControl {
+    pub(super) fn seal_business(&self) {
+        self.channel.seal_business();
+        self.lifetime
+            .business_seal()
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) async fn wait_for_drain(&self) -> Result<(), SystemError> {
+        let mut receipt = self.drain_receipt.subscribe();
+        self.drain_requested.notify_one();
+        tokio::select! {
+            biased;
+            _ = self.channel.closed() => Err(SystemError::ShuttingDown),
+            result = receipt.changed() => result.map_err(|_| SystemError::NotRunning),
+        }
+    }
+
+    // Only the worker enters here, after initialization and between handlers.
+    // A request may race the receive poll. Recheck the sealed queue before
+    // acknowledging, and carry the request across the last pending handler.
+    async fn receive<T>(&self, receiver: &flume::Receiver<T>) -> Result<T, flume::RecvError> {
+        loop {
+            tokio::select! {
+                biased;
+                message = receiver.recv_async() => return message,
+                _ = self.drain_requested.notified() => match receiver.try_recv() {
+                    Ok(message) => {
+                        self.drain_requested.notify_one();
+                        return Ok(message);
+                    }
+                    Err(flume::TryRecvError::Disconnected) => return Err(flume::RecvError::Disconnected),
+                    Err(flume::TryRecvError::Empty) => self.drain_receipt.send_replace(()),
+                }
+            }
+        }
+    }
     pub(super) fn ownership(
         &self,
     ) -> (
@@ -488,7 +526,7 @@ async fn run_typed_actor<A: ParrotTypedDispatch>(
         let mut reductions = 0;
         control.finish_initialization();
         loop {
-            let message = match control.wait_typed_stage(receiver.recv_async(), &runtime).await {
+            let message = match control.wait_typed_stage(control.receive(receiver), &runtime).await {
                 Step::Stopped => break,
                 Step::Escalated(error) => {was_escalated=true;failure=Some(error.clone());return Err(escalation_error(&error));},
                 Step::Recovery(group) => {group.abort("non-repeatable parent cannot recover");return Err(SystemError::WorkerStateError("non-repeatable parent cannot recover".into()));},
@@ -953,6 +991,8 @@ impl ThreadActorSystem {
                     explicit_stop: std::sync::atomic::AtomicBool::new(false),
                     stop_context: Default::default(),
                     channel: TypedChannelState::default(),
+                    drain_requested: Default::default(),
+                    drain_receipt: tokio::sync::watch::channel(()).0,
                     lifetime: lifetime.unwrap_or_else(|| {
                         crate::children::ChildLifetime::with_policy(
                             std::sync::Weak::new(),
@@ -981,6 +1021,10 @@ impl ThreadActorSystem {
                     legacy_watch: parrot_api::death_watch::DeathWatch::new(1024),
                 }
             });
+            control
+                .tree
+                .child_scope()
+                .bind_business_seal(control.lifetime.business_seal());
             if factory.is_some() {
                 let weak = Arc::downgrade(&control);
                 control.lifetime.bind_recovery(Arc::new(move |group| {

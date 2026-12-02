@@ -307,6 +307,7 @@ impl TypedTree {
             return Err(ActorError::Stopped);
         }
         let scope = ChildScope::new(self.timeout, self.slots.clone());
+        scope.inherit_business_seal(&current.scope);
         scope.bind_escalator(current.hooks.escalate.clone());
         *current = Arc::new(ManagedContext {
             system: current.system.clone(),
