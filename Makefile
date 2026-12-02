@@ -186,7 +186,10 @@ test-app-host: build-jvm ## 应用配置、真实 JVM 组件及 CLI 业务链路
 build-erl: ## 构建通用 Erlang 网关及组件宿主
 	cd $(ERL_DIR) && erlc parrot_gw.erl parrot_trace.erl parrot_component_runtime.erl parrot_beam_snapshot.erl parrot_beam_guest.erl parrot_beam_host.erl
 
-.PHONY: test-erl-causal test-erl-causal-rust
+.PHONY: test-erl-causal test-erl-causal-rust test-erl-mtls
+test-erl-mtls: ## Real OTP gateway, Rust TLS peers, actor and admin authorization
+	$(CARGO) test --locked -p parrot-remote --test erlang_gateway_mtls -- --ignored --nocapture
+
 test-erl-causal: ## Actual SDK, TCP, serial worker and isolated BEAM tracing contracts
 	python3 -B $(ERL_DIR)/run_causal.py
 

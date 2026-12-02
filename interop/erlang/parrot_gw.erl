@@ -13,7 +13,8 @@
 -module(parrot_gw).
 -behaviour(supervisor).
 -include_lib("kernel/include/file.hrl").
--export([init/1, start_owned_work/1, start_owned_driver/3]).
+-include_lib("public_key/include/public_key.hrl").
+-export([init/1, start_owned_work/1, start_owned_driver/3, start_owned_driver/4]).
 -export([artifact_source/2, load_beam/2]).
 -export([main/1, start/1, start/2, start/3, service/2, service/3, service/4, build_frame/5, build_frame/6,
          build_frame/9, parse_frame/1, parse_frame_full/1,
@@ -162,7 +163,7 @@ parse_received_frame(Buf) ->
                          (Ft =:= ?TELL andalso Cid =/= 0 andalso Sequence =:= 0),
                          invalid_completion_identity),
             wire_require(Key =/= <<"parrot:durable#v1">>, durable_delivery_not_supported),
-            legacy_frame(Frame, Tail);
+            {ok, Frame, Tail};
         More -> More
     end.
 
@@ -223,7 +224,7 @@ decode_handshake(Body, Ack) ->
     end,
     wire_require((Chosen =:= <<"bin">> andalso Common band 1 =/= 0) orelse
                  (Chosen =:= <<"pb">> andalso Common band 2 =/= 0), invalid_codec),
-    #{node => Node, limit => Limit, codec => Chosen, capabilities => Caps}.
+    #{node => Node, role => Role, limit => Limit, codec => Chosen, capabilities => Caps}.
 
 decode_tlvs(<<>>, Acc) -> Acc;
 decode_tlvs(<<Tag, Len:16/little, Value:Len/binary, Tail/binary>>, Acc) ->
@@ -258,19 +259,23 @@ complete_connection() ->
     put(last_inbound, now_ms()),
     ok.
 
-with_connection(Sock, F) ->
+with_connection(Raw, Direction, F) ->
     try
         begin_connection(),
-        case get(task_sup) of
-            undefined ->
-                {ok, Sup} = supervisor:start_link(?MODULE, connection),
-                put(task_sup, Sup), put(owns_task_sup, true);
-            _ -> put(owns_task_sup, false)
-        end,
-        F()
+        {Sock, PeerCert} = secure_socket(Raw, Direction, get(gateway_security)),
+        put(peer_certificate, PeerCert),
+        try
+            case get(task_sup) of
+                undefined ->
+                    {ok, Sup} = supervisor:start_link(?MODULE, connection),
+                    put(task_sup, Sup), put(owns_task_sup, true);
+                _ -> put(owns_task_sup, false)
+            end,
+            F(Sock)
+        after socket_close(Sock) end
     catch C:R -> log("connection exit ~p:~p~n", [C, R])
     after
-        gen_tcp:close(Sock),
+        gen_tcp:close(Raw),
         retire_connection_tasks(),
         lease_call(retire)
     end.
@@ -279,15 +284,20 @@ with_connection(Sock, F) ->
 %% retirement joins all descendants rather than just killing the dialer PID.
 init(connection) ->
     {ok, {#{strategy => one_for_one, intensity => 0, period => 1}, []}};
-init({direct, Node, Addr}) ->
-    Driver = #{id => driver, start => {?MODULE, start_owned_driver, [self(), Node, Addr]},
+init({direct, Node, Addr}) -> init({direct, Node, Addr, gateway_security()});
+init({direct, Node, Addr, Security}) ->
+    Driver = #{id => driver, start => {?MODULE, start_owned_driver, [self(), Node, Addr, Security]},
                restart => temporary, shutdown => brutal_kill, type => worker, significant => true},
     {ok, {#{strategy => one_for_one, intensity => 0, period => 1,
             auto_shutdown => any_significant}, [Driver]}}.
 
 start_owned_work(Fun) -> {ok, spawn_link(Fun)}.
 start_owned_driver(Sup, Node, Addr) ->
-    {ok, spawn_link(fun() -> put(task_sup, Sup), direct_dial(Node, Addr) end)}.
+    start_owned_driver(Sup, Node, Addr, gateway_security()).
+start_owned_driver(Sup, Node, Addr, Security) ->
+    {ok, spawn_link(fun() ->
+        put(task_sup, Sup), put(gateway_security, Security), direct_dial(Node, Addr)
+    end)}.
 
 admit_work(Fun) ->
     Sup = get(task_sup),
@@ -308,7 +318,7 @@ admit_direct(Node, Addr) ->
         true -> ok;
         false when length(Direct) < ?MAX_DIRECT_CHILDREN ->
             supervisor:start_child(Sup, #{id => {direct, Node},
-                start => {supervisor, start_link, [?MODULE, {direct, Node, Addr}]},
+                start => {supervisor, start_link, [?MODULE, {direct, Node, Addr, get(gateway_security)}]},
                 restart => temporary, shutdown => infinity, type => supervisor});
         false -> {error, overloaded}
     end.
@@ -342,9 +352,9 @@ wire_send(Sock, Data0) ->
     Limit = case get(peer_limit) of undefined -> ?MAX_FRAME_LEN; L -> L end,
     case byte_size(Data) - 4 =< Limit of
         true -> ok;
-        false -> gen_tcp:close(Sock), erlang:error(peer_frame_limit)
+        false -> socket_close(Sock), erlang:error(peer_frame_limit)
     end,
-    case gen_tcp:send(Sock, Data) of
+    case socket_send(Sock, Data) of
         ok ->
             mbump(bytes_tx, byte_size(Data)),
             <<_:4/binary, _Version, Ft, _/binary>> = Data,
@@ -354,7 +364,7 @@ wire_send(Sock, Data0) ->
                 _ -> ok
             end,
             ok;
-        {error, Reason} -> gen_tcp:close(Sock), erlang:error({send_failed, Reason})
+        {error, Reason} -> socket_close(Sock), erlang:error({send_failed, Reason})
     end.
 
 client_handshake(Sock, ExpectedNode) ->
@@ -362,6 +372,7 @@ client_handshake(Sock, ExpectedNode) ->
     ok = wire_send(Sock, build_frame(?HANDSHAKE, 1, <<>>, <<"__handshake__">>, Hs)),
     {ok, ?HANDSHAKE_ACK, _Cid, _Path, _Key, Payload, Tail} = recv_frame(Sock, <<>>),
     Peer = decode_handshake(Payload, true),
+    authenticate_wire(Peer),
     wire_require(ExpectedNode =:= any orelse maps:get(node, Peer) =:= to_bin(ExpectedNode), wrong_direct_peer),
     put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
     put(peer_trace, maps:get(capabilities,Peer) band ?CAPS_TRACE_CONTEXT =/= 0),
@@ -1220,7 +1231,7 @@ admin_handle_frame(Sock, Cid, Path, <<?TAG_ADMIN_CMD_V2:8, _/binary>> = Payload)
         {ok, Cmd} when element(2, Cmd) =/= Cid ->
             {failed, Cid, ?V2_DIALECT_MISMATCH, <<"admin request ID disagrees with frame CID">>};
         {ok, Cmd} ->
-            log("admin cmd decoded: ~p~n", [Cmd]),
+            log("admin command ~p request ~p~n", [element(1, Cmd), Cid]),
             case Cmd of
                 {deploy_component, ReqId, Deploy} ->
                     admin_reply(ReqId, admin_deploy(Deploy));
@@ -1334,12 +1345,190 @@ err_payload(Code, Detail) ->
 gateway_node_id() ->
     case os:getenv("PARROT_NODE_ID") of false -> "erl-gw-1"; Value -> Value end.
 
+%% Configuration is captured before publishing the listener. Direct links reuse
+%% its trust and ACLs, but authenticate the identity named in their own hint.
+gateway_security() ->
+    Options = ["PARROT_TLS_CA", "PARROT_TLS_CERT", "PARROT_TLS_KEY",
+               "PARROT_TLS_PEER", "PARROT_ERL_ACTOR_ACL", "PARROT_ADMIN_NODES"],
+    case os:getenv("PARROT_SECURITY_MODE") of
+        "mtls" ->
+            {ok, _} = application:ensure_all_started(ssl),
+            CA = certificate_chain("PARROT_TLS_CA"),
+            [Leaf | _] = Chain = certificate_chain("PARROT_TLS_CERT"),
+            _ = certificate_identity(Leaf, to_bin(gateway_node_id()), 0),
+            Key = os:getenv("PARROT_TLS_KEY"),
+            case Key =/= false andalso file:read_file_info(Key) of
+                {ok, #file_info{type=regular, size=Size}} when Size > 0, Size =< 1048576 -> ok;
+                _ -> erlang:error(invalid_tls_key_file)
+            end,
+            Peer = case os:getenv("PARROT_TLS_PEER") of
+                false -> any; Name -> principal(to_bin(Name))
+            end,
+            Admins = [principal(to_bin(string:trim(N))) || N <- admin_nodes()],
+            #{tls => [{verify, verify_peer}, {cacerts, CA}, {cert, Chain}, {keyfile, Key},
+                      {versions, ['tlsv1.3','tlsv1.2']}],
+              peer => Peer, actors => actor_acl(), admins => Admins};
+        Mode when Mode =:= false; Mode =:= "insecure-development" ->
+            case lists:any(fun(K) -> os:getenv(K) =/= false end, Options) of
+                false -> plain; true -> erlang:error(security_options_require_mtls)
+            end;
+        _ -> erlang:error(unsupported_gateway_security_mode)
+    end.
+
+certificate_chain(Variable) ->
+    {ok, F} = file:open(os:getenv(Variable), [raw,binary,read]),
+    Bytes = try file:read(F, 1048577) after file:close(F) end,
+    case Bytes of
+        {ok, Pem} when byte_size(Pem) =< 1048576 ->
+            Entries = public_key:pem_decode(Pem),
+            Certs = [Der || {'Certificate', Der, not_encrypted} <- Entries],
+            case Certs =/= [] andalso length(Certs) =:= length(Entries) of
+                true -> Certs; false -> erlang:error({expected_only_certificates, Variable})
+            end;
+        _ -> erlang:error({invalid_certificate_file, Variable})
+    end.
+
+principal(Name) when is_binary(Name) ->
+    wire_node_id(Name),
+    case re:run(Name, <<"[\\s\\p{Z}\\p{Cc}/@?#]">>, [unicode, ucp, {capture,none}]) of
+        nomatch -> Name; _ -> erlang:error(invalid_tls_principal)
+    end.
+
+admin_nodes() ->
+    case string:trim(os:getenv("PARROT_ADMIN_NODES", "")) of
+        "" -> []; Names -> string:split(Names, ",", all)
+    end.
+
+actor_acl() ->
+    case os:getenv("PARROT_ERL_ACTOR_ACL") of
+        false -> any;
+        Json ->
+            Push = fun(Key, Value, Acc) ->
+                false = maps:is_key(Key, Acc), Acc#{Key => Value}
+            end,
+            {Rules, ok, Rest} = json:decode(to_bin(Json), ok, #{
+                object_start => fun(_) -> #{} end, object_push => Push,
+                object_finish => fun(Map, Old) -> {Map, Old} end}),
+            <<>> = string:trim(Rest),
+            maps:map(fun(Path, Nodes) ->
+                <<"/", Tail/binary>> = Path,
+                true = byte_size(Path) =< 4096 andalso is_list(Nodes),
+                nomatch = re:run(Path, <<"[?#\\p{Cc}]">>, [unicode, {capture,none}]),
+                true = lists:all(fun(S) -> S =/= <<>> andalso S =/= <<".">> andalso S =/= <<"..">> end,
+                                 binary:split(Tail, <<"/">>, [global])),
+                maps:from_keys([principal(N) || N <- Nodes], true)
+            end, Rules)
+    end.
+
+certificate_identity(Der, Expected, Role) ->
+    Cert = public_key:pkix_decode_cert(Der, otp),
+    #'OTPCertificate'{tbsCertificate=Tbs} = Cert,
+    {rdnSequence, RDNs} = Tbs#'OTPTBSCertificate'.subject,
+    Values = fun(OID) ->
+        [directory_string(V) || RDN <- RDNs,
+         #'AttributeTypeAndValue'{type=Type, value=V} <- RDN, Type =:= OID]
+    end,
+    [Name] = Values(?'id-at-commonName'),
+    principal(Name),
+    true = Expected =:= any orelse Name =:= Expected,
+    case Role of
+        0 -> ok;
+        _ -> Grant = element(Role, {<<"parrot-role:hub">>, <<"parrot-role:border">>, <<"parrot-role:directory">>}),
+             true = lists:member(Grant, Values(?'id-at-organizationalUnitName'))
+    end,
+    Cert.
+
+directory_string({Type, Value}) when Type =:= utf8String; Type =:= printableString;
+                                    Type =:= universalString; Type =:= bmpString ->
+    unicode:characters_to_binary(Value);
+directory_string(_) -> invalid.
+
+secure_socket(Raw, _, plain) -> {Raw, undefined};
+secure_socket(Raw, Direction, #{tls:=Options, peer:=Peer}) ->
+    Remaining = get(wire_deadline) - now_ms(),
+    true = Remaining > 0,
+    {Expected, Handshake} = case Direction of
+        listen -> {any, ssl:handshake(Raw, [{fail_if_no_peer_cert,true}|Options], Remaining)};
+        _ ->
+            Name = case Direction of
+                {direct, Node} -> principal(Node);
+                {register, _} when Peer =/= any -> Peer;
+                {register, Host} when is_tuple(Host) -> to_bin(inet:ntoa(Host));
+                {register, Host} -> to_bin(Host)
+            end,
+            SNI = case inet:parse_strict_address(binary_to_list(Name)) of
+                {ok, _} -> disable; _ -> binary_to_list(Name)
+            end,
+            {Name, ssl:connect(Raw, [{server_name_indication,SNI}|Options], Remaining)}
+    end,
+    case Handshake of
+        {ok, Ssl} ->
+            try
+                {ok, Der} = ssl:peercert(Ssl),
+                Cert = certificate_identity(Der, Expected, 0),
+                case Direction of listen -> ok; _ -> verify_server_name(Cert, Expected) end,
+                {{tls,Ssl}, Der}
+            catch C:R:Stack -> ssl:close(Ssl), erlang:raise(C,R,Stack) end;
+        {error, Reason} -> erlang:error({tls_handshake,Reason})
+    end.
+
+verify_server_name(#'OTPCertificate'{tbsCertificate=Tbs}=Cert, Name) ->
+    %% Require the appropriate SAN even on OTP versions that permit CN fallback.
+    {Kind, Reference} = case inet:parse_strict_address(binary_to_list(Name)) of
+        {ok, IP} -> {iPAddress, {ip, IP}}; _ -> {dNSName, {dns_id, binary_to_list(Name)}}
+    end,
+    Extensions = Tbs#'OTPTBSCertificate'.extensions,
+    true = is_list(Extensions) andalso lists:any(fun
+        (#'Extension'{extnID=?'id-ce-subjectAltName',extnValue=SAN}) -> lists:keymember(Kind,1,SAN);
+        (_) -> false
+    end, Extensions),
+    true = public_key:pkix_verify_hostname(Cert, [Reference]),
+    ok.
+
+authenticate_wire(#{node:=Name, role:=Role}) ->
+    case get(peer_certificate) of
+        undefined -> ok;
+        Der -> certificate_identity(Der, Name, Role),
+               put(peer_identity, Name), put(peer_role, Role), ok
+    end.
+
+allowed_frame(Ft, Path, Hops) ->
+    case get(gateway_security) of
+        plain -> true;
+        #{admins:=Admins} when Ft =:= ?FT_SYSTEM_EVENT ->
+            Hops =:= 0 andalso lists:member(get(peer_identity), Admins);
+        #{} when Ft =:= ?ROUTE_HINT ->
+            Hops =:= 0 andalso get(peer_role) =:= 1;
+        #{actors:=Rules} when Rules =/= any, (Ft =:= ?ASK orelse Ft =:= ?TELL) ->
+            Hops =:= 0 andalso actor_permitted(Path, Rules);
+        _ -> true
+    end.
+
+actor_permitted(Path, Rules) ->
+    try maps:is_key(get(peer_identity), maps:get(local_actor_path(Path), Rules, #{}))
+    catch error:{route_unreachable, _} -> false end.
+
+deny_frame(Sock, ?FT_SYSTEM_EVENT, _, Cid, Path, <<?TAG_ADMIN_CMD_V2, _/binary>>) ->
+    Reply = encode_admin_reply_v2({failed,Cid,13,<<"administrator access denied">>}),
+    wire_send(Sock, build_frame(?FT_SYSTEM_EVENT,Cid,Path,<<>>,Reply));
+deny_frame(Sock, Ft, Flags, Cid, _, _) when Ft =:= ?ASK; Ft =:= ?TELL, Flags band ?TELL_ACK =/= 0 ->
+    send_business_error(Sock,Cid,13,actor_access_denied);
+deny_frame(_, _, _, _, _, _) -> ok.
+
+socket_send({tls,S}, Data) -> ssl:send(S, Data);
+socket_send(S, Data) -> gen_tcp:send(S, Data).
+socket_recv({tls,S}, Timeout) -> ssl:recv(S, 0, Timeout);
+socket_recv(S, Timeout) -> gen_tcp:recv(S, 0, Timeout).
+socket_close({tls,S}) -> ssl:close(S, 1000);
+socket_close(S) -> gen_tcp:close(S).
+
 main(Args) ->
     try
         {Port, Bind, Target} = gateway_arguments(Args),
-        {ok, RealPort} = start(Port, Bind, fun ?MODULE:service/3),
+        Security = gateway_security(),
+        {ok, RealPort} = start_bound(Port, Bind, fun ?MODULE:service/3, Security),
         io:format("PARROT_ERL_PORT=~p~n", [RealPort]),
-        case Target of undefined -> ok; _ -> register_parrot(Target) end,
+        case Target of undefined -> ok; _ -> register_parrot(Target, Security) end,
         receive stop_gateway -> halt(0) end
     catch C:R ->
         io:format(standard_error, "gateway startup failed: ~p:~p~n", [C,R]),
@@ -1461,10 +1650,11 @@ connect_address(IP, Port, Timeout) ->
 %%     · 10s 无任何入帧 → 判 hub 半开死亡 → 自杀 → registrar 重拨
 %%   直连学习（方案 A）：收 ROUTE_HINT(node, addr) → spawn 直拨该网关
 %%     建第二条链路（后续对它的帧直发，不经 hub 中转）
-register_parrot(Target) ->
+register_parrot(Target, Security) ->
     {Host, Port} = parse_endpoint(Target),
     Self = self(),
     Pid = spawn(fun() ->
+        put(gateway_security, Security),
         ok = lease_call(own_network),
         registrar(Host, Port, Self, 0)
     end),
@@ -1481,8 +1671,8 @@ registrar(Host, Port, Parent, Attempt) ->
     Delay = case Attempt of 0 -> 0; N -> min(60000, 1000 * (1 bsl min(N - 1, 6))) end,
     case Delay of 0 -> ok; D -> timer:sleep(D) end,
     case connect_endpoint(Host, Port) of
-        {ok, Sock} ->
-            with_connection(Sock, fun() ->
+        {ok, Raw} ->
+            with_connection(Raw, {register, Host}, fun(Sock) ->
                 put(service_fun, fun ?MODULE:service/3),
                 Tail = client_handshake(Sock, any),
                 case Parent of P when is_pid(P) -> P ! registered; _ -> ok end,
@@ -1503,12 +1693,12 @@ conn_loop(Sock, Buf) -> loop(Sock, Buf).
 
 recv_frame(Sock, Buf) ->
     case parse_received_frame(Buf) of
-        {ok, Ft, _Flags, Cid, Path, Key, Payload, Tail} ->
+        {ok, #{ft:=Ft, cid:=Cid, path:=Path, key:=Key, payload:=Payload}, Tail} ->
             {ok, Ft, Cid, Path, Key, Payload, Tail};
         {more, Rest} ->
             Remaining = get(wire_deadline) - now_ms(),
             wire_require(Remaining > 0, handshake_timeout),
-            case gen_tcp:recv(Sock, 0, Remaining) of
+            case socket_recv(Sock, Remaining) of
                 {ok, D} -> recv_frame(Sock, <<Rest/binary, D/binary>>);
                 {error, E} -> erlang:error({handshake_recv, E})
             end
@@ -1523,12 +1713,12 @@ start(Port, Bind, ServiceFun) when is_integer(Port), Port >= 0, Port =< 65535,
     (is_function(ServiceFun, 2) orelse is_function(ServiceFun, 3)) ->
     Max = case tuple_size(Bind) of 4 -> 255; 8 -> 65535 end,
     case lists:all(fun(N) -> is_integer(N) andalso N >= 0 andalso N =< Max end, tuple_to_list(Bind)) of
-        true -> start_bound(Port, Bind, ServiceFun);
+        true -> start_bound(Port, Bind, ServiceFun, gateway_security());
         false -> {error, badarg}
     end;
 start(_, _, _) -> {error, badarg}.
 
-start_bound(Port, Bind, ServiceFun) ->
+start_bound(Port, Bind, ServiceFun, Security) ->
     Family = socket_family(Bind),
     FamilyOptions = case Family of inet6 -> [inet6, {ipv6_v6only, true}]; inet -> [inet] end,
     %% A rejected bind must not acquire the shared gateway's lifetime.
@@ -1539,7 +1729,7 @@ start_bound(Port, Bind, ServiceFun) ->
         {ok, LSock} ->
             try
                 initialize_gateway(),
-                start_listener(LSock, ServiceFun)
+                start_listener(LSock, ServiceFun, Security)
             catch Class:Reason:Stack ->
                 gen_tcp:close(LSock),
                 erlang:raise(Class, Reason, Stack)
@@ -1562,7 +1752,7 @@ initialize_gateway_locked() ->
     ensure_metrics_identity(),
     ensure_lease_owner().
 
-start_listener(LSock, ServiceFun) ->
+start_listener(LSock, ServiceFun, Security) ->
     {ok, RealPort} = inet:port(LSock),
     Parent = self(),
     Listener = spawn(fun() ->
@@ -1572,7 +1762,7 @@ start_listener(LSock, ServiceFun) ->
                 erlang:demonitor(Monitor, [flush]),
                 ok = lease_call(own_network),
                 Parent ! {listener_ready, self()},
-                accept_loop(LSock, ServiceFun);
+                accept_loop(LSock, ServiceFun, Security);
             {'DOWN', Monitor, process, Parent, _} -> ok
         end
     end),
@@ -1596,7 +1786,7 @@ start_listener(LSock, ServiceFun) ->
 
 %% 多连接生命周期：每连接独立进程服务（Erlang 原生形态——轻量进程隔离；
 %% 连接断只影响自身；listener 持续 accept）
-accept_loop(LSock, ServiceFun) ->
+accept_loop(LSock, ServiceFun, Security) ->
     case gen_tcp:accept(LSock) of
         {ok, Sock} ->
             Acceptor = self(),
@@ -1606,7 +1796,8 @@ accept_loop(LSock, ServiceFun) ->
                     {serve, Sock} ->
                         erlang:demonitor(Parent, [flush]),
                         put(service_fun, ServiceFun),
-                        with_connection(Sock, fun() -> loop(Sock, <<>>) end);
+                        put(gateway_security, Security),
+                        with_connection(Sock, listen, fun(Stream) -> loop(Stream, <<>>) end);
                     {'DOWN', Parent, process, Acceptor, _} -> ok
                 end
             end),
@@ -1620,9 +1811,9 @@ accept_loop(LSock, ServiceFun) ->
                 end
             catch _:_ -> gen_tcp:close(Sock), exit(Pid, kill)
             end,
-            accept_loop(LSock, ServiceFun);
+            accept_loop(LSock, ServiceFun, Security);
         {error, closed} -> ok;
-        {error, R} -> log("accept ~p~n", [R]), accept_loop(LSock, ServiceFun)
+        {error, R} -> log("accept ~p~n", [R]), accept_loop(LSock, ServiceFun, Security)
     end.
 
 log(Fmt, Args) ->
@@ -1632,9 +1823,9 @@ log(Fmt, Args) ->
 %% loop（被动模式）：Frame path 字段透传 handle（admin 回帧的 reply_to）
 loop(Sock, Buf0) ->
     case parse_received_frame(Buf0) of
-        {ok, Ft, Flags, Cid, Path, Key, Payload, Tail} ->
+        {ok, Frame, Tail} ->
             put(last_inbound, now_ms()),
-            handle(Sock, Ft, Flags, Cid, Path, Key, Payload),
+            handle(Sock, Frame),
             loop(Sock, Tail);
         {more, Rest} ->
             Deadline = case get(wire_phase) of
@@ -1643,17 +1834,18 @@ loop(Sock, Buf0) ->
             end,
             Remaining = Deadline - now_ms(),
             wire_require(Remaining > 0, wire_timeout),
-            case gen_tcp:recv(Sock, 0, Remaining) of
+            case socket_recv(Sock, Remaining) of
                 {ok, Data} -> loop(Sock, <<Rest/binary, Data/binary>>);
                 {error, closed} -> ok;
                 {error, Reason} -> erlang:error({recv_failed, Reason})
             end
     end.
 
-handle(Sock, Ft, Flags, Cid, Path, Key, Payload) ->
+handle(Sock, #{ft:=Ft, flags:=Flags, cid:=Cid, path:=Path, key:=Key, payload:=Payload, hop_count:=Hops}) ->
     case {get(wire_phase), Ft} of
         {handshake, ?HANDSHAKE} ->
             Peer = decode_handshake(Payload, false),
+            authenticate_wire(Peer),
             AckBody = iolist_to_binary(handshake_ack_body(gateway_node_id(), maps:get(codec, Peer))),
             ok = wire_send(Sock, build_frame(?HANDSHAKE_ACK, Cid, <<>>, <<"__handshake__">>, AckBody)),
             put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
@@ -1661,7 +1853,11 @@ handle(Sock, Ft, Flags, Cid, Path, Key, Payload) ->
             complete_connection();
         {active, ?HANDSHAKE} -> erlang:error(repeated_handshake);
         {active, ?HANDSHAKE_ACK} -> erlang:error(unexpected_ack);
-        {active, _} -> handle_active(Sock, Ft, Flags, Cid, Path, Key, Payload);
+        {active, _} ->
+            case allowed_frame(Ft, Path, Hops) of
+                true -> handle_active(Sock, Ft, Flags, Cid, Path, Key, Payload);
+                false -> deny_frame(Sock, Ft, Flags, Cid, Path, Payload)
+            end;
         _ -> erlang:error(handshake_required)
     end.
 
@@ -1820,16 +2016,16 @@ direct_dial_try(Node, Host, Port, Attempt) ->
     Delay = min(30000, 1000 * (1 bsl min(max(0, Attempt - 1), 5))),
     case Attempt of 0 -> ok; _ -> timer:sleep(Delay) end,
     case connect_endpoint(Host, Port) of
-        {ok, Sock} ->
-            try with_connection(Sock, fun() ->
+        {ok, Raw} ->
+            try with_connection(Raw, {direct, Node}, fun(Sock) ->
                 Tail = client_handshake(Sock, Node),
                 ets:insert(?DIRECT_TAB, {Node, Sock, self()}),
                 conn_loop(Sock, Tail)
             end)
             after
                 case ets:lookup(?DIRECT_TAB, Node) of
-                    [{Node, Sock, Owner}] when Owner =:= self() ->
-                        ets:delete_object(?DIRECT_TAB, {Node, Sock, Owner});
+                    [{Node, _, Owner}=Entry] when Owner =:= self() ->
+                        ets:delete_object(?DIRECT_TAB, Entry);
                     _ -> ok
                 end
             end,

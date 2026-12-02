@@ -28,7 +28,15 @@ impl Pki {
         name: &str,
         grant: Option<&str>,
     ) -> parrot_remote::tls::TlsConfig {
-        let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        self.node_with_san(name, name, grant)
+    }
+    pub(crate) fn node_with_san(
+        &self,
+        name: &str,
+        dns: &str,
+        grant: Option<&str>,
+    ) -> parrot_remote::tls::TlsConfig {
+        let mut params = rcgen::CertificateParams::new(vec![dns.into()]).unwrap();
         if let Some(grant) = grant {
             params
                 .distinguished_name
