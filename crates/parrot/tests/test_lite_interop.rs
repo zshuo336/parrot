@@ -79,6 +79,28 @@ struct Lookup {
     facade: Arc<ParrotActorSystem>,
 }
 
+fn tls_test_nodes(names: &[(&str, &str)]) -> Vec<parrot_remote::tls::TlsConfig> {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let ca_pem = ca.self_signed(&key).unwrap().pem().into_bytes();
+    let issuer = Issuer::new(ca, key);
+    names
+        .iter()
+        .map(|&(cn, san)| {
+            let mut leaf = CertificateParams::new(vec![san.to_owned()]).unwrap();
+            leaf.distinguished_name.push(DnType::CommonName, cn);
+            let key = KeyPair::generate().unwrap();
+            parrot_remote::tls::TlsConfig {
+                ca_pem: ca_pem.clone(),
+                cert_pem: leaf.signed_by(&key, &issuer).unwrap().pem().into_bytes(),
+                key_pem: key.serialize_pem().into_bytes(),
+            }
+        })
+        .collect()
+}
+
 #[async_trait::async_trait]
 impl LocalLookup for Lookup {
     async fn lookup(&self, path: &str) -> Option<Box<dyn ActorRef>> {
@@ -141,7 +163,8 @@ async fn lite_handshake_negotiation_with_rust() {
     let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut cfg = RemoteConfig::tcp("interop-lite-rust", Some(bind));
     cfg.extra_caps = parrot_remote::handshake::caps::PB; // lite pb-only
-    let server = Arc::new(RemoteActorSystem::new(cfg, Arc::new(Lookup { facade })).unwrap());
+    let lookup = Arc::new(Lookup { facade });
+    let server = Arc::new(RemoteActorSystem::new(cfg, lookup.clone()).unwrap());
     server.start().await.unwrap();
     let port = server.local_addr().expect("bound").port();
     println!("PARROT_LITE_PORT={port}");
@@ -173,6 +196,64 @@ async fn lite_handshake_negotiation_with_rust() {
     assert!(stdout.contains("LITE-INTEROP PASS"));
 
     server.shutdown().await.expect("retire Rust peer");
+
+    let mut nodes = tls_test_nodes(&[
+        ("rust.test", "rust.test"),
+        ("reader.test", "reader.test"),
+        ("guest.test", "guest.test"),
+        ("other.test", "guest.test"),
+        ("guest.test", "other.test"),
+    ])
+    .into_iter();
+    let mut secure =
+        RemoteConfig::tcp("rust.test", Some(bind)).with_mtls(nodes.next().unwrap(), []);
+    secure.extra_caps = parrot_remote::handshake::caps::PB;
+    secure.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
+        [("/user/echo".into(), ["reader.test".into()].into())].into(),
+    ));
+    let server = RemoteActorSystem::new(secure, lookup).unwrap();
+    server.start().await.unwrap();
+    let pem = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    let clients: Vec<_> = nodes
+        .map(|node| {
+            serde_json::json!({
+                "ca": pem(node.ca_pem), "cert": pem(node.cert_pem), "key": pem(node.key_pem),
+                "serverName": "rust.test",
+            })
+        })
+        .collect();
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(
+        fixture.as_file(),
+        &serde_json::json!({
+            "credentials": clients,
+            "otherCa": pem(tls_test_nodes(&[("other.test", "other.test")]).pop().unwrap().ca_pem),
+        }),
+    )
+    .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(40),
+        tokio::process::Command::new("node")
+            .arg(source.join("tests/mtls_with_rust.mjs"))
+            .arg(server.local_addr().unwrap().port().to_string())
+            .arg(&build.0)
+            .arg(fixture.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    server
+        .shutdown()
+        .await
+        .expect("retire authenticated Rust peer");
+    let out = result.expect("mTLS deadline").expect("start Node");
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.ends_with(b"LITE-MTLS PASS\n"));
 }
 
 /// Rust 侧自环（不依赖 node——CI 基线）：echo 语义回归锚点。

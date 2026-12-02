@@ -10,8 +10,8 @@ export interface ParrotLiteOptions {
   nodeId: string;
   /** Defaults to pb. bin requires the caller to supply correctly encoded binary payloads. */
   codec?: WireCodec;
-  /** Custom client certificates are not implemented; use platform wss TLS. */
-  tls?: { cert?: string; key?: string; ca?: string };
+  /** Node.js tls:// transport. Supply PEM contents and the expected remote node ID. */
+  tls?: { cert?: string; key?: string; ca?: string; serverName?: string };
   wsFactory?: (url: string) => MinimalWS;
   connectTimeoutMs?: number;
   reconnectDelayMs?: number;
@@ -87,12 +87,21 @@ export class ParrotLite {
   private readonly hello: Uint8Array;
   private readonly codec: WireCodec;
   private constructor(private readonly opts: ParrotLiteOptions) {
-    if (opts.tls !== undefined) throw new Error("custom TLS credentials are not supported");
-    if (!/^(tcp|parrot|ws|wss):\/\//.test(opts.url)) throw new Error("unsupported transport URL");
+    if (!/^(tcp|parrot|tls|ws|wss):\/\//.test(opts.url)) throw new Error("unsupported transport URL");
     const url = new URL(opts.url);
     if (!url.hostname || url.username || url.password || url.hash) throw new Error("invalid transport URL");
-    if (/^(tcp|parrot):/.test(opts.url) && (!url.port || url.search || (url.pathname && url.pathname !== "/")))
+    if (/^(tcp|parrot|tls):/.test(opts.url) && (!url.port || url.search || (url.pathname && url.pathname !== "/")))
       throw new Error("invalid TCP address");
+    if (url.protocol === "tls:") {
+      const tls = opts.tls;
+      if (opts.wsFactory || !tls || [tls.ca, tls.cert, tls.key, tls.serverName].some(
+        value => typeof value !== "string" || !value.trim()))
+        throw new Error("tls:// requires ca, cert, key and serverName with the native transport");
+      validateIdentity(tls.serverName!, true);
+      this.opts.tls = { ...tls };
+    } else if (opts.tls !== undefined) {
+      throw new Error("custom TLS credentials require a tls:// URL");
+    }
     this.codec = opts.codec === undefined ? "pb" : opts.codec;
     this.hello = handshakeBody(opts.nodeId, this.codec);
     this.connectTimeoutMs = positive(opts.connectTimeoutMs, 5000, "connect timeout");
@@ -126,7 +135,7 @@ export class ParrotLite {
   }
   private async transport(c: Connection): Promise<MinimalWS> {
     if (this.opts.wsFactory) return this.opts.wsFactory(this.opts.url);
-    if (/^(tcp|parrot):/.test(this.opts.url)) {
+    if (/^(tcp|parrot|tls):/.test(this.opts.url)) {
       // Variable dynamic import keeps the browser bundle dependency-free and
       // works in Node 18 ESM, without eval or a Node-22-only builtin API.
       const moduleName = "node:net";
@@ -136,16 +145,42 @@ export class ParrotLite {
         destroy(): void;
         on(event: string, callback: (bytes?: Uint8Array) => void): void;
       };
-      const net = await import(moduleName) as { connect(options: { host: string; port: number }): Socket };
+      const net = await import(moduleName) as {
+        connect(options: { host: string; port: number }): Socket;
+        isIP(name: string): number;
+      };
       if (!this.live(c)) throw new Error("connection cancelled");
       const url = new URL(this.opts.url);
-      const sock = net.connect({ port: Number(url.port), host: url.hostname.replace(/^\[|\]$/g, "") });
+      const address = { port: Number(url.port), host: url.hostname.replace(/^\[|\]$/g, "") };
+      let sock: Socket;
+      const credentials = this.opts.tls;
+      if (credentials) {
+        const tlsModule = "node:tls";
+        type Peer = { subject?: { CN?: string | string[] }; subjectaltname?: string };
+        const tls = await import(tlsModule) as {
+          connect(options: object): Socket;
+          checkServerIdentity(name: string, peer: Peer): Error | undefined;
+        };
+        if (!this.live(c)) throw new Error("connection cancelled");
+        const name = credentials.serverName!;
+        sock = tls.connect({
+          ...address, ca: credentials.ca, cert: credentials.cert, key: credentials.key,
+          servername: net.isIP(name) ? undefined : name, rejectUnauthorized: true,
+          checkServerIdentity: (_host: string, peer: Peer) => {
+            if (peer.subject?.CN !== name) return new Error("unexpected Parrot certificate identity");
+            // Require the SAN independently of Parrot's exact CN binding.
+            return tls.checkServerIdentity(name, { ...peer, subject: {} });
+          },
+        });
+      } else {
+        sock = net.connect(address);
+      }
       const ws: MinimalWS = {
         readyState: 0, get bufferedAmount() { return sock.writableLength; },
         send: bytes => { sock.write(bytes); }, close: () => { ws.readyState = 3; sock.destroy(); },
         onopen: null, onclose: null, onerror: null, onmessage: null,
       };
-      sock.on("connect", () => { ws.readyState = 1; ws.onopen?.(); });
+      sock.on(credentials ? "secureConnect" : "connect", () => { ws.readyState = 1; ws.onopen?.(); });
       sock.on("data", bytes => { if (bytes) ws.onmessage?.({ data: Uint8Array.from(bytes).buffer }); });
       sock.on("error", () => { ws.onerror?.(); });
       sock.on("close", () => { ws.readyState = 3; ws.onclose?.(); });
@@ -201,7 +236,9 @@ export class ParrotLite {
     if (c.phase !== "ready") {
       if (c.phase !== "handshake" || f.ft !== FT.HANDSHAKE_ACK || f.flags || f.path || now() >= c.deadline)
         throw new Error("expected handshake ACK");
-      c.peerLimit = Math.min(DEFAULT_HANDSHAKE_FRAME_LEN, decodeHandshakeAck(f.payload, this.codec).maxFrameLen);
+      const ack = decodeHandshakeAck(f.payload, this.codec);
+      if (this.opts.tls && ack.nodeId !== this.opts.tls.serverName) throw new Error("unexpected Parrot ACK identity");
+      c.peerLimit = Math.min(DEFAULT_HANDSHAKE_FRAME_LEN, ack.maxFrameLen);
       c.decoder.setMaxFrameLen(c.peerLimit);
       c.phase = "ready";
       // Restore registration before publishing readiness, exactly once for this

@@ -2003,6 +2003,7 @@ dependencies = [
  "parrot-api-derive",
  "parrot-config",
  "parrot-remote",
+ "rcgen",
  "ringbuf",
  "rumqttc",
  "serde",
