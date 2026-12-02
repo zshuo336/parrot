@@ -29,6 +29,9 @@ mod manifest_wiring;
 #[path = "wasm_admin/mirror_generation.rs"]
 mod mirror_generation;
 #[cfg(unix)]
+#[path = "wasm_admin/mirror_ledger.rs"]
+mod mirror_ledger;
+#[cfg(unix)]
 #[path = "wasm_admin/recovery.rs"]
 mod recovery;
 #[path = "wasm_admin/staging.rs"]

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::{
+    mirror_generation::{deploy_and_observe, reconcile, SOURCE, TARGET},
+    *,
+};
+use parrot::thread::{context::ThreadContext, system::ThreadActorSystem};
+use parrot_api::{
+    actor::{Actor, ActorState, EmptyConfig},
+    address::ActorRef,
+    errors::ActorError,
+    types::{ActorResult, BoxedFuture, BoxedMessage},
+};
+use parrot_app::{
+    orchestrator::{MirrorSupervisor, SystemClock},
+    AppManifest,
+};
+use parrot_node::{configuration::NodeSettings, runtime::RunningNode, NInc, NTotal};
+use parrot_remote::mirror_control::{MirrorControl, MirrorControlReply, MirrorTarget};
+use std::{fs, io::Write, path::Path};
+
+const DIR: &str = "PARROT_TEST_MIRROR_LEDGER_NODE";
+const LIMIT: Duration = Duration::from_secs(30);
+
+async fn wait_file(path: &Path) {
+    tokio::time::timeout(LIMIT, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {}", path.display()));
+}
+
+struct Ledger(PathBuf);
+impl Actor for Ledger {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+    fn receive_message<'a>(
+        &'a mut self,
+        msg: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let amount = msg
+                .downcast::<NInc>()
+                .map_err(|_| ActorError::MessageHandlingError("expected increment".into()))?
+                .0;
+            if amount == 41 {
+                fs::write(self.0.join("handling"), []).unwrap();
+                wait_file(&self.0.join("release")).await;
+            }
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(self.0.join("ledger"))
+                .unwrap();
+            writeln!(file, "{amount}").unwrap();
+            file.sync_data().unwrap();
+            Ok(Box::new(NTotal(amount)) as BoxedMessage)
+        })
+    }
+}
+
+fn spawn_ledger(
+    engine: Arc<ThreadActorSystem>,
+    path: String,
+    _: Option<toml::Table>,
+) -> BoxedFuture<'static, ActorResult<BoxedActorRef>> {
+    Box::pin(async move {
+        let dir = std::env::var_os(DIR)
+            .ok_or_else(|| ActorError::InitializationError("missing ledger directory".into()))?;
+        let actor = engine
+            .spawn_at(Ledger(dir.into()), &path, None, Default::default())
+            .await
+            .map_err(|e| ActorError::InitializationError(e.to_string()))?;
+        Ok(Box::new(actor) as BoxedActorRef)
+    })
+}
+parrot_api::message::inventory::submit! {
+    parrot_app::host::ThreadPropsFactory { name:"test.mirror.ledger",spawn:spawn_ledger }
+}
+
+async fn ledger_node(dir: PathBuf) {
+    let settings = NodeSettings::from_environment(|key| match key {
+        "PARROT_CONFIG" => Some(dir.join("target.toml").into_os_string()),
+        "PARROT_ACTORS" => Some("".into()),
+        "PARROT_ADMIN_NODES" => Some("operator.test,second-node.test,observer.test".into()),
+        _ => None,
+    })
+    .unwrap();
+    let node = RunningNode::start(&settings).await.unwrap();
+    fs::write(dir.join("ledger"), []).unwrap();
+    fs::write(
+        dir.join("ready.tmp"),
+        node.remote.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
+    wait_file(&dir.join("finish")).await;
+    node.shutdown().await.unwrap();
+}
+
+async fn increment(
+    client: &Arc<RemoteActorSystem>,
+    node: &str,
+    component: &str,
+    amount: u64,
+) -> u64 {
+    client
+        .remote_ref(&format!("parrot://{node}/user/{component}"))
+        .unwrap()
+        .send_with_timeout(Box::new(NInc(amount)), Some(LIMIT))
+        .await
+        .unwrap()
+        .downcast::<NTotal>()
+        .unwrap()
+        .0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepted_shadow_finishes_before_target_responsibility_is_released() {
+    if let Some(dir) = std::env::var_os(DIR) {
+        return ledger_node(dir.into()).await;
+    }
+    let temp = Temp::new();
+    let dir = &temp.0;
+    let issue = issue_credentials(&temp);
+    issue(TARGET);
+    issue(SOURCE);
+    let operator = issue("operator.test");
+    let observer = RemoteActorSystem::new(
+        RemoteConfig::tcp("observer.test", None).with_mtls(issue("observer.test"), []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("target.toml"),
+        format!(
+            r#"
+[remote.node]
+node_id = "{TARGET}"
+scheme = "tcp"
+bind = "127.0.0.1:0"
+[remote.security]
+mode = "mtls"
+cert_path = "{d}/{TARGET}.crt"
+key_path = "{d}/{TARGET}.key"
+ca_path = "{d}/ca.pem"
+"#,
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let mut target_proc = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mirror_ledger::accepted_shadow_finishes_before_target_responsibility_is_released",
+            "--nocapture",
+        ])
+        .env(DIR, dir)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_file(&dir.join("ready")).await;
+    let target_addr = NodeAddr::tcp(
+        TARGET,
+        fs::read_to_string(dir.join("ready"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let (mut source_proc, source_addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
+    let client = RemoteActorSystem::new(
+        RemoteConfig::tcp("operator.test", None).with_mtls(operator, []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    for addr in [&source_addr, &target_addr] {
+        client.connect(addr).await.unwrap();
+    }
+    observer.start().await.unwrap();
+    observer.connect(&target_addr).await.unwrap();
+    let manifest = AppManifest::from_toml(
+        r#"
+name='slow-ledger'
+version='1.0.0'
+[[components]]
+name='reader'
+engine='parrot'
+artifact={Props={factory='deploy.counter'}}
+[[components]]
+name='ledger'
+engine='parrot'
+artifact={Props={factory='test.mirror.ledger'}}
+[[components]]
+name='neighbor'
+engine='parrot'
+artifact={Props={factory='deploy.counter'}}
+[[mirrors]]
+source='reader'
+shadow='ledger'
+delivery_timeout_ms=2500
+"#,
+    )
+    .unwrap();
+    let state = deploy_and_observe(&client, &manifest, &[SOURCE, TARGET, TARGET]).await;
+    let journal = dir.join("journal");
+    fs::create_dir(&journal).unwrap();
+    let open = || {
+        MirrorSupervisor::open(
+            &journal,
+            manifest.clone(),
+            Arc::new(SystemClock),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let mut controller = open();
+    reconcile(&mut controller, &state, &client).await;
+    let entry = &controller.responsibilities()[SOURCE];
+    let (selector, slot) = entry
+        .target_slots
+        .as_ref()
+        .unwrap()
+        .first_key_value()
+        .unwrap();
+    let binding = MirrorTarget {
+        source: SOURCE.into(),
+        source_session: entry.session,
+        address: parrot_remote::mirror::parse_instance_shadow(selector).unwrap(),
+    };
+    let inspect = MirrorControl::InspectTarget {
+        session: *slot,
+        target: binding,
+    };
+    assert!(matches!(
+        observer
+            .control_mirror(TARGET, inspect.clone())
+            .await
+            .unwrap(),
+        MirrorControlReply::BoundTarget { .. }
+    ));
+    assert_eq!(increment(&client, SOURCE, "reader", 37).await, 37);
+    assert_eq!(increment(&client, SOURCE, "reader", 41).await, 78);
+    wait_file(&dir.join("handling")).await;
+    assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "37\n");
+    let mut removed = manifest.clone();
+    removed.mirrors.clear();
+    controller.submit(removed).unwrap();
+    {
+        let close = controller.reconcile_once(&state, &client);
+        tokio::pin!(close);
+        let observe = async {
+            loop {
+                match observer.control_mirror(TARGET, inspect.clone()).await {
+                    Err(e) if e.to_string().contains("target slot is closing") => break,
+                    Ok(MirrorControlReply::Retired { .. }) => break,
+                    Ok(MirrorControlReply::BoundTarget { .. }) => tokio::task::yield_now().await,
+                    other => panic!("unexpected target observation: {other:?}"),
+                }
+            }
+        };
+        tokio::pin!(observe);
+        tokio::time::timeout(LIMIT,async {
+            tokio::select! {
+                result=&mut close=>{result.unwrap(); observe.await;},
+                ()=&mut observe=>{let _=tokio::time::timeout(Duration::from_millis(100),&mut close).await;}
+            }
+        }).await.unwrap();
+    }
+    drop(controller);
+    let mut recovered = open();
+    let before = fs::read_to_string(dir.join("ledger")).unwrap();
+    let count = recovered.responsibilities().len();
+    eprintln!("handler_blocked ledger={before:?} recovered_responsibilities={count}");
+    assert_eq!(before, "37\n");
+    assert_eq!(
+        count, 1,
+        "retirement completed before the shadow handler's write"
+    );
+    assert_eq!(increment(&client, TARGET, "neighbor", 7).await, 7);
+    stop_node(&mut source_proc, "retired source").await;
+    {
+        let retry = recovered.reconcile_once(&state, &client);
+        tokio::pin!(retry);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut retry)
+            .await
+            .is_err());
+        fs::write(dir.join("release"), []).unwrap();
+        tokio::time::timeout(LIMIT, retry).await.unwrap().unwrap();
+    }
+    assert!(recovered.responsibilities().is_empty());
+    assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "37\n41\n");
+    assert_eq!(increment(&client, TARGET, "ledger", 53).await, 53);
+    fs::write(dir.join("finish"), []).unwrap();
+    assert!(tokio::time::timeout(LIMIT, target_proc.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    let final_ledger = fs::read_to_string(dir.join("ledger")).unwrap();
+    assert_eq!(final_ledger, "37\n41\n53\n");
+    eprintln!(
+        "target_exited ledger={final_ledger:?} remaining_responsibilities=0 neighbor_total=7"
+    );
+    client.shutdown().await.unwrap();
+    observer.shutdown().await.unwrap();
+}

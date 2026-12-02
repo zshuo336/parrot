@@ -6,10 +6,10 @@ use parrot_app::{
 };
 use parrot_remote::mirror_control::{MirrorControl, MirrorControlReply};
 
-const SOURCE: &str = "second-node.test";
-const TARGET: &str = "wasm-node.test";
+pub(super) const SOURCE: &str = "second-node.test";
+pub(super) const TARGET: &str = "wasm-node.test";
 
-async fn reconcile(
+pub(super) async fn reconcile(
     controller: &mut MirrorSupervisor,
     observed: &ObservedState,
     client: &Arc<RemoteActorSystem>,
@@ -25,6 +25,47 @@ async fn reconcile(
         }
     }
     panic!("mirror configuration did not converge");
+}
+
+pub(super) async fn deploy_and_observe(
+    client: &Arc<RemoteActorSystem>,
+    manifest: &AppManifest,
+    nodes: &[&str],
+) -> ObservedState {
+    assert_eq!(manifest.components.len(), nodes.len());
+    let mut state = ObservedState {
+        links_known: true,
+        ..Default::default()
+    };
+    for (spec, &node) in manifest.components.iter().zip(nodes) {
+        client
+            .deploy_component(
+                node,
+                spec.deployment_with_limits(&manifest.version, &Default::default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = client
+            .component_status(node, &format!("/user/{}", spec.name))
+            .await
+            .unwrap();
+        if !state.node_metadata.contains_key(node) {
+            state.live_nodes.push(node.into());
+            state.node_metadata.insert(
+                node.into(),
+                ObservedNode {
+                    engine: EngineKind::Parrot,
+                    role: String::new(),
+                    realm: String::new(),
+                    labels: vec![],
+                },
+            );
+        }
+        state.components.insert(spec.name.clone(), status);
+        state.component_nodes.insert(spec.name.clone(), node.into());
+    }
+    state
 }
 
 async fn bump(source: &BoxedActorRef, value: u8) {
@@ -82,32 +123,7 @@ async fn replacement_requires_a_new_mirror_target_generation() {
         .unwrap()
     };
     let mut controller = open();
-    let mut state = ObservedState {
-        links_known: true,
-        ..Default::default()
-    };
-    for (spec, node) in manifest.components.iter().zip([SOURCE, TARGET]) {
-        let deploy = spec
-            .deployment_with_limits(&manifest.version, &Default::default())
-            .unwrap();
-        client.deploy_component(node, deploy).await.unwrap();
-        let status = client
-            .component_status(node, &format!("/user/{}", spec.name))
-            .await
-            .unwrap();
-        state.live_nodes.push(node.into());
-        state.components.insert(spec.name.clone(), status);
-        state.component_nodes.insert(spec.name.clone(), node.into());
-        state.node_metadata.insert(
-            node.into(),
-            ObservedNode {
-                engine: EngineKind::Parrot,
-                role: String::new(),
-                realm: String::new(),
-                labels: vec![],
-            },
-        );
-    }
+    let state = deploy_and_observe(&client, &manifest, &[SOURCE, TARGET]).await;
     reconcile(&mut controller, &state, &client).await;
     let first = controller.responsibilities()[SOURCE].clone();
     let source: BoxedActorRef = Box::new(
