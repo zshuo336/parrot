@@ -10,12 +10,14 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack
 from html.parser import HTMLParser
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -117,11 +119,30 @@ class ResultLinks(HTMLParser):
             self.urls.append(attrs["href"])
 
 
-def results(port, token):
-    body = text_at(port, "/search?" + urllib.parse.urlencode({"q": token}))
+def parse_results(body):
     parser = ResultLinks()
     parser.feed(body)
     return parser.urls, re.findall(r"score (\d+\.\d+)", body)
+
+
+def results(port, token):
+    return parse_results(text_at(port, "/search?" + urllib.parse.urlencode({"q": token})))
+
+
+def fragmented_results(port, token):
+    query = urllib.parse.urlencode({"q": token})
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as stream:
+        stream.sendall(b"GET /search")
+        require(not select.select([stream], [], [], 0.1)[0],
+                "search responded before receiving the query string")
+        stream.sendall(f"?{query} HTTP/1.1\r\nHost: localhost\r\n".encode("ascii"))
+        require(not select.select([stream], [], [], 0.1)[0],
+                "search responded before the request headers were complete")
+        stream.sendall(b"Connection: close\r\n\r\n")
+        with HTTPResponse(stream) as response:
+            response.begin()
+            require(response.status == 200, f"fragmented search: HTTP {response.status}")
+            return parse_results(response.read().decode("utf-8"))
 
 
 class Corpus:

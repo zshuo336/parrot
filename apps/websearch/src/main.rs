@@ -1114,13 +1114,34 @@ async fn bind_web_listener(port: u16) -> std::io::Result<(tokio::net::TcpListene
     unreachable!("the inclusive port range is nonempty")
 }
 
+async fn request_line(socket: &mut tokio::net::TcpStream) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut headers = BufReader::new(socket).take(32 * 1024);
+    let mut first = Vec::new();
+    headers.read_until(b'\n', &mut first).await?;
+    let mut field = Vec::new();
+    while headers.read_until(b'\n', &mut field).await? > 0 {
+        if field == b"\r\n" || field == b"\n" {
+            return Ok(Some(first));
+        }
+        field.clear();
+    }
+    if headers.limit() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request headers too large",
+        ));
+    }
+    Ok(None)
+}
+
 async fn serve_web(
     listener: tokio::net::TcpListener,
     _client: Arc<RemoteActorSystem>,
     searcher: BoxedActorRef,
     stop: shutdown::Stop,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let actual = listener.local_addr().expect("bound web listener").port();
     println!("[ws] Web listening on 0.0.0.0:{actual}");
     let query_count = Arc::new(AtomicU64::new(0));
@@ -1146,18 +1167,22 @@ async fn serve_web(
         let stop = stop.clone();
         connections.spawn(async move {
             let request = async move {
-                let mut buf = vec![0u8; 8192];
                 let read = tokio::select! {
                     biased;
                     _ = stop.wait() => return,
-                    read = sock.read(&mut buf) => read,
+                    read = request_line(&mut sock) => read,
                 };
-                let n = match read {
-                    Ok(n) if n > 0 => n,
+                let line = match read {
+                    Ok(Some(line)) => line,
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        let _ = sock
+                            .write_all(&http_resp(431, "text/plain", "request headers too large"))
+                            .await;
+                        return;
+                    }
                     _ => return,
                 };
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let first = req.lines().next().unwrap_or("");
+                let first = String::from_utf8_lossy(&line);
                 // 请求行：METHOD PATH?QUERY PROTO —— 先剥协议尾巴
                 let target = first.split_whitespace().nth(1).unwrap_or("/");
                 let (path, query) = target
@@ -1318,6 +1343,7 @@ fn http_resp(status: u16, ct: &str, body: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         302 => "Found",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         _ => "OK",
