@@ -23,10 +23,39 @@ async def announce(owner, paths, sid, path, published):
     command = dict(sid=sid, path=path, published=published)
     owner.stdin.write(json.dumps(command).encode() + b'\n')
     await owner.stdin.drain()
-    if published:
-        check(await directory_reply(owner) == dict(reserved=path), 'directory did not reserve the path')
+    reply = await directory_reply(owner)
+    if published and reply == dict(reserved=path):
         paths[sid] = path
-    check(await directory_reply(owner) == dict(path=path, published=published), 'directory update failed')
+        reply = await directory_reply(owner)
+    if reply == dict(retry=path):
+        return False
+    check(reply == dict(path=path, published=published) and (not published or paths.get(sid) == path),
+          'directory update failed')
+    return True
+
+
+async def refresh(owner, paths):
+    owner.stdin.write(b'"refresh"\n')
+    await owner.stdin.drain()
+    by_path = {path: sid for sid, path in paths.items()}
+    while True:
+        reply = await directory_reply(owner)
+        if set(reply) == {'ready'} and isinstance(reply['ready'], bool):
+            return reply['ready']
+        check(set(reply) == {'released'} and reply['released'] in by_path, 'invalid retirement receipt')
+        del paths[by_path.pop(reply['released'])]
+
+
+async def reconcile(owner, paths, active):
+    if not await refresh(owner, paths):
+        return
+    for sid in sorted(paths.keys() - active):
+        if not await announce(owner, paths, sid, paths[sid], False):
+            return
+        del paths[sid]
+    for sid in sorted(active - paths.keys()):
+        if not await announce(owner, paths, sid, '/user/lk-' + uuid.uuid4().hex, True):
+            return
 
 
 async def bridge(args):
@@ -55,11 +84,7 @@ async def bridge(args):
                     api.ListParticipantsRequest(room=args.room)), 10)
                 active = {t.sid for p in participants.participants if p.identity == args.publisher
                           for t in p.tracks}
-                for sid in sorted(paths.keys() - active):
-                    await announce(owner, paths, sid, paths[sid], False)
-                    del paths[sid]
-                for sid in sorted(active - paths.keys()):
-                    await announce(owner, paths, sid, '/user/lk-' + uuid.uuid4().hex, True)
+                await reconcile(owner, paths, active)
                 try:
                     await asyncio.wait_for(closing.wait(), .5)
                 except asyncio.TimeoutError:

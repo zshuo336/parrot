@@ -80,6 +80,19 @@ struct Publication {
     published: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DirectoryAction {
+    Refresh,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Action(DirectoryAction),
+    Publication(Publication),
+}
+
 struct Lease {
     sid: String,
     scope: Arc<RegistrationScope>,
@@ -90,6 +103,7 @@ struct Deployments<'a> {
     subscriber: &'a str,
     uri: &'a str,
     paths: HashSet<String>,
+    port: u16,
 }
 
 fn absent(error: &RemoteError) -> bool {
@@ -102,7 +116,74 @@ fn absent(error: &RemoteError) -> bool {
     )
 }
 
+fn retryable(error: &(dyn Error + 'static)) -> bool {
+    match error.downcast_ref::<RemoteError>() {
+        Some(RemoteError::AdminRejected { code, .. }) => {
+            *code == parrot_remote::ErrCode::Overloaded as u16
+        }
+        Some(
+            RemoteError::Transport(_)
+            | RemoteError::UnknownNode(_)
+            | RemoteError::OutboundFull
+            | RemoteError::CallbacksFull(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+async fn ray_connected(node: &RemoteActorSystem) -> bool {
+    node.links_snapshot()
+        .await
+        .into_iter()
+        .any(|(id, sender, _)| id == RAY && !sender.is_closed())
+}
+
+async fn withdraw(path: &str, routes: &Routes, leases: &mut HashMap<String, Lease>) -> Result<()> {
+    if let Some(lease) = leases.remove(path) {
+        routes.0.lock().unwrap().remove(path);
+        lease.scope.retire();
+        lease.scope.join().await?;
+    }
+    Ok(())
+}
+
 impl Deployments<'_> {
+    async fn refresh(
+        &mut self,
+        node: &Arc<RemoteActorSystem>,
+        routes: &Routes,
+        leases: &mut HashMap<String, Lease>,
+    ) -> Result<()> {
+        if !ray_connected(node).await {
+            node.connect(&NodeAddr::tcp(RAY, ([127, 0, 0, 1], self.port).into()))
+                .await?;
+        }
+        let states = match node.component_status(RAY, "/user/lk").await {
+            Ok(states) => states,
+            Err(error) if absent(&error) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let running: HashSet<_> = states
+            .iter()
+            .filter(|s| s.state == "running")
+            .map(|s| &s.path)
+            .collect();
+        let retired: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|p| !leases.contains_key(*p) || !running.contains(*p))
+            .cloned()
+            .collect();
+        for path in retired {
+            withdraw(&path, routes, leases).await?;
+            // A connection loss does not prove the component stopped. Obtain
+            // an exact stop/absent receipt before allowing a new deployment.
+            self.stop(node, &path).await?;
+            emit(json!({"released":path}))?;
+        }
+        Ok(())
+    }
+
     async fn mount(
         &mut self,
         node: &Arc<RemoteActorSystem>,
@@ -204,7 +285,28 @@ async fn serve(
         if line.len() > 2048 {
             return Err("oversized publication command".into());
         }
-        let item: Publication = serde_json::from_str(&line)?;
+        let item = match serde_json::from_str(&line)? {
+            Request::Publication(item) => item,
+            Request::Action(DirectoryAction::Refresh) => {
+                let owned = deployments
+                    .as_deref_mut()
+                    .ok_or("refresh requires a managed directory")?;
+                let ready = match owned.refresh(node, routes, leases).await {
+                    Ok(()) => true,
+                    Err(error) if retryable(error.as_ref()) => {
+                        if !ray_connected(node).await {
+                            for path in leases.keys().cloned().collect::<Vec<_>>() {
+                                withdraw(&path, routes, leases).await?;
+                            }
+                        }
+                        false
+                    }
+                    Err(error) => return Err(error),
+                };
+                emit(json!({"ready":ready}))?;
+                continue;
+            }
+        };
         if item.sid.is_empty()
             || item.sid.len() > 256
             || !item
@@ -223,7 +325,13 @@ async fn serve(
         if item.published {
             if !leases.contains_key(&path) {
                 if let Some(owned) = deployments.as_deref_mut() {
-                    owned.mount(node, room, &item.sid, &path).await?;
+                    if let Err(error) = owned.mount(node, room, &item.sid, &path).await {
+                        if !retryable(error.as_ref()) {
+                            return Err(error);
+                        }
+                        emit(json!({"retry":path}))?;
+                        continue;
+                    }
                 }
                 let target = node.remote_ref(&format!("parrot://{RAY}{path}"))?;
                 let scope = Arc::new(RegistrationScope::default());
@@ -248,12 +356,16 @@ async fn serve(
                     },
                 );
             }
-        } else if let Some(lease) = leases.remove(&path) {
-            routes.0.lock().unwrap().remove(&path);
-            lease.scope.retire();
-            lease.scope.join().await?;
+        } else {
+            withdraw(&path, routes, leases).await?;
             if let Some(owned) = deployments.as_deref_mut() {
-                owned.stop(node, &path).await?;
+                if let Err(error) = owned.stop(node, &path).await {
+                    if !retryable(error.as_ref()) {
+                        return Err(error);
+                    }
+                    emit(json!({"retry":path}))?;
+                    continue;
+                }
             }
         }
         emit(json!({"path":path, "published":item.published}))?;
@@ -292,7 +404,7 @@ async fn main() -> Result<()> {
         [mode, room, port] if mode == "owner" || mode == "watch" => (mode, room, port, None, None),
         [mode, room, port, sid] if mode == "watch" => (mode, room, port, Some(sid), None),
         [mode, room, port, publisher, subscriber, uri] if mode == "manage" => (mode, room, port, None,
-            Some(Deployments { publisher, subscriber, uri, paths: HashSet::new() })),
+            Some(Deployments { publisher, subscriber, uri, paths: HashSet::new(), port: port.parse()? })),
         _ => return Err("usage: owner ROOM PORT | watch ROOM PORT [SID] | manage ROOM PORT PUBLISHER SUBSCRIBER MODULE_URI".into()),
     };
     let reader = format!("livekit-reader-{}", uuid::Uuid::new_v4().simple());

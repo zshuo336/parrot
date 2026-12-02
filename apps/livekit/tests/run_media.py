@@ -198,7 +198,16 @@ async def exercise(port, room, publisher, viewer, service_api, env):
                 stale_subscribe=stale_subscribe, stale_cancel=stale_cancel)
 
 
-async def run(server, root, scenario=exercise):
+@asynccontextmanager
+async def ray_gateway(log, env, port=0):
+    with service([sys.executable, str(ROOT/'tools/parrot-obs/ray_gateway.py'), str(port)],
+                 log, env) as gateway:
+        match = await ready(gateway, lambda: re.search(r'^RAY_GW_PORT=(\d+)$', log.read_text(), re.M))
+        yield int(match[1])
+
+
+@asynccontextmanager
+async def room_sessions(server, root):
     room = 'media-' + secrets.token_hex(6)
     key, secret = 'rtc-test', secrets.token_hex(32)
     url = 'http://127.0.0.1:7880'
@@ -211,23 +220,25 @@ async def run(server, root, scenario=exercise):
                      tcp_port=7881, udp_port=7882), keys={key: secret})))
         with service([server, '--config', str(config)], root/'sfu.log', env) as sfu:
             await ready(sfu, lambda: 'starting LiveKit server' in (root/'sfu.log').read_text())
-            with service([sys.executable, str(ROOT/'tools/parrot-obs/ray_gateway.py'), '0'],
-                         root/'gateway.log', env) as gateway:
-                match = await ready(gateway, lambda: re.search(r'^RAY_GW_PORT=(\d+)$',
-                                    (root/'gateway.log').read_text(), re.M))
-                async with api.LiveKitAPI(url, key, secret) as client, AsyncExitStack() as cleanup:
-                    await client.room.create_room(api.CreateRoomRequest(name=room))
-                    cleanup.push_async_callback(client.room.delete_room, api.DeleteRoomRequest(room=room))
-                    sessions = []
-                    for identity in ('camera', 'viewer'):
-                        token = api.AccessToken(key, secret).with_identity(identity).with_grants(
-                            api.VideoGrants(room_join=True, room=room, can_publish=identity=='camera',
-                                            can_subscribe=identity=='viewer')).to_jwt()
-                        session = rtc.Room()
-                        await session.connect('ws://127.0.0.1:7880', token, rtc.RoomOptions(auto_subscribe=False))
-                        cleanup.push_async_callback(session.disconnect)
-                        sessions.append(session)
-                    return await scenario(int(match[1]), room, *sessions, client, env)
+            async with api.LiveKitAPI(url, key, secret) as client, AsyncExitStack() as cleanup:
+                await client.room.create_room(api.CreateRoomRequest(name=room))
+                cleanup.push_async_callback(client.room.delete_room, api.DeleteRoomRequest(room=room))
+                sessions = []
+                for identity in ('camera', 'viewer'):
+                    token = api.AccessToken(key, secret).with_identity(identity).with_grants(
+                        api.VideoGrants(room_join=True, room=room, can_publish=identity=='camera',
+                                        can_subscribe=identity=='viewer')).to_jwt()
+                    session = rtc.Room()
+                    await session.connect('ws://127.0.0.1:7880', token, rtc.RoomOptions(auto_subscribe=False))
+                    cleanup.push_async_callback(session.disconnect)
+                    sessions.append(session)
+                yield room, *sessions, client, env
+
+
+async def run(server, root, scenario=exercise):
+    async with room_sessions(server, root) as sessions:
+        async with ray_gateway(root/'gateway.log', sessions[-1]) as port:
+            return await scenario(port, *sessions)
 
 
 if __name__ == '__main__':
