@@ -566,10 +566,7 @@ impl AssemblingContext {
     /// close before the first await. Independently obtained raw actor refs and
     /// operations already admitted require their own retirement semantics.
     pub async fn drain(&mut self, deployer: &LocalDeployer<'_>) -> Result<(), DeployError> {
-        let mut errors = self.close_wires();
-        if let Err(error) = self.close_mirrors().await {
-            errors.push(error);
-        }
+        let mut errors = self.retire_routes().await?;
         for name in self.started.clone().into_iter().rev() {
             if self.ready.contains(&name) {
                 if let Err(error) = self.run_hooks(&name, hook_phase::DRAIN, deployer).await {
@@ -584,10 +581,7 @@ impl AssemblingContext {
     /// owned actors/processes. A failed hook cannot skip resource cleanup. Failed
     /// termination retains ownership for a subsequent teardown attempt.
     pub async fn teardown(&mut self, deployer: &LocalDeployer<'_>) -> Result<(), DeployError> {
-        let mut errors = self.close_wires();
-        if let Err(error) = self.close_mirrors().await {
-            errors.push(error);
-        }
+        let mut errors = self.retire_routes().await?;
         for name in self.started.clone().into_iter().rev() {
             if self.ready.contains(&name) {
                 if let Err(error) = self.run_hooks(&name, hook_phase::DRAIN, deployer).await {
@@ -984,26 +978,47 @@ impl AssemblingContext {
             None => target,
         }
     }
-    async fn close_mirrors(&mut self) -> Result<(), DeployError> {
+    async fn retire_routes(&mut self) -> Result<Vec<DeployError>, DeployError> {
+        let errors = self.close_wires();
         if let Some(group) = &self.mirror_group {
-            tokio::time::timeout(self.cleanup_timeout, group.close())
+            if tokio::time::timeout(self.cleanup_timeout, group.close())
                 .await
-                .map_err(|_| {
-                    DeployError::Engine(
-                        "mirror retirement timed out; teardown must be retried".into(),
-                    )
-                })?;
+                .is_err()
+            {
+                let timeout = DeployError::Engine(
+                    "mirror retirement timed out; teardown must be retried".into(),
+                );
+                return Err(with_cleanup(timeout, aggregate(errors)));
+            }
         }
         self.mirror_group.take();
-        Ok(())
+        Ok(errors)
+    }
+
+    /// The CLI owns the final teardown. It must keep the original components
+    /// alive until their mirror callbacks return, even after reporting a timeout.
+    #[cfg(feature = "host")]
+    pub(crate) async fn teardown_for_host_exit(
+        &mut self,
+        deployer: &LocalDeployer<'_>,
+    ) -> Result<(), DeployError> {
+        match self.teardown(deployer).await {
+            Err(error) if self.mirror_group.is_some() => {
+                if let Some(group) = &self.mirror_group {
+                    group.close().await;
+                }
+                Err(with_cleanup(error, self.teardown(deployer).await))
+            }
+            result => result,
+        }
     }
     fn close_wires(&mut self) -> Vec<DeployError> {
         self.admission.close();
+        self.wire_admission
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Some(group) = &self.mirror_group {
             group.cancel();
         }
-        self.wire_admission
-            .store(false, std::sync::atomic::Ordering::Release);
         let mut errors = Vec::new();
         for (source, actor) in self.wires.drain().chain(self.pending_wires.drain()) {
             release_reference(actor, &format!("wire {source}"), &mut errors);

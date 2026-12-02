@@ -599,7 +599,7 @@ async fn cmd_run(
     if let Err(error) = result {
         errors.push(error.to_string());
     }
-    if let Err(error) = context.teardown(&deployer).await {
+    if let Err(error) = context.teardown_for_host_exit(&deployer).await {
         errors.push(error.to_string());
     }
     if let Err(error) = gateway.procs().kill_all().await {

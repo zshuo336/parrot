@@ -199,6 +199,15 @@ struct Admission {
     permit: Option<OwnedSemaphorePermit>,
 }
 impl Entry {
+    fn interruption(&self, deadline: tokio::time::Instant) -> Option<Outcome> {
+        if self.admission.lock().unwrap().closed {
+            Some(Outcome::Cancelled)
+        } else if tokio::time::Instant::now() >= deadline {
+            Some(Outcome::TimedOut)
+        } else {
+            None
+        }
+    }
     fn finish(&self) {
         let permit = {
             let mut admission = self.admission.lock().unwrap();
@@ -790,13 +799,12 @@ impl Worker {
             let outcome = parrot_api::trace::scope(job.context.clone(), async {
                 // A ready target can otherwise win before Tokio's timer driver
                 // observes a deadline expired by synchronous encoding/blocking.
-                if self.entry.cancel.is_cancelled() { return Outcome::Cancelled; }
-                if tokio::time::Instant::now() >= job.deadline { return Outcome::TimedOut; }
+                if let Some(outcome) = self.entry.interruption(job.deadline) { return outcome; }
                 tokio::select! {
                     biased;
                     _ = self.entry.cancel.cancelled() => Outcome::Cancelled,
                     _ = tokio::time::sleep_until(job.deadline) => Outcome::TimedOut,
-                    delivered = deliver(&self.local, &self.remote, &self.entry.policy.shadow_path, job, &cleanup) => if delivered { Outcome::Delivered } else { Outcome::Failed },
+                    outcome = deliver(&self.local, &self.remote, &self.entry, job, &cleanup) => outcome,
                 }
             }).await;
             let counter = match outcome {
@@ -856,16 +864,17 @@ impl Drop for Worker {
 async fn deliver(
     local: &Weak<dyn LocalLookup>,
     remote: &Weak<crate::RemoteActorSystem>,
-    path: &str,
+    entry: &Entry,
     job: &Job,
     cleanup: &Cleanup,
-) -> bool {
+) -> Outcome {
+    let path = &entry.policy.shadow_path;
     if remote_shadow(path).is_some() {
         let Some(system) = remote.upgrade() else {
-            return false;
+            return Outcome::Failed;
         };
         let Ok(target) = system.shadow_ref(path) else {
-            return false;
+            return Outcome::Failed;
         };
         // The reference retains only a weak system. A policy cannot keep its
         // owning node alive, and encoded payloads require no source-side codec.
@@ -874,15 +883,15 @@ async fn deliver(
             .deliver_shadow_before(&job.type_key, &job.payload, job.deadline)
             .await;
         return match result {
-            Ok(()) => true,
+            Ok(()) => Outcome::Delivered,
             Err(error) => {
                 cleanup.dispose(error);
-                false
+                Outcome::Failed
             }
         };
     }
     let Some(local) = local.upgrade() else {
-        return false;
+        return Outcome::Failed;
     };
     let local = cleanup.owned(local);
     // Local shadows and remote shadow ingress both reject forwarding aliases.
@@ -890,29 +899,37 @@ async fn deliver(
         cleanup.call(|| local.value().forwarding_target(path)),
         Ok(None)
     ) {
-        return false;
+        return Outcome::Failed;
     }
     let target = match unwind::run(cleanup, || local.value().lookup(path)).await {
         Ok(Some(target)) => cleanup.owned(target),
-        _ => return false,
+        _ => return Outcome::Failed,
     };
     if cleanup.failed() {
-        return false;
+        return Outcome::Failed;
+    }
+    if let Some(outcome) = entry.interruption(job.deadline) {
+        return outcome;
     }
     let decoded = match cleanup
         .call(|| CodecRegistry::global().decode_incoming(&job.type_key, &job.payload))
     {
         Ok(Ok(message)) => message,
-        _ => return false,
+        _ => return Outcome::Failed,
     };
     let mut decoded = cleanup.owned(decoded);
+    // A synchronous lookup or decoder can return after retirement or expiry
+    // without yielding to the worker's select. Check before admitting the TELL.
+    if let Some(outcome) = entry.interruption(job.deadline) {
+        return outcome;
+    }
     let outcome = unwind::run(cleanup, || target.value().deliver(decoded.take())).await;
     match outcome {
-        Ok(Ok(())) => true,
+        Ok(Ok(())) => Outcome::Delivered,
         Ok(Err(error)) => {
             cleanup.dispose(error);
-            false
+            Outcome::Failed
         }
-        Err(()) => false,
+        Err(()) => Outcome::Failed,
     }
 }
