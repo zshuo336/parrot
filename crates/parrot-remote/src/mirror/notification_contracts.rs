@@ -360,6 +360,7 @@ fn detached(registry: &WireMirrorRegistry) -> (WireMirrorHandle, mpsc::Receiver<
     let (done, closed) = watch::channel(false);
     let entry = Arc::new(Entry {
         instance: None,
+        path_mailboxes: Default::default(),
         policy: policy("/source").0,
         admission: Mutex::new(Admission {
             permit: Some(registry.workers.clone().try_acquire_owned().unwrap()),
