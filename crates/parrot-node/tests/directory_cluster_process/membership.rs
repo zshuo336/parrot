@@ -4,6 +4,7 @@ use parrot_remote::roles::directory::{
     membership::{MembershipOperation, MembershipStatus},
     network::NetworkDirectoryError,
 };
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 async fn until(
@@ -84,7 +85,7 @@ async fn mtls_client_changes_voters_across_outage_and_original_disk_restart() {
         std::fs::write(&cfg,format!("[remote.node]\nnode_id={:?}\nbind={:?}\ntopology_role='directory'\n{}[remote.directory]\ngroup='migration'\nstorage_dir={:?}\npeers={:?}\ninitial_voters={:?}\nelection_ms=650\nheartbeat_ms=80\nrpc_timeout_ms=1000\n",names[i],ports[i].to_string(),security(names[i]),data,peers,[names[0]])).unwrap();
         configs.push(cfg);
     }
-    let admin = root.join("admin.toml");
+    let admin = root.join(OsStr::from_bytes(b"admin-\xff.toml"));
     std::fs::write(
         &admin,
         format!("[remote.node]\nnode_id={cli_id:?}\n{}", security(cli_id)),
@@ -127,9 +128,11 @@ async fn mtls_client_changes_voters_across_outage_and_original_disk_restart() {
         .submit_and_wait(&peers[0], "before", &command, TIMEOUT)
         .await
         .unwrap();
+    let migration = root.join(OsStr::from_bytes(b"migration-\xfe.toml"));
+    std::fs::copy(&configs[0], &migration).unwrap();
     let locked = Command::new(env!("CARGO_BIN_EXE_parrot-membership"))
         .arg("migrate")
-        .arg(&configs[0])
+        .arg(&migration)
         .output()
         .await
         .unwrap();
@@ -141,7 +144,7 @@ async fn mtls_client_changes_voters_across_outage_and_original_disk_restart() {
     for expected in [true, false] {
         let result = Command::new(env!("CARGO_BIN_EXE_parrot-membership"))
             .arg("migrate")
-            .arg(&configs[0])
+            .arg(&migration)
             .output()
             .await
             .unwrap();

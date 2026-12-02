@@ -17,11 +17,11 @@ impl LocalLookup for Empty {
     }
 }
 type Error = Box<dyn std::error::Error + Send + Sync>;
-const USAGE:&str="usage: parrot-membership CONFIG GROUP PEER observe | begin TERM INDEX VOTER... | finish TERM INDEX";
+const USAGE: &str = "usage: parrot-membership migrate CONFIG\n       parrot-membership CONFIG GROUP PEER observe | begin TERM INDEX VOTER... | finish TERM INDEX";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Error> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [mode, path] = args.as_slice() {
         if mode == "migrate" {
             let cfg = parrot_config::ParrotConfig::builder()
@@ -55,20 +55,28 @@ async fn main() -> Result<(), Error> {
             return Ok(());
         }
     }
-    let [config, group, target, action, rest @ ..] = args.as_slice() else {
+    let (config, fields) = args.split_first().ok_or(USAGE)?;
+    let fields = fields
+        .iter()
+        .map(|s| {
+            s.to_str()
+                .ok_or("membership arguments after CONFIG must be UTF-8")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let [group, target, action, rest @ ..] = fields.as_slice() else {
         return Err(USAGE.into());
     };
-    let operation = match (action.as_str(), rest) {
+    let operation = match (*action, rest) {
         ("observe", []) => MembershipOperation::Observe,
         ("begin" | "finish", [term, index, voters @ ..]) => {
             let expected = MembershipVersion {
                 term: term.parse()?,
                 index: index.parse()?,
             };
-            match (action.as_str(), voters.is_empty()) {
+            match (*action, voters.is_empty()) {
                 ("begin", false) => MembershipOperation::Begin {
                     expected,
-                    voters: voters.to_vec(),
+                    voters: voters.iter().map(|s| (*s).to_owned()).collect(),
                 },
                 ("finish", true) => MembershipOperation::Finish { expected },
                 _ => return Err(USAGE.into()),
@@ -79,7 +87,7 @@ async fn main() -> Result<(), Error> {
     let mut resolved = parrot_config::ParrotConfig::builder()
         .load_file(config)?
         .build()?;
-    resolved.remote.node.seeds = vec![target.clone()];
+    resolved.remote.node.seeds = vec![(*target).to_owned()];
     let mut cfg = RemoteConfig::from_resolved_async(&resolved, Duration::from_secs(5)).await?;
     if !matches!(cfg.security, RemoteSecurity::MutualTls { .. }) {
         return Err("membership client configuration requires mTLS".into());
@@ -92,7 +100,7 @@ async fn main() -> Result<(), Error> {
     let remote = RemoteActorSystem::new(cfg, Arc::new(Empty))?;
     remote.start().await?;
     let result = async {
-        let client = DirectoryClient::new(remote.clone(), group)?;
+        let client = DirectoryClient::new(remote.clone(), *group)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut last_error = None;
         for (i, peer) in candidates.iter().enumerate() {

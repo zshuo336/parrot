@@ -1,6 +1,73 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use parrot_remote::tls::TlsConfig;
+use std::{
+    ffi::OsStr,
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    process::{Command, Output, Stdio},
+};
+
+fn handoff_cli(action: &str, directory: &Path, extra: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parrot-receiver-handoff"))
+        .arg(action)
+        .arg(directory)
+        .args(["recovery-contract", "recovery-target"])
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_cli_transfers_delivery_to_a_non_utf8_directory() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join(OsStr::from_bytes(b"old-\xfe"));
+    let new = root.path().join(OsStr::from_bytes(b"new-\xff"));
+    for path in [&old, &new] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let original = start(config(&old), state(None).0).await;
+    let receiver = hex::encode(original.ordered_receiver_id().unwrap());
+    original.shutdown().await.unwrap();
+    drop(original);
+    let invitation = handoff_cli("prepare", &new, &[&receiver], &[]);
+    assert!(invitation.status.success(), "{invitation:?}");
+    let seal = handoff_cli("seal", &old, &[], &invitation.stdout);
+    assert!(seal.status.success(), "{seal:?}");
+    let digest = hex::encode(Sha256::digest(&seal.stdout));
+    assert_eq!(String::from_utf8_lossy(&seal.stderr).trim(), digest);
+    let rejected = handoff_cli("activate", &new, &[&"0".repeat(64)], &seal.stdout);
+    assert_eq!(rejected.status.code(), Some(1));
+    let pending = RemoteActorSystem::new(config(&new), Arc::new(Target(state(None).0)));
+    assert!(pending
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("awaits handoff"));
+    for _ in 0..2 {
+        let result = handoff_cli("activate", &new, &[&digest], &seal.stdout);
+        assert!(result.status.success(), "{result:?}");
+    }
+    let retired = RemoteActorSystem::new(config(&old), Arc::new(Target(state(None).0)));
+    assert!(retired.err().unwrap().to_string().contains("sealed"));
+    let (delivery, mut rx) = state(None);
+    let replacement = start(config(&new), delivery).await;
+    let sender = source().await;
+    connect(&sender, &replacement).await;
+    let actor = sender
+        .remote_ref("parrot://recovery-target/target")
+        .unwrap();
+    send(&actor, 23).await;
+    seen(&mut rx, 23).await;
+    sender.shutdown().await.unwrap();
+    replacement.shutdown().await.unwrap();
+}
 
 fn root() -> PathBuf {
     std::env::var_os("PARROT_HANDOFF_RUN")
