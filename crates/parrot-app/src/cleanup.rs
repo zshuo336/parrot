@@ -45,6 +45,9 @@ impl Drop for RetainedReference {
     }
 }
 impl ActorRef for RetainedReference {
+    fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
+        self.target().business_drain()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.target().retirement_status()
     }
@@ -110,6 +113,9 @@ impl PartialEq for RetainedActor {
     }
 }
 impl ActorRef for RetainedActor {
+    fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
+        self.actor.business_drain()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.actor.retirement_status()
     }

@@ -56,6 +56,9 @@ struct RetryStopRef {
     reject: Arc<AtomicBool>,
 }
 impl ActorRef for RetryStopRef {
+    fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
+        self.actor.death_watch()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.actor.retirement_status()
     }

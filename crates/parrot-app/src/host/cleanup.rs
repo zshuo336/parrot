@@ -243,6 +243,9 @@ impl std::fmt::Debug for CleanupRef {
     }
 }
 impl ActorRef for CleanupRef {
+    fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
+        self.0.actor.business_drain()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         // This adapter also owns journal and batch-reservation retirement.
         if self.0.state.lock().unwrap().done {

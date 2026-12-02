@@ -827,7 +827,8 @@ impl NodeComponentExecutor {
         for (_, instance) in &selected {
             instance.actor.close_admission();
         }
-        self.drain_instances(req_id, selected, deadline).await
+        self.drain_instances(req_id, selected, deadline, DrainMode::Node)
+            .await
     }
 
     async fn drain_instances(
@@ -835,6 +836,7 @@ impl NodeComponentExecutor {
         req_id: u64,
         selected: Vec<(String, Instance)>,
         deadline: tokio::time::Instant,
+        mode: DrainMode,
     ) -> R {
         let (mut drained, mut aborted) = (0, 0);
         let mut disposal_errors = Vec::new();
@@ -850,7 +852,7 @@ impl NodeComponentExecutor {
                             return Err("target completion of a forwarded call is unknown".into());
                         }
                         if !instance.actor.retired_after_barrier() {
-                            health_check(&self.ts, &instance).await?;
+                            wait_for_business(&self.ts, &instance, mode).await?;
                             instance.actor.record_drain_barrier();
                         }
                         stop_instance(&instance).await
@@ -923,6 +925,17 @@ impl NodeComponentExecutor {
                 } else {
                     for instance in &entry.instances {
                         if selected(&instance.path) {
+                            // Capture the management decision with the identity.
+                            // Liveness callbacks run later and may overlap stop.
+                            let state = if instance.cleanup_error.is_some() {
+                                Some("cleanup_failed")
+                            } else if instance.actor.targets_closed() {
+                                Some("draining")
+                            } else if instance.actor.forwarding.is_closed() {
+                                Some("forwarding_sealed")
+                            } else {
+                                None
+                            };
                             rows.push((
                                 instance.path.clone(),
                                 if entry.committed {
@@ -930,7 +943,7 @@ impl NodeComponentExecutor {
                                 } else {
                                     String::new()
                                 },
-                                Some(instance.clone()),
+                                Some((instance.clone(), state)),
                             ));
                         }
                     }
@@ -942,11 +955,14 @@ impl NodeComponentExecutor {
         for (path, version, instance) in rows {
             let state = match instance {
                 None => "deploying",
-                Some(instance) if instance.cleanup_error.is_some() => "cleanup_failed",
-                Some(instance) if instance.actor.targets_closed() => "draining",
-                Some(instance) if instance.actor.forwarding.is_closed() => "forwarding_sealed",
-                Some(instance) if instance_alive(&instance, Some(cleanup)).await => "running",
-                Some(_) => "unavailable",
+                Some((_, Some(state))) => state,
+                Some((instance, None)) => {
+                    if instance_alive(&instance, Some(cleanup)).await {
+                        "running"
+                    } else {
+                        "unavailable"
+                    }
+                }
             };
             result.push(ComponentStateReport {
                 path,
@@ -1083,12 +1099,32 @@ async fn stop_instance(instance: &Instance) -> Result<(), String> {
     )
     .await
 }
-async fn health_check(engine: &ThreadActorSystem, instance: &Instance) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum DrainMode {
+    Node,
+    Deployment,
+}
+
+async fn wait_for_business(
+    engine: &ThreadActorSystem,
+    instance: &Instance,
+    mode: DrainMode,
+) -> Result<(), String> {
+    if let Some(drain) = instance.actor.custom_drain()? {
+        drain.seal();
+        return drain.wait().await.map_err(|error| error.to_string());
+    }
     if let Some(watch) = instance.actor.root_watch {
         return engine
             .drain_dynamic_tree(&instance.path, watch)
             .await
             .map_err(|error| error.to_string());
+    }
+    if matches!(mode, DrainMode::Deployment) {
+        return Err(format!(
+            "cannot confirm business drain for {}",
+            instance.path
+        ));
     }
     callback::discard(
         || {
@@ -1246,7 +1282,9 @@ impl NodeComponentExecutor {
                     remaining: selected.len() as u32,
                 };
             }
-            owner.drain_instances(req_id, selected, deadline).await
+            owner
+                .drain_instances(req_id, selected, deadline, DrainMode::Deployment)
+                .await
         })
         .await
     }
@@ -1260,25 +1298,25 @@ impl NodeComponentExecutor {
         if instance.actor.retired_after_barrier() {
             return Ok(());
         }
-        let watch = instance
-            .actor
-            .root_watch
-            .ok_or_else(|| format!("cannot confirm the root mailbox for {}", instance.path))?;
         if phase == ForwardingBarrier::SealRoots {
-            self.ts
-                .seal_dynamic_tree(&instance.path, watch)
-                .await
-                .map_err(|error| error.to_string())?;
+            if let Some(drain) = instance.actor.custom_drain()? {
+                drain.seal();
+            } else {
+                let watch = instance.actor.root_watch.ok_or_else(|| {
+                    format!("cannot confirm the root mailbox for {}", instance.path)
+                })?;
+                self.ts
+                    .seal_dynamic_tree(&instance.path, watch)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             instance.actor.close_admission();
             return Ok(());
         }
         if !instance.actor.targets_closed() {
             return Err(format!("root admission is open for {}", instance.path));
         }
-        self.ts
-            .drain_dynamic_tree(&instance.path, watch)
-            .await
-            .map_err(|error| error.to_string())?;
+        wait_for_business(&self.ts, instance, DrainMode::Deployment).await?;
         instance.actor.record_drain_barrier();
         Ok(())
     }

@@ -7,6 +7,7 @@ pub(super) struct ReferenceOwner {
     pub(super) forwarding: parrot_remote::component_instance::WireDrain,
     targets_closed: AtomicBool,
     pub(super) root_watch: Option<uuid::Uuid>,
+    business_drain: Result<Option<parrot_api::address::BusinessDrain>, ()>,
     path: String,
     value: Option<Arc<dyn ActorRef>>,
     drain_barrier: AtomicBool,
@@ -18,14 +19,24 @@ impl ReferenceOwner {
         let root_watch = call_catching(|| value.death_watch().map(|watch| watch.id()))
             .ok()
             .flatten();
+        let business_drain = call_catching(|| value.business_drain());
         Arc::new(Self {
             root_watch,
+            business_drain,
             forwarding: Default::default(),
             targets_closed: AtomicBool::new(false),
             path,
             value: Some(value),
             drain_barrier: AtomicBool::new(false),
         })
+    }
+    pub(super) fn custom_drain(
+        &self,
+    ) -> Result<Option<&parrot_api::address::BusinessDrain>, String> {
+        self.business_drain
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|_| format!("business drain capability panicked for {}", self.path))
     }
     pub(super) fn record_drain_barrier(&self) {
         self.drain_barrier.store(true, Ordering::Release);

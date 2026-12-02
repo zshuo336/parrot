@@ -12,6 +12,8 @@ use parrot_node::{
 use std::ffi::OsString;
 use tokio::sync::oneshot;
 
+#[path = "custom_retirement.rs"]
+mod custom_retirement;
 #[path = "typed_retirement.rs"]
 mod typed_retirement;
 
@@ -383,6 +385,7 @@ artifact = { Props = { factory = "deploy.echo" } }
     retire[0] = "retire".into();
     if typed {
         typed_retirement::verify(&node, &observer, &retire).await;
+        custom_retirement::verify(&observer, &args, &manifest).await;
     } else {
         verify_retirement(&node, &observer, &retire).await;
     }

@@ -61,6 +61,12 @@ impl WiredRef {
     }
 }
 impl ActorRef for WiredRef {
+    fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
+        match self.access {
+            Access::Connection => None,
+            Access::Component => self.target.business_drain(),
+        }
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.target.death_watch()
     }

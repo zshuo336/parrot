@@ -24,7 +24,9 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod business_drain;
 mod retirement;
+pub use business_drain::{BusinessDrain, BusinessReceipt};
 pub use retirement::{stop_for_cleanup, stop_for_owned_cleanup, RetirementStatus};
 
 /// # Actor Path
@@ -264,6 +266,14 @@ pub trait ActorRef: Send + Sync + Debug {
     /// Adapters must forward the capability of their original identity.
     fn retirement_status(&self) -> RetirementStatus {
         RetirementStatus::Unsupported
+    }
+
+    /// Optional deployment-owner capability for custom actors. Return a clone
+    /// of the same lifetime's gate on every call. It must cover every business
+    /// entry point and any owned descendants. Read-only connection views should
+    /// not expose this management capability.
+    fn business_drain(&self) -> Option<BusinessDrain> {
+        None
     }
 
     /// Returns actor's path

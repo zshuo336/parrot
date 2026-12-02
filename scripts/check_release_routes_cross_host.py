@@ -116,7 +116,8 @@ def exercise(args, root):
                        b"native increment=41; unaffected counter=17; rollback up=8; native resume=41; replaced candidate refused"],
             "retirement": [b"three roots on two hosts remained sealed after drain timeout",
                            b"pending handler returned 37; retry retired all roots"],
-            "typed-retirement": [b"typed child returned 37; queued message returned 41; retry retired all roots"],
+            "typed-retirement": [b"typed child returned 37; queued message returned 41; retry retired all roots",
+                                 b"custom worker outlived timed out caller; queued tell returned 43; both hosts retired"],
         }[args.scenario]
         for marker in [b"test result: ok. 1 passed; 0 failed", *markers]:
             require(marker in output, marker)
