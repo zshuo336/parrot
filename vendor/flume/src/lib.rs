@@ -445,7 +445,7 @@ struct Chan<T> {
 impl<T> Chan<T> {
     fn pull_pending(&mut self, pull_extra: bool, wakes: &mut DeferredSendWakes<T>) {
         if let Some((cap, sending)) = &mut self.sending {
-            let effective_cap = *cap + pull_extra as usize;
+            let effective_cap = cap.saturating_add(usize::from(pull_extra));
 
             while self.queue.len() < effective_cap {
                 if let Some(s) = sending.pop_front() {

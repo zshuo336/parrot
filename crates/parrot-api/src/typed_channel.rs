@@ -1222,17 +1222,28 @@ mod tests {
     // ---- 用例 ----
 
     #[tokio::test]
-    async fn channel_capacity_zero_clamps_to_one() {
-        // typed_channel(0) 应钳位为 1（max(1) 分支）
-        let (tx, rx) = typed_channel::<BenchActor>(0);
-        tx.send_async(TypedEnvelope {
-            msg: BenchMsg::Echo(1),
-            reply: None,
-            trace_context: None,
-        })
-        .await
-        .unwrap();
-        assert!(rx.try_recv().is_ok());
+    async fn channel_capacity_extremes_preserve_send_and_receive() {
+        for (requested, expected) in [(0, 1), (1, 1), (usize::MAX, usize::MAX)] {
+            let (tx, rx) = typed_channel::<BenchActor>(requested);
+            assert_eq!(tx.capacity(), Some(expected));
+            assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+            tx.send_async(TypedEnvelope {
+                msg: BenchMsg::Echo(37),
+                reply: None,
+                trace_context: None,
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            assert!(matches!(
+                rx.recv_async().await.unwrap().msg,
+                BenchMsg::Echo(37)
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(flume::TryRecvError::Disconnected)
+            ));
+        }
     }
 
     #[tokio::test]
