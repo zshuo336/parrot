@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Loopback LiveKit bridge and room discovery client for a trusted local deployment.
+#[path = "livekit_directory/federation.rs"]
+mod federation;
 use parrot_api::{
     receptionist::{ReceptionistEvent, ReceptionistGateway, ReceptionistKey, RegistrationScope},
     types::{BoxedActorRef, BoxedMessage},
@@ -50,8 +52,8 @@ parrot_api::message::inventory::submit! {
     }
 }
 
-#[derive(Default)]
-struct Routes(Mutex<HashMap<String, RemoteActorRef>>);
+#[derive(Default, Debug)]
+struct Routes(Mutex<HashMap<String, (String, RemoteActorRef)>>);
 
 #[async_trait::async_trait]
 impl LocalLookup for Routes {
@@ -60,8 +62,7 @@ impl LocalLookup for Routes {
             .lock()
             .unwrap()
             .get(path)
-            .cloned()
-            .map(|r| Box::new(r) as BoxedActorRef)
+            .map(|(_, r)| Box::new(r.clone()) as BoxedActorRef)
     }
 }
 
@@ -112,6 +113,7 @@ struct Deployments<'a> {
     uri: &'a str,
     paths: HashSet<String>,
     port: u16,
+    federation_port: Option<u16>,
 }
 
 fn absent(error: &RemoteError) -> bool {
@@ -206,6 +208,9 @@ impl Deployments<'_> {
             Ok(_) => return Err("deployment path already in use".into()),
         }
         let mut config = json!({"room":room, "publisher":self.publisher, "subscriber":self.subscriber, "track_sid":sid});
+        if self.federation_port.is_some() && policy.is_none() {
+            return Err("federated publication requires a room policy".into());
+        }
         if let Some(endpoint) = policy {
             if endpoint.port == 0
                 || !endpoint
@@ -294,7 +299,11 @@ async fn serve(
 ) -> Result<()> {
     let registry = node.receptionist_gateway();
     let room_key = ReceptionistKey::new(Track::room_key(room))?;
-    emit(json!({"port": node.local_addr().ok_or("missing listener")?.port()}))?;
+    let mut ready = json!({"port": node.local_addr().ok_or("missing listener")?.port()});
+    if let Some(port) = deployments.as_ref().and_then(|d| d.federation_port) {
+        ready["federation_port"] = json!(port);
+    }
+    emit(ready)?;
     // The trusted controller owns stdin. Runtime workers continue processing network traffic.
     let mut input = io::stdin().lock();
     let mut line = String::new();
@@ -360,7 +369,11 @@ async fn serve(
                 }
                 let target = node.remote_ref(&format!("parrot://{RAY}{path}"))?;
                 let scope = Arc::new(RegistrationScope::default());
-                routes.0.lock().unwrap().insert(path.clone(), target);
+                routes
+                    .0
+                    .lock()
+                    .unwrap()
+                    .insert(path.clone(), (item.sid.clone(), target));
                 // Both publications belong to the same physical deployment.
                 let exact = ReceptionistKey::new(Track::receptionist_key(room, &item.sid))?;
                 for key in [exact, room_key.clone()] {
@@ -425,11 +438,22 @@ async fn watch(
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (mode, room, port, sid, deployments) = match args.as_slice() {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("relay" | "subscribe")
+    ) {
+        return federation::command(&args).await;
+    }
+    let routes = Arc::new(Routes::default());
+    let (args, federation_config) = match args.as_slice() {
+        [base @ .., config] if base.len() == 6 && base[0] == "manage" => (base, Some(config)),
+        args => (args, None),
+    };
+    let (mode, room, port, sid, mut deployments) = match args {
         [mode, room, port] if mode == "owner" || mode == "watch" => (mode, room, port, None, None),
         [mode, room, port, sid] if mode == "watch" => (mode, room, port, Some(sid), None),
         [mode, room, port, publisher, subscriber, uri] if mode == "manage" => (mode, room, port, None,
-            Some(Deployments { publisher, subscriber, uri, paths: HashSet::new(), port: port.parse()? })),
+            Some(Deployments { publisher, subscriber, uri, paths: HashSet::new(), port: port.parse()?, federation_port: None })),
         _ => return Err("usage: owner ROOM PORT | watch ROOM PORT [SID] | manage ROOM PORT PUBLISHER SUBSCRIBER MODULE_URI".into()),
     };
     let reader = format!("livekit-reader-{}", uuid::Uuid::new_v4().simple());
@@ -446,14 +470,36 @@ async fn main() -> Result<()> {
     let config = RemoteConfig::tcp(id, Some(([127, 0, 0, 1], 0).into()))
         .with_insecure_development()
         .with_receptionist_acl(acl);
-    let routes = Arc::new(Routes::default());
     let node = RemoteActorSystem::new(config, routes.clone())?;
-    node.start().await?;
-    let result = if mode != "watch" {
-        own(room, port, &node, &routes, deployments).await
-    } else {
-        watch(room, sid, port, &node).await
+    let public = match federation_config {
+        Some(file) => Some(federation::listen(file, routes.clone()).await?),
+        None => None,
     };
-    node.shutdown().await?;
-    result
+    let result = async {
+        node.start().await?;
+        if let (Some(public), Some(owned)) = (public.as_ref(), deployments.as_mut()) {
+            owned.federation_port = Some(
+                public
+                    .local_addr()
+                    .ok_or("missing federation listener")?
+                    .port(),
+            );
+        }
+        if mode == "watch" {
+            watch(room, sid, port, &node).await
+        } else {
+            own(room, port, &node, &routes, deployments).await
+        }
+    }
+    .await;
+    let public_stop = if let Some(public) = public {
+        public.shutdown().await
+    } else {
+        Ok(())
+    };
+    let node_stop = node.shutdown().await;
+    result?;
+    public_stop?;
+    node_stop?;
+    Ok(())
 }

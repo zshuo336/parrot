@@ -290,7 +290,7 @@ LIVEKIT_DIRECTORY := $(or $(CARGO_TARGET_DIR),target)/debug/livekit-directory
 build-livekit-directory:
 	cargo build --locked -p parrot-remote --bin livekit-directory
 	cargo build --locked -p livekit-room-host
-test-livekit-discovery test-livekit-recovery test-livekit-gateway-restart test-livekit-owner-loss test-livekit-room-reopen test-livekit-policy: build-livekit-directory
+test-livekit-discovery test-livekit-recovery test-livekit-gateway-restart test-livekit-owner-loss test-livekit-room-reopen test-livekit-policy test-livekit-federation: build-livekit-directory
 endif
 .PHONY: test-livekit-discovery
 test-livekit-discovery: ## LiveKit 轨道经 Parrot Receptionist 注册、调用、撤回及同名重发
@@ -327,6 +327,12 @@ test-livekit-policy: ## 验证房间策略授权、策略不可用与 SFU 撤权
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/policy" && \
 	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_policy.py \
 	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/policy"
+
+.PHONY: test-livekit-federation
+test-livekit-federation: ## 验证两个独立中继的 mTLS 订阅、身份鉴权及真实媒体
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/federation" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_federation.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/federation"
 
 test-livekit-media: ## 真实 LiveKit 订阅、媒体解码、取消、撤权及 Actor 退休
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/media" && \

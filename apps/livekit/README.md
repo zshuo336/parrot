@@ -62,4 +62,21 @@ target/debug/livekit-directory watch "$ROOM" "$TRACK_DIRECTORY_PORT"
 }
 ```
 
-省略文件时两个域均为 `local`。策略在桥接器启动时读取，变更文件后需要重启。源域与目标域由部署者绑定，真实联邦对端身份仍需由跨集群传输认证。回环 TCP 和 Parrot 开发模式适用于同一受信任网络命名空间。运行 `make test-livekit-policy LIVEKIT_SERVER=/path/to/livekit-server` 可核对跨域默认拒绝、显式授权播放、策略暂停和 SFU 撤权。跨集群三跳信令、媒体流向和 AI 降采样仍待验证。
+省略文件时两个域均为 `local`。策略在桥接器启动时读取，变更文件后需要重启。本地目录和 Ray 网关使用回环 TCP，部署在同一受信任网络命名空间。运行 `make test-livekit-policy LIVEKIT_SERVER=/path/to/livekit-server` 可核对跨域默认拒绝、显式授权播放、策略暂停和 SFU 撤权。
+
+## 通过 mTLS 发起订阅
+
+在上述桥接命令中同时指定 `--subscription-policy POLICY.json --federation-config ROOM.toml`。桥接器输出第二个端口 `TRACK_FEDERATION_PORT`。外部客户端只需要轨道 SID。房间入口先核对证书节点身份，再将请求送到此桥接器绑定的房间、观众和轨道。每个桥接器将获准节点绑定到部署者配置的同一 `source_realm`。
+
+各节点使用标准 Parrot TCP mTLS 配置，`remote.node.node_id` 与该节点独立证书的身份一致。设置 `remote.node.bind`，提供 `remote.security` 中的 `mode = "mtls"`、`cert_path`、`key_path` 和 `ca_path`。房间和两个中继在 `[remote.security.actor_acl]` 中配置精确路径 `"/user/livekit-subscription"` 对应的客户端节点 ID 列表。第二个中继和房间入口分别在 `remote.security.actor_relays` 中列入有权转述来源身份的上一跳。
+
+```sh
+# 在第二个中继连接房间，记下输出的监听端口
+livekit-directory relay second.toml room.test "$ROOM_ADDRESS"
+# 在第一个中继连接第二个中继
+livekit-directory relay first.toml second.test "$SECOND_ADDRESS"
+# 客户端连接第一个中继，最后一个参数控制订阅或取消
+livekit-directory subscribe viewer.toml first.test "$FIRST_ADDRESS" "$TRACK_SID" true
+```
+
+地址采用 `IP:PORT`。中继退出时输出实际转发的 ASK 数量。Linux 回归需要 OpenSSL、LiveKit Server 与本页列出的 Python 依赖。运行 `make test-livekit-federation LIVEKIT_SERVER=/path/to/livekit-server` 验证两种证书对同一 SID 的授权结果、视频解码、取消和撤回。跨网络命名空间的媒体走向和 AI 降采样仍待验证。

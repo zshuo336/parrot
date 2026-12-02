@@ -123,9 +123,11 @@ async def bridge(args):
     closing = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, closing.set)
+    federation = [args.federation_config] if args.federation_config else []
+    check(not federation or args.subscription_policy, 'federation requires an explicit subscription policy')
     owner = await asyncio.create_subprocess_exec(
         args.directory, 'manage', args.room, str(args.gateway_port), args.publisher,
-        args.subscriber, Path(__file__).resolve().with_name('track').as_uri(),
+        args.subscriber, Path(__file__).resolve().with_name('track').as_uri(), *federation,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     paths = {}
 
@@ -139,6 +141,8 @@ async def bridge(args):
         ready = await directory_reply(owner)
         async with api.LiveKitAPI() as client, room_host(args) as (host, policy_port):
             print(f"TRACK_DIRECTORY_PORT={int(ready['port'])}", flush=True)
+            if federation:
+                print(f"TRACK_FEDERATION_PORT={int(ready['federation_port'])}", flush=True)
             previous_policy = None
             while not closing.is_set():
                 check(owner.returncode is None, 'directory exited')
@@ -178,4 +182,5 @@ if __name__ == '__main__':
     parser.add_argument('--gateway-port', type=int, required=True)
     parser.add_argument('--room-host', help='room actor host binary (default: sibling of directory)')
     parser.add_argument('--subscription-policy', help='host-configured source realm, target realm and RouteAcl JSON')
+    parser.add_argument('--federation-config', help='mTLS Parrot TOML granting certificate identities access to this room binding')
     asyncio.run(bridge(parser.parse_args()))
