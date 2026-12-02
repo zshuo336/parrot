@@ -78,6 +78,26 @@ async fn receiver(bind: Option<SocketAddr>, sources: &[SocketAddr]) {
     let (sink, mut rx) = mpsc::channel(1);
     let mut cfg = config(DEST, bind);
     let ordered = std::env::var_os("PARROT_DIRECT_TLS").is_some();
+    let profile = std::env::var("PARROT_DIRECT_BUDGET").unwrap_or_else(|_| "default".into());
+    let mut knobs = cfg.knobs.unwrap_or_default();
+    match profile.as_str() {
+        "default" => {}
+        "single-window" | "shared-frame" if !ordered => {
+            knobs.inbound_dispatch_per_connection = 2; // Advertises a one-frame window.
+            if profile == "shared-frame" {
+                knobs.reorder_frame_capacity = 1;
+            }
+        }
+        _ => panic!("unsupported direct receiver budget {profile} for ordered={ordered}"),
+    }
+    cfg.knobs = Some(knobs);
+    println!(
+        "DIRECT_BUDGET {}",
+        serde_json::json!({
+            "profile":profile, "dispatch_per_connection":knobs.inbound_dispatch_per_connection,
+            "reorder_frames":knobs.reorder_frame_capacity, "reorder_bytes":knobs.reorder_byte_capacity,
+        })
+    );
     let (capture, events) = FrameCapture::channel(CaptureLimits::default()).unwrap();
     cfg.capture = Some(capture.clone());
     let mut check = Some(tokio::task::spawn_blocking(move || {
@@ -200,22 +220,32 @@ async fn sender(address: SocketAddr, listen: bool) {
                         .unwrap();
                     times.push(t.elapsed().as_nanos() as u64);
                 }
-                times
+                (flow, times, started.elapsed().as_nanos() as u64)
             });
         }
-        let mut times = Vec::with_capacity(TELL_BATCH * SOURCES);
+        let mut flows = Vec::with_capacity(SOURCES);
         while let Some(result) = tasks.join_next().await {
-            times.extend(result.unwrap());
+            flows.push(result.unwrap());
         }
         assert_eq!(rx.recv().await, Some(round as u64));
         let duration = started.elapsed().as_nanos() as u64;
+        let mut send_p99 = [0; SOURCES];
+        let mut last_send = [0; SOURCES];
+        let mut times = Vec::with_capacity(TELL_BATCH * SOURCES);
+        for (flow, mut samples, finished) in flows {
+            samples.sort_unstable();
+            send_p99[flow] = samples[(samples.len() * 99).div_ceil(100) - 1];
+            last_send[flow] = finished;
+            times.extend(samples);
+        }
         times.sort_unstable();
         let n = times.len();
         println!(
             "DIRECT_TRIAL {}",
             serde_json::json!({"round":round,"messages":n,
             "verified_ns":duration,"send_p50_ns":times[n.div_ceil(2)-1],
-            "send_p99_ns":times[(n*99).div_ceil(100)-1]})
+            "send_p99_ns":times[(n*99).div_ceil(100)-1],
+            "source_send_p99_ns":send_p99,"source_last_send_ns":last_send})
         );
     }
     for (flow, target) in targets.iter().enumerate() {
