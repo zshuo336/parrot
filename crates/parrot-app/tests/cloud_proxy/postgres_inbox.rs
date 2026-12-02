@@ -7,8 +7,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[path = "postgres_crash.rs"]
 mod crash;
+#[path = "shared_postgres.rs"]
+mod shared;
 
-// Each invocation starts with an empty database. The two scenarios can run in
+// Each invocation starts with an empty database. The scenarios can run in
 // either order; their temporary DDL must not block each other's transactions.
 static DATABASE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SCHEMA: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -36,12 +38,13 @@ async fn database() -> PgPool {
     db
 }
 
-async fn register(db: &PgPool, node: &str) -> i64 {
+async fn register(db: &PgPool, node: &str, path: &str) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO parrot_inbox.mailbox (receiver,path) VALUES
-        (convert_to($1,'UTF8'),convert_to('/user/orders','UTF8')) RETURNING id",
+        (convert_to($1,'UTF8'),convert_to($2,'UTF8')) RETURNING id",
     )
     .bind(node)
+    .bind(path)
     .fetch_one(db)
     .await
     .unwrap()
@@ -93,7 +96,7 @@ async fn state(db: &PgPool) -> (String, i64, String) {
 async fn stock_host_commits_before_receipt_and_replays_lost_ack_without_double_credit() {
     let _fixture = DATABASE_TEST.lock().await;
     let db = database().await;
-    let mailbox = register(&db, "warehouse.test").await;
+    let mailbox = register(&db, "warehouse.test", "/user/orders").await;
     sqlx::query(&format!("ALTER TABLE parrot_business.balance ADD CONSTRAINT initial_cap CHECK (mailbox <> {mailbox} OR total <= 7)"))
     .execute(&db)
     .await

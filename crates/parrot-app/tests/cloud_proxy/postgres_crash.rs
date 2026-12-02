@@ -124,7 +124,7 @@ impl Writer {
 async fn killed_receiver_uncertain_commit_cancelled_wait_and_full_inbox_recover() {
     let _fixture = DATABASE_TEST.lock().await;
     let db = database().await;
-    let mailbox = register(&db, "crash.test").await;
+    let mailbox = register(&db, "crash.test", "/user/orders").await;
     sqlx::raw_sql(&format!(
         "
         CREATE FUNCTION public.wait_for_inbox_test() RETURNS trigger LANGUAGE plpgsql AS $$

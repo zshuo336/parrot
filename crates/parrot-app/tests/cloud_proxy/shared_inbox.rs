@@ -4,7 +4,7 @@ use parrot_remote::durable::{InboxError, OutboxConfig};
 
 const KEY: &str = "bin:deploy::NInc#v1";
 
-async fn open_box(
+pub(super) async fn open_box(
     dir: &std::path::Path,
     client: &Arc<RemoteActorSystem>,
     endpoint: &NodeAddr,
@@ -43,6 +43,10 @@ async fn accepted(outbox: &DurableOutbox, n: u64) {
 
 async fn rejected(outbox: &DurableOutbox, last_acked: u64) {
     assert_eq!(submit(outbox, 100).await, last_acked + 1);
+    wait_rejected(outbox, last_acked).await;
+}
+
+pub(super) async fn wait_rejected(outbox: &DurableOutbox, last_acked: u64) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state = outbox.handle().status();
