@@ -11,9 +11,11 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+mod inspection;
 #[cfg(test)]
 mod migration_tests;
 mod snapshot;
+pub use inspection::{DeliveryInspection, DeliveryOutcome};
 pub mod transfer;
 mod unwind;
 use unwind::{drop_catching, Transition};
@@ -654,13 +656,7 @@ impl Store {
         let (saved, pending, recovered) = match std::fs::symlink_metadata(&main) {
             Ok(_) => {
                 let file = open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?;
-                let (bytes, pending) = snapshot::read(file, limits)?;
-                let saved = snapshot::decode_state(&bytes, limits)?;
-                if saved.node != node || saved.path != path {
-                    return Err(InboxError::Invalid(
-                        "saved receiver binding mismatch".into(),
-                    ));
-                }
+                let (saved, pending) = snapshot::read_bound(file, &node, &path, limits)?;
                 (saved, pending, true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -702,16 +698,7 @@ impl Store {
             limits,
             owner,
         };
-        store.validate(&store.saved)?;
-        store.validate_streams(&store.saved.retired)?;
-        if store
-            .saved
-            .retired
-            .keys()
-            .any(|key| store.saved.streams.contains_key(key))
-        {
-            return Err(InboxError::Storage("stream both retired and active".into()));
-        }
+        store.validate_recovered()?;
         if recovered {
             // Only a validated committed snapshot permits dropping an abandoned
             // pre-rename temporary. Never follow a substituted special file.
@@ -748,6 +735,19 @@ impl Store {
             return Err(InboxError::Capacity);
         }
         self.validate_streams(&saved.streams)
+    }
+    fn validate_recovered(&self) -> Result<(), InboxError> {
+        self.validate(&self.saved)?;
+        self.validate_streams(&self.saved.retired)?;
+        if self
+            .saved
+            .retired
+            .keys()
+            .any(|key| self.saved.streams.contains_key(key))
+        {
+            return Err(InboxError::Storage("stream both retired and active".into()));
+        }
+        Ok(())
     }
     fn validate_streams(&self, streams: &Watermarks) -> Result<(), InboxError> {
         if streams.len() > self.limits.max_streams {

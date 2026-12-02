@@ -43,6 +43,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("activate") => return remote_deploy::execute(args, remote_deploy::Command::Activate).await,
             Some("retire") => return remote_deploy::execute(args, remote_deploy::Command::Retire).await,
             Some("migrate-inbox") => return migrate_inbox::execute(args).await,
+            Some("inspect-inbox") => return inspect_inbox::execute(args).await,
             #[cfg(unix)]
             Some("migrate-inbox-set") => return migrate_inbox_set::execute(args).await,
             #[cfg(unix)]
@@ -331,6 +332,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
 }
 #[cfg(unix)]
 mod inbox_authority;
+mod inspect_inbox;
 mod migrate_inbox;
 #[cfg(unix)]
 mod migrate_inbox_set;

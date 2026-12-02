@@ -29,6 +29,10 @@ mod diagnostic;
 #[path = "cloud_proxy/application_inbox.rs"]
 mod application_inbox;
 
+#[cfg(unix)]
+#[path = "cloud_proxy/inbox_inspection.rs"]
+mod inbox_inspection;
+
 fn unique() -> String {
     diagnostic::optional_init();
     static N: AtomicUsize = AtomicUsize::new(0);

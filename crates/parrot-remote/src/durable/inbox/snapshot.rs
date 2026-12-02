@@ -146,3 +146,19 @@ pub(super) fn read(
     let message = DurableEnvelope::decode(body.slice(PREFIX..end)).map_err(InboxError::Storage)?;
     Ok((body.slice(end..), Some(Pending { message, context })))
 }
+
+pub(super) fn read_bound(
+    file: File,
+    node: &str,
+    path: &str,
+    limits: InboxLimits,
+) -> Result<(Saved, Option<Pending>), InboxError> {
+    let (bytes, pending) = read(file, limits)?;
+    let saved = decode_state(&bytes, limits)?;
+    if saved.node != node || saved.path != path {
+        return Err(InboxError::Invalid(
+            "saved receiver binding mismatch".into(),
+        ));
+    }
+    Ok((saved, pending))
+}

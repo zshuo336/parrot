@@ -813,11 +813,11 @@ mod envelope;
 mod submission;
 pub use envelope::{DurableEnvelope, DURABLE_KEY, DURABLE_RECEIPT_KEY};
 mod inbox;
-pub use inbox::{
-    DurableReceiver, InboxCompletion, InboxError, InboxHandle, InboxLimits, InboxSnapshot,
-    InboxStateMigration, StreamRetirement, TransactionalInbox,
-};
 pub use inbox::transfer as inbox_transfer;
+pub use inbox::{
+    DeliveryInspection, DeliveryOutcome, DurableReceiver, InboxCompletion, InboxError, InboxHandle,
+    InboxLimits, InboxSnapshot, InboxStateMigration, StreamRetirement, TransactionalInbox,
+};
 
 mod outbox;
 pub use outbox::{DurableOutbox, OutboxConfig, OutboxError, OutboxHandle, OutboxStatus};
