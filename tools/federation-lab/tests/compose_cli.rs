@@ -154,7 +154,13 @@ fn twin_app_default_manifest_matches_the_repository_entrypoint() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("App model passed [crawler-lab]"));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("App model passed [crawler-lab]"));
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == "rollout model: completed=32 rolled_back=28"),
+        "{text}"
+    );
 }
 
 #[test]

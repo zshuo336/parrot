@@ -541,7 +541,8 @@ distclean: clean
 # 默认输入：crawler-lab 迁移后的 crawler.app.toml（M1+M2 联合验收）
 MANIFEST ?= apps/crawler-lab/crawler.app.toml
 twin-app:
-	$(CARGO) run -p federation-lab -- twin-app --manifest $(MANIFEST)
+	$(CARGO) run --locked -p federation-lab -- twin-app --manifest "$$MANIFEST"
+twin-app: export MANIFEST := $(MANIFEST)
 
 .PHONY: test-python-apps
 test-python-apps:

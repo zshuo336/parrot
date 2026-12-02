@@ -59,6 +59,10 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
             );
             println!("  node map: {:?}", result.node_map);
             println!("  upgrade matrix: {:?}", result.upgrade_matrix);
+            println!(
+                "  rollout model: completed={} rolled_back={}",
+                result.completed_rollouts, result.completed_rollbacks
+            );
             Ok(())
         }
         None | Some(Some("help" | "--help" | "-h")) if rest.is_empty() => {
