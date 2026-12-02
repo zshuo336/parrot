@@ -97,3 +97,8 @@ Relative send, receive and selector timeouts accept the full range of
 channel event, including disconnection. Representable deadlines use the same
 timed wait as the absolute-deadline APIs. The maximum-duration contracts cover
 rendezvous, buffered values, and the original payload on failed delivery.
+
+Selector receive arms rearm under the queue lock when another receiver takes
+the signalled value. Repeated empty polls retain a single registration.
+The selector consumes queued operation tokens before parking because multiple
+thread notifications can share a single unpark permit.

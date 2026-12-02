@@ -7,6 +7,9 @@ use std::{any::Any, marker::PhantomData};
 #[cfg(feature = "eventual-fairness")]
 use nanorand::Rng;
 
+#[cfg(test)]
+mod wake_contracts;
+
 // A unique token corresponding to an event in a selector
 type Token = usize;
 
@@ -270,13 +273,25 @@ impl<'a, T> Selector<'a, T> {
             }
 
             fn poll(&mut self) -> Option<T> {
-                let res = if let Ok(msg) = self.receiver.try_recv() {
-                    self.received = true;
-                    Ok(msg)
-                } else if self.receiver.shared.is_disconnected() {
-                    Err(RecvError::Disconnected)
-                } else {
-                    return None;
+                let res = {
+                    let shared = &self.receiver.shared;
+                    let mut wakes = DeferredSendWakes::new();
+                    let mut chan = wait_lock(&shared.chan);
+                    chan.pull_pending(true, &mut wakes);
+                    if let Some(msg) = chan.queue.pop_front() {
+                        self.received = true;
+                        Ok(msg)
+                    } else if shared.is_disconnected() {
+                        Err(RecvError::Disconnected)
+                    } else {
+                        // A competing consumer may have taken the value after
+                        // our registration was removed. Rearm exactly once.
+                        let hook = self.hook.as_ref()?;
+                        if hook.signal().2.swap(false, Ordering::SeqCst) {
+                            chan.waiting.push_back(hook.clone());
+                        }
+                        return None;
+                    }
                 };
 
                 Some((self.mapper)(res))
@@ -342,28 +357,24 @@ impl<'a, T> Selector<'a, T> {
             }
 
             loop {
-                if let Some(deadline) = deadline {
-                    if let Some(dur) = deadline.checked_duration_since(Instant::now()) {
-                        thread::park_timeout(dur);
-                    }
-                } else {
-                    thread::park();
-                }
-
                 if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
                     break 'outer self.poll();
                 }
 
-                let token = if let Some(token) = self.signalled.lock().pop_front() {
-                    token
-                } else {
-                    // Spurious wakeup, park again
+                // Thread unpark permits coalesce. Consume all queued tokens
+                // before parking, and release the token lock before polling.
+                let token = self.signalled.lock().pop_front();
+                if let Some(token) = token {
+                    if let Some(msg) = self.selections[token].poll() {
+                        break 'outer Some(msg);
+                    }
                     continue;
-                };
+                }
 
-                // Attempt to receive a message
-                if let Some(msg) = self.selections[token].poll() {
-                    break 'outer Some(msg);
+                if let Some(deadline) = deadline {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                } else {
+                    thread::park();
                 }
             }
         };
