@@ -29,7 +29,7 @@ use pki::Pki;
 
 const GATEWAY: &str = "erlang.test";
 const ACTOR: &str = "parrot://erlang.test/user/probe";
-async fn gateway(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> (Child, u16) {
+fn gateway_command(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> Command {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/erlang/parrot_gw.es");
     let mut command = Command::new("escript");
     command
@@ -64,7 +64,11 @@ async fn gateway(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> (C
             .env("PARROT_TLS_PEER", "hub.test")
             .arg(format!("parrot={}", hub.local_addr().unwrap()));
     }
-    let mut child = command.spawn().unwrap();
+    command
+}
+
+async fn gateway(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> (Child, u16) {
+    let mut child = gateway_command(dir, creds, hub).spawn().unwrap();
     let port = loop {
         let mut line = String::new();
         BufReader::new(std::fs::File::open(dir.join("gateway.log")).unwrap())
@@ -186,11 +190,86 @@ async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Clie
 }
 #[tokio::test]
 #[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
+async fn mismatched_key_rejects_startup_before_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = Pki::new();
+    let mut config = pki.node(GATEWAY);
+    config.key_pem = pki.node("other.test").key_pem;
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        gateway_command(dir.path(), &config, None)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .expect("gateway kept running with a mismatched private key")
+    .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("PARROT_ERL_PORT="));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid_tls_private_key"));
+}
+
+#[tokio::test]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
+async fn rsa_and_ed25519_gateway_keys_serve_real_requests() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for algorithm in ["RSA", "ED25519"] {
+            let dir = tempfile::tempdir().unwrap();
+            let pki = Pki::new();
+            let output = Command::new("openssl")
+                .args(["genpkey", "-algorithm", algorithm])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "generate {algorithm} key");
+            let pair =
+                rcgen::KeyPair::from_pem(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+            let mut params = rcgen::CertificateParams::new(vec![GATEWAY.into()]).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, GATEWAY);
+            let reader = pki.node("reader.test");
+            let mut creds = TlsConfig {
+                ca_pem: reader.ca_pem.clone(),
+                cert_pem: params
+                    .signed_by(&pair, &pki.issuer)
+                    .unwrap()
+                    .pem()
+                    .into_bytes(),
+                key_pem: output.stdout,
+            };
+            // OTP keyfile also accepts a PEM bundle containing the certificate.
+            creds.key_pem.extend_from_slice(&creds.cert_pem);
+            let (mut process, port) = gateway(dir.path(), &creds, None).await;
+            let mut client =
+                gateway_mtls::connect(GATEWAY, port, &reader, "reader.test", TopologyRole::Normal)
+                    .await
+                    .unwrap_or_else(|_| panic!("{algorithm} gateway TLS or Wire handshake failed"));
+            client.send(ping(31)).await.unwrap();
+            pong(client.next().await.unwrap().unwrap(), 31);
+            process.kill().await.unwrap();
+        }
+    })
+    .await
+    .expect("key algorithm interoperability exceeded deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
 async fn listener_authenticates_and_applies_separate_permissions() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir().unwrap();
         let pki = Pki::new().with_hub("hub.test");
         let (mut gateway, port) = gateway(dir.path(), &pki.node(GATEWAY), None).await;
+        // No session has opened yet. Its first handshake must use the same
+        // private key that was checked when the listener announced readiness.
+        std::fs::write(
+            dir.path().join("PARROT_TLS_KEY"),
+            pki.node("other.test").key_pem,
+        )
+        .unwrap();
         let normal = TopologyRole::Normal;
         let mut reader = gateway_mtls::connect(
             GATEWAY,

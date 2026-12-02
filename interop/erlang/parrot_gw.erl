@@ -1355,18 +1355,16 @@ gateway_security() ->
             {ok, _} = application:ensure_all_started(ssl),
             CA = certificate_chain("PARROT_TLS_CA"),
             [Leaf | _] = Chain = certificate_chain("PARROT_TLS_CERT"),
-            _ = certificate_identity(Leaf, to_bin(gateway_node_id()), 0),
-            Key = os:getenv("PARROT_TLS_KEY"),
-            case Key =/= false andalso file:read_file_info(Key) of
-                {ok, #file_info{type=regular, size=Size}} when Size > 0, Size =< 1048576 -> ok;
-                _ -> erlang:error(invalid_tls_key_file)
-            end,
+            Cert = certificate_identity(Leaf, to_bin(gateway_node_id()), 0),
+            Key = verified_private_key(Cert),
             Peer = case os:getenv("PARROT_TLS_PEER") of
                 false -> any; Name -> principal(to_bin(Name))
             end,
             Admins = [principal(to_bin(string:trim(N))) || N <- admin_nodes()],
-            #{tls => [{verify, verify_peer}, {cacerts, CA}, {cert, Chain}, {keyfile, Key},
-                      {versions, ['tlsv1.3','tlsv1.2']}],
+            %% Supervisor reports may print child arguments. Keep the private
+            %% key inside the closure shared by this generation's connections.
+            #{tls => fun() -> [{verify, verify_peer}, {cacerts, CA}, {cert, Chain}, {key, Key},
+                               {versions, ['tlsv1.3','tlsv1.2']}] end,
               peer => Peer, actors => actor_acl(), admins => Admins};
         Mode when Mode =:= false; Mode =:= "insecure-development" ->
             case lists:any(fun(K) -> os:getenv(K) =/= false end, Options) of
@@ -1376,17 +1374,47 @@ gateway_security() ->
     end.
 
 certificate_chain(Variable) ->
-    {ok, F} = file:open(os:getenv(Variable), [raw,binary,read]),
-    Bytes = try file:read(F, 1048577) after file:close(F) end,
-    case Bytes of
-        {ok, Pem} when byte_size(Pem) =< 1048576 ->
-            Entries = public_key:pem_decode(Pem),
-            Certs = [Der || {'Certificate', Der, not_encrypted} <- Entries],
-            case Certs =/= [] andalso length(Certs) =:= length(Entries) of
-                true -> Certs; false -> erlang:error({expected_only_certificates, Variable})
-            end;
-        _ -> erlang:error({invalid_certificate_file, Variable})
+    Entries = public_key:pem_decode(tls_file(Variable)),
+    Certs = [Der || {'Certificate', Der, not_encrypted} <- Entries],
+    case Certs =/= [] andalso length(Certs) =:= length(Entries) of
+        true -> Certs; false -> erlang:error({expected_only_certificates, Variable})
     end.
+
+tls_file(Variable) ->
+    Path = os:getenv(Variable),
+    {ok, #file_info{type=regular}} = file:read_file_info(Path),
+    {ok, F} = file:open(Path, [raw,binary,read]),
+    try
+        {ok, #file_info{type=regular, size=Size}} = file:read_file_info(F),
+        true = Size > 0 andalso Size =< 1048576,
+        {ok, Bytes} = file:read(F, 1048577),
+        true = byte_size(Bytes) =< 1048576,
+        Bytes
+    after file:close(F) end.
+
+verified_private_key(#'OTPCertificate'{tbsCertificate=Tbs}) ->
+    try
+        Entries = public_key:pem_decode(tls_file("PARROT_TLS_KEY")),
+        KeyTypes = ['PrivateKeyInfo', 'RSAPrivateKey', 'ECPrivateKey', 'DSAPrivateKey'],
+        [{Type, Der, not_encrypted}=Entry] =
+            [K || {Kind, _, _}=K <- Entries, lists:member(Kind, KeyTypes)],
+        Private = public_key:pem_entry_decode(Entry),
+        #'OTPSubjectPublicKeyInfo'{algorithm=Algorithm, subjectPublicKey=Subject} =
+            Tbs#'OTPTBSCertificate'.subjectPublicKeyInfo,
+        {Public, Digest} = verification_key(Subject, Algorithm),
+        SigningKey = case Private of {RSA, #'RSASSA-PSS-params'{}} -> RSA; _ -> Private end,
+        Probe = crypto:strong_rand_bytes(32),
+        Signature = public_key:sign(Probe, Digest, SigningKey),
+        true = public_key:verify(Probe, Digest, Signature, Public),
+        {Type, Der}
+    %% ASN.1 and crypto errors can contain key bytes. Keep them out of logs.
+    catch _:_ -> erlang:error(invalid_tls_private_key) end.
+
+verification_key(Point, #'PublicKeyAlgorithm'{algorithm=OID})
+  when OID =:= ?'id-Ed25519'; OID =:= ?'id-Ed448' ->
+    {{Point, {namedCurve, OID}}, none};
+verification_key(#'RSAPublicKey'{}=Key, _) -> {Key, sha256};
+verification_key(Key, #'PublicKeyAlgorithm'{parameters=Params}) -> {{Key, Params}, sha256}.
 
 principal(Name) when is_binary(Name) ->
     wire_node_id(Name),
@@ -1444,7 +1472,8 @@ directory_string({Type, Value}) when Type =:= utf8String; Type =:= printableStri
 directory_string(_) -> invalid.
 
 secure_socket(Raw, _, plain) -> {Raw, undefined};
-secure_socket(Raw, Direction, #{tls:=Options, peer:=Peer}) ->
+secure_socket(Raw, Direction, #{tls:=GetOptions, peer:=Peer}) ->
+    Options = GetOptions(),
     Remaining = get(wire_deadline) - now_ms(),
     true = Remaining > 0,
     {Expected, Handshake} = case Direction of
