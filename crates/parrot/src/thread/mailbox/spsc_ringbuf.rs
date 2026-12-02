@@ -215,15 +215,14 @@ impl Mailbox for SpscRingbufMailbox {
 
     async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
         self.seal_business().await;
+        Some(self.wait_for_prior_messages().await)
+    }
+
+    async fn wait_for_prior_messages(&self) -> Result<(), MailboxError> {
         let (probe, reply) = super::drain_probe();
-        Some(
-            async {
-                self.enqueue(Box::new(probe), BackpressureStrategy::Block, true)
-                    .await?;
-                super::drain_receipt(reply).await
-            }
-            .await,
-        )
+        self.enqueue(Box::new(probe), BackpressureStrategy::Block, true)
+            .await?;
+        super::drain_receipt(reply).await
     }
 
     async fn pop(&self) -> Option<BoxedMessage> {

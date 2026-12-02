@@ -221,6 +221,16 @@ pub trait ParrotSpawner: Send + Sync {
         paths: &[String],
         config: Option<&toml::Table>,
     ) -> Result<Vec<BoxedActorRef>, DeployError>;
+    /// Bind a receipt to the original local mirror target. The assembler first
+    /// polls it after mirror workers exit. Custom spawners without this
+    /// capability retain their cooperative on_drain hook contract.
+    fn mirror_mailbox_receipt(
+        &self,
+        _path: &str,
+        _owner: &std::sync::Arc<dyn parrot_api::address::ActorRef>,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), DeployError>>> {
+        None
+    }
     /// Resolve a child hook on the supplied local engine; never use a global engine.
     async fn hook_target(&self, path: &str) -> Result<BoxedActorRef, DeployError> {
         Err(DeployError::Engine(format!(
@@ -233,6 +243,12 @@ pub trait ParrotSpawner: Send + Sync {
     async fn stop_paths(&self, paths: &[String]) -> Result<(), DeployError>;
 }
 
+struct MirrorMailbox {
+    sources: Vec<String>,
+    receipt:
+        futures::future::Shared<parrot_api::types::BoxedFuture<'static, Result<(), DeployError>>>,
+}
+
 /// 装配上下文：registry + started 逆序停用栈。
 pub struct AssemblingContext {
     admission: ApplicationAdmission,
@@ -242,6 +258,7 @@ pub struct AssemblingContext {
     public_refs: HashMap<String, Vec<BoxedActorRef>>,
     mirror_host: Option<std::sync::Weak<parrot_remote::system::RemoteActorSystem>>,
     mirror_group: Option<parrot_remote::mirror::WireMirrorGroup>,
+    mirror_receipts: Vec<MirrorMailbox>,
     // Owned during resolution, but unpublished until every endpoint resolves.
     pending_wires: HashMap<String, BoxedActorRef>,
     wire_admission: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -289,6 +306,7 @@ impl AssemblingContext {
             public_refs: HashMap::new(),
             mirror_host: None,
             mirror_group: None,
+            mirror_receipts: Vec::new(),
             pending_wires: HashMap::new(),
             wire_admission: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             started: Vec::new(),
@@ -549,7 +567,7 @@ impl AssemblingContext {
             }
             self.ready.insert(comp.name.clone());
         }
-        if let Err(error) = self.install_mirrors(manifest) {
+        if let Err(error) = self.install_mirrors(manifest, deployer.parrot_spawner) {
             return Err(with_cleanup(error, self.teardown(deployer).await));
         }
         if let Err(error) = self.resolve_wires(manifest, deployer).await {
@@ -917,7 +935,11 @@ impl AssemblingContext {
         errors
     }
 
-    fn install_mirrors(&mut self, manifest: &AppManifest) -> Result<(), DeployError> {
+    fn install_mirrors(
+        &mut self,
+        manifest: &AppManifest,
+        spawner: &dyn ParrotSpawner,
+    ) -> Result<(), DeployError> {
         if manifest.mirrors.is_empty() {
             return Ok(());
         }
@@ -928,10 +950,45 @@ impl AssemblingContext {
             .ok_or_else(|| DeployError::Config("mirror host retired during assembly".into()))?;
         let policies =
             crate::mirror::expand(manifest, &self.limits).map_err(DeployError::Config)?;
+        let mut receipts = Vec::new();
+        for (name, actors) in &self.registry {
+            if !manifest.mirrors.iter().any(|mirror| mirror.shadow == *name) {
+                continue;
+            }
+            for (path, actor) in self.paths[name].iter().zip(actors) {
+                let receipt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    spawner.mirror_mailbox_receipt(path, actor)
+                }))
+                .map_err(|panic| {
+                    crate::disposal::drop_catching(panic);
+                    DeployError::Engine(format!("bind mirror mailbox {path} panicked"))
+                })?;
+                if let Some(receipt) = receipt {
+                    let path = path.clone();
+                    let sources = policies
+                        .iter()
+                        .filter(|(policy, _)| policy.shadow_path == path)
+                        .map(|(policy, _)| policy.source_prefix.clone())
+                        .collect();
+                    let receipt = crate::disposal::catch_future(receipt);
+                    receipts.push(MirrorMailbox {
+                        sources,
+                        receipt: async move {
+                            receipt.await.map_err(|()| {
+                                DeployError::Engine(format!("mirror mailbox {path} panicked"))
+                            })?
+                        }
+                        .boxed()
+                        .shared(),
+                    });
+                }
+            }
+        }
         self.mirror_group = Some(
             host.register_wire_mirror_group(policies)
                 .map_err(|e| DeployError::Engine(e.to_string()))?,
         );
+        self.mirror_receipts = receipts;
         // Retain originals exclusively for lifecycle ownership and raw host lookup.
         for (name, refs) in &self.registry {
             if manifest.mirrors.iter().any(|policy| policy.source == *name) {
@@ -979,20 +1036,43 @@ impl AssemblingContext {
         }
     }
     async fn retire_routes(&mut self) -> Result<Vec<DeployError>, DeployError> {
-        let errors = self.close_wires();
-        if let Some(group) = &self.mirror_group {
-            if tokio::time::timeout(self.cleanup_timeout, group.close())
-                .await
-                .is_err()
-            {
-                let timeout = DeployError::Engine(
-                    "mirror retirement timed out; teardown must be retried".into(),
-                );
-                return Err(with_cleanup(timeout, aggregate(errors)));
+        let mut errors = self.close_wires();
+        match tokio::time::timeout(self.cleanup_timeout, self.finish_mirrors()).await {
+            Ok(results) => errors.extend(results),
+            Err(_) => {
+                return Err(with_cleanup(
+                    DeployError::Engine(
+                        "mirror retirement timed out; teardown must be retried".into(),
+                    ),
+                    aggregate(errors),
+                ))
             }
         }
-        self.mirror_group.take();
         Ok(errors)
+    }
+
+    async fn finish_mirrors(&mut self) -> Vec<DeployError> {
+        let Some(group) = &self.mirror_group else {
+            return Vec::new();
+        };
+        group.close().await;
+        // Shared futures retain already enqueued markers across timeout or
+        // caller cancellation. No component can begin stopping during the wait.
+        let receipts = self
+            .mirror_receipts
+            .iter()
+            .filter(|target| {
+                target.sources.iter().any(|source| {
+                    group
+                        .handle_for(source)
+                        .is_some_and(|handle| handle.stats().enqueued > 0)
+                })
+            })
+            .map(|target| target.receipt.clone());
+        let results = futures::future::join_all(receipts).await;
+        self.mirror_receipts.clear();
+        self.mirror_group.take();
+        results.into_iter().filter_map(Result::err).collect()
     }
 
     /// The CLI owns the final teardown. It must keep the original components
@@ -1004,10 +1084,9 @@ impl AssemblingContext {
     ) -> Result<(), DeployError> {
         match self.teardown(deployer).await {
             Err(error) if self.mirror_group.is_some() => {
-                if let Some(group) = &self.mirror_group {
-                    group.close().await;
-                }
-                Err(with_cleanup(error, self.teardown(deployer).await))
+                let mut errors = self.finish_mirrors().await;
+                errors.extend(self.teardown(deployer).await.err());
+                Err(with_cleanup(error, aggregate(errors)))
             }
             result => result,
         }

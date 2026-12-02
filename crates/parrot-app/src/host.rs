@@ -250,6 +250,47 @@ impl ThreadPropsSpawner {
 }
 #[async_trait::async_trait]
 impl ParrotSpawner for ThreadPropsSpawner {
+    fn mirror_mailbox_receipt(
+        &self,
+        path: &str,
+        owner: &Arc<dyn parrot_api::address::ActorRef>,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), DeployError>>> {
+        let watch = owner.death_watch()?.id();
+        let mut mailbox = self.engine.generation_mailbox(path, watch)?;
+        let engine = self.engine.clone();
+        let owner = owner.clone();
+        let path = path.to_owned();
+        Some(Box::pin(async move {
+            loop {
+                let result = mailbox.wait_for_prior_messages().await;
+                if let Some(current) = engine.generation_mailbox(&path, watch) {
+                    if !Arc::ptr_eq(&mailbox, &current) {
+                        mailbox = current;
+                        continue;
+                    }
+                    if result.is_ok() {
+                        return Ok(());
+                    }
+                    // A concurrent DropOldest producer can evict the marker.
+                    // Only a worker reply fences earlier mailbox processing.
+                    if !mailbox.is_closed().await {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                }
+                // The original worker disappeared or closed concurrently.
+                // Join its owned retirement, never stop a new owner of the path.
+                return parrot_api::address::stop_for_owned_cleanup(&*owner)
+                    .await
+                    .map_err(|error| {
+                        DeployError::Engine(format!(
+                            "mirror mailbox {path} retirement: {}",
+                            crate::disposal::actor_error_detail(error)
+                        ))
+                    });
+            }
+        }))
+    }
     async fn hook_target(&self, path: &str) -> Result<BoxedActorRef, DeployError> {
         self.engine
             .get_actor_ref(path)

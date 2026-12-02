@@ -80,6 +80,8 @@ fn spawn(
 }
 parrot_api::message::inventory::submit! { ThreadPropsFactory { name: "app.mirror-test", spawn } }
 struct NoGateway;
+#[path = "application_mirror/admitted.rs"]
+mod admitted;
 #[path = "application_mirror/retirement.rs"]
 mod retirement;
 #[async_trait::async_trait]

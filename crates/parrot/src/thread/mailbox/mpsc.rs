@@ -426,20 +426,19 @@ impl Mailbox for MpscMailbox {
 
     async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
         self.seal_business().await;
+        Some(self.wait_for_prior_messages().await)
+    }
+
+    async fn wait_for_prior_messages(&self) -> Result<(), MailboxError> {
         let (probe, reply) = super::drain_probe();
-        Some(
-            async {
-                self.enqueue(
-                    MailboxItem::Ask(probe),
-                    BackpressureStrategy::Block,
-                    false,
-                    true,
-                )
-                .await?;
-                super::drain_receipt(reply).await
-            }
-            .await,
+        self.enqueue(
+            MailboxItem::Ask(probe),
+            BackpressureStrategy::Block,
+            false,
+            true,
         )
+        .await?;
+        super::drain_receipt(reply).await
     }
 
     async fn close(&self) {

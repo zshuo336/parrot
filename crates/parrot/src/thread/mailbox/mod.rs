@@ -504,6 +504,15 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
         false
     }
 
+    /// Wait for this dynamic worker to pass a normal-lane marker. Callers
+    /// must first stop the producer whose earlier messages they want to fence.
+    /// Other producers, including later lifecycle hooks, remain admissible.
+    async fn wait_for_prior_messages(&self) -> Result<(), MailboxError> {
+        let (probe, reply) = drain_probe();
+        self.push_ask(probe, BackpressureStrategy::Block).await?;
+        drain_receipt(reply).await
+    }
+
     /// Seal ordinary producers while keeping the worker live. A successful
     /// receipt means the worker processed a normal-lane probe after earlier
     /// work. Custom mailboxes can leave this capability unsupported.

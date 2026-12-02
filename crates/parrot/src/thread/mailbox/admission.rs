@@ -164,6 +164,9 @@ impl Mailbox for AdmissionMailbox {
     async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
         self.inner.drain_business().await
     }
+    async fn wait_for_prior_messages(&self) -> Result<(), MailboxError> {
+        self.inner.wait_for_prior_messages().await
+    }
     async fn seal_business(&self) -> bool {
         self.inner.seal_business().await
     }
