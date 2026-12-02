@@ -289,13 +289,19 @@ LIVEKIT_DIRECTORY := $(or $(CARGO_TARGET_DIR),target)/debug/livekit-directory
 .PHONY: build-livekit-directory
 build-livekit-directory:
 	cargo build --locked -p parrot-remote --bin livekit-directory
-test-livekit-discovery: build-livekit-directory
+test-livekit-discovery test-livekit-recovery: build-livekit-directory
 endif
 .PHONY: test-livekit-discovery
 test-livekit-discovery: ## LiveKit 轨道经 Parrot Receptionist 注册、调用、撤回及同名重发
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/discovery" && \
 	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_discovery.py \
 	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/discovery"
+
+.PHONY: test-livekit-recovery
+test-livekit-recovery: ## LiveKit 桥强杀后的 Ray 组件回收、独立组件隔离及重新播放
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/recovery" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_recovery.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/recovery"
 
 test-livekit-media: ## 真实 LiveKit 订阅、媒体解码、取消、撤权及 Actor 退休
 	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/media" && \

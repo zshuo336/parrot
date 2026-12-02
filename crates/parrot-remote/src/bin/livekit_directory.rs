@@ -5,13 +5,15 @@ use parrot_api::{
     types::{BoxedActorRef, BoxedMessage},
 };
 use parrot_remote::{
-    acl::AclRules, livekit::Track, LocalLookup, NodeAddr, RemoteActorRef, RemoteActorSystem,
-    RemoteConfig,
+    acl::AclRules,
+    admin_v2::{v2_err, AdminArtifactRef, AdminInstancePolicy, ComponentDeploy},
+    livekit::Track,
+    LocalLookup, NodeAddr, RemoteActorRef, RemoteActorSystem, RemoteConfig, RemoteError,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     io::{self, BufRead, Write},
     sync::{Arc, Mutex},
@@ -83,12 +85,112 @@ struct Lease {
     scope: Arc<RegistrationScope>,
 }
 
-async fn own(room: &str, port: u16, node: &Arc<RemoteActorSystem>, routes: &Routes) -> Result<()> {
+struct Deployments<'a> {
+    publisher: &'a str,
+    subscriber: &'a str,
+    uri: &'a str,
+    paths: HashSet<String>,
+}
+
+fn absent(error: &RemoteError) -> bool {
+    matches!(
+        error,
+        RemoteError::AdminRejected {
+            code: v2_err::COMPONENT_NOT_FOUND,
+            ..
+        }
+    )
+}
+
+impl Deployments<'_> {
+    async fn mount(
+        &mut self,
+        node: &Arc<RemoteActorSystem>,
+        room: &str,
+        sid: &str,
+        path: &str,
+    ) -> Result<()> {
+        match node.component_status(RAY, path).await {
+            Err(error) if absent(&error) => (),
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err("deployment path already in use".into()),
+        }
+        let config = json!({"room":room, "publisher":self.publisher, "subscriber":self.subscriber, "track_sid":sid});
+        let component = ComponentDeploy {
+            name: path
+                .strip_prefix("/user/")
+                .ok_or("invalid local path")?
+                .into(),
+            version: "1.0.0".into(),
+            artifact: AdminArtifactRef::PyModule {
+                module: "subscription".into(),
+                uri: Some(self.uri.into()),
+                runtime_env: None,
+            },
+            instances: AdminInstancePolicy::Singleton,
+            config: Some(serde_json::to_vec(&config)?),
+        };
+        // The deployment can be committed even when its reply is lost.
+        self.paths.insert(path.into());
+        emit(json!({"reserved":path}))?;
+        if node.deploy_component(RAY, component).await? != [path] {
+            return Err("unexpected deployment paths".into());
+        }
+        Ok(())
+    }
+
+    async fn stop(&mut self, node: &Arc<RemoteActorSystem>, path: &str) -> Result<()> {
+        if self.paths.contains(path) {
+            match node.stop_component(RAY, path).await {
+                Ok(()) => (),
+                Err(error) if absent(&error) => (),
+                Err(error) => return Err(error.into()),
+            }
+            self.paths.remove(path);
+        }
+        Ok(())
+    }
+}
+
+async fn own(
+    room: &str,
+    port: u16,
+    node: &Arc<RemoteActorSystem>,
+    routes: &Routes,
+    mut deployments: Option<Deployments<'_>>,
+) -> Result<()> {
     node.connect(&NodeAddr::tcp(RAY, ([127, 0, 0, 1], port).into()))
         .await?;
+    let mut leases: HashMap<String, Lease> = HashMap::new();
+    let result = serve(room, node, routes, &mut leases, deployments.as_mut()).await;
+    // EOF, malformed input and a broken reply pipe all retire the same owned state.
+    routes.0.lock().unwrap().clear();
+    for (_, lease) in leases {
+        lease.scope.retire();
+    }
+    let mut errors = Vec::new();
+    if let Some(mut owned) = deployments {
+        for path in owned.paths.clone() {
+            if let Err(error) = owned.stop(node, &path).await {
+                errors.push(format!("{path}: {error}"));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("controller: {result:?}; retirement: {}", errors.join(", ")).into());
+    }
+    result
+}
+
+async fn serve(
+    room: &str,
+    node: &Arc<RemoteActorSystem>,
+    routes: &Routes,
+    leases: &mut HashMap<String, Lease>,
+    mut deployments: Option<&mut Deployments<'_>>,
+) -> Result<()> {
     let registry = node.receptionist_gateway();
     let room_key = ReceptionistKey::new(Track::room_key(room))?;
-    let mut leases: HashMap<String, Lease> = HashMap::new();
     emit(json!({"port": node.local_addr().ok_or("missing listener")?.port()}))?;
     // The trusted controller owns stdin. Runtime workers continue processing network traffic.
     let mut input = io::stdin().lock();
@@ -120,6 +222,9 @@ async fn own(room: &str, port: u16, node: &Arc<RemoteActorSystem>, routes: &Rout
         }
         if item.published {
             if !leases.contains_key(&path) {
+                if let Some(owned) = deployments.as_deref_mut() {
+                    owned.mount(node, room, &item.sid, &path).await?;
+                }
                 let target = node.remote_ref(&format!("parrot://{RAY}{path}"))?;
                 let scope = Arc::new(RegistrationScope::default());
                 routes.0.lock().unwrap().insert(path.clone(), target);
@@ -147,12 +252,11 @@ async fn own(room: &str, port: u16, node: &Arc<RemoteActorSystem>, routes: &Rout
             routes.0.lock().unwrap().remove(&path);
             lease.scope.retire();
             lease.scope.join().await?;
+            if let Some(owned) = deployments.as_deref_mut() {
+                owned.stop(node, &path).await?;
+            }
         }
         emit(json!({"path":path, "published":item.published}))?;
-    }
-    routes.0.lock().unwrap().clear();
-    for (_, lease) in leases {
-        lease.scope.retire();
     }
     Ok(())
 }
@@ -184,14 +288,16 @@ async fn watch(
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (mode, room, port, sid) = match args.as_slice() {
-        [mode, room, port] => (mode, room, port, None),
-        [mode, room, port, sid] if mode == "watch" => (mode, room, port, Some(sid)),
-        _ => return Err("usage: livekit-directory owner|watch ROOM PEER_PORT [WATCH_SID]".into()),
+    let (mode, room, port, sid, deployments) = match args.as_slice() {
+        [mode, room, port] if mode == "owner" || mode == "watch" => (mode, room, port, None, None),
+        [mode, room, port, sid] if mode == "watch" => (mode, room, port, Some(sid), None),
+        [mode, room, port, publisher, subscriber, uri] if mode == "manage" => (mode, room, port, None,
+            Some(Deployments { publisher, subscriber, uri, paths: HashSet::new() })),
+        _ => return Err("usage: owner ROOM PORT | watch ROOM PORT [SID] | manage ROOM PORT PUBLISHER SUBSCRIBER MODULE_URI".into()),
     };
     let reader = format!("livekit-reader-{}", uuid::Uuid::new_v4().simple());
     let id = match mode.as_str() {
-        "owner" => OWNER,
+        "owner" | "manage" => OWNER,
         "watch" => &reader,
         _ => return Err("expected owner or watch".into()),
     };
@@ -206,8 +312,8 @@ async fn main() -> Result<()> {
     let routes = Arc::new(Routes::default());
     let node = RemoteActorSystem::new(config, routes.clone())?;
     node.start().await?;
-    let result = if mode == "owner" {
-        own(room, port, &node, &routes).await
+    let result = if mode != "watch" {
+        own(room, port, &node, &routes, deployments).await
     } else {
         watch(room, sid, port, &node).await
     };

@@ -38,6 +38,8 @@ PYTHONPATH=interop/python python3 apps/livekit/track_bridge.py \
 target/debug/livekit-directory watch "$ROOM" "$TRACK_DIRECTORY_PORT"
 ```
 
-桥接器每轮完成后等待半秒再读取 RoomService；短于两次观测间隔的发布可能未被看到。每次部署分配独立 Actor 路径，确认部署成功后才登记房间级与 SID 级服务。SID 消失后先撤回路由与注册，再停止组件。普通标识保留 `media/track/{room}/{sid}` 拼写，含路径分隔符、非法字符或以 `~` 开头的标识编码为 `~` 加 UTF-8 十六进制。正常退出会清理本进程创建的组件。进程强杀、网关被外部重启或手工停止组件后的恢复仍待实现。
+桥接器每轮完成后等待半秒再读取 RoomService；短于两次观测间隔的发布可能未被看到。目录进程检查独立生成的 Actor 路径，向控制器确认预留后在 Ray 部署组件，收到成功回执才登记房间级与 SID 级服务。SID 消失后先撤回路由与注册，再停止组件。普通标识保留 `media/track/{room}/{sid}` 拼写，含路径分隔符、非法字符或以 `~` 开头的标识编码为 `~` 加 UTF-8 十六进制。
+
+控制器被强杀后，目录进程通过控制管道 EOF 回收自己的 Ray 组件。目录进程单独异常退出时，控制器按已获预留的路径尝试补偿停止，并返回错误。重新启动桥接器会为仍在房间里的轨道部署新地址。可在同一 Linux 环境运行 `make test-livekit-recovery LIVEKIT_SERVER=/path/to/livekit-server` 检查两种强杀、已占用路径、独立组件和恢复播放。两个进程同时丢失时没有持久的部署账本。网关独立重启或组件被外部手工停止后的自动恢复仍待实现。
 
 此入口使用回环 TCP 和 Parrot 开发模式，适用于同一受信任网络命名空间内的单房间演示。房间监督树、跨集群授权与媒体走向、AI 降采样另行验收。

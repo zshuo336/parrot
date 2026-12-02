@@ -9,19 +9,23 @@ import signal
 import uuid
 
 from livekit import api
+from parrot_protocol.admin_v2 import ERR_COMPONENT_NOT_FOUND
 from track_wire import admin, check
 
 
 async def directory_reply(owner):
-    line = await asyncio.wait_for(owner.stdout.readline(), 15)
+    line = await asyncio.wait_for(owner.stdout.readline(), 70)
     check(line, 'directory exited before reply')
     return json.loads(line)
 
 
-async def announce(owner, sid, path, published):
+async def announce(owner, paths, sid, path, published):
     command = dict(sid=sid, path=path, published=published)
     owner.stdin.write(json.dumps(command).encode() + b'\n')
     await owner.stdin.drain()
+    if published:
+        check(await directory_reply(owner) == dict(reserved=path), 'directory did not reserve the path')
+        paths[sid] = path
     check(await directory_reply(owner) == dict(path=path, published=published), 'directory update failed')
 
 
@@ -30,30 +34,16 @@ async def bridge(args):
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, closing.set)
     owner = await asyncio.create_subprocess_exec(
-        args.directory, 'owner', args.room, str(args.gateway_port),
+        args.directory, 'manage', args.room, str(args.gateway_port), args.publisher,
+        args.subscriber, Path(__file__).resolve().with_name('track').as_uri(),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     paths = {}
 
-    async def retire(sid):
+    async def fallback_stop(sid):
         result = await admin(args.gateway_port, dict(
             kind='stop', req_id=secrets.randbits(32), path_prefix=paths[sid]))
-        check(result['kind'] == 'stopped', f'stop failed for {paths[sid]}: {result}')
-        del paths[sid]
-
-    async def deploy(sid):
-        name = 'lk-' + uuid.uuid4().hex
-        path = '/user/' + name
-        config = dict(room=args.room, publisher=args.publisher, subscriber=args.subscriber, track_sid=sid)
-        component = dict(name=name, version='1.0.0', instances=dict(kind='singleton'),
-                         artifact=dict(kind='pymodule', module='subscription',
-                                       uri=Path(__file__).resolve().with_name('track').as_uri()),
-                         config=json.dumps(config).encode())
-        # Retain the assigned path even if a deployment receipt is lost.
-        paths[sid] = path
-        result = await admin(args.gateway_port, dict(kind='deploy', req_id=secrets.randbits(32),
-                                                      component=component))
-        check(result.get('instances') == [path], f'deploy failed: {result}')
-        await announce(owner, sid, path, True)
+        check(result['kind'] == 'stopped' or result.get('code') == ERR_COMPONENT_NOT_FOUND,
+              f'stop failed for {paths[sid]}: {result}')
 
     try:
         ready = await directory_reply(owner)
@@ -66,10 +56,10 @@ async def bridge(args):
                 active = {t.sid for p in participants.participants if p.identity == args.publisher
                           for t in p.tracks}
                 for sid in sorted(paths.keys() - active):
-                    await announce(owner, sid, paths[sid], False)
-                    await retire(sid)
+                    await announce(owner, paths, sid, paths[sid], False)
+                    del paths[sid]
                 for sid in sorted(active - paths.keys()):
-                    await deploy(sid)
+                    await announce(owner, paths, sid, '/user/lk-' + uuid.uuid4().hex, True)
                 try:
                     await asyncio.wait_for(closing.wait(), .5)
                 except asyncio.TimeoutError:
@@ -77,16 +67,17 @@ async def bridge(args):
     finally:
         owner.stdin.close()
         try:
-            await asyncio.wait_for(owner.wait(), 10)
+            await asyncio.wait_for(owner.wait(), 70 + 35 * len(paths))
         except asyncio.TimeoutError:
             owner.kill()
             await owner.wait()
         errors = []
-        for sid in list(paths):
-            try:
-                await retire(sid)
-            except Exception as error:
-                errors.append(str(error))
+        if owner.returncode != 0:
+            for sid in paths:
+                try:
+                    await fallback_stop(sid)
+                except Exception as error:
+                    errors.append(str(error))
         check(not errors, f'component cleanup failed: {errors}')
         check(owner.returncode == 0, f'directory exit {owner.returncode}')
 
