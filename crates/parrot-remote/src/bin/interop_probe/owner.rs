@@ -66,18 +66,17 @@ impl Gateway {
             )
             .map_err(|e| e.to_string())?;
         }
-        // Preserve Unix argument bytes, including explicit JVM classpaths.
-        // The Python guardian decodes with os.fsdecode rather than lossy UTF-8.
+        // The guardian decodes filesystem paths and argv with os.fsdecode.
         let command: Vec<&[u8]> = spec
             .command
             .iter()
             .map(|arg| arg.as_os_str().as_bytes())
             .collect();
         let config = serde_json::to_vec(&serde_json::json!({
-            "command_os_bytes": command, "cwd": root, "python_entrypoint": ray,
-            "env": {"PYTHONPATH": root.join("interop/python"), "PARROT_NODE_ID": spec.node,
-                "RAY_ADDRESS": "local", "RAY_USAGE_STATS_ENABLED": "0", "RAY_AUTH_MODE": "token", "RAY_AUTH_TOKEN_PATH": token},
-            "log": directory.path().join("gateway.log"),
+            "command_os_bytes": command, "cwd": root.as_os_str().as_bytes(), "python_entrypoint": ray,
+            "env": {"PYTHONPATH": root.join("interop/python").as_os_str().as_bytes(), "PARROT_NODE_ID": spec.node,
+                "RAY_ADDRESS": "local", "RAY_USAGE_STATS_ENABLED": "0", "RAY_AUTH_MODE": "token", "RAY_AUTH_TOKEN_PATH": token.as_os_str().as_bytes()},
+            "log": directory.path().join("gateway.log").as_os_str().as_bytes(),
             "marker": spec.marker, "port": spec.port,
             "startup_output_limit": spec.startup_output_limit
         })).map_err(|e| e.to_string())?;
