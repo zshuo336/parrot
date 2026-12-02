@@ -26,8 +26,12 @@ final class ParrotTransportExtension(
     nodeId: String,
     adminPort: Option[ActorRef[AdminPort.Msg]] = None,
     askLimits: GatewayAskLimits = GatewayAskLimits(),
-    traceContext: Boolean = false
+    traceContext: Boolean = false,
+    tls: Option[GatewayTls] = None
 ) {
+  def this(system: ActorSystem[_], bridge: ActorRef[BridgeMsg], nodeId: String,
+           adminPort: Option[ActorRef[AdminPort.Msg]], askLimits: GatewayAskLimits, traceContext: Boolean) =
+    this(system, bridge, nodeId, adminPort, askLimits, traceContext, None)
   def this(system: ActorSystem[_], bridge: ActorRef[BridgeMsg], nodeId: String,
            adminPort: Option[ActorRef[AdminPort.Msg]], askLimits: GatewayAskLimits) =
     this(system, bridge, nodeId, adminPort, askLimits, false)
@@ -58,13 +62,14 @@ final class ParrotTransportExtension(
     group
   }
 
-  private def pipeline(ch: SocketChannel, client: Boolean): Unit = {
+  private def pipeline(ch: SocketChannel, target: Option[(String, Int)]): Unit = {
     channels.add(ch)
+    tls.foreach(_.install(ch, target))
     ch.pipeline()
       .addLast(new io.netty.handler.timeout.IdleStateHandler(10, 0, 0))
       .addLast(new WireDecoder())
       .addLast(new WireEncoder())
-      .addLast(if (client) new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
+      .addLast(if (target.isDefined) new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
         else new ParrotServerHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext))
     if (stopped.get()) { WireConnection.mark(ch); ch.close() }
   }
@@ -88,7 +93,7 @@ final class ParrotTransportExtension(
         // clients then reach that unrelated service. Require endpoint ownership.
         .option(io.netty.channel.ChannelOption.SO_REUSEADDR, java.lang.Boolean.FALSE)
         .childHandler(new ChannelInitializer[SocketChannel] {
-          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, client = false)
+          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, None)
         })
       var bound: io.netty.channel.Channel = null
       var attempts = 0
@@ -124,7 +129,7 @@ final class ParrotTransportExtension(
         .channel(classOf[io.netty.channel.socket.nio.NioSocketChannel])
         .option(io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS, Integer.valueOf(10000))
         .handler(new ChannelInitializer[SocketChannel] {
-          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, client = true)
+          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, Some((parrotHost, parrotPort)))
         }).connect(parrotHost, parrotPort)
       channels.add(connection.channel())
       connection.channel().closeFuture().addListener { (_: io.netty.channel.ChannelFuture) =>
@@ -281,6 +286,18 @@ class ParrotServerHandler(
       (peer.capabilities & gatewayCapabilities & WireFrame.CAPS_TRACE_CONTEXT) != 0))
   }
 
+  private var authenticatedPeer: String = _
+  protected final def readHandshake(ctx: ChannelHandlerContext, body: Array[Byte], acknowledgement: Boolean): WireFrame.PeerHandshake =
+    WireFrame.decodeHandshake(body, acknowledgement, (name, role) => {
+      val policy = ctx.channel().attr(GatewayTls.Policy).get()
+      if (policy != null) {
+        require(policy.expectedPeer.forall(_ == name), "unexpected TLS peer identity")
+        val ssl = ctx.pipeline().get(classOf[io.netty.handler.ssl.SslHandler])
+        GatewayTls.verifyWire(ssl, name, role)
+        authenticatedPeer = name
+      }
+    })
+
   private def requestPayload(message: WireFrame.Frame): (Option[CausalTrace.Parent], Array[Byte]) =
     if ((message.flags & WireFrame.FLAG_TRACE_CONTEXT) == 0) (None, message.payload)
     else { val (parent, payload) = CausalTrace.Parent.split(message.payload); (Some(parent), payload) }
@@ -353,7 +370,7 @@ class ParrotServerHandler(
     if (!handshaken) {
       msg.frameType match {
         case FrameType.HANDSHAKE if !negotiating =>
-          val peer = WireFrame.decodeHandshake(msg.payload, acknowledgement = false)
+          val peer = readHandshake(ctx, msg.payload, acknowledgement = false)
           negotiating = true
           ctx.writeAndFlush(
             WireFrame.Frame(1, FrameType.HANDSHAKE_ACK, 0, 0, 0, 8, "", "", WireFrame.handshakeAckBody(nodeId, gatewayCapabilities))
@@ -385,6 +402,12 @@ class ParrotServerHandler(
             return
         }
         val cid = msg.correlationId
+        val policy = ctx.channel().attr(GatewayTls.Policy).get()
+        if (policy != null && !policy.permitsActor(akkaPath, authenticatedPeer, msg.hopCount)) {
+          writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
+            WireFrame.encodeErrPayload(WireFrame.ErrCode.Forbidden, "actor access denied")))
+          return
+        }
         val key = msg.typeKey
         val weight = realPayload.length.toLong + 2L * (akkaPath.length.toLong + key.length + replyTo.length) + parent.fold(0)(_ => 25)
         asks.acquire(cid, weight) match {
@@ -418,6 +441,8 @@ class ParrotServerHandler(
         }
       case FrameType.TELL =>
         val akkaPath = ParrotServerHandler.actorPath(msg.path)
+        val policy = ctx.channel().attr(GatewayTls.Policy).get()
+        if (policy != null && !policy.permitsActor(akkaPath, authenticatedPeer, msg.hopCount)) return
         val (parent, payload) = requestPayload(msg)
         bridge ! Tell(akkaPath, msg.typeKey, payload, parent)
       case FrameType.STOP =>
@@ -434,6 +459,13 @@ class ParrotServerHandler(
         // 其它 tag（gossip 等）吞帧不断连（与 ray/erl 方言一致）。
         val payload = msg.payload
         if (payload.nonEmpty && (payload(0) & 0xFF) == AdminV2Codec.TagAdminCmdV2) {
+          val policy = ctx.channel().attr(GatewayTls.Policy).get()
+          if (policy != null && (msg.hopCount != 0 || !policy.permitsAdmin(authenticatedPeer))) {
+            writeResponse(ctx)(WireFrame.Frame(1, FrameType.SYSTEM_EVENT, 0, msg.correlationId, 0, 8, msg.path, "",
+              AdminV2Codec.encodeReply(AdminV2Codec.AdminReplyV2.Failed(
+                msg.correlationId, WireFrame.ErrCode.Forbidden, "administrator access denied"))))
+            return
+          }
           adminPort match {
             case Some(port) =>
               // The callback belongs to this request, even when an embedded
@@ -550,6 +582,20 @@ final class ParrotClientHandler(
 
   override def channelActive(ctx: ChannelHandlerContext): Unit = {
     super.channelActive(ctx)
+    if (ctx.channel().attr(GatewayTls.Policy).get() == null) sendHello(ctx)
+  }
+
+  override def userEventTriggered(ctx: ChannelHandlerContext, evt: AnyRef): Unit = evt match {
+    case event: io.netty.handler.ssl.SslHandshakeCompletionEvent =>
+      if (event.isSuccess && !WireConnection.isTerminal(ctx)) {
+        val ssl = ctx.pipeline().get(classOf[io.netty.handler.ssl.SslHandler])
+        GatewayTls.verifyServer(ssl)
+        sendHello(ctx)
+      } else WireConnection.close(ctx)
+    case other => super.userEventTriggered(ctx, other)
+  }
+
+  private def sendHello(ctx: ChannelHandlerContext): Unit = {
     // 客户端侧握手：主动发 HANDSHAKE，等对端 ACK（channelRead 覆盖分支处理）
     ctx.writeAndFlush(
       WireFrame.Frame(1, WireFrame.FrameType.HANDSHAKE, 0, 1, 0, 8, "", "__handshake__",
@@ -562,7 +608,7 @@ final class ParrotClientHandler(
     if (!clientHandshaken) {
       msg.frameType match {
         case FrameType.HANDSHAKE_ACK =>
-          val peer = WireFrame.decodeHandshake(msg.payload, acknowledgement = true)
+          val peer = readHandshake(ctx, msg.payload, acknowledgement = true)
           negotiatePeer(ctx, peer)
           completeHandshake(ctx)
           clientHandshaken = handshaken

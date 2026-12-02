@@ -372,7 +372,11 @@ object WireFrame {
 
   final case class PeerHandshake(nodeId: String, capabilities: Long, maxFrameLen: Long)
 
-  def decodeHandshake(body: Array[Byte], acknowledgement: Boolean): PeerHandshake = {
+  def decodeHandshake(body: Array[Byte], acknowledgement: Boolean): PeerHandshake =
+    decodeHandshake(body, acknowledgement, (_, _) => ())
+
+  private[jvm] def decodeHandshake(body: Array[Byte], acknowledgement: Boolean,
+      checkIdentity: (String, Int) => Unit): PeerHandshake = {
     // The public generic parser preserves every field. Network admission must
     // instead keep bounded metadata and never copy unknown or repeated values.
     val fields = scala.collection.mutable.Map.empty[Byte, Array[Byte]]
@@ -405,7 +409,8 @@ object WireFrame {
     require((caps & CAPS_BIN_ONLY) != 0, "no common codec")
     val limit = readU32(required(TlvTag.MAX_FRAME_LEN, 4), 0)
     require(limit >= BODY_FIXED_OVERHEAD, "peer frame limit too small")
-    require((required(TlvTag.TOPOLOGY_ROLE, 1)(0) & 0xff) <= 3, "invalid topology role")
+    val role = required(TlvTag.TOPOLOGY_ROLE, 1)(0) & 0xff
+    require(role <= 3, "invalid topology role")
     fields.get(TlvTag.HOP_LIMIT).foreach { bytes =>
       require(bytes.length == 1 && bytes(0) != 0, "invalid hop limit")
     }
@@ -413,6 +418,7 @@ object WireFrame {
       // Rust permits an omitted chosen_codec on older peers, defaulting to bin.
       require(fields.get(TlvTag.CHOSEN_CODEC).forall(v => string(v) == "bin"), "invalid chosen codec")
     } else require(!fields.contains(TlvTag.CHOSEN_CODEC), "chosen codec is ACK-only")
+    checkIdentity(node, role)
     PeerHandshake(node, caps, limit)
   }
 

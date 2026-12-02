@@ -15,3 +15,17 @@ final class RustGatewayFixture extends ComponentSpi {
       case _ => Behaviors.same
     }
 }
+
+/** Observable TELL effects for the authenticated Rust/JVM gateway contract. */
+final class RustTellStateFixture extends ComponentSpi {
+  override def behavior(ctx: ComponentContext): Behavior[Any] = {
+    def withValue(value: Array[Byte]): Behavior[Any] = Behaviors.receiveMessage {
+      case BridgeTell(_, next) => withValue(next)
+      case BridgeAsk(_, _, replyTo) =>
+        replyTo ! BridgeReplyOk("bin:parrot.test.State#v1", value)
+        Behaviors.same
+      case _ => Behaviors.same
+    }
+    withValue(Array.emptyByteArray)
+  }
+}

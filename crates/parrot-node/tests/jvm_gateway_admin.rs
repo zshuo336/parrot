@@ -27,7 +27,10 @@ use tokio::process::{Child, Command};
 
 type R<T> = Result<T, String>;
 
-async fn start_jvm() -> R<(u16, Child)> {
+#[path = "jvm_gateway/mtls.rs"]
+mod mtls;
+
+fn gateway_command() -> R<Command> {
     let cp = jvm_classpath()?;
     let mut command = Command::new("java");
     command
@@ -37,6 +40,16 @@ async fn start_jvm() -> R<(u16, Child)> {
         .arg("0")
         .arg("120")
         .stderr(Stdio::inherit());
+    for (key, _) in
+        std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("PARROT_"))
+    {
+        command.env_remove(key);
+    }
+    Ok(command)
+}
+
+async fn start_jvm() -> R<(u16, Child)> {
+    let mut command = gateway_command()?;
     let mut child = spawn_owned(&mut command)?;
     let port = wait_for_gateway(&mut child, Duration::from_secs(15)).await?;
     Ok((port, child))
@@ -124,8 +137,8 @@ fn jvm_classpath() -> R<std::ffi::OsString> {
 
 // ── 原始帧客户端（握手 + SYSTEM_EVENT admin 往返）──────────────────
 
-struct RawClient {
-    stream: TcpStream,
+struct RawClient<S = TcpStream> {
+    stream: S,
     buf: BytesMut,
 }
 
@@ -156,7 +169,7 @@ impl RawClient {
     }
 
     async fn connect_inner(port: u16) -> R<Self> {
-        let mut stream = TcpStream::connect(("127.0.0.1", port))
+        let stream = TcpStream::connect(("127.0.0.1", port))
             .await
             .map_err(|e| e.to_string())?;
         let hs_body = HandshakeBody {
@@ -165,6 +178,12 @@ impl RawClient {
             max_frame_len: 16 * 1024 * 1024,
             ..Default::default()
         };
+        Self::handshake(stream, hs_body).await
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> RawClient<S> {
+    async fn handshake(mut stream: S, hs_body: HandshakeBody) -> R<Self> {
         let mut body = BytesMut::new();
         hs_body.encode_tlv(&mut body).map_err(|e| e.to_string())?;
         let hs = Frame {
@@ -195,6 +214,9 @@ impl RawClient {
             frame_type::HANDSHAKE_ACK,
             "expect HANDSHAKE_ACK"
         );
+        let identity = parrot_remote::handshake::HandshakeAckBody::decode_tlv(&ack.payload)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(identity.node_id, "jvm-gw-1");
         Ok(c)
     }
 
@@ -259,7 +281,7 @@ impl RawClient {
     }
 }
 
-impl RawClient {
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> RawClient<S> {
     async fn ask(&mut self, path: &str, request: u64, payload: &[u8]) -> R<Frame> {
         tokio::time::timeout(Duration::from_secs(15), async {
             let frame = Frame::ask(

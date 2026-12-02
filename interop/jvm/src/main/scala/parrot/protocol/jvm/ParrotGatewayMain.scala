@@ -52,6 +52,7 @@ object ParrotGatewayMain {
     // R1：node_id 可注入（业务网关删除后通用化——lab 场景自报 jvm-search-1
     // 等语义名；缺省 jvm-gw-1）
     val nodeId = args.find(_.startsWith("node=")).map(_.stripPrefix("node=")).getOrElse("jvm-gw-1")
+    val tls = GatewayTls.fromEnvironment(nodeId)
     val idle = args
       .drop(1)
       .find(_.forall(_.isDigit))
@@ -75,7 +76,7 @@ object ParrotGatewayMain {
       )
       // B5（DEV_09）：admin-v2 AdminPort（deploy/drain/stop/status）
       val admin = ctx.spawn(AdminPort(ctx.system), "admin-port")
-      val ext = new ParrotTransportExtension(ctx.system, bridge, nodeId, Some(admin), traceContext = true)
+      val ext = new ParrotTransportExtension(ctx.system, bridge, nodeId, Some(admin), traceContext = true, tls = tls)
       akka.actor.CoordinatedShutdown(ctx.system).addTask(
         akka.actor.CoordinatedShutdown.PhaseServiceUnbind, "parrot-netty-retirement") { () =>
         import scala.jdk.FutureConverters._
