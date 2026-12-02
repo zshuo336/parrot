@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use parrot_node::{runtime::NodeError, sharding::ShardRouter};
+use parrot_node::{
+    runtime::{NodeError, ShutdownSignal},
+    sharding::ShardRouter,
+};
 use parrot_remote::NodeAddr;
 use serde::Deserialize;
 use std::{collections::HashSet, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
@@ -64,12 +67,14 @@ impl<'a> Reload<'a> {
         Ok(members)
     }
 
-    pub(super) async fn run(mut self, router: &ShardRouter) -> Result<(), NodeError> {
-        let stop = tokio::signal::ctrl_c();
-        tokio::pin!(stop);
+    pub(super) async fn run(
+        mut self,
+        router: &ShardRouter,
+        stop: &mut ShutdownSignal,
+    ) -> Result<(), NodeError> {
         loop {
             tokio::select! {
-                result = &mut stop => return Ok(result?),
+                () = stop.wait() => return Ok(()),
                 event = self.signal.recv() => {
                     event.ok_or("shard placement signal stream closed")?;
                     let selected = match self.members() {

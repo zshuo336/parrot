@@ -83,8 +83,8 @@ impl Host {
             0
         );
     }
-    async fn stop(mut self) {
-        self.signal(libc::SIGINT);
+    async fn stop(mut self, signal: libc::c_int) {
+        self.signal(signal);
         assert!(tokio::time::timeout(WAIT, self.child.wait())
             .await
             .unwrap()
@@ -237,6 +237,11 @@ pub(super) async fn round_trip(
     let (reopened, revision) = observed(authority, entry, b"after-rollback").await;
     assert!(reopened > third);
     assert_eq!(revision, rev3);
-    old.stop().await;
-    new.stop().await;
+    old.stop(libc::SIGTERM).await;
+    assert!(owner(authority, "/shards/register/account")
+        .await
+        .unwrap()
+        .holder
+        .is_none());
+    new.stop(libc::SIGINT).await;
 }

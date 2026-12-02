@@ -83,9 +83,9 @@ async fn invoke_output(
     .unwrap()
     .unwrap()
 }
-async fn stop(mut process: Process) {
+async fn stop(mut process: Process, signal: libc::c_int) {
     let pid = process.child.id().expect("live example server");
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
     let status = tokio::time::timeout(WAIT, process.child.wait())
         .await
         .unwrap()
@@ -193,7 +193,7 @@ async fn register_example_cli() {
     assert!(invoke(&binary, &configs[1], &member, &peer, &close)
         .await
         .contains("Retired"));
-    stop(first).await;
+    stop(first, libc::SIGTERM).await;
     assert!(owner(&authority, "/shards/register/alice")
         .await
         .unwrap()
@@ -243,7 +243,7 @@ async fn register_example_cli() {
         conflict.contains("Conflict"),
         "cross-generation write identity was silently rewritten: {conflict}"
     );
-    stop(second).await;
+    stop(second, libc::SIGINT).await;
     drop(successor_socket);
     live::round_trip(&binary, &configs, [&member, &successor], &peer, &authority).await;
     observer.shutdown().await.unwrap();

@@ -8,7 +8,7 @@ use parrot_api::{
 };
 use parrot_node::{
     configuration::NodeSettings,
-    runtime::{NodeError, RunningNode},
+    runtime::{NodeError, RunningNode, ShutdownSignal},
     sharding::{ShardConfig, ShardEntity},
 };
 use parrot_remote::{
@@ -160,6 +160,7 @@ async fn main() -> Result<(), NodeError> {
                 std::env::var("PARROT_SHARD_GROUP")?,
                 routes("PARROT_SHARD_DIRECTORY")?,
             );
+            let mut stop = ShutdownSignal::install()?;
             let node = RunningNode::start(&settings).await?;
             let result: Result<(), NodeError> = async {
                 let _router = node
@@ -168,9 +169,9 @@ async fn main() -> Result<(), NodeError> {
                 println!("SHARDED_REGISTER_READY={}", node.endpoint()?);
                 #[cfg(unix)]
                 if let Some(reload) = reload {
-                    return reload.run(&_router).await;
+                    return reload.run(&_router, &mut stop).await;
                 }
-                tokio::signal::ctrl_c().await?;
+                stop.wait().await;
                 Ok(())
             }
             .await;
