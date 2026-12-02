@@ -56,10 +56,12 @@ use crate::thread::scheduler::ThreadSchedulerFactory;
 use crate::thread::scheduler::dedicated_thread::TypedThreadSchedulerExt;
 use parrot_api::message::Message;
 
+mod ingress;
 #[cfg(test)]
 #[path = "system/last_owner_contracts.rs"]
 mod last_owner_contracts;
 mod retirement;
+pub use ingress::{InboundRoots, IngressAdmission};
 
 /// Adapter for the public type-erased actor API.
 ///
@@ -471,6 +473,7 @@ pub struct ThreadActorSystem {
 
     /// Registry of all active actors
     pub(crate) registry: Arc<RwLock<HashMap<String, ActorRegistryEntry>>>,
+    factory_roots: Mutex<HashMap<String, Arc<ingress::FactoryGate>>>,
 
     /// Scheduler group (shared pool + dedicated threads)
     pub(crate) scheduler_group: Arc<SchedulerGroup>,
@@ -767,6 +770,7 @@ impl ThreadActorSystem {
             )),
             config,
             registry: Arc::new(RwLock::new(HashMap::new())),
+            factory_roots: Mutex::default(),
             scheduler_group,
             runtime_handle,
             shutdown_signal: Arc::new(Notify::new()),
@@ -1266,7 +1270,7 @@ impl ThreadActorSystem {
             context.set_mailbox(Arc::downgrade(&mailbox) as WeakMailboxRef);
 
             let children = context.owned_children.clone();
-            children.bind_business_seal(lifetime.business_seal());
+            children.bind_thread_lifetime(&lifetime);
             let initialization_deadline = if self.operation_timeouts.actor_creation.is_zero() {
                 None
             } else {

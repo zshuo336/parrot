@@ -381,7 +381,14 @@ impl ParrotSpawner for ThreadPropsSpawner {
             .check_host_request(artifact, paths, config)
             .map_err(|error| DeployError::Config(error.to_string()))?;
         self.validate_artifact(artifact)?;
-        let cleanup = self.cleanup.reserve(paths)?;
+        let mut cleanup = self.cleanup.reserve(paths)?;
+        if let Some(admission) = &self.application_admission {
+            cleanup.ingress = Some(
+                self.engine
+                    .reserve_inbound_roots(paths, admission.flag().clone())
+                    .map_err(|reason| DeployError::Engine(reason.into()))?,
+            );
+        }
         let runtime = self.engine.runtime_handle().clone();
         let owner = self.clone();
         let artifact = artifact.clone();
@@ -393,10 +400,7 @@ impl ParrotSpawner for ThreadPropsSpawner {
         // The extra acknowledgement also covers cancellation after send succeeds
         // but before the result is polled: a buffered result is not a transfer.
         runtime.spawn(parrot_api::trace::scope(creation_context, async move {
-            match owner
-                .spawn_owned_artifact(&reply, &artifact, &cleanup, config.as_ref())
-                .await
-            {
+            match owner.spawn_owned_artifact(&reply, &artifact, &cleanup, config.as_ref()).await {
                 Ok(owned) => {
                     // Factory references are application code too. Preserve the
                     // originals if preparing the caller's views panics, so the
@@ -520,7 +524,7 @@ impl ThreadPropsSpawner {
             )
             .await?;
             let mut owned = OwnedReferences::with_capacity(1);
-            owned.push(actor);
+            cleanup.record(&mut owned, actor).await?;
             return Ok(owned);
         }
         if factory == crate::durable::CLOUD_PROXY_FACTORY {
@@ -535,7 +539,7 @@ impl ThreadPropsSpawner {
             let actor =
                 cloud_proxy::CloudProxy::spawn(&self.engine, remote, &paths[0], config).await?;
             let mut owned = OwnedReferences::with_capacity(1);
-            owned.push(actor);
+            cleanup.record(&mut owned, actor).await?;
             return Ok(owned);
         }
         let factory = parrot_api::message::inventory::iter::<ThreadPropsFactory>()
@@ -565,7 +569,7 @@ impl ThreadPropsSpawner {
                 )))
             });
             match result {
-                Ok(actor) => owned.push(actor),
+                Ok(actor) => cleanup.record(&mut owned, actor).await?,
                 Err(error) => {
                     let detail = crate::disposal::actor_error_detail(error);
                     return Err(cleanup
@@ -638,10 +642,13 @@ impl LocalLookup for ApplicationLookup {
         if !self.routes.host_open() {
             return None;
         }
-        let actor = self.ts.get_actor_ref(path)?;
-        Some(match &self.routes.host_admission {
-            Some(admission) => admission.component_ref(Arc::new(ArcActorRef(actor))),
-            None => shared_actor_ref(actor),
+        let (actor, tree) = self.ts.inbound_actor(path)?;
+        tree.is_open().then(|| {
+            Box::new(crate::wiring::WiredRef::inbound(
+                actor,
+                self.routes.host_admission.clone(),
+                tree,
+            )) as BoxedActorRef
         })
     }
     fn forwarding_target(&self, path: &str) -> Option<String> {

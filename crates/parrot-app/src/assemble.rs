@@ -104,6 +104,10 @@ impl DeployError {
 pub struct ApplicationAdmission(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl ApplicationAdmission {
+    #[cfg(feature = "host")]
+    pub(crate) fn flag(&self) -> &std::sync::Arc<std::sync::atomic::AtomicBool> {
+        &self.0
+    }
     pub(crate) fn open() -> Self {
         Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
             true,

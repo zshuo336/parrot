@@ -145,6 +145,9 @@ pub(crate) struct TypedControl {
     pub(crate) legacy_watch: parrot_api::death_watch::DeathWatch,
 }
 impl TypedControl {
+    pub(super) fn lifetime(&self) -> &crate::children::ChildLifetime {
+        &self.lifetime
+    }
     pub(super) fn seal_business(&self) {
         self.channel.seal_business();
         self.lifetime
@@ -1024,7 +1027,7 @@ impl ThreadActorSystem {
             control
                 .tree
                 .child_scope()
-                .bind_business_seal(control.lifetime.business_seal());
+                .bind_thread_lifetime(&control.lifetime);
             if factory.is_some() {
                 let weak = Arc::downgrade(&control);
                 control.lifetime.bind_recovery(Arc::new(move |group| {
@@ -1057,6 +1060,7 @@ impl ThreadActorSystem {
                 own.set(Arc::downgrade(&erased))
                     .unwrap_or_else(|_| unreachable!("one logical reference"));
                 crate::thread::death_watch::install_typed_legacy(&control.legacy_watch, &erased);
+                self.bind_publishing_root(path, control.lifetime());
                 registry.insert(
                     path.to_owned(),
                     ActorRegistryEntry::Typed(TypedRegistration {

@@ -82,6 +82,8 @@ parrot_api::message::inventory::submit! { ThreadPropsFactory { name: "app.mirror
 struct NoGateway;
 #[path = "application_mirror/admitted.rs"]
 mod admitted;
+#[path = "application_mirror/shared_native.rs"]
+mod shared_native;
 #[path = "application_mirror/retirement.rs"]
 mod retirement;
 #[async_trait::async_trait]

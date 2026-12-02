@@ -356,6 +356,7 @@ impl ThreadActorSystem {
                     "System self reference not initialized".into(),
                 ))
             } else {
+                self.bind_publishing_root(path, &pending.lifetime);
                 registry.insert(
                     path.to_owned(),
                     ActorRegistryEntry::Pending(pending.clone()),

@@ -19,8 +19,17 @@ use std::time::Duration;
 pub(crate) struct WiredRef {
     source: Option<String>,
     target: Arc<dyn ActorRef>,
-    admitted: Arc<AtomicBool>,
+    admitted: Admission,
     access: Access,
+}
+#[derive(Clone, Debug)]
+enum Admission {
+    Application(Arc<AtomicBool>),
+    #[cfg(feature = "host")]
+    Inbound {
+        host: Option<crate::assemble::ApplicationAdmission>,
+        tree: parrot::thread::system::IngressAdmission,
+    },
 }
 #[derive(Clone, Copy, Debug)]
 enum Access {
@@ -36,7 +45,7 @@ impl WiredRef {
         Self {
             source: Some(source),
             target: target.into(),
-            admitted,
+            admitted: Admission::Application(admitted),
             access: Access::Connection,
         }
     }
@@ -48,7 +57,7 @@ impl WiredRef {
         Self {
             source: Some(source),
             target: target.into(),
-            admitted,
+            admitted: Admission::Application(admitted),
             access: Access::Component,
         }
     }
@@ -56,12 +65,32 @@ impl WiredRef {
         Self {
             source: None,
             target,
-            admitted,
+            admitted: Admission::Application(admitted),
+            access: Access::Component,
+        }
+    }
+    #[cfg(feature = "host")]
+    pub(crate) fn inbound(
+        target: Arc<dyn ActorRef>,
+        host: Option<crate::assemble::ApplicationAdmission>,
+        tree: parrot::thread::system::IngressAdmission,
+    ) -> Self {
+        Self {
+            source: None,
+            target,
+            admitted: Admission::Inbound { host, tree },
             access: Access::Component,
         }
     }
     fn check(&self) -> ActorResult<()> {
-        if self.admitted.load(Ordering::Acquire) {
+        let open = match &self.admitted {
+            Admission::Application(flag) => flag.load(Ordering::Acquire),
+            #[cfg(feature = "host")]
+            Admission::Inbound { host, tree } => {
+                tree.is_open() && host.as_ref().is_none_or(|gate| gate.is_open())
+            }
+        };
+        if open {
             Ok(())
         } else {
             Err(ActorError::Stopped)

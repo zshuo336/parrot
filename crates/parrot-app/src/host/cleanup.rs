@@ -59,6 +59,7 @@ impl Registry {
             })
             .map_err(|_| DeployError::Engine("cleanup identity space exhausted".into()))?;
         Ok(Scope {
+            ingress: None,
             registry: self.clone(),
             paths: paths.to_vec(),
             reservation: Arc::new(permit),
@@ -88,12 +89,38 @@ impl Registry {
     }
 }
 pub(super) struct Scope {
+    pub(super) ingress: Option<parrot::thread::system::InboundRoots>,
     registry: Arc<Registry>,
     pub(super) paths: Vec<String>,
     reservation: Arc<OwnedSemaphorePermit>,
     first_id: u64,
 }
 impl Scope {
+    /// Confirm each pool member before starting the next one. A later member
+    /// can fail, and rollback may have to retain an earlier actor for retry.
+    pub(super) async fn record(
+        &self,
+        owned: &mut OwnedReferences,
+        actor: BoxedActorRef,
+    ) -> Result<(), DeployError> {
+        let index = owned.len();
+        let result = self.ingress.as_ref().map_or(Ok(()), |roots| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                roots.confirm(index, &*actor)
+            }))
+            .unwrap_or_else(|payload| {
+                crate::disposal::drop_catching(payload);
+                Err("inbound actor identity panicked")
+            })
+        });
+        owned.push(actor);
+        if let Err(reason) = result {
+            let error =
+                DeployError::Engine(format!("bind ingress {}: {reason}", self.paths[index]));
+            return Err(self.rollback(std::mem::take(owned), error).await);
+        }
+        Ok(())
+    }
     pub(super) async fn rollback(
         &self,
         mut owned: OwnedReferences,

@@ -97,6 +97,7 @@ impl From<Child> for RetiredChild {
 }
 pub(crate) struct ChildScope {
     closed: AtomicBool,
+    ingress: OnceLock<crate::thread::system::IngressAdmission>,
     business_seal: OnceLock<Arc<AtomicBool>>,
     changed: Notify,
     children: Mutex<HashMap<Uuid, Child>>,
@@ -127,6 +128,7 @@ impl ChildScope {
     pub(crate) fn new(timeout: Duration, decision_slots: Arc<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
             closed: AtomicBool::new(false),
+            ingress: OnceLock::new(),
             business_seal: OnceLock::new(),
             changed: Notify::new(),
             children: Mutex::new(HashMap::new()),
@@ -181,9 +183,12 @@ impl ChildScope {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
-    pub(crate) fn bind_business_seal(&self, seal: Arc<AtomicBool>) {
+    pub(crate) fn bind_thread_lifetime(&self, lifetime: &ChildLifetime) {
+        self.ingress
+            .set(lifetime.ingress.clone())
+            .expect("child scope already bound");
         self.business_seal
-            .set(seal)
+            .set(lifetime.business_seal())
             .expect("child scope already bound");
     }
     pub(crate) fn drain_members(&self) -> Vec<(String, Arc<ChildLifetime>)> {
@@ -201,9 +206,16 @@ impl ChildScope {
             .map(|(actor, life)| (actor.actor.value().path(), life))
             .collect()
     }
-    pub(crate) fn inherit_business_seal(&self, previous: &Self) {
+    pub(crate) fn inherit_admission(&self, previous: &Self) {
+        if let Some(ingress) = previous.ingress.get() {
+            self.ingress
+                .set(ingress.clone())
+                .expect("child scope already bound");
+        }
         if let Some(seal) = previous.business_seal.get() {
-            self.bind_business_seal(seal.clone());
+            self.business_seal
+                .set(seal.clone())
+                .expect("child scope already bound");
         }
     }
     pub(crate) fn close(&self) {
@@ -338,6 +350,7 @@ pub(crate) type RetirementReceipt = watch::Receiver<Option<Result<(), ActorRecei
 /// retention, user stop deadlines, and obsolete generation Drop are not receipts.
 pub(crate) struct ChildLifetime {
     pub(crate) id: Uuid,
+    pub(crate) ingress: crate::thread::system::IngressAdmission,
     business_seal: OnceLock<Arc<AtomicBool>>,
     recovery: Mutex<Option<Arc<recovery::Recovery>>>,
     stopping: AtomicBool,
@@ -356,6 +369,9 @@ pub(crate) struct ChildLifetime {
     live_decision: [Mutex<Option<LiveDecision>>; 2],
 }
 impl ChildLifetime {
+    pub(crate) fn is_root(&self) -> bool {
+        self.parent.ptr_eq(&Weak::new())
+    }
     pub(crate) fn new(parent: Weak<ChildScope>) -> Arc<Self> {
         let slots = parent
             .upgrade()
@@ -370,6 +386,10 @@ impl ChildLifetime {
     ) -> Arc<Self> {
         Arc::new(Self {
             id: Uuid::new_v4(),
+            ingress: parent
+                .upgrade()
+                .and_then(|scope| scope.ingress.get().cloned())
+                .unwrap_or_default(),
             business_seal: OnceLock::new(),
             recovery: Mutex::new(None),
             stopping: AtomicBool::new(false),

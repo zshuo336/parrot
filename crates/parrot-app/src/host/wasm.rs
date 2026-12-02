@@ -520,7 +520,7 @@ impl WasmHost {
                 Ok((actor, startup)) => {
                     // Publication is not initialization. Retain the exact
                     // reference before waiting so failed startup is rolled back.
-                    owned.push(actor);
+                    cleanup.record(&mut owned, actor).await?;
                     let started = startup.await.unwrap_or_else(|_| {
                         Err(DeployError::Engine(
                             "Wasm initializer retired before startup acknowledgement".into(),

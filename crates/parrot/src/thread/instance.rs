@@ -539,6 +539,7 @@ impl ThreadActorSystem {
                     } else if registry.contains_key(&path) {
                         Err(SpawnError::ActorPathAlreadyExists(path.clone()))
                     } else {
+                        self.bind_publishing_root(&path, &pending.lifetime);
                         registry
                             .insert(path.clone(), ActorRegistryEntry::Instance(pending.clone()));
                         Ok(())
