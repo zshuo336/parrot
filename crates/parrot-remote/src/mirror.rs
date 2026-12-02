@@ -24,6 +24,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[cfg(test)]
 pub(crate) mod notification_contracts;
+mod path_mailboxes;
 
 /// Local source prefix matching; the longest policy wins. A shadow may be a
 /// canonical local path or a negotiated direct parrot://node/path destination.
@@ -273,6 +274,7 @@ struct Entry {
     policy: WireMirrorPolicy,
     instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
+    path_mailboxes: path_mailboxes::PathMailboxes,
     options: WireMirrorOptions,
     sender: mpsc::Sender<Job>,
     slots: Arc<Semaphore>,
@@ -481,12 +483,14 @@ impl WireMirrorGroup {
             // A path can refer to different mailboxes over the lifetime of the
             // policy. Once sealed, only a never-published path needs no receipt.
             if entry.instance.is_none() {
-                if entry.admission.lock().unwrap().published {
+                if !entry.admission.lock().unwrap().published {
+                    continue;
+                }
+                if remote_shadow(&entry.policy.shadow_path).is_some() {
                     return Err(
                         "legacy mirror published to a path without a target generation".into(),
                     );
                 }
-                continue;
             }
             // Each encoder, queued copy and active delivery owns a slot until
             // its outcome is recorded. Let pending receipts arrive before close.
@@ -499,6 +503,9 @@ impl WireMirrorGroup {
             let stats = handle.stats();
             if stats.enqueued != stats.delivered {
                 return Err("legacy mirror delivery lacks a target admission receipt".into());
+            }
+            if entry.instance.is_none() {
+                entry.path_mailboxes.wait().await?;
             }
         }
         Ok(())
@@ -678,6 +685,7 @@ impl WireMirrorRegistry {
         let (done, closed) = watch::channel(false);
         let entry = Arc::new(Entry {
             instance: bound_instance(&policy.shadow_path),
+            path_mailboxes: Default::default(),
             policy,
             admission: Mutex::new(Admission {
                 permit: Some(permit),
@@ -1121,6 +1129,14 @@ async fn deliver_local(
     // without yielding to the worker's select. Check before admitting the TELL.
     if let Some(outcome) = entry.interruption(job.deadline) {
         return outcome;
+    }
+    if instance.is_none() {
+        entry
+            .path_mailboxes
+            .capture(local.value().as_ref(), path, target.value().as_ref());
+        if let Some(outcome) = entry.interruption(job.deadline) {
+            return outcome;
+        }
     }
     let outcome = unwind::run(cleanup, || target.value().deliver(decoded.take())).await;
     match outcome {

@@ -51,6 +51,16 @@ pub static REORDER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 本地 actor 解析出口（trait 倒置：parrot facade 在应用层注入实现）。
 #[async_trait::async_trait]
 pub trait LocalLookup: Send + Sync + 'static {
+    /// Capture the exact resolved actor's mailbox before a local path mirror
+    /// delivers. Its death-watch ID must identify the same owned lifetime
+    /// across lookups. Poll the receipt after all policy admissions finish.
+    fn mirror_path_mailbox_receipt(
+        &self,
+        _path: &str,
+        _target: &dyn parrot_api::address::ActorRef,
+    ) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
+        None
+    }
     /// Capture a receipt for this exact instance. The returned future is first
     /// polled after target admissions are fenced, and must await prior handlers.
     fn mirror_mailbox_receipt(

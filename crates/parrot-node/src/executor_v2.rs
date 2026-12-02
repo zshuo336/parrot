@@ -170,16 +170,22 @@ impl NodeComponentExecutor {
     pub(crate) fn mirror_mailbox_receipt(
         address: &parrot_remote::component_instance::ComponentAddress,
     ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), String>>> {
-        use parrot_app::assemble::ParrotSpawner;
         let actor = Arc::from(Self::node_instance(
             &address.component,
             address.generation,
             &address.path,
         )?);
+        Self::path_mailbox_receipt(&address.path, &actor)
+    }
+    pub(crate) fn path_mailbox_receipt(
+        path: &str,
+        actor: &Arc<dyn parrot_api::address::ActorRef>,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), String>>> {
+        use parrot_app::assemble::ParrotSpawner;
         let receipt = NODE_OWNER
             .get()?
             .spawner
-            .mirror_mailbox_receipt(&address.path, &actor)?;
+            .mirror_mailbox_receipt(path, actor)?;
         Some(Box::pin(
             async move { receipt.await.map_err(|e| e.to_string()) },
         ))

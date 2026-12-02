@@ -19,11 +19,11 @@ async fn used_remote_path_keeps_the_original_responsibility() {
     recover(false, true, false).await;
 }
 #[tokio::test]
-async fn used_colocated_path_keeps_the_original_responsibility() {
+async fn used_colocated_path_waits_for_its_original_mailbox() {
     recover(true, true, false).await;
 }
 #[tokio::test]
-async fn empty_slot_map_still_needs_colocated_path_evidence() {
+async fn replaced_colocated_path_never_waits_on_the_new_mailbox() {
     recover(true, true, true).await;
 }
 
@@ -98,6 +98,7 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
     saved.revision += 1;
     store.commit(Some(revision), &saved).unwrap();
     drop(store);
+    let ledger = dir.join("ledger");
     if used {
         assert_eq!(increment(&client, node, "reader", 41).await, 41);
         wait_file(&dir.join("handling")).await;
@@ -106,7 +107,97 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
     let mut removed = manifest.clone();
     removed.mirrors.clear();
     open().submit(removed).unwrap();
-    if used {
+    if used && colocated {
+        let mut replacement = None;
+        if empty_map {
+            fs::write(dir.join("release"), []).unwrap();
+            client.stop_component(node, "/user/ledger").await.unwrap();
+            assert_eq!(fs::read_to_string(&ledger).unwrap(), "41\n");
+            let deployment = manifest
+                .component("ledger")
+                .unwrap()
+                .deployment_with_limits(&manifest.version, &Default::default())
+                .unwrap();
+            client.deploy_component(node, deployment).await.unwrap();
+            fs::remove_file(dir.join("release")).unwrap();
+            fs::remove_file(dir.join("handling")).unwrap();
+            let caller = client.clone();
+            replacement = Some(tokio::spawn(async move {
+                increment(&caller, TARGET, "ledger", 41).await
+            }));
+            wait_file(&dir.join("handling")).await;
+        } else {
+            // Observe the source fence before dropping the pending controller.
+            let observer = RemoteActorSystem::new(
+                RemoteConfig::tcp("observer.test", None).with_mtls(issue("observer.test"), []),
+                Arc::new(Empty),
+            )
+            .unwrap();
+            observer.start().await.unwrap();
+            observer.connect(&addr).await.unwrap();
+            let mut controller = open();
+            let closing = controller.reconcile_once(&state, &client);
+            tokio::pin!(closing);
+            let fenced = async {
+                loop {
+                    if matches!(
+                        observer
+                            .control_mirror(node, MirrorControl::Status { session })
+                            .await
+                            .unwrap(),
+                        MirrorControlReply::Session {
+                            phase: parrot_remote::mirror_control::MirrorSessionPhase::Closing,
+                            ..
+                        }
+                    ) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                result = &mut closing => panic!("confirmation returned while original mailbox was blocked: {result:?}"),
+                observed = tokio::time::timeout(Duration::from_secs(10),fenced) => observed.unwrap()
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut closing)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&ledger).unwrap(), "");
+            observer.shutdown().await.unwrap();
+        }
+        assert_eq!(open().responsibilities()[node].session, session);
+        if replacement.is_none() {
+            assert_eq!(increment(&client, node, "reader", 53).await, 94);
+            fs::write(dir.join("release"), []).unwrap();
+        }
+        for _ in 0..12 {
+            if open()
+                .reconcile_once(&state, &client)
+                .await
+                .unwrap()
+                .converged
+            {
+                break;
+            }
+        }
+        assert!(open().responsibilities().is_empty());
+        assert_eq!(
+            client
+                .control_mirror(node, MirrorControl::Status { session })
+                .await
+                .unwrap(),
+            MirrorControlReply::Retired { session }
+        );
+        if let Some(request) = replacement {
+            assert!(!request.is_finished());
+            assert_eq!(fs::read_to_string(&ledger).unwrap(), "41\n");
+            assert_eq!(increment(&client, node, "reader", 53).await, 94);
+            fs::write(dir.join("release"), []).unwrap();
+            assert_eq!(request.await.unwrap(), 41);
+        }
+    } else if used {
         for _ in 0..2 {
             let result = open().reconcile_once(&state, &client).await;
             let reopened = open();
@@ -154,7 +245,13 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
         );
         assert_eq!(increment(&client, node, "reader", 53).await, 53);
     }
-    let expected = if used { "41\n" } else { "53\n" };
+    let expected = if used && colocated && empty_map {
+        "41\n41\n"
+    } else if used {
+        "41\n"
+    } else {
+        "53\n"
+    };
     tokio::time::timeout(Duration::from_secs(10), async {
         while fs::read_to_string(dir.join("ledger")).unwrap() != expected {
             tokio::time::sleep(Duration::from_millis(5)).await;

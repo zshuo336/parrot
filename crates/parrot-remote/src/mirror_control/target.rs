@@ -18,6 +18,11 @@ pub(crate) const KEY: &str = "bin:parrot.mirror.TargetAdmission#v1";
 const PERMITS: u32 = 65536;
 
 struct Captured(Option<BoxFuture<'static, Result<(), String>>>);
+pub(crate) type MailboxReceipt = Shared<BoxFuture<'static, Result<(), String>>>;
+
+pub(crate) fn share_mailbox(mailbox: BoxFuture<'static, Result<(), String>>) -> MailboxReceipt {
+    Captured(Some(mailbox)).wait().boxed().shared()
+}
 impl Drop for Captured {
     fn drop(&mut self) {
         Cleanup::default().dispose(self.0.take());
@@ -58,7 +63,7 @@ struct Binding {
     target: MirrorTarget,
     closing: bool,
     admissions: Arc<Semaphore>,
-    mailbox: Shared<BoxFuture<'static, Result<(), String>>>,
+    mailbox: MailboxReceipt,
 }
 
 #[derive(Default)]
@@ -164,7 +169,7 @@ impl Targets {
             .call(|| local.mirror_mailbox_receipt(&target.address))
             .map_err(|_| "target mailbox capture panicked")?
             .ok_or("exact target mailbox receipt unavailable")?;
-        let mailbox = Captured(Some(mailbox)).wait().boxed().shared();
+        let mailbox = share_mailbox(mailbox);
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = validate(&state)? {
             return Ok(existing);
