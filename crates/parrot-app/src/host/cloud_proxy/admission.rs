@@ -34,6 +34,15 @@ fn rejected(reason: &str) -> MailboxError {
     MailboxError::PushError(format!("cloud proxy admission: {reason}"))
 }
 impl Admission {
+    fn check_id(&self, id: &str) -> Result<(), MailboxError> {
+        if !self.idempotent {
+            return Err(rejected("idempotent submissions are not enabled"));
+        }
+        if id.is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
+            return Err(rejected("invalid submission ID"));
+        }
+        Ok(())
+    }
     pub(super) fn new(config: &CloudProxyConfig) -> Self {
         Self {
             bytes: Arc::new(Semaphore::new(config.max_inflight_bytes)),
@@ -88,18 +97,19 @@ impl MessageAdmission for Admission {
         {
             return Ok(message);
         }
-        let (message, permit): (BoxedMessage, _) = if let Some(submit) =
-            message.downcast_ref::<CloudProxySubmitIdempotent>()
+        let (message, permit): (BoxedMessage, _) = if let Some(query) =
+            message.downcast_ref::<CloudProxyLookupSubmission>()
         {
-            if !self.idempotent {
-                return Err(rejected("idempotent submissions are not enabled"));
-            }
-            if submit.request_id.is_empty()
-                || submit.request_id.len() > 1024
-                || submit.request_id.chars().any(char::is_control)
-            {
-                return Err(rejected("invalid submission ID"));
-            }
+            self.check_id(&query.request_id)?;
+            let permit = self.reserve(CLOUD_PROXY_REQUEST_OVERHEAD + query.request_id.len())?;
+            (
+                Box::new(CloudProxyLookupSubmission {
+                    request_id: query.request_id.as_str().into(),
+                }),
+                permit,
+            )
+        } else if let Some(submit) = message.downcast_ref::<CloudProxySubmitIdempotent>() {
+            self.check_id(&submit.request_id)?;
             let cost = CLOUD_PROXY_REQUEST_OVERHEAD
                 .checked_add(CLOUD_PROXY_RECORD_OVERHEAD)
                 .and_then(|n| n.checked_add(submit.request_id.len()))

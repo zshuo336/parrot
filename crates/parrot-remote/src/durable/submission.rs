@@ -62,6 +62,16 @@ pub(super) struct ReceiptIndex {
     pub(super) checkpoint_bytes: usize,
 }
 impl ReceiptIndex {
+    pub(super) fn submission(
+        &self,
+        endpoint: &str,
+        sender: &str,
+        id: &str,
+    ) -> Option<(u64, [u8; 32])> {
+        self.entries
+            .get(&(endpoint.into(), sender.into(), id.into()))
+            .map(|r| (r.seq, r.saved.fingerprint))
+    }
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }

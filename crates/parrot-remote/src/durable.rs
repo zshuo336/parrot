@@ -820,7 +820,9 @@ pub use inbox::{
 };
 
 mod outbox;
-pub use outbox::{DurableOutbox, OutboxConfig, OutboxError, OutboxHandle, OutboxStatus};
+pub use outbox::{
+    DurableOutbox, OutboxConfig, OutboxError, OutboxHandle, OutboxStatus, SubmissionReceipt,
+};
 
 mod dedup;
 pub use dedup::{DedupDecision, DedupError, DedupLimits, DedupPermit, DedupStats, DedupTable};

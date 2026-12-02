@@ -115,6 +115,7 @@ impl Actor for CloudProxy {
     fn can_batch_message(&self, message: &BoxedMessage) -> bool {
         let message = Admitted::message(message);
         !message.is::<CloudProxyInspect>()
+            && !message.is::<CloudProxyLookupSubmission>()
             && !message.is::<CloudProxyDrain>()
             && !message.is::<ParrotAppHook>()
             && !message.is::<CloudProxySubmitBatch>()
@@ -178,6 +179,15 @@ impl Actor for CloudProxy {
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
             let (msg, _permit) = Admitted::unpack(msg);
+            if let Some(query) = msg.downcast_ref::<CloudProxyLookupSubmission>() {
+                let receipt = self
+                    .outbox
+                    .handle()
+                    .lookup_submission(&query.request_id)
+                    .await
+                    .map_err(error)?;
+                return Ok(Box::new(CloudProxySubmissionReceipt(receipt)) as BoxedMessage);
+            }
             if msg.is::<CloudProxyInspectAdmission>() {
                 return Ok(Box::new(self.admission.snapshot()) as BoxedMessage);
             }

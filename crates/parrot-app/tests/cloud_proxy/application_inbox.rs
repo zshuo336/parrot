@@ -7,6 +7,8 @@ use parrot_remote::durable::DurableOutbox;
 mod cross_host;
 #[path = "inbox_set.rs"]
 mod inbox_set;
+#[path = "mirror_submission.rs"]
+mod mirror_submission;
 #[path = "../../../parrot-remote/tests/ordered_sessions/pki.rs"]
 #[allow(dead_code)]
 mod pki;

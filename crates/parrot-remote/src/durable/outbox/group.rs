@@ -5,18 +5,23 @@ use super::*;
 pub(super) async fn accept(
     wal: &Wal,
     identity: &Identity,
-    first: Command,
-    rx: &mut mpsc::Receiver<Command>,
+    first: Request,
+    rx: &mut mpsc::Receiver<Request>,
     stop: &CancellationToken,
     status: &watch::Sender<OutboxStatus>,
     config: &OutboxConfig,
 ) -> Result<(), OutboxError> {
+    let first = match first {
+        Request::Submit(cmd) => cmd,
+        Request::Lookup(query) => return query.answer(wal, identity, status.borrow().last_acked),
+    };
     let span = tracing::trace_span!(target: TARGET, "outbox.acceptance",
         source = %identity.source, session = %identity.sender,
         receiver = %identity.receiver, path = %identity.path,
         last_enqueued = status.borrow().last_enqueued);
     let collect = Phase::new(span.clone(), "outbox.group_collect");
     let mut commands = vec![first];
+    let mut lookup = None;
     let deadline = tokio::time::Instant::now() + config.group_commit_interval;
     while commands.len() < config.group_commit_max_records {
         // Already queued work needs no timer round trip. Still check the fixed
@@ -26,8 +31,8 @@ pub(super) async fn accept(
         {
             break;
         }
-        match rx.try_recv() {
-            Ok(command) => commands.push(command),
+        let request = match rx.try_recv() {
+            Ok(request) => request,
             Err(mpsc::error::TryRecvError::Disconnected) => break,
             Err(mpsc::error::TryRecvError::Empty) => {
                 if config.group_commit_interval.is_zero() {
@@ -37,10 +42,18 @@ pub(super) async fn accept(
                     _ = stop.cancelled() => break,
                     _ = tokio::time::sleep_until(deadline) => break,
                     command = rx.recv() => match command {
-                        Some(command) => commands.push(command),
+                        Some(request) => request,
                         None => break,
                     },
                 }
+            }
+        };
+        match request {
+            Request::Submit(cmd) => commands.push(cmd),
+            Request::Lookup(query) => {
+                // A read after a write observes it only once the group has synced.
+                lookup = Some(query);
+                break;
             }
         }
     }
@@ -54,7 +67,11 @@ pub(super) async fn accept(
     let timing = Phase::new(span, "outbox.acceptance_sync");
     let result = persist(wal, identity, commands, status, Wal::sync);
     timing.finish(result.is_ok());
-    result
+    result?;
+    if let Some(query) = lookup {
+        query.answer(wal, identity, status.borrow().last_acked)?;
+    }
+    Ok(())
 }
 
 // The sync operation is passed explicitly so unit tests can hold this exact
@@ -307,9 +324,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (first, mut a) = command(&bytes, 1);
         let (second, mut b) = command(&bytes, 2);
-        tx.try_send(second).unwrap();
+        tx.try_send(Request::Submit(second)).unwrap();
         let (third, mut c) = command(&bytes, 3);
-        tx.try_send(third).unwrap();
+        tx.try_send(Request::Submit(third)).unwrap();
         let config = OutboxConfig {
             group_commit_max_records: 2,
             group_commit_interval: Duration::from_millis(500),
@@ -317,9 +334,17 @@ mod tests {
         };
         let stop = CancellationToken::new();
         let start = tokio::time::Instant::now();
-        accept(&wal, &identity(), first, &mut rx, &stop, &status, &config)
-            .await
-            .unwrap();
+        accept(
+            &wal,
+            &identity(),
+            Request::Submit(first),
+            &mut rx,
+            &stop,
+            &status,
+            &config,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             tokio::time::Instant::now(),
             start,
@@ -340,7 +365,15 @@ mod tests {
         assert_eq!(c.try_recv().unwrap().unwrap(), 3);
         let (fourth, mut d) = command(&bytes, 4);
         let id = identity();
-        let future = accept(&wal, &id, fourth, &mut rx, &stop, &status, &config);
+        let future = accept(
+            &wal,
+            &id,
+            Request::Submit(fourth),
+            &mut rx,
+            &stop,
+            &status,
+            &config,
+        );
         tokio::pin!(future);
         assert!(futures::poll!(&mut future).is_pending());
         stop.cancel();
@@ -369,12 +402,20 @@ mod tests {
         let start = tokio::time::Instant::now();
         let send = async {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            tx.send(second).await.unwrap();
+            tx.send(Request::Submit(second)).await.unwrap();
             tokio::time::sleep(Duration::from_millis(25)).await;
-            tx.send(third).await.unwrap();
+            tx.send(Request::Submit(third)).await.unwrap();
         };
         let (result, ()) = tokio::join!(
-            accept(&wal, &id, first, &mut rx, &stop, &status, &config),
+            accept(
+                &wal,
+                &id,
+                Request::Submit(first),
+                &mut rx,
+                &stop,
+                &status,
+                &config
+            ),
             send
         );
         result.unwrap();
@@ -391,11 +432,63 @@ mod tests {
             ..config
         };
         let start = tokio::time::Instant::now();
-        accept(&wal, &id, fourth, &mut rx, &stop, &status, &config)
-            .await
-            .unwrap();
+        accept(
+            &wal,
+            &id,
+            Request::Submit(fourth),
+            &mut rx,
+            &stop,
+            &status,
+            &config,
+        )
+        .await
+        .unwrap();
         assert_eq!(tokio::time::Instant::now(), start);
         assert_eq!(d.try_recv().unwrap().unwrap(), 4);
+    }
+    #[tokio::test]
+    async fn lookup_flushes_preceding_writes_and_leaves_later_writes_queued() {
+        let scratch = Scratch::new();
+        let wal = Wal::open(&scratch.0).unwrap();
+        let bytes = Arc::new(Semaphore::new(8));
+        let (status, _) = watch::channel(OutboxStatus::default());
+        let (tx, mut rx) = mpsc::channel(3);
+        let (mut first, first_result) = command(&bytes, 7);
+        first.request_id = Some("a".into());
+        let (reply, result) = oneshot::channel();
+        tx.try_send(Request::Lookup(Lookup {
+            id: "a".into(),
+            _bytes: bytes.clone().try_acquire_owned().unwrap(),
+            reply,
+        }))
+        .unwrap();
+        let (later, mut later_result) = command(&bytes, 9);
+        tx.try_send(Request::Submit(later)).unwrap();
+        let config = OutboxConfig {
+            group_commit_max_records: 3,
+            ..Default::default()
+        };
+        accept(
+            &wal,
+            &identity(),
+            Request::Submit(first),
+            &mut rx,
+            &CancellationToken::new(),
+            &status,
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_result.await.unwrap().unwrap(), 1);
+        let receipt = result.await.unwrap().unwrap();
+        assert_eq!(receipt.sequence, 1);
+        assert!(!receipt.acknowledged);
+        assert_eq!(status.borrow().acceptance_syncs, 1);
+        assert_eq!(rx.len(), 1);
+        assert!(matches!(
+            later_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
     }
     #[test]
     fn same_group_keyed_retries_wait_for_one_sync_and_fail_together_on_sync_error() {

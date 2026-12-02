@@ -186,6 +186,13 @@ pub struct CloudProxyBatchResult {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudProxyInspect;
+/// Read a persisted request ID without submitting or replaying a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudProxyLookupSubmission {
+    pub request_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudProxySubmissionReceipt(pub Option<parrot_remote::durable::SubmissionReceipt>);
 /// Local-open acceptance sync counters; excludes ACK/rotation/identity syncs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudProxyInspectStorage;
@@ -230,6 +237,9 @@ impl parrot_api::Message for CloudProxySubmitBatch {
 impl parrot_api::Message for CloudProxyInspect {
     type Result = CloudProxyStatus;
 }
+impl parrot_api::Message for CloudProxyLookupSubmission {
+    type Result = CloudProxySubmissionReceipt;
+}
 impl parrot_api::Message for CloudProxyInspectStorage {
     type Result = CloudProxyStorageStats;
 }
@@ -265,6 +275,14 @@ codec!(
 );
 codec!(CloudProxyAccepted, "bin:parrot.app.cloud-proxy.accepted#v1");
 codec!(CloudProxyInspect, "bin:parrot.app.cloud-proxy.inspect#v1");
+codec!(
+    CloudProxyLookupSubmission,
+    "bin:parrot.app.cloud-proxy.lookup-submission#v1"
+);
+codec!(
+    CloudProxySubmissionReceipt,
+    "bin:parrot.app.cloud-proxy.submission-receipt#v1"
+);
 codec!(
     CloudProxyInspectAdmission,
     "bin:parrot.app.cloud-proxy.inspect-admission#v1"
