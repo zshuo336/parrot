@@ -50,14 +50,35 @@ async fn crash_target(committed: bool) {
     client.connect(&target_addr).await.unwrap();
 
     let mut manifest = ledger_manifest();
-    let mut local = manifest.component("neighbor").unwrap().clone();
-    local.name = "local-shadow".into();
+    let neighbor = manifest
+        .components
+        .iter_mut()
+        .find(|c| c.name == "neighbor")
+        .unwrap();
+    neighbor.name = "counter".into();
+    let mut local = neighbor.clone();
+    local.name = "drain-target".into();
     manifest.components.push(local);
     let mut second = manifest.mirrors[0].clone();
-    second.source = "neighbor".into();
-    second.shadow = "local-shadow".into();
+    second.source = "counter".into();
+    second.shadow = "drain-target".into();
     manifest.mirrors.push(second);
-    let mut state = deploy_and_observe(&client, &manifest, &[SOURCE, TARGET, SOURCE, SOURCE]).await;
+    // TARGET also owns a source session and sorts first in the control journal.
+    for name in ["other-reader", "other-shadow"] {
+        let mut component = manifest.component("counter").unwrap().clone();
+        component.name = name.into();
+        manifest.components.push(component);
+    }
+    let mut third = manifest.mirrors[0].clone();
+    third.source = "other-reader".into();
+    third.shadow = "other-shadow".into();
+    manifest.mirrors.push(third);
+    let mut state = deploy_and_observe(
+        &client,
+        &manifest,
+        &[SOURCE, TARGET, SOURCE, SOURCE, TARGET, TARGET],
+    )
+    .await;
     let journal = dir.join("journal");
     fs::create_dir(&journal).unwrap();
     let open = || {
@@ -72,6 +93,15 @@ async fn crash_target(committed: bool) {
     let mut controller = open();
     reconcile(&mut controller, &state, &client).await;
     let old = controller.responsibilities()[SOURCE].clone();
+    let lost_source = controller.responsibilities()[TARGET].session;
+    assert_eq!(increment(&client, SOURCE, "counter", 3).await, 3);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while increment(&client, SOURCE, "drain-target", 0).await != 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     let slots = old.target_slots.as_ref().unwrap();
     assert_eq!(slots.len(), 2);
     let mut bindings = slots.iter().map(|(path, slot)| {
@@ -159,11 +189,31 @@ async fn crash_target(committed: bool) {
             .reconcile_once(&state, &recovery)
             .await
             .unwrap_err();
-        assert!(error.contains("unknown target incarnation"), "{error}");
         drop(reopened);
         let reopened = open();
         let entry = &reopened.responsibilities()[SOURCE];
         assert_eq!(entry.phase, MirrorIntentPhase::RetiringTargets);
+        let failed_source = &reopened.responsibilities()[TARGET];
+        assert_eq!(failed_source.session, lost_source);
+        assert_eq!(failed_source.phase, MirrorIntentPhase::Closing);
+        assert!(
+            error.contains("unknown mirror session incarnation"),
+            "{error}"
+        );
+        assert_eq!(
+            recovery
+                .control_mirror(
+                    SOURCE,
+                    MirrorControl::Status {
+                        session: old.session
+                    }
+                )
+                .await
+                .unwrap(),
+            MirrorControlReply::Retired {
+                session: old.session
+            }
+        );
         let pending = entry.target_slots.as_ref().unwrap();
         eprintln!(
             "committed={committed} ledger={expected:?} pending_slots={} error={error}",
@@ -188,6 +238,8 @@ async fn crash_target(committed: bool) {
             MirrorControlReply::Retired { session: healthy }
         );
     }
+    assert_eq!(increment(&client, SOURCE, "counter", 11).await, 14);
+    assert_eq!(increment(&client, SOURCE, "drain-target", 0).await, 3);
     assert_eq!(increment(&recovery, TARGET, "ledger", 53).await, 53);
     fs::write(dir.join("finish"), []).unwrap();
     assert!(

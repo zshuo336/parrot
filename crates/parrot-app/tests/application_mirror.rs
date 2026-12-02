@@ -82,10 +82,10 @@ parrot_api::message::inventory::submit! { ThreadPropsFactory { name: "app.mirror
 struct NoGateway;
 #[path = "application_mirror/admitted.rs"]
 mod admitted;
-#[path = "application_mirror/shared_native.rs"]
-mod shared_native;
 #[path = "application_mirror/retirement.rs"]
 mod retirement;
+#[path = "application_mirror/shared_native.rs"]
+mod shared_native;
 #[async_trait::async_trait]
 impl GatewayFactory for NoGateway {
     async fn configure(&self, _: &parrot_config::Resolved) -> Result<(), DeployError> {

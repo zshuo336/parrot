@@ -311,20 +311,37 @@ impl MirrorSupervisor {
             !projection_ready && (!observed.links_known || !observed.live_nodes.is_empty());
         let wanted = projection.as_ref().cloned().unwrap_or_default();
         let mut ready = true;
-        let existing: Vec<_> = self.inner.state.mirrors.keys().cloned().collect();
-        for node in existing {
-            let existing_desired = self.inner.state.mirrors[&node].desired.clone();
-            if transient_observation
-                && existing_desired == desired
-                && !self.inner.state.mirrors[&node].phase.retiring()
-            {
-                // Keep the durable ownership and the remote policy. The
-                // component supervisor will report the transient condition;
-                // mirror retirement would turn that observation gap into a
-                // real business outage. A persisted Closing decision must
-                // continue independently of placement/health observations.
+        let mut retiring = Vec::new();
+        let mut current = Vec::new();
+        for (node, entry) in &self.inner.state.mirrors {
+            if entry.phase.retiring() || entry.desired != desired {
+                retiring.push(node.clone());
+            } else if transient_observation {
+                // An observation gap keeps the current policy and its ownership intact.
                 continue;
+            } else if wanted.get(node) != Some(&entry.policies) {
+                retiring.push(node.clone());
+            } else {
+                current.push(node.clone());
             }
+        }
+        let mut first_error = None;
+        for node in retiring {
+            ready = false;
+            if let Err(error) = self
+                .progress(&node, wanted.get(&node), &desired, remote)
+                .await
+            {
+                // Only continue another owner's cleanup while our durable revision
+                // is still current, including after an ambiguous store failure.
+                self.inner.require_current()?;
+                first_error.get_or_insert_with(|| format!("retiring source {node}: {error}"));
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        for node in current {
             ready &= self
                 .progress(&node, wanted.get(&node), &desired, remote)
                 .await?;
