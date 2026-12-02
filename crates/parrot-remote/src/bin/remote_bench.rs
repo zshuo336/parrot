@@ -346,6 +346,10 @@ async fn main() {
 }
 
 #[cfg(test)]
+#[path = "remote_bench/multihost.rs"]
+mod multihost;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
