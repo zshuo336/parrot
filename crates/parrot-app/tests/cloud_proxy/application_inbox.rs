@@ -15,6 +15,8 @@ mod pki;
 mod postgres;
 #[path = "inbox_rollback.rs"]
 mod rollback;
+#[path = "shared_inbox.rs"]
+mod shared_inbox;
 
 fn inbox_manifest(s: &Scratch, handler: &str) -> AppManifest {
     let mut m: AppManifest =

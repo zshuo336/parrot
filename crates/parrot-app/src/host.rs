@@ -77,6 +77,7 @@ pub struct ThreadPropsSpawner {
     engine: Arc<ThreadActorSystem>,
     remote: Option<Arc<RemoteActorSystem>>,
     application_routes: Option<Arc<GatewayRoutes>>,
+    application_admission: Option<ApplicationAdmission>,
     cleanup: Arc<cleanup::Registry>,
     limits: ApplicationLimits,
     #[cfg(feature = "wasm")]
@@ -214,6 +215,7 @@ impl ThreadPropsSpawner {
             engine,
             remote: None,
             application_routes: None,
+            application_admission: None,
             #[cfg(feature = "wasm")]
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
@@ -235,6 +237,7 @@ impl ThreadPropsSpawner {
             engine,
             remote: Some(remote),
             application_routes: None,
+            application_admission: None,
             #[cfg(feature = "wasm")]
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
@@ -250,6 +253,17 @@ impl ThreadPropsSpawner {
 }
 #[async_trait::async_trait]
 impl ParrotSpawner for ThreadPropsSpawner {
+    fn spawn_application_artifact<'a>(
+        &'a self,
+        artifact: &'a ArtifactRef,
+        paths: &'a [String],
+        config: Option<&'a toml::Table>,
+        admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        let mut scoped = self.clone();
+        scoped.application_admission = Some(admission);
+        Box::pin(async move { scoped.spawn_artifact(artifact, paths, config).await })
+    }
     fn mirror_mailbox_receipt(
         &self,
         path: &str,
@@ -496,8 +510,15 @@ impl ThreadPropsSpawner {
                 ));
             };
             let config = config.map_err(DeployError::Config)?;
-            let actor =
-                inbox::spawn(&self.engine, &remote.config.node_id, routes, path, config).await?;
+            let actor = inbox::spawn(
+                &self.engine,
+                &remote.config.node_id,
+                routes,
+                path,
+                config,
+                self.application_admission.clone(),
+            )
+            .await?;
             let mut owned = OwnedReferences::with_capacity(1);
             owned.push(actor);
             return Ok(owned);

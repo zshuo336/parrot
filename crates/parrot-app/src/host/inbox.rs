@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::GatewayRoutes;
 use crate::{
-    assemble::DeployError,
+    assemble::{ApplicationAdmission, DeployError},
     durable::inbox::{BackendConfig, InboxHandler},
     hook_phase, ParrotAppHook,
 };
@@ -17,20 +17,30 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-#[cfg(feature = "postgres")]
-mod postgres;
 #[cfg(test)]
 mod admission_tests;
+#[cfg(feature = "postgres")]
+mod postgres;
 
-type Slot = Arc<OnceLock<Arc<dyn DurableReceiver>>>;
+type Slot = Arc<OnceLock<Arc<ApplicationReceiver>>>;
 struct ApplicationReceiver {
-    admission: crate::assemble::ApplicationAdmission,
+    host: Option<ApplicationAdmission>,
+    application: Option<ApplicationAdmission>,
     receiver: Arc<dyn DurableReceiver>,
+}
+impl ApplicationReceiver {
+    fn is_open(&self) -> bool {
+        self.host.as_ref().is_none_or(ApplicationAdmission::is_open)
+            && self
+                .application
+                .as_ref()
+                .is_none_or(ApplicationAdmission::is_open)
+    }
 }
 #[async_trait::async_trait]
 impl DurableReceiver for ApplicationReceiver {
     async fn receive(&self, message: DurableEnvelope) -> Result<(), InboxError> {
-        if !self.admission.is_open() {
+        if !self.is_open() {
             return Err(InboxError::Closed);
         }
         self.receiver.receive(message).await
@@ -40,7 +50,11 @@ impl DurableReceiver for ApplicationReceiver {
 pub(super) struct Routes(Mutex<HashMap<String, Slot>>);
 impl Routes {
     pub(super) fn get(&self, path: &str) -> Option<Arc<dyn DurableReceiver>> {
-        Some(self.0.lock().unwrap().get(path)?.get()?.clone())
+        let routes = self.0.lock().unwrap();
+        let receiver = routes.get(path)?.get()?;
+        receiver
+            .is_open()
+            .then(|| receiver.clone() as Arc<dyn DurableReceiver>)
     }
 }
 
@@ -62,6 +76,7 @@ pub(super) async fn spawn(
     routes: &Arc<GatewayRoutes>,
     path: &str,
     config: BackendConfig,
+    application: Option<ApplicationAdmission>,
 ) -> Result<BoxedActorRef, DeployError> {
     if !parrot_config::actor_acl::canonical_actor_path(path) {
         return Err(DeployError::Config(
@@ -126,12 +141,12 @@ pub(super) async fn spawn(
         )
         .await
         .map_err(|e| DeployError::Engine(e.to_string()))?;
-    slot.get_or_init(|| match &routes.host_admission {
-        Some(admission) => Arc::new(ApplicationReceiver {
-            admission: admission.clone(),
+    slot.get_or_init(|| {
+        Arc::new(ApplicationReceiver {
+            host: routes.host_admission.clone(),
+            application,
             receiver: handle,
-        }),
-        None => handle,
+        })
     });
     Ok(Box::new(actor))
 }

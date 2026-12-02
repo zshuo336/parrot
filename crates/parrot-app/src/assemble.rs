@@ -214,6 +214,17 @@ pub trait ParrotSpawner: Send + Sync {
             ))),
         }
     }
+    /// Factories that publish additional business endpoints bind them to this
+    /// assembly's admission. Standalone spawns retain their original lifetime.
+    fn spawn_application_artifact<'a>(
+        &'a self,
+        artifact: &'a crate::manifest::ArtifactRef,
+        paths: &'a [String],
+        config: Option<&'a toml::Table>,
+        _admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        self.spawn_artifact(artifact, paths, config)
+    }
     /// 按上下文工厂名在给定路径 spawn，并传入业务配置。
     async fn spawn_props(
         &self,
@@ -1261,9 +1272,12 @@ async fn spawn_component(
     match comp.engine {
         crate::manifest::EngineKind::Parrot => {
             guarded_spawn(&stage, paths, || {
-                deployer
-                    .parrot_spawner
-                    .spawn_artifact(&comp.artifact, paths, comp.config.as_ref())
+                deployer.parrot_spawner.spawn_application_artifact(
+                    &comp.artifact,
+                    paths,
+                    comp.config.as_ref(),
+                    admission,
+                )
             })
             .await
         }

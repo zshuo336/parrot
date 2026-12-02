@@ -34,6 +34,7 @@ async fn sealed_host_rejects_retained_and_authenticated_inbox_writes_before_back
             handler: COUNTER.name.into(),
             retire_streams: vec![],
         }),
+        None,
     )
     .await
     .unwrap();
