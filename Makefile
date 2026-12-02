@@ -144,6 +144,20 @@ build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 
 .PHONY: test-app-host test-app-startup-shutdown test-app-polyglot build-crawler-components build-erl test-crawler-app check-crawler-launcher
 .PHONY: test-container
+.PHONY: test-app-examples-linux-release
+test-app-examples-linux-release: ## Linux Release 的八个应用示例业务回归
+	@set -eu; \
+	export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$PWD/target}"; \
+	out=$$(mktemp -d "$${TMPDIR:-/tmp}/parrot-app-examples.XXXXXXXX"); \
+	printf 'Example results: %s\n' "$$out"; \
+	$(CARGO) build --locked --release -p parrot-app --features wasm,dylib --examples \
+	  --message-format=json-render-diagnostics > "$$out/artifacts.jsonl"; \
+	RUSTFLAGS="$${RUSTFLAGS:+$$RUSTFLAGS }-C prefer-dynamic" CARGO_TARGET_DIR="$$CARGO_TARGET_DIR/app-example-fixtures" \
+	  $(CARGO) build --locked --release --manifest-path crates/parrot-abi/tests/fixtures/Cargo.toml \
+	  -p parrot-abi-hostcomp -p parrot-abi-messagingcomp; \
+	python3 scripts/check_app_examples.py --artifacts "$$out/artifacts.jsonl" \
+	  --native-dir "$$CARGO_TARGET_DIR/app-example-fixtures/release" --output "$$out/results"
+
 test-container: ## 构建Linux镜像，验证非root健康检查、真实组网/拒绝旁路、SIGTERM退出
 	python3 scripts/verify_container.py
 
