@@ -15,6 +15,8 @@ use parrot_remote::{
 };
 use std::{
     collections::HashSet,
+    ffi::{OsStr, OsString},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -37,27 +39,30 @@ impl LocalLookup for NoopLookup {
 struct Options {
     seeds: Vec<String>,
     full: bool,
-    config: Option<String>,
+    config: Option<PathBuf>,
     insecure: bool,
 }
 impl Options {
-    fn parse(args: &[String]) -> Result<Self, Error> {
+    fn parse(args: &[OsString]) -> Result<Self, Error> {
         let mut seeds = Vec::new();
         let mut mode = None;
         let mut config = None;
         let mut insecure = false;
         let mut ids = HashSet::new();
         for arg in args {
-            match arg.as_str() {
-                "--insecure-development" => insecure = true,
-                value if value.starts_with("--config=") => {
-                    let path = value
-                        .strip_prefix("--config=")
-                        .expect("matched config flag");
-                    if path.is_empty() || config.replace(path.to_owned()).is_some() {
-                        return Err("--config requires one nonempty path".into());
-                    }
+            if let Some(path) = arg.as_encoded_bytes().strip_prefix(b"--config=") {
+                // SAFETY: the suffix comes from this OsStr, split immediately after ASCII '='.
+                let path = unsafe { OsStr::from_encoded_bytes_unchecked(path) };
+                if path.is_empty() || config.replace(PathBuf::from(path)).is_some() {
+                    return Err("--config requires one nonempty path".into());
                 }
+                continue;
+            }
+            let arg = arg
+                .to_str()
+                .ok_or("target and option names must be UTF-8")?;
+            match arg {
+                "--insecure-development" => insecure = true,
                 "--smoke" | "--full" => {
                     let full = arg == "--full";
                     if mode.is_some_and(|previous| previous != full) {
@@ -120,7 +125,7 @@ async fn resolve(options: &Options) -> Result<Vec<Target>, Error> {
     Ok(targets)
 }
 fn main() -> std::process::ExitCode {
-    let options = match Options::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let options = match Options::parse(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(options) => options,
         Err(error) => {
             eprintln!(
@@ -143,18 +148,19 @@ fn main() -> std::process::ExitCode {
     let result = rt.block_on(async {
         let targets = resolve(&options).await?;
         let cfg = if let Some(path) = &options.config {
-            let resolved = parrot_config::ParrotConfig::builder()
+            let mut resolved = parrot_config::ParrotConfig::builder()
                 .load_file(path)?
                 .build()?;
             if resolved.remote.node.node_id.is_none() {
                 return Err("probe config requires remote.node.node_id".into());
             }
-            let mut cfg = RemoteConfig::from_resolved(&resolved)?;
+            // A probe dials only its explicit targets and never listens as this node.
+            resolved.remote.node.seeds.clear();
+            resolved.remote.node.bind = None;
+            let cfg = RemoteConfig::from_resolved(&resolved)?;
             if cfg.scheme != "tcp" {
                 return Err("parrot-probe currently requires TCP".into());
             }
-            cfg.bind = None;
-            cfg.seeds.clear();
             cfg
         } else {
             let identity = probe_identity(
@@ -659,7 +665,7 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn args(values: &[&str]) -> Vec<String> {
+    fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(|s| (*s).into()).collect()
     }
     #[test]
