@@ -20,7 +20,12 @@ import sys
 import tempfile
 import time
 
-from ray._private.services import psutil
+try:
+    import psutil
+except ModuleNotFoundError as error:
+    if error.name != "psutil":
+        raise
+    from ray._private.services import psutil
 
 ROOT = Path(__file__).resolve().parents[3]
 

@@ -1313,6 +1313,141 @@ async fn cancelled_wire_resolution_never_publishes_partial_connections() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
+async fn gateway_shutdown_seals_routes_while_another_jvm_is_initializing() {
+    use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
+    use parrot_remote::LocalLookup;
+    const CASE: &str = "gateway_shutdown_seals_routes_while_another_jvm_is_initializing";
+    const CHILD: &str = "PARROT_TEST_GATEWAY_SHUTDOWN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let fixture = ProcessFixture::new();
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .env(
+                "PARROT_TEST_BLOCKING_STARTUP_MARKER",
+                fixture.0.join("blocked.json"),
+            )
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(60), child)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let engine = ThreadActorSystem::shared(Default::default());
+    let routes = Arc::new(GatewayRoutes::default());
+    let lookup = Arc::new(ApplicationLookup {
+        ts: engine.clone(),
+        routes: routes.clone(),
+    });
+    let remote = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("shutdown-test", Some("127.0.0.1:0".parse().unwrap())),
+        lookup.clone(),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    let factory = || {
+        ProcessGatewayFactory::new_with_routes(repo_root(), remote.clone(), routes.clone())
+            .with_jvm_classpath(jvm_classpath())
+    };
+    let (left, right) = (factory(), factory());
+    let sibling = jvm_component("sibling", 1);
+    let sibling_paths = ["/user/sibling-0".to_owned()];
+    let (a, b) = tokio::join!(
+        left.start_gateway(&sibling, &sibling_paths, "1.0.0"),
+        right.start_gateway(&sibling, &sibling_paths, "1.0.0")
+    );
+    let (gateway, survivor, conflict) = match (a, b) {
+        (Err(e), Ok(_)) => (left, right, e),
+        (Ok(_), Err(e)) => (right, left, e),
+        outcomes => panic!("one shared path must have one published owner: {outcomes:?}"),
+    };
+    assert!(
+        conflict.to_string().contains("path already deployed"),
+        "{conflict}"
+    );
+    assert_eq!(gateway.procs().budget().in_use(), 0);
+    let paths = ["/user/prior-0".to_owned()];
+    let prior = jvm_component("prior", 1);
+    gateway
+        .start_gateway(&prior, &paths, "1.0.0")
+        .await
+        .unwrap();
+    assert!(lookup.forwarding_target(&paths[0]).is_some());
+    let starting = gateway.clone();
+    let blocked = tokio::spawn(async move {
+        let mut spec = jvm_component("blocked", 1);
+        spec.artifact = parrot_app::ArtifactRef::Jvm {
+            main_class: "parrot.protocol.jvm.RustBlockingStartupFixture".into(),
+            coords: None,
+            uri: None,
+        };
+        starting
+            .start_gateway(&spec, &["/user/blocked-0".to_owned()], "1.0.0")
+            .await
+    });
+    let marker =
+        std::path::PathBuf::from(std::env::var_os("PARROT_TEST_BLOCKING_STARTUP_MARKER").unwrap());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !marker.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, port): (u32, u16) = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+    let endpoint = ("127.0.0.1", port);
+    assert!(std::net::TcpListener::bind(endpoint).is_err());
+    let processes = gateway.procs();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), processes.kill_all())
+            .await
+            .is_err()
+    );
+    assert!(
+        lookup.forwarding_target(&paths[0]).is_none(),
+        "shutdown retained the published route"
+    );
+    assert!(gateway
+        .start_gateway(&prior, &paths, "1.0.0")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("shut down"));
+    assert!(blocked
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("shut down"));
+    tokio::time::timeout(Duration::from_secs(12), processes.kill_all())
+        .await
+        .unwrap()
+        .unwrap();
+    std::net::TcpListener::bind(endpoint).expect("blocked JVM still owns the listener");
+    assert_eq!(processes.budget().in_use(), 0);
+    let sibling_route = lookup
+        .forwarding_target(&sibling_paths[0])
+        .expect("shutdown removed a peer factory's published route");
+    let sibling_ref: BoxedActorRef = Box::new(remote.remote_ref(&sibling_route).unwrap());
+    verify_wire_config(&sibling_ref, sibling.config.as_ref().unwrap()).await;
+    survivor.procs().kill_all().await.unwrap();
+    assert!(lookup.forwarding_target(&sibling_paths[0]).is_none());
+    remote.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
+
+#[cfg(unix)]
 async fn signal_during_actual_jvm_initialization(signal: &str, partial: bool) {
     let fixture = ProcessFixture::new();
     let mut app = manifest();

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual generic CLI startup signals, independent JVM/listener retirement oracle.
 
-Requires make build-jvm and Ray's psutil dependency. The Rust cases create and
+Requires make build-jvm and psutil (standalone or provided by Ray). The Rust cases create and
 signal real application hosts; this observer starts no replacement gateways.
 """
 import argparse,json,os,signal,subprocess,tempfile,time
@@ -9,16 +9,23 @@ from pathlib import Path
 from run_gateway_ownership import ROOT,psutil,require,remember_identity,bind_endpoint,probe_retired_listeners,verify_port_probe
 
 
-def run(output):
+def run(output, release=False):
     output.mkdir(parents=True,exist_ok=False)
     verify_port_probe(output)
     witnesses=output/"observations";witnesses.mkdir()
-    command=['cargo','test','--locked','-p','parrot-app','--features','host','--test','application_wiring',
-             'actual_cli_sig','--','--include-ignored','--nocapture']
+    cargo=['cargo','test','--locked','-p','parrot-app','--features','host','--test','application_wiring']
+    if release:
+        cargo.append('--release')
+    env=dict(os.environ,CARGO_BUILD_JOBS='2',PARROT_TEST_OBSERVATION_DIR=str(witnesses.resolve()))
+    # The shutdown deadline measures the four running scenarios. A cold build
+    # can legitimately take longer and has no application processes to observe.
+    with (output/'build.log').open('w') as log:
+        subprocess.run([*cargo,'--no-run'],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+    command=[*cargo,'actual_cli_sig','--','--include-ignored','--nocapture']
     identities={};listeners=set();errors=[];monitor_error=None;timed_out=False
     started=time.monotonic()
     with (output/'business.log').open('w') as log:
-        process=subprocess.Popen(command,cwd=ROOT,env=dict(os.environ,CARGO_BUILD_JOBS='2',PARROT_TEST_OBSERVATION_DIR=str(witnesses.resolve())),
+        process=subprocess.Popen(command,cwd=ROOT,env=env,
                                  stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
         root=psutil.Process(process.pid);next_ports=0
         try:
@@ -78,7 +85,8 @@ def run(output):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output',type=Path)
+    parser.add_argument('--release',action='store_true',help='build and observe the optimized host')
     args=parser.parse_args()
     output=args.output or Path(tempfile.mkdtemp(prefix='parrot-cli-shutdown-'))/'result'
     print('CLI_SHUTDOWN_ARTIFACTS='+str(output),flush=True)
-    run(output)
+    run(output,args.release)

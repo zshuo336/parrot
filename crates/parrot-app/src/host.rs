@@ -544,15 +544,6 @@ pub struct GatewayRoutes {
     forwarding: std::sync::RwLock<std::collections::HashMap<String, String>>,
     inboxes: inbox::Routes,
 }
-impl GatewayRoutes {
-    fn remove_node(&self, node: &str) {
-        let prefix = format!("parrot://{node}/");
-        self.forwarding
-            .write()
-            .unwrap()
-            .retain(|_, target| !target.starts_with(&prefix));
-    }
-}
 
 /// Host-local actors and opaque gateway routes share the application's address.
 pub struct ApplicationLookup {
@@ -669,7 +660,7 @@ pub struct GatewayProcesses {
     procs: std::sync::Mutex<std::collections::HashMap<String, (String, OwnedGateway)>>,
     retirements: std::sync::Mutex<Vec<(String, gateway_process::Completion)>>,
     operation: tokio::sync::Mutex<()>,
-    closed: std::sync::atomic::AtomicBool,
+    closed: tokio::sync::watch::Sender<bool>,
     routes: Arc<GatewayRoutes>,
 }
 impl GatewayProcesses {
@@ -677,11 +668,22 @@ impl GatewayProcesses {
         self.budget.clone()
     }
     pub async fn kill_all(&self) -> Result<(), DeployError> {
+        {
+            // Seal routing and cancel active startup before waiting for its lock.
+            let mut routes = self.routes.forwarding.write().unwrap();
+            self.closed.send_replace(true);
+            let procs = self.procs.lock().unwrap();
+            let nodes: std::collections::HashSet<_> =
+                procs.values().map(|(node, _)| node.as_str()).collect();
+            routes.retain(|_, target| {
+                let owner = target
+                    .strip_prefix("parrot://")
+                    .and_then(|target| target.split_once('/'));
+                owner.is_none_or(|(node, _)| !nodes.contains(node))
+            });
+        }
         let _operation = self.operation.lock().await;
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
         let children = std::mem::take(&mut *self.procs.lock().unwrap());
-        self.routes.forwarding.write().unwrap().clear();
         // Drop all senders before awaiting any completion. Cancellation cannot
         // strand peers, and a later kill_all also waits for earlier retirements.
         drop(children);
@@ -692,7 +694,11 @@ impl GatewayProcesses {
                 errors.push(format!("{name}: {error}"));
             }
         }
-        self.retirements.lock().unwrap().clear();
+        // A later shutdown or component stop must still see an unproven reap.
+        self.retirements
+            .lock()
+            .unwrap()
+            .retain(|(_, receipt)| !matches!(&*receipt.borrow(), Some(Ok(()))));
         if errors.is_empty() {
             Ok(())
         } else {
@@ -700,11 +706,24 @@ impl GatewayProcesses {
         }
     }
     fn take_component(&self, name: &str) -> Option<(String, OwnedGateway)> {
+        let mut routes = self.routes.forwarding.write().unwrap();
         let child = self.procs.lock().unwrap().remove(name);
         if let Some((node, _)) = &child {
-            self.routes.remove_node(node);
+            let prefix = format!("parrot://{node}/");
+            routes.retain(|_, target| !target.starts_with(&prefix));
         }
         child
+    }
+    async fn while_open<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, DeployError>>,
+    ) -> Result<T, DeployError> {
+        let mut shutdown = self.closed.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|closed| *closed) => Err(DeployError::Engine("gateway factory is shut down".into())),
+            result = operation => result,
+        }
     }
     async fn wait_component(&self, name: &str) -> Result<(), DeployError> {
         let completions: Vec<_> = self
@@ -1085,6 +1104,43 @@ impl GatewayFactory for ProcessGatewayFactory {
         paths: &[String],
         version: &str,
     ) -> Result<Vec<BoxedActorRef>, DeployError> {
+        self.procs
+            .while_open(self.start_component(comp, paths, version))
+            .await
+    }
+    async fn stop_gateway(&self, comp: &ComponentSpec) -> Result<(), DeployError> {
+        let _operation = self.procs.operation.lock().await;
+        // Take ownership before the first RPC await: cancellation drops this
+        // handle and requests retirement even if the remote stop never replies.
+        let Some((node, mut child)) = self.procs.take_component(&comp.name) else {
+            return self.procs.wait_component(&comp.name).await;
+        };
+        let stopped = self
+            .procs
+            .while_open(async {
+                self.remote
+                    .stop_component(&node, &format!("/user/{}", comp.name))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| DeployError::Engine(e.to_string()))
+            })
+            .await;
+        let reaped = reap(&mut child).await;
+        match (stopped, reaped) {
+            (Err(stop), Err(reap)) => Err(DeployError::Engine(format!("{stop}; cleanup: {reap}"))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl ProcessGatewayFactory {
+    async fn start_component(
+        &self,
+        comp: &ComponentSpec,
+        paths: &[String],
+        version: &str,
+    ) -> Result<Vec<BoxedActorRef>, DeployError> {
         self.application_limits
             .check_host_request(&comp.artifact, paths, comp.config.as_ref())
             .map_err(|error| DeployError::Config(error.to_string()))?;
@@ -1107,9 +1163,6 @@ impl GatewayFactory for ProcessGatewayFactory {
             ));
         }
         let _operation = self.procs.operation.lock().await;
-        if self.procs.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(DeployError::Engine("gateway factory is shut down".into()));
-        }
         if self.procs.procs.lock().unwrap().contains_key(&comp.name) {
             return Err(DeployError::Engine(format!(
                 "component {} is already deployed",
@@ -1172,46 +1225,30 @@ impl GatewayFactory for ProcessGatewayFactory {
                 .collect()
         }
         .await;
-        match result {
+        let error = match result {
             Ok(refs) => {
                 let mut routes = self.procs.routes.forwarding.write().unwrap();
-                for path in paths {
-                    routes.insert(path.clone(), format!("parrot://{node_id}{path}"));
+                if *self.procs.closed.borrow() {
+                    DeployError::Engine("gateway factory is shut down".into())
+                } else if paths.iter().any(|path| routes.contains_key(path)) {
+                    DeployError::Config("gateway application path already deployed".into())
+                } else {
+                    for path in paths {
+                        routes.insert(path.clone(), format!("parrot://{node_id}{path}"));
+                    }
+                    self.procs
+                        .procs
+                        .lock()
+                        .unwrap()
+                        .insert(comp.name.clone(), (node_id, child));
+                    return Ok(refs);
                 }
-                self.procs
-                    .procs
-                    .lock()
-                    .unwrap()
-                    .insert(comp.name.clone(), (node_id, child));
-                Ok(refs)
             }
-            Err(error) => {
-                let cleanup = reap(&mut child).await;
-                Err(match cleanup {
-                    Ok(()) => error,
-                    Err(e) => DeployError::Engine(format!("{error}; cleanup: {e}")),
-                })
-            }
-        }
-    }
-    async fn stop_gateway(&self, comp: &ComponentSpec) -> Result<(), DeployError> {
-        let _operation = self.procs.operation.lock().await;
-        // Take ownership before the first RPC await: cancellation drops this
-        // handle and requests retirement even if the remote stop never replies.
-        let Some((node, mut child)) = self.procs.take_component(&comp.name) else {
-            return self.procs.wait_component(&comp.name).await;
+            Err(error) => error,
         };
-        let stopped = self
-            .remote
-            .stop_component(&node, &format!("/user/{}", comp.name))
-            .await
-            .map(|_| ())
-            .map_err(|e| DeployError::Engine(e.to_string()));
-        let reaped = reap(&mut child).await;
-        match (stopped, reaped) {
-            (Err(stop), Err(reap)) => Err(DeployError::Engine(format!("{stop}; cleanup: {reap}"))),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            _ => Ok(()),
-        }
+        Err(match reap(&mut child).await {
+            Ok(()) => error,
+            Err(e) => DeployError::Engine(format!("{error}; cleanup: {e}")),
+        })
     }
 }
