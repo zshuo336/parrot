@@ -310,10 +310,12 @@ class ParrotServerHandler(
   /** 子类（注册模式 client handler）可见——客户端握手完成后置位复用分发。 */
 
   protected def gatewayCapabilities: Int = WireFrame.CAPS_BIN_ONLY |
+    (if (bridge != null) WireFrame.CAPS_TELL_COMPLETION else 0) |
     (if (adminPort.isDefined) WireFrame.CAPS_MEASURED else 0) |
     (if (traceContext) WireFrame.CAPS_TRACE_CONTEXT else 0)
 
   protected final def negotiatePeer(ctx: ChannelHandlerContext, peer: WireFrame.PeerHandshake): Unit = {
+    completionNegotiated = (peer.capabilities & gatewayCapabilities & WireFrame.CAPS_TELL_COMPLETION) != 0
     ctx.channel().attr(WireFrame.PeerFrameLimit).set(
       java.lang.Long.valueOf(math.min(peer.maxFrameLen, WireFrame.MAX_FRAME_LEN.toLong)))
     ctx.channel().attr(WireFrame.TraceContextNegotiated).set(java.lang.Boolean.valueOf(
@@ -342,6 +344,7 @@ class ParrotServerHandler(
   private var started = false
   private var retired = false
   private var negotiating = false
+  private var completionNegotiated = false
   private var handshakeTimeout: io.netty.util.concurrent.ScheduledFuture[_] = _
   protected var handshaken = false
   protected def handshakeTimeoutMillis: Long = 10000L
@@ -392,7 +395,9 @@ class ParrotServerHandler(
       // Structural decoding preserves flags; admission must reject payload
       // formats this gateway cannot execute, including before handshake ACK.
       val causal = (msg.flags & WireFrame.FLAG_TRACE_CONTEXT) != 0
-      val supportedMetadata = 0x0002 | 0x0008 | (if (handshaken &&
+      val receipt = handshaken && completionNegotiated && msg.frameType == WireFrame.FrameType.TELL &&
+        msg.correlationId != 0 && msg.sequence == 0
+      val supportedMetadata = 0x0002 | 0x0008 | (if (receipt) WireFrame.FLAG_TELL_ACK else 0) | (if (handshaken &&
         ctx.channel().attr(WireFrame.TraceContextNegotiated).get() == java.lang.Boolean.TRUE) WireFrame.FLAG_TRACE_CONTEXT else 0)
       if ((msg.flags & ~supportedMetadata) != 0 || msg.typeKey == "parrot:durable#v1" ||
           (causal && msg.frameType != WireFrame.FrameType.ASK && msg.frameType != WireFrame.FrameType.TELL)) WireConnection.close(ctx)
@@ -421,14 +426,15 @@ class ParrotServerHandler(
       return
     }
     msg.frameType match {
-      case FrameType.ASK =>
+      case ft if ft == FrameType.ASK || (ft == FrameType.TELL && (msg.flags & WireFrame.FLAG_TELL_ACK) != 0) =>
         // Two outstanding requests cannot own one wire correlation. Do not emit
         // a second receipt that the peer could mistake for the first request.
         if (asks.owns(msg.correlationId)) { WireConnection.close(ctx); return }
         // Admin deployment publishes /user/...; retain the older /jvm/user/... alias.
         val akkaPath = ParrotServerHandler.actorPath(msg.path)
         val (parent, payload) = requestPayload(msg)
-        val (replyTo, realPayload) = WireFrame.splitReplyTo(payload) match {
+        val delivery = ft == FrameType.TELL
+        val (replyTo, realPayload) = if (delivery) ("", payload) else WireFrame.splitReplyTo(payload) match {
           case Some(value) => value
           case None =>
             writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, msg.correlationId, 0, 8, "", "",
@@ -459,7 +465,8 @@ class ParrotServerHandler(
             }
             try {
               val future = bridge.ask[BridgeReply](
-                ref => Ask(cid, akkaPath, key, realPayload, ref, parent)
+                ref => if (delivery) Deliver(cid, akkaPath, key, realPayload, ref, parent)
+                       else Ask(cid, akkaPath, key, realPayload, ref, parent)
               )(ParrotServerHandler.askTimeout, scheduler)
               future.onComplete {
                 case Success(Replied(_, responseKey, payload)) => ticket.complete {

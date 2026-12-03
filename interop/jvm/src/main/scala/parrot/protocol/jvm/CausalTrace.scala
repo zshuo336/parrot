@@ -115,7 +115,11 @@ object CausalTrace {
       override def aroundReceive(ctx: TypedActorContext[Any], message: Any,
                                  next: BehaviorInterceptor.ReceiveTarget[Any]): Behavior[Any] = {
         val parent = message match { case value: Carrier => value.traceParent; case _ => None }
-        val kind = message match { case _: BridgeActor.BridgeAsk => "Ask"; case _: BridgeActor.BridgeTell => "Tell"; case _ => "Receive" }
+        val kind = message match {
+          case _: BridgeActor.BridgeAsk => "Ask"
+          case _: BridgeActor.BridgeTell | _: BridgeActor.BridgeDeliver => "Tell"
+          case _ => "Receive"
+        }
         receive(parent, target, kind, CausalTrace(system).tracer)(next(ctx, message))
       }
       override def aroundSignal(ctx: TypedActorContext[Any], signal: Signal,

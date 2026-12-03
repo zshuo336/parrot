@@ -7,6 +7,9 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
+#[path = "completion.rs"]
+mod completion;
+
 struct Pki {
     directory: tempfile::TempDir,
     ca: Vec<u8>,

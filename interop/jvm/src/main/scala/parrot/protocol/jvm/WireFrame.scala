@@ -321,6 +321,9 @@ object WireFrame {
 
   /** 能力位：JVM 网关只说 bincode 栈（bit0）。 */
   val CAPS_BIN_ONLY: Int = 0x01
+  val CAPS_TELL_COMPLETION: Int = 1 << 8
+  val FLAG_TELL_ACK: Int = 1 << 4
+  val CompletionKey: String = "parrot:completion#v1"
   val CAPS_MEASURED: Int = 1 << 10
   val CAPS_TRACE_CONTEXT: Int = 1 << 13
   val FLAG_TRACE_CONTEXT: Int = 1 << 6
