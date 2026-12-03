@@ -417,12 +417,44 @@ async fn exercise(colocated: bool, exit: Exit, previous: Option<(&std::path::Pat
             .unwrap_err()
             .contains("expected an existing mirror-path-target-v1 journal"));
     }
+    client.shutdown().await.unwrap();
+    if previous.is_none() {
+        let old = fs::read_to_string(&ledger).unwrap();
+        let prior = inspect(&target_dir, &file, true, Some(&receipt_dir))
+            .await
+            .unwrap();
+        fs::remove_file(dir.join("ready")).unwrap();
+        let (mut restarted, addr) = start_ledger_node(dir).await;
+        let operator = RemoteActorSystem::new(
+            RemoteConfig::tcp("operator.test", None).with_mtls(issue("operator.test"), []),
+            Arc::new(Empty),
+        )
+        .unwrap();
+        operator.start().await.unwrap();
+        operator.connect(&addr).await.unwrap();
+        let deployment = manifest
+            .component("ledger")
+            .unwrap()
+            .deployment_with_limits(&manifest.version, &Default::default())
+            .unwrap();
+        operator.deploy_component(TARGET, deployment).await.unwrap();
+        assert_eq!(increment(&operator, TARGET, "ledger", 53).await, 53);
+        restarted.kill().await.unwrap();
+        restarted.wait().await.unwrap();
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), format!("{old}53\n"));
+        assert_eq!(
+            inspect(&target_dir, &file, true, Some(&receipt_dir))
+                .await
+                .unwrap(),
+            prior
+        );
+        operator.shutdown().await.unwrap();
+    }
     eprintln!(
         "colocated={colocated} exit={exit:?} group_drained={} deliveries=3 ledger={:?}",
         !crash,
         fs::read_to_string(ledger).unwrap()
     );
-    client.shutdown().await.unwrap();
 }
 
 async fn inspect(
