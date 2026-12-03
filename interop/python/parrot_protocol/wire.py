@@ -37,7 +37,11 @@ FT_ROUTE_HINT = 0x24  # 方案 A：hub 注入目标直连地址（学习后直�
 FT_ERROR = 0x7F  # Connection-terminal protocol error, distinct from REPLY_ERR.
 
 # flags 位
+FLAG_COMPRESSED_ZSTD = 1 << 0
+FLAG_TRACING = 1 << 1
+FLAG_URGENT = 1 << 3
 FLAG_TELL_ACK = 0x0010  # Rust frame::flags::TELL_ACK; bit 0 is compression.
+FLAG_APP_ENCRYPTED = 1 << 5
 FLAG_TRACE_CONTEXT = 1 << 6
 FLAG_BATCH = 1 << 2
 TRACE_CONTEXT_BYTES = 25
