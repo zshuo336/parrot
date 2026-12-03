@@ -2638,6 +2638,9 @@ impl ActorRef for ArcActorRef {
         self.0.clone_boxed()
     }
 
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.0.mailbox_id()
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.0.death_watch()
     }

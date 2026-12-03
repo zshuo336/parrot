@@ -60,13 +60,13 @@ pub trait LocalLookup: Send + Sync + 'static {
         recipient: &dyn parrot_api::address::ActorRef,
     ) -> bool {
         owner
-            .death_watch()
-            .zip(recipient.death_watch())
+            .mailbox_id()
+            .zip(recipient.mailbox_id())
             .is_some_and(|(a, b)| {
                 if root == path {
-                    a.id() == b.id()
+                    a == b
                 } else {
-                    self.owns_mirror_descendant(root, a.id(), path, b.id())
+                    self.owns_mirror_descendant(root, a, path, b)
                 }
             })
     }
@@ -80,7 +80,7 @@ pub trait LocalLookup: Send + Sync + 'static {
         false
     }
     /// Capture the exact resolved actor's mailbox before path mirror delivery.
-    /// Its death-watch ID must identify the same owned lifetime across lookups.
+    /// Its mailbox ID must identify the same owned lifetime across lookups.
     /// Poll after the deliveries covered by this receipt have been admitted.
     fn mirror_path_mailbox_receipt(
         &self,
@@ -2639,7 +2639,7 @@ impl Ingress {
                 };
                 let mailbox_id =
                     if path_identity.is_some() || (mailbox.is_some() && back.path_mailbox_id) {
-                        target.death_watch().map(|watch| watch.id())
+                        target.mailbox_id()
                     } else {
                         None
                     };

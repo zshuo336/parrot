@@ -90,6 +90,9 @@ impl ActorRef for RetainedReference {
     fn clone_boxed(&self) -> BoxedActorRef {
         Box::new(Self(Some(self.target().clone_boxed())))
     }
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.target().mailbox_id()
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.target().death_watch()
     }
@@ -157,6 +160,9 @@ impl ActorRef for RetainedActor {
     }
     fn clone_boxed(&self) -> BoxedActorRef {
         Box::new(self.clone())
+    }
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.actor.mailbox_id()
     }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.actor.death_watch()

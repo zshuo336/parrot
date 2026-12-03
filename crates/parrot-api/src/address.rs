@@ -124,6 +124,9 @@ impl Display for ActorPath {
     }
 }
 
+/// Identifies one concrete mailbox lifetime across aliases and reconnects.
+pub type MailboxId = uuid::Uuid;
+
 /// # Actor Reference
 ///
 /// ## Overview
@@ -304,6 +307,15 @@ pub trait ActorRef: Send + Sync + Debug {
     /// return None; engines must expose the same handle through every clone.
     fn death_watch(&self) -> Option<crate::death_watch::DeathWatch> {
         None
+    }
+
+    /// Stable identity of the destination reached by this reference. A host
+    /// without death watch can allocate a fresh UUID at mailbox creation and
+    /// share it with every clone. Independent mailboxes, including a new
+    /// occupant of the same path, must never reuse the ID. A reference that
+    /// follows a mutable route cannot claim the identity of its current target.
+    fn mailbox_id(&self) -> Option<MailboxId> {
+        self.death_watch().map(|watch| watch.id())
     }
 
     /// Register a managed watcher. Closed generations return Stopped; repeated

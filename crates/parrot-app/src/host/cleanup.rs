@@ -326,6 +326,9 @@ impl ActorRef for CleanupRef {
     fn clone_boxed(&self) -> BoxedActorRef {
         Box::new(Self(self.0.clone()))
     }
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.0.actor.mailbox_id()
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.0.actor.death_watch()
     }

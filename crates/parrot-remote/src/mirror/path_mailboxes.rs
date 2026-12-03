@@ -27,11 +27,7 @@ impl PathMailboxes {
         target: &dyn ActorRef,
     ) -> Option<Uuid> {
         let cleanup = Cleanup::default();
-        let Some(id) = cleanup
-            .call(|| target.death_watch().map(|w| w.id()))
-            .ok()
-            .flatten()
-        else {
+        let Some(id) = cleanup.call(|| target.mailbox_id()).ok().flatten() else {
             self.0.lock().unwrap().missing = true;
             return None;
         };

@@ -1298,14 +1298,12 @@ async fn deliver_local(
     if cleanup.failed() {
         return Outcome::Failed;
     }
-    // Keep the inbound gate on the resolved reference. Actors without a watch
+    // Keep the inbound gate on the resolved reference. Actors without an ID
     // receive through the assembly's captured, admission-checked reference.
     let target = if let Some(owner) = &entry.owners.target {
-        match cleanup.call(|| owner.death_watch().map(|watch| watch.id())) {
+        match cleanup.call(|| owner.mailbox_id()) {
             Ok(Some(id)) => {
-                if cleanup.call(|| target.value().death_watch().map(|watch| watch.id()))
-                    != Ok(Some(id))
-                {
+                if cleanup.call(|| target.value().mailbox_id()) != Ok(Some(id)) {
                     return Outcome::Failed;
                 }
                 target

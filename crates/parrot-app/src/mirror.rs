@@ -147,6 +147,9 @@ fn remaining(
         .transpose()
 }
 impl ActorRef for MirroredRef {
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.target.mailbox_id()
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.target.death_watch()
     }

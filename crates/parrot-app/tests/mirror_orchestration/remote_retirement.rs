@@ -90,7 +90,14 @@ pub(super) async fn ledger_node() {
         .unwrap();
     let mut config = RemoteConfig::tcp("mirror-ledger", Some("127.0.0.1:0".parse().unwrap()));
     config.security = RemoteSecurity::InsecureDevelopment;
-    let node = RemoteActorSystem::new(config, Arc::new(Lookup(engine.clone()))).unwrap();
+    let node = RemoteActorSystem::new(
+        config,
+        Arc::new(Lookup {
+            engine: engine.clone(),
+            shadow: None,
+        }),
+    )
+    .unwrap();
     node.start().await.unwrap();
     fs::write(
         dir.join("ready.tmp"),
