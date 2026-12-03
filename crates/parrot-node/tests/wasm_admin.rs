@@ -41,6 +41,9 @@ mod mirror_path_journal;
 #[path = "wasm_admin/mirror_path_observations.rs"]
 mod mirror_path_observations;
 #[cfg(unix)]
+#[path = "wasm_admin/mirror_receipt_benchmark.rs"]
+mod mirror_receipt_benchmark;
+#[cfg(unix)]
 #[path = "wasm_admin/mirror_target_crash.rs"]
 mod mirror_target_crash;
 #[cfg(unix)]
