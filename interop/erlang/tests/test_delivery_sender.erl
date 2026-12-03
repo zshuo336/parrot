@@ -19,10 +19,12 @@ run() ->
         Mon = monitor(process,First),
         entered(Dir,11),
         1 = parrot_delivery:pending_count(S),
+        55 = parrot_delivery:pending_bytes(S),
         {error,overloaded} = Add(99,5000),
         exit(First,kill),
         receive {'DOWN',Mon,process,First,killed} -> ok end,
         until(fun() -> parrot_delivery:pending_count(S) =:= 0 end),
+        0 = parrot_delivery:pending_bytes(S),
         Parent = self(),
         spawn(fun() -> Parent ! {second,Add(3,5000)} end),
         until(fun() -> parrot_delivery:pending_count(S) =:= 1 end),
@@ -35,6 +37,7 @@ run() ->
         entered(Dir,5),
         receive {slow,{error,timeout}} -> ok after 2000 -> error(missing_timeout) end,
         until(fun() -> parrot_delivery:pending_count(S) =:= 0 end),
+        0 = parrot_delivery:pending_bytes(S),
         release(Dir,5),
         ok = Add(2,5000),
         spawn(fun() -> Parent ! {closing,Add(9,5000)} end),
@@ -47,6 +50,7 @@ run() ->
         {ok,Fresh} = parrot_delivery:open("127.0.0.1:"++Port, <<"rust.test">>, 1),
         ok = parrot_delivery:deliver_with_ack(Fresh,Path,Key,<<4>>,5000),
         ok = parrot_delivery:close(Fresh),
+        ok = full_delivery_sender:run("127.0.0.1:"++Port,Dir),
         halt(0)
     catch C:R:Stack -> io:format(standard_error,"~p:~p ~p~n",[C,R,Stack]), halt(1) end.
 

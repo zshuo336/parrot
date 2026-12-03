@@ -102,7 +102,7 @@ async fn outbound_ledger(peer: &str) {
                 gates: dir.path().into(),
                 entries: entries.clone(),
                 full_rounds: full_rounds.clone(),
-                hold_first_full: peer == "jvm.test",
+                hold_first_full: matches!(peer, "jvm.test" | "erlang.test"),
             },
             "/user/ledger",
             None,
@@ -145,6 +145,7 @@ async fn outbound_ledger(peer: &str) {
                 "parrot_tls_crl.erl",
                 "parrot_delivery.erl",
                 "tests/test_delivery_sender.erl",
+                "tests/full_delivery_sender.erl",
             ])
             .kill_on_drop(true)
             .output()
@@ -162,6 +163,7 @@ async fn outbound_ledger(peer: &str) {
             .args(["-s", "test_delivery_sender", "run", "-extra"])
             .env("PARROT_SECURITY_MODE", "mtls")
             .env("PARROT_NODE_ID", peer)
+            .env("PARROT_LEDGER_PID", std::process::id().to_string())
             .env("PARROT_TLS_CA", dir.path().join("ca.pem"))
             .env("PARROT_TLS_CERT", dir.path().join("cert.pem"))
             .env("PARROT_TLS_KEY", dir.path().join("key.pem"))
@@ -175,15 +177,10 @@ async fn outbound_ledger(peer: &str) {
         cmd
     };
     let language = peer.trim_end_matches(".test").to_ascii_uppercase();
-    let full = matches!(peer, "python.test" | "jvm.test");
-    let seconds: u64 = if full {
-        std::env::var(format!("PARROT_{language}_FULL_SECONDS"))
-            .unwrap_or_else(|_| "0".into())
-            .parse()
-            .unwrap()
-    } else {
-        0
-    };
+    let seconds: u64 = std::env::var(format!("PARROT_{language}_FULL_SECONDS"))
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .unwrap();
     assert!(seconds <= 3600);
     let result = tokio::time::timeout(
         Duration::from_secs(35 + seconds),
@@ -208,19 +205,17 @@ async fn outbound_ledger(peer: &str) {
         &[7, 11, 3, 5, 2]
     };
     assert_eq!(entries.lock().unwrap().as_slice(), expected);
-    if full {
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let prefix = format!("{language}-FULL-PASS ");
-        let line = stdout
-            .lines()
-            .find_map(|s| s.strip_prefix(&prefix))
-            .unwrap();
-        let report: serde_json::Value = serde_json::from_str(line).unwrap();
-        let rounds = u32::try_from(report["rounds"].as_u64().unwrap()).unwrap();
-        assert!(rounds >= 2);
-        assert_eq!(*full_rounds.lock().unwrap(), [rounds; 8]);
-        print!("{stdout}");
-        println!("RUST-FULL-LEDGER {:?}", *full_rounds.lock().unwrap());
-    }
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let prefix = format!("{language}-FULL-PASS ");
+    let line = stdout
+        .lines()
+        .find_map(|s| s.strip_prefix(&prefix))
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(line).unwrap();
+    let rounds = u32::try_from(report["rounds"].as_u64().unwrap()).unwrap();
+    assert!(rounds >= 2);
+    assert_eq!(*full_rounds.lock().unwrap(), [rounds; 8]);
+    print!("{stdout}");
+    println!("RUST-FULL-LEDGER {:?}", *full_rounds.lock().unwrap());
     println!("{language}-SENDER PASS ledger={expected:?}");
 }

@@ -1,3 +1,4 @@
+%% SPDX-License-Identifier: AGPL-3.0-only
 -module(test_beam_host_fixture).
 -export([parrot_init/1,parrot_service/3]).
 -define(MAGIC, 1).
@@ -26,6 +27,14 @@ parrot_service(<<"bin:erl_contract::Add#v1">>,<<N>>,#{context:=C}=S) ->
     Ledger=maps:get(ledger,S,<<>>),
     reply(N,S#{ledger=><<Ledger/binary,N>>});
 parrot_service(<<"ledger">>,_,S) -> {reply,{<<"ledger">>,maps:get(ledger,S,<<>>)},S};
+parrot_service(<<"full">>,<<Round:32/little,Lane,_/binary>>=Payload,S) when Lane < 8 ->
+    Counts=maps:get(full_rounds,S,{0,0,0,0,0,0,0,0}),
+    Round=element(Lane+1,Counts),
+    {reply,{<<"full">>,Payload},S#{full_rounds=>setelement(Lane+1,Counts,Round+1)}};
+parrot_service(<<"full-stats">>,<<>>,S) ->
+    Counts=tuple_to_list(maps:get(full_rounds,S,{0,0,0,0,0,0,0,0})),
+    Body=iolist_to_binary(json:encode([list_to_integer(os:getpid()),Counts])),
+    {reply,{<<"full-stats">>,Body},S};
 parrot_service(<<"count">>,_,#{table:=T}=S) -> [{count,N}]=ets:lookup(T,count),reply(N,S);
 parrot_service(<<"magic">>,_,S) -> reply(?MAGIC,S);
 parrot_service(<<"identity">>,_,S) -> {reply,{<<"pid">>,list_to_binary(os:getpid())},S};

@@ -13,6 +13,8 @@ use parrot_remote::{
 };
 #[path = "gateway_mtls/erlang_completion.rs"]
 mod completion;
+#[path = "gateway_mtls/deployed_full_frames.rs"]
+mod deployed_full_frames;
 mod gateway_mtls;
 use std::{
     io::{BufRead, BufReader},
@@ -245,6 +247,51 @@ async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Clie
         (frame_type::REPLY, 53, "count")
     );
     assert_eq!(count.payload.as_ref(), 1u64.to_le_bytes());
+}
+
+#[tokio::test]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
+async fn full_frames_reach_deployed_beam_component() {
+    let seconds: u64 = std::env::var("PARROT_ERLANG_INBOUND_SECONDS")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .unwrap();
+    assert!(seconds <= 3600);
+    tokio::time::timeout(Duration::from_secs(seconds + 40), async {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = Pki::new();
+        let (mut child, port) = gateway(dir.path(), &pki.node(GATEWAY), None).await;
+        let role = TopologyRole::Normal;
+        let mut admin = gateway_mtls::connect(
+            GATEWAY,
+            port,
+            &pki.node("operator.test"),
+            "operator.test",
+            role,
+        )
+        .await
+        .unwrap();
+        deploy_state(dir.path(), &mut admin).await;
+        drop(admin);
+        let mut reader =
+            gateway_mtls::connect(GATEWAY, port, &pki.node("reader.test"), "reader.test", role)
+                .await
+                .unwrap();
+        deployed_full_frames::exercise("ERLANG", &mut reader, child.id().unwrap(), seconds).await;
+        let mut admin = gateway_mtls::connect(
+            GATEWAY,
+            port,
+            &pki.node("operator.test"),
+            "operator.test",
+            role,
+        )
+        .await
+        .unwrap();
+        stop_component(&mut admin).await;
+        child.kill().await.unwrap();
+    })
+    .await
+    .expect("deployed Erlang full-frame workload exceeded deadline");
 }
 
 async fn stop_component(operator: &mut Client) {

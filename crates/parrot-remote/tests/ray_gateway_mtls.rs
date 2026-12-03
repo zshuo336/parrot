@@ -16,13 +16,13 @@ use tokio::{
     process::{Child, Command},
 };
 
+#[path = "gateway_mtls/deployed_full_frames.rs"]
+mod deployed_full_frames;
 mod gateway_mtls;
 #[path = "ordered_sessions/pki.rs"]
 mod pki;
 #[path = "gateway_mtls/ray_completion.rs"]
 mod ray_completion;
-#[path = "gateway_mtls/ray_full_frames.rs"]
-mod ray_full_frames;
 use gateway_mtls::{accept, admin, connect, forbidden, hello};
 use pki::Pki;
 
@@ -313,7 +313,7 @@ def parrot_entry(ctx):
         );
         assert_eq!(count.payload.as_ref(), 22u64.to_le_bytes());
         eprintln!("RAY-COMPLETION PASS total=22 callbacks=0");
-        ray_full_frames::exercise(&mut reader, child.id().unwrap(), seconds).await;
+        deployed_full_frames::exercise("RAY", &mut reader, child.id().unwrap(), seconds).await;
         let next_server = pki.node(NODE);
         std::fs::write(dir.path().join("PARROT_TLS_KEY"), &next_server.key_pem).unwrap();
         reload(dir.path(), &mut child, false).await;
