@@ -201,3 +201,32 @@ impl ReceiptLog {
         .map_err(|e| e.to_string())?
     }
 }
+pub(super) fn open_child(
+    parent: &std::path::Path,
+    directory: &str,
+    create: bool,
+) -> Result<crate::durable::Wal, String> {
+    let dir = parent.join(directory);
+    if create {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        std::fs::File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        || (!create && !dir.join(".parrot-wal.lock").is_file())
+    {
+        return Err(format!("expected an existing {directory} journal"));
+    }
+    crate::durable::Wal::open(&dir)
+}

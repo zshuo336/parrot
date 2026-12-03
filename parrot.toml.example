@@ -66,6 +66,8 @@
 # 跨节点和同节点的目标均保存投递意图、邮箱接纳及原邮箱排空证明。业务提交结果需另查业务账本。
 # 节点停止后可用 parrot-app inspect-mirror-target --directory <目录> --scope <文件.json> 核对。
 # 加 --source-directory <原源端目录> 可查询两端同一笔投递的记录。
+# 普通路径镜像可在源节点停止后用 inspect-mirror-path 查询逐笔派发和源端取得的回执。
+# 范围文件和邮箱身份的读取方法见 docs/CONFIGURATION_INPUT.md。
 #mirror_receipt_dir = "/var/lib/parrot/mirror-receipts"
 # 监听地址 host:port
 #bind = "0.0.0.0:9801"

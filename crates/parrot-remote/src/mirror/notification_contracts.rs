@@ -362,6 +362,7 @@ fn detached(registry: &WireMirrorRegistry) -> (WireMirrorHandle, mpsc::Receiver<
         source_session: None,
         instance: None,
         path_mailboxes: Default::default(),
+        path_stream: None,
         track_remote_mailbox: false,
         policy: policy("/source").0,
         admission: Mutex::new(Admission {

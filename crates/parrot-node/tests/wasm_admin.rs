@@ -38,6 +38,9 @@ mod mirror_ledger;
 #[path = "wasm_admin/mirror_path_journal.rs"]
 mod mirror_path_journal;
 #[cfg(unix)]
+#[path = "wasm_admin/mirror_path_observations.rs"]
+mod mirror_path_observations;
+#[cfg(unix)]
 #[path = "wasm_admin/mirror_target_crash.rs"]
 mod mirror_target_crash;
 #[cfg(unix)]

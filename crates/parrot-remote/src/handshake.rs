@@ -34,6 +34,7 @@ pub mod tlv_tag {
     pub const LEGACY_MIRROR_CONFIRMATION: u8 = 16;
     pub const TELL_WINDOW: u8 = 17;
     pub const PATH_SHADOW_DRAIN: u8 = 18;
+    pub const PATH_MAILBOX_ID: u8 = 19;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -320,7 +321,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::PATH_SHADOW_DRAIN as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::PATH_MAILBOX_ID as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -394,12 +395,16 @@ pub(crate) fn offer_legacy_mirror_confirmation(buf: &mut BytesMut) {
 pub(crate) fn offer_path_shadow_drain(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::PATH_SHADOW_DRAIN, 1, 0, 1]);
 }
+pub(crate) fn offer_path_mailbox_id(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::PATH_MAILBOX_ID, 1, 0, 1]);
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Extensions {
     pub tell_window: Option<crate::transport::tell_window::Limits>,
     pub legacy_mirror_confirmation: bool,
     pub path_shadow_drain: bool,
+    pub path_mailbox_id: bool,
     pub instance_shadow: bool,
     pub component_receipts: bool,
     pub actor_origin: bool,
@@ -416,6 +421,7 @@ impl Extensions {
             instance_shadow: version_one(tlvs, tlv_tag::INSTANCE_SHADOW)?,
             legacy_mirror_confirmation: version_one(tlvs, tlv_tag::LEGACY_MIRROR_CONFIRMATION)?,
             path_shadow_drain: version_one(tlvs, tlv_tag::PATH_SHADOW_DRAIN)?,
+            path_mailbox_id: version_one(tlvs, tlv_tag::PATH_MAILBOX_ID)?,
             actor_origin: actor_origin(tlvs)?,
             direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
             replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,

@@ -276,6 +276,7 @@ struct Entry {
     instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
     path_mailboxes: path_mailboxes::PathMailboxes,
+    path_stream: Option<crate::mirror_control::path_journal::PathStream>,
     track_remote_mailbox: bool,
     options: WireMirrorOptions,
     sender: mpsc::Sender<Job>,
@@ -516,6 +517,9 @@ impl WireMirrorGroup {
                 {
                     return Err("legacy mirror lacks an exact remote path mailbox receipt".into());
                 }
+                if let Some(stream) = &entry.path_stream {
+                    stream.drained().await?;
+                }
             }
         }
         Ok(())
@@ -587,6 +591,7 @@ struct RegistryState {
     entries: BTreeMap<String, Arc<Entry>>,
 }
 pub(crate) struct WireMirrorRegistry {
+    pub(crate) path_journal: Option<Arc<crate::mirror_control::path_journal::PathJournal>>,
     state: Arc<Mutex<RegistryState>>,
     enabled: Arc<AtomicBool>,
     workers: Arc<Semaphore>,
@@ -606,6 +611,7 @@ impl WireMirrorRegistry {
             tasks: TaskTracker::new(),
             local: Arc::downgrade(local),
             remote: Mutex::new(Weak::new()),
+            path_journal: None,
         }
     }
     pub(crate) fn attach_remote(&self, system: Weak<crate::RemoteActorSystem>) {
@@ -703,6 +709,17 @@ impl WireMirrorRegistry {
             && instance.is_none()
             && remote_shadow(&policy.shadow_path).is_some();
         let entry = Arc::new(Entry {
+            path_stream: source_session
+                .filter(|_| instance.is_none())
+                .zip(self.path_journal.as_ref())
+                .map(|(session, journal)| {
+                    crate::mirror_control::path_journal::PathStream::new(
+                        journal.clone(),
+                        session,
+                        &policy.source_prefix,
+                        &policy.shadow_path,
+                    )
+                }),
             instance,
             source_session,
             track_remote_mailbox,
@@ -1053,6 +1070,20 @@ async fn deliver(
     cleanup: &Cleanup,
 ) -> Outcome {
     let path = &entry.policy.shadow_path;
+    let path_attempt = if let Some(stream) = &entry.path_stream {
+        let Some(system) = remote.upgrade() else {
+            return Outcome::Failed;
+        };
+        let cid = system.callbacks.next_cid();
+        drop(system);
+        if let Err(error) = stream.dispatch(cid, &job.type_key, &job.payload).await {
+            tracing::warn!(%error, cid, "mirror path dispatch could not be persisted");
+            return Outcome::Failed;
+        }
+        Some((stream, cid))
+    } else {
+        None
+    };
     if entry.instance.is_some() || remote_shadow(path).is_some() {
         let Some(system) = remote.upgrade() else {
             return Outcome::Failed;
@@ -1109,7 +1140,7 @@ async fn deliver(
                     return Outcome::Failed;
                 }
             }
-            let result = deliver_local(local, entry, job, cleanup, Some(address)).await;
+            let result = deliver_local(local, entry, job, cleanup, Some(address), None).await;
             if let (Outcome::Delivered, Some(((scope, cid), journal))) = (&result, receipt) {
                 if let Err(error) = journal.admit(scope, *cid).await {
                     tracing::warn!(%error, cid, "local mirror admission could not be persisted");
@@ -1137,13 +1168,21 @@ async fn deliver(
                 job.deadline,
                 slot,
                 entry.track_remote_mailbox,
-                dispatch.map(|(_, cid)| cid),
+                dispatch
+                    .map(|(_, cid)| cid)
+                    .or_else(|| path_attempt.map(|(_, cid)| cid)),
             )
             .await;
         return match result {
-            Ok(drained) => {
+            Ok((drained, mailbox)) => {
                 if entry.track_remote_mailbox && !drained {
                     entry.admission.lock().unwrap().unconfirmed_remote_path = true;
+                }
+                if let Some((stream, cid)) = path_attempt {
+                    if let Err(error) = stream.admission(cid, drained, mailbox).await {
+                        tracing::warn!(%error, cid, "mirror path reply could not be persisted");
+                        return Outcome::Failed;
+                    }
                 }
                 Outcome::Delivered
             }
@@ -1153,7 +1192,14 @@ async fn deliver(
             }
         };
     }
-    deliver_local(local, entry, job, cleanup, None).await
+    let result = deliver_local(local, entry, job, cleanup, None, path_attempt).await;
+    if let (Outcome::Delivered, Some((stream, cid))) = (&result, path_attempt) {
+        if let Err(error) = stream.admission(cid, false, None).await {
+            tracing::warn!(%error, cid, "local path admission could not be persisted");
+            return Outcome::Failed;
+        }
+    }
+    result
 }
 
 async fn deliver_local(
@@ -1162,6 +1208,7 @@ async fn deliver_local(
     job: &Job,
     cleanup: &Cleanup,
     instance: Option<&ComponentAddress>,
+    path_attempt: Option<(&crate::mirror_control::path_journal::PathStream, u64)>,
 ) -> Outcome {
     let path = instance.map_or(entry.policy.shadow_path.as_str(), |a| a.path.as_str());
     let Some(local) = local.upgrade() else {
@@ -1207,9 +1254,16 @@ async fn deliver_local(
         return outcome;
     }
     if instance.is_none() {
-        entry
-            .path_mailboxes
-            .capture(local.value().as_ref(), path, target.value().as_ref());
+        let mailbox =
+            entry
+                .path_mailboxes
+                .capture(local.value().as_ref(), path, target.value().as_ref());
+        if let (Some((stream, cid)), Some(mailbox)) = (path_attempt, mailbox) {
+            if let Err(error) = stream.resolved(cid, mailbox).await {
+                tracing::warn!(%error, cid, "local path mailbox identity could not be persisted");
+                return Outcome::Failed;
+            }
+        }
         if let Some(outcome) = entry.interruption(job.deadline) {
             return outcome;
         }

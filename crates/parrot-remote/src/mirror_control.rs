@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub mod path_journal;
 mod receipts;
 pub(crate) mod target;
 pub mod target_journal;

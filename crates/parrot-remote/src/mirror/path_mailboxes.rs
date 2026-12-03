@@ -20,10 +20,12 @@ pub(super) struct PathMailboxes(Mutex<State>);
 impl PathMailboxes {
     // Only this policy's worker captures. A cancelled confirmation rejoins
     // the same shared futures after the policy's admissions have drained.
-    pub(super) fn capture(&self, lookup: &dyn LocalLookup, path: &str, target: &dyn ActorRef) {
-        if self.0.lock().unwrap().missing {
-            return;
-        }
+    pub(super) fn capture(
+        &self,
+        lookup: &dyn LocalLookup,
+        path: &str,
+        target: &dyn ActorRef,
+    ) -> Option<Uuid> {
         let cleanup = Cleanup::default();
         let Some(id) = cleanup
             .call(|| target.death_watch().map(|w| w.id()))
@@ -31,16 +33,16 @@ impl PathMailboxes {
             .flatten()
         else {
             self.0.lock().unwrap().missing = true;
-            return;
+            return None;
         };
         {
             let mut state = self.0.lock().unwrap();
-            if state.receipts.contains_key(&id) {
-                return;
+            if state.missing || state.receipts.contains_key(&id) {
+                return Some(id);
             }
             if state.receipts.len() >= 64 {
                 state.missing = true;
-                return;
+                return Some(id);
             }
         }
         let receipt = cleanup.call(|| lookup.mirror_path_mailbox_receipt(path, target));
@@ -50,6 +52,7 @@ impl PathMailboxes {
         } else {
             state.missing = true;
         }
+        Some(id)
     }
 
     pub(super) async fn wait(&self) -> Result<(), String> {

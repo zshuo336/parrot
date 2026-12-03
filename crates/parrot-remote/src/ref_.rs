@@ -496,7 +496,7 @@ impl RemoteActorRef {
         slot: Option<crate::mirror_control::MirrorSessionId>,
         request_path_drain: bool,
         dispatch_cid: Option<u64>,
-    ) -> ActorResult<bool> {
+    ) -> ActorResult<(bool, Option<uuid::Uuid>)> {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
             .filter(|d| !d.is_zero())
@@ -546,7 +546,12 @@ impl RemoteActorRef {
             },
         )
         .await
-        .map(|key| key == crate::frame::MIRROR_PATH_DRAINED_KEY)
+        .map(|(key, bytes)| {
+            (
+                key == crate::frame::MIRROR_PATH_DRAINED_KEY,
+                uuid::Uuid::from_slice(&bytes).ok(),
+            )
+        })
     }
 
     pub(crate) async fn deliver_durable_before(
@@ -584,7 +589,7 @@ impl RemoteActorRef {
         payload: bytes::Bytes,
         deadline: tokio::time::Instant,
         receipt: ReceiptExpectation<'_>,
-    ) -> ActorResult<String> {
+    ) -> ActorResult<(String, bytes::Bytes)> {
         if tokio::time::Instant::now() >= deadline {
             return Err(ActorError::Timeout);
         }
@@ -668,7 +673,11 @@ impl RemoteActorRef {
             waiting.finish(reply.is_ok());
             match reply? {
                 ReplyPayload::Ok(bytes, key)
-                    if bytes.as_ref() == receipt.payload
+                    if (bytes.as_ref() == receipt.payload
+                        || (negotiated_drain
+                            && sender.path_mailbox_id
+                            && key == crate::frame::MIRROR_PATH_DRAINED_KEY
+                            && bytes.len() == 16))
                         && if request_drain {
                             key == crate::frame::MIRROR_ADMISSION_KEY
                                 || (negotiated_drain
@@ -677,7 +686,7 @@ impl RemoteActorRef {
                             key == receipt.key
                         } =>
                 {
-                    Ok(key)
+                    Ok((key, bytes))
                 }
                 ReplyPayload::Ok(_, _) => {
                     Err(ErrCode::ProtocolViolation

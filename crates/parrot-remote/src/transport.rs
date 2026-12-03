@@ -60,6 +60,7 @@ pub struct FrameSender {
     pub(crate) instance_shadow: bool,
     pub(crate) legacy_mirror_confirmation: bool,
     pub(crate) path_shadow_drain: bool,
+    pub(crate) path_mailbox_id: bool,
     pub(crate) prefix_routes: Option<Arc<crate::system::prefix_routes::PeerRoutes>>,
     /// Immutable bound negotiated by this connection, shared by sender clones.
     max_frame_len: u32,
@@ -133,6 +134,7 @@ impl FrameSender {
             instance_shadow: false,
             legacy_mirror_confirmation: false,
             path_shadow_drain: false,
+            path_mailbox_id: false,
             prefix_routes: None,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
@@ -943,6 +945,7 @@ where
                 if path_receipts {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
                     crate::handshake::offer_path_shadow_drain(&mut body);
+                    crate::handshake::offer_path_mailbox_id(&mut body);
                 }
                 if local_routes {
                     crate::handshake::offer_prefix_routes(&mut body);
@@ -1054,6 +1057,9 @@ where
                 }
                 if extensions.path_shadow_drain && path_receipts {
                     crate::handshake::offer_path_shadow_drain(&mut body);
+                    if extensions.path_mailbox_id {
+                        crate::handshake::offer_path_mailbox_id(&mut body);
+                    }
                 }
                 if local_routes
                     && extensions.prefix_routes
@@ -1097,6 +1103,7 @@ where
             extensions.instance_shadow && mtls && owner.is_some(),
             extensions.legacy_mirror_confirmation && path_receipts,
             extensions.path_shadow_drain && path_receipts,
+            extensions.path_shadow_drain && extensions.path_mailbox_id && path_receipts,
             extensions.replicas,
             prefix_routes,
         ))
@@ -1112,6 +1119,7 @@ where
         instance_shadow,
         legacy_mirror_confirmation,
         path_shadow_drain,
+        path_mailbox_id,
         peer_replicas,
         prefix_routes,
     ) = tokio::select! {
@@ -1158,6 +1166,7 @@ where
     back_sender.instance_shadow = instance_shadow;
     back_sender.legacy_mirror_confirmation = legacy_mirror_confirmation;
     back_sender.path_shadow_drain = path_shadow_drain;
+    back_sender.path_mailbox_id = path_mailbox_id;
     back_sender.prefix_routes = prefix_routes.then(Default::default);
     back_sender.peer_role = peer_role;
     if let Some(replicas) = peer_replicas {

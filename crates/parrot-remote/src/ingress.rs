@@ -733,6 +733,10 @@ impl Ingress {
         directory: Option<&std::path::Path>,
     ) -> Result<Self, crate::RemoteError> {
         if let Some(directory) = directory {
+            self.mirrors.path_journal = Some(Arc::new(
+                crate::mirror_control::path_journal::PathJournal::open(node, directory)
+                    .map_err(crate::RemoteError::Transport)?,
+            ));
             self.mirror_control
                 .open_receipts(node, directory)
                 .map_err(crate::RemoteError::Transport)?;
@@ -2480,6 +2484,11 @@ impl Ingress {
                 } else {
                     None
                 };
+                let mailbox_id = if mailbox.is_some() && back.path_mailbox_id {
+                    target.death_watch().map(|watch| watch.id())
+                } else {
+                    None
+                };
                 if let Err(error) = check() {
                     return Box::pin(async move { Err(error) });
                 }
@@ -2514,7 +2523,7 @@ impl Ingress {
                             .await
                             .map_err(parrot_api::errors::ActorError::InternalError)?;
                     }
-                    Ok(Box::new(drained) as parrot_api::types::BoxedMessage)
+                    Ok(Box::new((drained, mailbox_id)) as parrot_api::types::BoxedMessage)
                 })
                     as parrot_api::types::BoxedFuture<
                         '_,
@@ -2544,14 +2553,22 @@ impl Ingress {
             Ok(Ok(reply)) => {
                 let mut reply = cleanup.owned(reply);
                 let response = if shadow {
+                    let (drained, mailbox) = reply
+                        .value()
+                        .downcast_ref::<(bool, Option<uuid::Uuid>)>()
+                        .copied()
+                        .unwrap_or_default();
                     let key = if frame.header.flags & crate::frame::flags::PATH_SHADOW_DRAIN != 0
-                        && reply.value().downcast_ref::<bool>() == Some(&true)
+                        && drained
                     {
                         crate::frame::MIRROR_PATH_DRAINED_KEY
                     } else {
                         crate::frame::MIRROR_ADMISSION_KEY
                     };
-                    Frame::reply(cid, "", key, bytes::Bytes::new())
+                    let data = mailbox
+                        .map(|id| bytes::Bytes::copy_from_slice(id.as_bytes()))
+                        .unwrap_or_default();
+                    Frame::reply(cid, "", key, data)
                 } else if completion {
                     Frame::tell_completed(cid)
                 } else {

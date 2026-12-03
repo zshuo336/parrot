@@ -42,14 +42,25 @@ fn reconcile(
     result
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Target,
+    Dispatch,
+    Path,
+}
+
 pub(super) async fn execute(
     mut args: impl Iterator<Item = OsString>,
-    dispatch_only: bool,
+    mode: Mode,
 ) -> Result<(), Error> {
-    let usage = if dispatch_only {
-        "parrot-app inspect-mirror-dispatch --directory <source-directory> --scope <json-file>"
-    } else {
-        USAGE
+    let usage = match mode {
+        Mode::Target => USAGE,
+        Mode::Dispatch => {
+            "parrot-app inspect-mirror-dispatch --directory <source-directory> --scope <json-file>"
+        }
+        Mode::Path => {
+            "parrot-app inspect-mirror-path --directory <source-directory> --scope <json-file>"
+        }
     };
     let (mut directory, mut scope, mut source_directory) = (None, None, None);
     while let Some(arg) = args.next() {
@@ -58,7 +69,7 @@ pub(super) async fn execute(
                 directory = Some(next_path(&mut args, "--directory")?)
             }
             Some("--scope") if scope.is_none() => scope = Some(next_path(&mut args, "--scope")?),
-            Some("--source-directory") if !dispatch_only && source_directory.is_none() => {
+            Some("--source-directory") if mode == Mode::Target && source_directory.is_none() => {
                 source_directory = Some(next_path(&mut args, "--source-directory")?)
             }
             _ => return Err(usage.into()),
@@ -74,8 +85,13 @@ pub(super) async fn execute(
         if bytes.len() > 65536 {
             return Err("mirror scope exceeds 64 KiB".into());
         }
+        if mode == Mode::Path {
+            let scope = serde_json::from_slice(&bytes)?;
+            let groups = parrot_remote::mirror_control::path_journal::inspect_path(&directory, &scope)?;
+            return Ok(serde_json::json!({"scope":scope, "groups":groups}));
+        }
         let Scope { slot, target } = serde_json::from_slice(&bytes)?;
-        if dispatch_only {
+        if mode == Mode::Dispatch {
             let dispatches = inspect_dispatch(&directory, slot, target.clone())?;
             return Ok(serde_json::json!({"slot":slot, "target":target, "dispatches":dispatches}));
         }

@@ -133,29 +133,7 @@ impl TargetJournal {
     }
     fn open_for(node: &str, parent: &Path, create: bool, side: Side) -> Result<Self, String> {
         let (directory, record_key, path) = side.format();
-        let dir = parent.join(directory);
-        if create {
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.to_string()),
-            }
-            std::fs::File::open(parent)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| e.to_string())?;
-        }
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
-            || (!create && !dir.join(".parrot-wal.lock").is_file())
-        {
-            return Err(format!("expected an existing {directory} journal"));
-        }
-        let wal = Wal::open(&dir)?;
+        let wal = super::receipts::open_child(parent, directory, create)?;
         let mut index = BTreeMap::<Scope, TargetInspection>::new();
         for (seq, r) in (1u64..).zip(wal.records_in_append_order()?) {
             let (scope, change): (Scope, Change) =
