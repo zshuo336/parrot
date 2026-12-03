@@ -8,7 +8,7 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test tests/*.test.mjs",
+    "test": "npm run build && node scripts/run-tests.mjs",
     "bundle": "esbuild src/index.ts --bundle --minify --format=esm --outfile=dist/parrot-lite.bundle.js",
     "gate:size": "node scripts/size-gate.mjs",
     "test:crawler": "npm run build && node --test tests/integration/crawler_client.test.mjs",

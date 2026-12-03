@@ -21,7 +21,7 @@ function decode(bytes) { const d=new FrameDecoder();d.feed(bytes);return d.nextF
 async function until(predicate, ms=2000) { const end=Date.now()+ms; while(!predicate()) { if(Date.now()>end) throw new Error('fixture event missing'); await delay(2); } }
 function fixture(options={}) {
   const sockets=[];
-  const connecting=ParrotLite.connect({url:'ws://fixture',nodeId:'client',connectTimeoutMs:100,reconnectDelayMs:10,
+  const connecting=ParrotLite.connect({url:'ws://fixture',nodeId:'client',reconnectDelayMs:10,
     ...options,wsFactory:()=>{ const ws=socket();sockets.push(ws);queueMicrotask(()=>ws.open());return ws; }});
   // Rejections are observed immediately even before the test awaits the result.
   connecting.catch(()=>{});
@@ -323,7 +323,10 @@ test('explicit bin stack advertises only bin and survives actual socket replacem
       await until(()=>f.sockets[generation]?.sent.length);
       const ws=f.sockets[generation];
       const fields=new Map(parseTlv(decode(ws.sent[0]).payload));
-      assert.equal(Buffer.from(fields.get(4)).readUInt32LE(),1);
+      const capabilities = Buffer.from(fields.get(4)).readUInt32LE();
+      assert.equal(capabilities & 3, 1, 'bin is the only advertised payload codec');
+      assert.equal(capabilities & 0x100, 0x100, 'handler completion supported');
+      assert.equal(capabilities & 0x200, 0, 'no local durable inbox');
       ws.deliver(ack(codecAck(3,'bin')));
       if(generation===0)node=await f.connecting;
       ws.onSend=frame=>{if(frame.ft===FT.ASK)ws.deliver(buildFrame(FT.REPLY,frame.cid,'','',Buffer.from([255])));};
@@ -343,6 +346,71 @@ test('legacy omitted ACK choice is bin and requires explicit bin admission',asyn
   const f=fixture({codec:'bin'});let node;
   try {await until(()=>f.sockets[0]?.sent.length);f.sockets[0].deliver(ack(codecAck(1,undefined)));node=await f.connecting;}
   finally{node?.close();for(const ws of f.sockets)ws.close();}
+});
+
+test('legacy peer rejects completion and durable sends before writing a frame', async () => {
+  const {node, sockets} = await ready();
+  try {
+    const writes = sockets[0].sent.length;
+    await assert.rejects(node.tellWithAck('/user/x', 'pb:k', empty), /lacks TELL completion/);
+    await assert.rejects(node.tellDurable({receiver:'peer', session:'s', sequence:1n}, '/user/x', 'pb:k', empty),
+      /lacks durable delivery/);
+    assert.equal(sockets[0].sent.length, writes);
+  } finally { node.close(); }
+});
+
+test('TELL completion follows handler settlement and reports handler failures', async () => {
+  const {node, sockets} = await ready();
+  const ws = sockets[0];
+  let release;
+  try {
+    node.spawn('x', {onTell: () => new Promise(resolve => { release = resolve; })});
+    ws.deliver(buildFrame(FT.TELL, 6n, '/user/x', 'pb:k', empty, 0x10));
+    await until(() => release);
+    assert.equal(ws.sent.map(decode).some(frame => frame.cid === 6n && frame.ft === FT.REPLY), false);
+    release();
+    await turn();
+    const completed = decode(ws.sent.at(-1));
+    assert.deepEqual([completed.ft, completed.cid, completed.typeKey, completed.payload.length],
+      [FT.REPLY, 6n, 'parrot:completion#v1', 0]);
+    node.spawn('broken', {onTell: async () => { throw new Error('handler failed'); }});
+    ws.deliver(buildFrame(FT.TELL, 7n, '/user/broken', 'pb:k', empty, 0x10));
+    await turn();
+    const error = decode(ws.sent.at(-1));
+    assert.deepEqual([error.ft, error.cid], [FT.REPLY_ERR, 7n]);
+  } finally { release?.(); node.close(); }
+});
+
+test('TELL senders validate the receipt type, body and durable sequence', async () => {
+  const f = fixture();
+  await until(() => f.sockets[0]?.sent.length);
+  const ws = f.sockets[0];
+  ws.deliver(ack(codecAck(0x302, 'pb')));
+  const node = await f.connecting;
+  try {
+    const completion = 'parrot:completion#v1';
+    const durable = 'parrot:durable-completed#v1';
+    const seq = Buffer.alloc(8);
+    seq.writeBigUInt64LE(2n);
+    const answer = (key, body) => {
+      ws.onSend = frame => ws.deliver(buildFrame(FT.REPLY, frame.cid, '', key, body));
+    };
+    const tell = () => node.tellWithAck('/user/x', 'pb:k', empty);
+    const retry = () => node.tellDurable({receiver:'peer', session:'s', sequence:2n}, '/user/x', 'pb:k', empty);
+    answer(durable, empty);
+    await assert.rejects(tell(), /invalid TELL receipt/);
+    answer(completion, Uint8Array.of(1));
+    await assert.rejects(tell(), /invalid TELL receipt/);
+    answer(completion, empty);
+    await tell();
+    await assert.rejects(retry(), /invalid TELL receipt/);
+    answer(durable, empty);
+    await assert.rejects(retry(), /invalid TELL receipt/);
+    answer(durable, Buffer.alloc(8));
+    await assert.rejects(retry(), /invalid TELL receipt/);
+    answer(durable, seq);
+    await retry();
+  } finally { node.close(); }
 });
 test('invalid runtime codec options are rejected before any dial',async()=>{
   for(const codec of ['json','',null,0,{},Object.create(null)]) {

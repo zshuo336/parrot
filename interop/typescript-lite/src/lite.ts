@@ -3,6 +3,8 @@ import {
   WireCodec, Frame, FrameDecoder, FT, MAX_FRAME_LEN, DEFAULT_HANDSHAKE_FRAME_LEN, buildFrame, handshakeBody,
   decodeHandshakeAck, newCid, splitReplyTo, withReplyToPrefix,
   decodeErrPayload, encodeErrPayload, ErrCode, validateIdentity,
+  DurableDelivery, durableEnvelope, TELL_ACK, TELL_COMPLETION, DURABLE_DELIVERY,
+  COMPLETION_KEY, DURABLE_KEY, DURABLE_RECEIPT_KEY,
 } from "./wire.js";
 
 export interface ParrotLiteOptions {
@@ -43,6 +45,7 @@ interface Connection {
   decoder: FrameDecoder;
   phase: "connecting" | "handshake" | "ready" | "closed";
   peerLimit: number;
+  peerCapabilities: number;
   deadline: number;
   timer?: ReturnType<typeof setTimeout>;
   resolve: () => void;
@@ -51,7 +54,7 @@ interface Connection {
 }
 interface Pending {
   connection: Connection;
-  resolve: (bytes: Uint8Array) => void;
+  resolve: (reply: Frame) => void;
   reject: (error: Error) => void;
 }
 function asError(error: unknown): Error {
@@ -103,7 +106,7 @@ export class ParrotLite {
       throw new Error("custom TLS credentials require a tls:// URL");
     }
     this.codec = opts.codec === undefined ? "pb" : opts.codec;
-    this.hello = handshakeBody(opts.nodeId, this.codec);
+    this.hello = handshakeBody(opts.nodeId, this.codec, TELL_COMPLETION);
     this.connectTimeoutMs = positive(opts.connectTimeoutMs, 5000, "connect timeout");
     this.reconnectDelayMs = positive(opts.reconnectDelayMs, 1000, "reconnect delay");
     if (this.reconnectDelayMs > 30000) throw new Error("reconnect delay exceeds 30 seconds");
@@ -124,7 +127,7 @@ export class ParrotLite {
   private dial(): Promise<void> {
     if (this.closed) return Promise.reject(new Error("closed"));
     const c: Connection = {
-      decoder: new FrameDecoder(MAX_FRAME_LEN), phase: "connecting", peerLimit: MAX_FRAME_LEN,
+      decoder: new FrameDecoder(MAX_FRAME_LEN), phase: "connecting", peerLimit: MAX_FRAME_LEN, peerCapabilities: 0,
       deadline: now() + this.connectTimeoutMs, resolve: () => {}, reject: () => {}, abort: new AbortController(),
     };
     const result = new Promise<void>((resolve, reject) => { c.resolve = resolve; c.reject = reject; });
@@ -239,6 +242,7 @@ export class ParrotLite {
       const ack = decodeHandshakeAck(f.payload, this.codec);
       if (this.opts.tls && ack.nodeId !== this.opts.tls.serverName) throw new Error("unexpected Parrot ACK identity");
       c.peerLimit = Math.min(DEFAULT_HANDSHAKE_FRAME_LEN, ack.maxFrameLen);
+      c.peerCapabilities = ack.capabilities;
       c.decoder.setMaxFrameLen(c.peerLimit);
       c.phase = "ready";
       // Restore registration before publishing readiness, exactly once for this
@@ -256,13 +260,15 @@ export class ParrotLite {
       return;
     }
     if (f.ft === 0x24 || f.ft === FT.SYSTEM_EVENT) return;
-    if (![FT.ASK,FT.TELL,FT.REPLY,FT.REPLY_ERR].some(type => type === f.ft) || (f.flags & ~10) || f.typeKey === "parrot:durable#v1")
+    const receiptRequested = f.ft === FT.TELL && (f.flags & TELL_ACK) !== 0;
+    if (![FT.ASK,FT.TELL,FT.REPLY,FT.REPLY_ERR].some(type => type === f.ft) ||
+        (f.flags & ~(receiptRequested ? 10 | TELL_ACK : 10)) || f.typeKey === DURABLE_KEY)
       throw new Error("unsupported execution envelope");
     if (f.ft === FT.REPLY || f.ft === FT.REPLY_ERR) {
       const error = f.ft === FT.REPLY_ERR ? decodeErrPayload(f.payload) : undefined;
       const p = this.pending.get(f.cid);
       if (p?.connection === c) {
-        if (error) p.reject(new Error(`remote err ${error.code}: ${error.detail}`)); else p.resolve(f.payload);
+        if (error) p.reject(new Error(`remote err ${error.code}: ${error.detail}`)); else p.resolve(f);
       }
       return;
     }
@@ -272,21 +278,24 @@ export class ParrotLite {
     if (path.startsWith("parrot://")) {
       const prefix = `parrot://${this.opts.nodeId}/`;
       if (!path.startsWith(prefix)) {
-        if (f.ft === FT.ASK) this.replyError(c, f, ErrCode.RouteUnreachable, "wrong destination node");
+        if (f.ft === FT.ASK || receiptRequested) this.replyError(c, f, ErrCode.RouteUnreachable, "wrong destination node");
         return;
       }
       path = "/" + path.slice(prefix.length);
     }
     const actor = this.actors.get(path) ?? this.actors.get(path.replace(/^\/(?:lite\/)?user\//, ""));
     if (this.activeHandlers >= this.maxHandlers) {
-      if (f.ft === FT.ASK) this.replyError(c, f, ErrCode.Overloaded, "handler limit reached");
+      if (f.ft === FT.ASK || receiptRequested) this.replyError(c, f, ErrCode.Overloaded, "handler limit reached");
       else throw new Error("handler limit reached");
       return;
     }
     if (f.ft === FT.ASK && !actor?.onAsk) {
       this.replyError(c, f, actor ? ErrCode.NotRemotable : ErrCode.ActorNotFound, "no ASK handler"); return;
     }
-    if (f.ft === FT.TELL && !actor?.onTell) return;
+    if (f.ft === FT.TELL && !actor?.onTell) {
+      if (receiptRequested) this.replyError(c, f, actor ? ErrCode.NotRemotable : ErrCode.ActorNotFound, "no TELL handler");
+      return;
+    }
     ++this.activeHandlers;
     void (async () => {
       try {
@@ -294,11 +303,15 @@ export class ParrotLite {
         if (f.ft === FT.ASK) {
           const bytes = await actor!.onAsk!(f.typeKey, request!.payload, context);
           if (this.live(c)) this.send(c, buildFrame(FT.REPLY, f.cid, "", f.typeKey, bytes, 0, 0, 8, 0, c.peerLimit));
-        } else await actor!.onTell!(f.typeKey, f.payload, context);
+        } else {
+          await actor!.onTell!(f.typeKey, f.payload, context);
+          if (receiptRequested && this.live(c))
+            this.send(c, buildFrame(FT.REPLY, f.cid, "", COMPLETION_KEY, new Uint8Array(), 0, 0, 8, 0, c.peerLimit));
+        }
       } catch (error) {
         if (this.live(c)) {
           try {
-            if (f.ft === FT.ASK) this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message);
+            if (f.ft === FT.ASK || receiptRequested) this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message);
             else this.retire(c, asError(error));
           } catch (failure) { this.retire(c, asError(failure)); }
         }
@@ -347,13 +360,36 @@ export class ParrotLite {
     if (!exists) this.registrations.push({ key, path });
   }
   async ask(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000): Promise<Uint8Array> {
-    positive(timeoutMs, 5000, "ASK timeout");
+    return this.request(timeoutMs, "ask", (c, cid) => buildFrame(FT.ASK, cid, path, typeKey,
+      withReplyToPrefix(`${this.opts.nodeId}/lite`, payload), 0, 0, 8, 0, c.peerLimit));
+  }
+  async tellWithAck(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000): Promise<void> {
+    await this.request(timeoutMs, "tell", (c, cid) => {
+      if (!(c.peerCapabilities & TELL_COMPLETION)) throw new Error("peer lacks TELL completion");
+      return buildFrame(FT.TELL, cid, path, typeKey, payload, TELL_ACK, 0, 8, 0, c.peerLimit);
+    }, reply => reply.typeKey === COMPLETION_KEY && reply.payload.length === 0);
+  }
+  /** One attempt using a caller-persisted identity. Retry the identical delivery after an ambiguous result. */
+  async tellDurable(id: DurableDelivery, path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000): Promise<void> {
+    const sequence = id.sequence;
+    await this.request(timeoutMs, "durable tell", (c, cid) => {
+      const required = TELL_COMPLETION | DURABLE_DELIVERY;
+      if ((c.peerCapabilities & required) !== required) throw new Error("peer lacks durable delivery");
+      const body = durableEnvelope(this.opts.nodeId, id, path, typeKey, payload, c.peerLimit);
+      return buildFrame(FT.TELL, cid, `parrot://${id.receiver}${path}`, DURABLE_KEY, body, TELL_ACK, 0, 8, 0, c.peerLimit);
+    }, reply => reply.typeKey === DURABLE_RECEIPT_KEY && reply.payload.length === 8 &&
+      new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true) === sequence);
+  }
+  private request(timeoutMs: number, operation: string, encode: (c: Connection, cid: bigint) => Uint8Array,
+                  receipt?: (reply: Frame) => boolean): Promise<Uint8Array> {
+    positive(timeoutMs, 5000, operation + " timeout");
     const deadline = now() + timeoutMs;
     const c = this.ready();
     if (this.pending.size >= this.maxPending) throw new Error("pending limit reached");
     const cid = newCid();
-    const frame = buildFrame(FT.ASK, cid, path, typeKey, withReplyToPrefix(`${this.opts.nodeId}/lite`, payload), 0, 0, 8, 0, c.peerLimit);
-    if (now() >= deadline) throw new Error("ask timeout");
+    const frame = encode(c, cid);
+    const timeout = () => new Error(operation + " timeout");
+    if (now() >= deadline) throw timeout();
     const charge = frame.length;
     if (charge > this.maxPendingBytes - this.pendingBytes) throw new Error("pending byte limit reached");
     return new Promise<Uint8Array>((resolve, reject) => {
@@ -362,8 +398,12 @@ export class ParrotLite {
         this.pending.delete(cid); this.pendingBytes -= charge; clearTimeout(timer);
         if (error) reject(error); else resolve(reply!);
       };
-      const p: Pending = { connection: c, resolve: bytes => now() >= deadline ? finish(new Error("ask timeout")) : finish(undefined, bytes), reject: error => finish(error) };
-      const timer = setTimeout(() => finish(new Error("ask timeout")), Math.max(1, deadline - now()));
+      const p: Pending = { connection: c, resolve: reply => {
+        if (now() >= deadline) finish(timeout());
+        else if (receipt && !receipt(reply)) finish(new Error("invalid TELL receipt"));
+        else finish(undefined, reply.payload);
+      }, reject: error => finish(error) };
+      const timer = setTimeout(() => finish(timeout()), Math.max(1, deadline - now()));
       this.pending.set(cid, p); this.pendingBytes += charge;
       try { this.send(c, frame); } catch (error) { finish(asError(error)); }
     });

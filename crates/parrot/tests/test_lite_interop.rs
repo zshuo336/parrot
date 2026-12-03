@@ -8,6 +8,8 @@
 
 #[path = "support/network.rs"]
 mod network_support;
+#[path = "support/ts_durable.rs"]
+mod ts_durable;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -110,6 +112,10 @@ impl LocalLookup for Lookup {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lite_handshake_negotiation_with_rust() {
+    if let Some(dir) = std::env::var_os("PARROT_TS_DURABLE_TEST_PEER") {
+        ts_durable::peer(std::path::Path::new(&dir)).await;
+        return;
+    }
     if network_support::skip_tcp("TypeScript TCP interop") {
         return;
     }
@@ -254,6 +260,7 @@ async fn lite_handshake_negotiation_with_rust() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stdout.ends_with(b"LITE-MTLS PASS\n"));
+    ts_durable::restart(&source, &build.0).await;
 }
 
 /// Rust 侧自环（不依赖 node——CI 基线）：echo 语义回归锚点。

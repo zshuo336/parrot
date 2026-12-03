@@ -316,11 +316,18 @@ function u32le(v: number): Uint8Array {
   return out;
 }
 
-export function handshakeBody(nodeId: string, codec: WireCodec = "pb"): Uint8Array {
+export const TELL_COMPLETION = 1 << 8;
+export const DURABLE_DELIVERY = 1 << 9;
+export const TELL_ACK = 1 << 4;
+export const COMPLETION_KEY = "parrot:completion#v1";
+export const DURABLE_KEY = "parrot:durable#v1";
+export const DURABLE_RECEIPT_KEY = "parrot:durable-completed#v1";
+
+export function handshakeBody(nodeId: string, codec: WireCodec = "pb", capabilities = 0): Uint8Array {
   validateIdentity(nodeId, true);
   const parts = [
     tlv(TlvTag.NODE_ID, enc.encode(nodeId)),
-    tlv(TlvTag.CAPABILITIES, u32le(codecCapability(codec))),
+    tlv(TlvTag.CAPABILITIES, u32le(codecCapability(codec) | capabilities)),
     tlv(TlvTag.MAX_FRAME_LEN, u32le(DEFAULT_HANDSHAKE_FRAME_LEN)),
     tlv(TlvTag.TOPOLOGY_ROLE, new Uint8Array([0])),
     tlv(TlvTag.HOP_LIMIT, new Uint8Array([8])),
@@ -362,7 +369,7 @@ export function parseTlv(body: Uint8Array): Array<[number, Uint8Array]> {
 }
 
 /** Strict ACK negotiation for the explicitly selected payload stack. */
-export function decodeHandshakeAck(body: Uint8Array, codec: WireCodec = "pb"): { maxFrameLen: number; nodeId: string } {
+export function decodeHandshakeAck(body: Uint8Array, codec: WireCodec = "pb"): { maxFrameLen: number; nodeId: string; capabilities: number } {
   const capability = codecCapability(codec);
   const fields = new Map<number, Uint8Array>();
   // Retain at most nine borrowed fields. Unknown/duplicate extensions must
@@ -394,5 +401,46 @@ export function decodeHandshakeAck(body: Uint8Array, codec: WireCodec = "pb"): {
   // Historical missing choice means bin; it is valid only for a bin caller.
   const chosen = fields.has(9) ? identityDecoder.decode(field(9)) : "bin";
   if (!(caps & capability) || chosen !== codec) throw new Error("no negotiated payload codec");
-  return { nodeId, maxFrameLen: Math.min(limit, MAX_FRAME_LEN) };
+  return { nodeId, maxFrameLen: Math.min(limit, MAX_FRAME_LEN), capabilities: caps };
+}
+
+/** Stable receiver-scoped identity. Persist the same sequence and message before sending. */
+export interface DurableDelivery {
+  receiver: string;
+  session: string;
+  sequence: bigint;
+}
+
+export function durableEnvelope(source: string, id: DurableDelivery, path: string, key: string,
+                               payload: Uint8Array, frameLimit: number): Uint8Array {
+  const fields = [source, id.session, id.receiver, path, key];
+  const limits = [1024, 1024, 1024, 4096, 1024];
+  const encoded = fields.map((v, i) => {
+    if (typeof v !== "string" || v.length > limits[i]) throw new Error("invalid durable field length");
+    validateIdentity(v, true);
+    const data = enc.encode(v);
+    if (data.length > limits[i]) throw new Error("invalid durable field length");
+    return data;
+  });
+  const invalidNode = /[\p{White_Space}\p{Cc}/@?#]/u;
+  if (invalidNode.test(source) || invalidNode.test(id.receiver) || !path.startsWith("/") ||
+      [DURABLE_KEY, DURABLE_RECEIPT_KEY, "#ack"].includes(key)) throw new Error("invalid durable routing identity");
+  if (typeof id.sequence !== "bigint" || id.sequence <= 0n || id.sequence > 0xffffffffffffffffn)
+    throw new Error("invalid durable sequence");
+  bytes(payload);
+  const length = encoded.reduce((n, f) => n + f.length, 19 + payload.length);
+  const outer = BODY_FIXED_OVERHEAD + "parrot://".length + encoded[2].length + encoded[3].length + DURABLE_KEY.length;
+  if (length + outer > Math.min(frameLimit, MAX_FRAME_LEN)) throw new Error("durable frame too large");
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  out[0] = 1;
+  view.setBigUint64(1, id.sequence, true);
+  let pos = 19;
+  encoded.forEach((f, i) => {
+    view.setUint16(9 + 2 * i, f.length, true);
+    out.set(f, pos);
+    pos += f.length;
+  });
+  out.set(payload, pos);
+  return out;
 }
