@@ -391,6 +391,7 @@ async fn verify_wire_config(actor: &BoxedActorRef, config: &toml::Table) {
 #[tokio::test]
 #[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
 async fn real_jvm_components_preserve_config_version_instances_and_stop_isolation() {
+    use parrot_api::address::ActorRef as _;
     use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
     use parrot_remote::LocalLookup;
     let routes = Arc::new(GatewayRoutes::default());
@@ -479,6 +480,63 @@ async fn real_jvm_components_preserve_config_version_instances_and_stop_isolatio
     })
     .await
     .unwrap();
+    // The policy belongs to this gateway process even if another process
+    // later publishes the same application alias on the same listener.
+    let shadow_path = "/user/route-mirror";
+    let (writes, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let sink = engine
+        .spawn_at(RouteMirror(writes), shadow_path, None, Default::default())
+        .await
+        .unwrap();
+    let source = "/user/alpha-0";
+    let owners = std::collections::BTreeMap::from([
+        (source.to_owned(), Arc::from(a[0].clone_boxed())),
+        (
+            shadow_path.to_owned(),
+            Arc::new(sink) as Arc<dyn parrot_api::address::ActorRef>,
+        ),
+    ]);
+    let group = remote
+        .register_assembly_mirrors(
+            vec![(
+                parrot_remote::mirror::WireMirrorPolicy::new(source, shadow_path),
+                Default::default(),
+            )],
+            &owners,
+        )
+        .unwrap();
+    let client = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("route-client", Some("127.0.0.1:0".parse().unwrap())),
+        Arc::new(parrot_app::host::HostLookup { ts: engine.clone() }),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    client
+        .connect(&parrot_remote::NodeAddr::tcp(
+            "app-host-test",
+            remote.local_addr().unwrap(),
+        ))
+        .await
+        .unwrap();
+    let through_host = client
+        .remote_ref("parrot://app-host-test/user/alpha-0")
+        .unwrap();
+    let old_reply = through_host
+        .send(Box::new(WireConfig(vec![37])))
+        .await
+        .unwrap();
+    assert!(old_reply
+        .downcast::<WireConfig>()
+        .unwrap()
+        .0
+        .ends_with(&[37]));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), observed.recv())
+            .await
+            .unwrap(),
+        Some(vec![37])
+    );
+    let original_node = gateway.component_node("alpha").unwrap();
     gateway.stop_gateway(&first).await.unwrap();
     assert_eq!(gateway.procs().child_count(), 1);
     assert!(lookup.forwarding_target("/user/alpha-0").is_none());
@@ -488,6 +546,33 @@ async fn real_jvm_components_preserve_config_version_instances_and_stop_isolatio
         .await
         .is_err());
     verify_wire_config(&b[0], second.config.as_ref().unwrap()).await;
+    let replacement = gateway
+        .start_gateway(
+            &first,
+            &["/user/alpha-0".into(), "/user/alpha-1".into()],
+            "2.3.5",
+        )
+        .await
+        .unwrap();
+    assert_ne!(gateway.component_node("alpha").unwrap(), original_node);
+    let new_reply = through_host
+        .send(Box::new(WireConfig(vec![53])))
+        .await
+        .unwrap();
+    assert!(new_reply
+        .downcast::<WireConfig>()
+        .unwrap()
+        .0
+        .ends_with(&[53]));
+    group.close().await;
+    assert_eq!(group.handle_for(source).unwrap().stats().enqueued, 1);
+    assert!(matches!(
+        observed.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    verify_wire_config(&replacement[0], first.config.as_ref().unwrap()).await;
+    client.shutdown().await.unwrap();
+    gateway.stop_gateway(&first).await.unwrap();
     gateway.procs().kill_all().await.unwrap();
     assert_eq!(gateway.procs().child_count(), 0);
     assert!(lookup.forwarding_target("/user/beta-0").is_none());
@@ -498,6 +583,26 @@ async fn real_jvm_components_preserve_config_version_instances_and_stop_isolatio
     gateway.procs().kill_all().await.unwrap();
     remote.shutdown().await.unwrap();
     engine.shutdown_internal().await.unwrap();
+}
+
+struct RouteMirror(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+impl Actor for RouteMirror {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let value = message.downcast::<WireConfig>().unwrap();
+            self.0.send(value.0.clone()).unwrap();
+            Ok(value as BoxedMessage)
+        })
+    }
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
 }
 
 #[tokio::test]
