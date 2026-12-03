@@ -6,6 +6,8 @@
 //! 前置：cd interop/typescript-lite && npm ci
 //! 跑法：cargo test --locked -p parrot --test test_lite_interop -- --nocapture
 
+#[path = "support/erlang_cpp_delivery.rs"]
+mod erlang_cpp_delivery;
 #[path = "support/network.rs"]
 mod network_support;
 #[path = "support/python_delivery.rs"]

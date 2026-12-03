@@ -155,6 +155,15 @@ test-cpp-mtls: build-cpp-mtls ## Authenticate the C ABI against a real Rust node
 	python3 $(CPP_DIR)/test_mtls.py "$(CPP_TLS_OUT)/libparrot_lite.$(CPP_TLS_EXT)" "$(CPP_TLS_OUT)/parrot-node"
 	$(CARGO) test --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot --test test_cpp_outbox
 
+.PHONY: test-erl-cpp-delivery
+test-erl-cpp-delivery: build-cpp-mtls ## Erlang completion sender through Rust to the C++ ledger callback
+	@set -eu; out=$$(mktemp -d); trap 'rm -rf "$$out"' EXIT; \
+	erlc -o "$$out" $(ERL_DIR)/parrot_*.erl $(ERL_DIR)/tests/cpp_version_sender.erl; \
+	$(CXX) -std=c++17 -O2 -I$(CPP_DIR) $(CPP_DIR)/version_ledger.cpp -L"$(CPP_TLS_OUT)" -lparrot_lite \
+	  -Wl,-rpath,"$(CPP_TLS_OUT)" -o "$$out/receiver"; \
+	PARROT_ERLANG_EBIN="$$out" PARROT_CPP_RECEIVER="$$out/receiver" $(CARGO) test --locked -p parrot \
+	  --test test_lite_interop erlang_cpp_delivery::sender_to_callback -- --exact --ignored --nocapture
+
 build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml package -DskipTests
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -Dmdep.outputFile=target/cp.txt
