@@ -42,6 +42,7 @@ final class ParrotTransportExtension(
   private var group: NioEventLoopGroup = _
   private var currentTls = tls
   private var registering = false
+  @volatile private var outbound: RegisteredDelivery = _
   private val channels = new io.netty.channel.group.DefaultChannelGroup(io.netty.util.concurrent.ImmediateEventExecutor.INSTANCE)
   private val stopped = new java.util.concurrent.atomic.AtomicBoolean(false)
   private val retired = new java.util.concurrent.CompletableFuture[Void]()
@@ -58,6 +59,16 @@ final class ParrotTransportExtension(
 
   def port: Int = boundPort
 
+  def deliveryReady: Boolean = Option(outbound).exists(_.ready) && !stopped.get()
+
+  def deliverWithAck(path: String, typeKey: String, payload: Array[Byte],
+                     timeoutMillis: Long): java.util.concurrent.CompletableFuture[Void] = {
+    val sender = outbound
+    if (stopped.get() || sender == null)
+      java.util.concurrent.CompletableFuture.failedFuture(new DeliveryException(WireFrame.ErrCode.ConnectionLost, "registration not ready"))
+    else sender.send(path, typeKey, payload, timeoutMillis)
+  }
+
   private def startGroup(): NioEventLoopGroup = {
     require(group == null && !stopped.get(), "transport already started or stopped")
     group = new NioEventLoopGroup(1, new DefaultThreadFactory("parrot-jvm-netty"))
@@ -71,8 +82,13 @@ final class ParrotTransportExtension(
       .addLast(new io.netty.handler.timeout.IdleStateHandler(10, 0, 0))
       .addLast(new WireDecoder())
       .addLast(new WireEncoder())
-      .addLast(if (target.isDefined) new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
-        else new ParrotServerHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext))
+      .addLast(if (target.isDefined) {
+        val handler = new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
+        val sender = new RegisteredDelivery(ch, askLimits)
+        handler.enableOutbound(sender)
+        outbound = sender
+        handler
+      } else new ParrotServerHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext))
     if (stopped.get()) { WireConnection.mark(ch); ch.close() }
   }
 
@@ -620,6 +636,8 @@ final class ParrotClientHandler(
   }
 
   private var clientHandshaken = false
+  private var outbound: Option[RegisteredDelivery] = None
+  private[jvm] def enableOutbound(sender: RegisteredDelivery): Unit = { outbound = Some(sender) }
 
   override def channelActive(ctx: ChannelHandlerContext): Unit = {
     super.channelActive(ctx)
@@ -653,13 +671,18 @@ final class ParrotClientHandler(
           negotiatePeer(ctx, peer)
           completeHandshake(ctx)
           clientHandshaken = handshaken
+          if (handshaken && (peer.capabilities & gatewayCapabilities & WireFrame.CAPS_TELL_COMPLETION) != 0)
+            outbound.foreach(_.activate())
           System.out.println(s"PARROT_JVM_REGISTERED=$nodeId")
           System.out.flush()
         case _ => WireConnection.close(ctx) // 未完成握手先数据 = 协议违规
       }
       return
     }
-    super.handleFrame(ctx, msg) // 握手后：复用 server 分发
+    msg.frameType match {
+      case FrameType.REPLY | FrameType.REPLY_ERR if outbound.exists(_.ready) => outbound.get.receive(msg)
+      case _ => super.handleFrame(ctx, msg)
+    }
   }
 
 }

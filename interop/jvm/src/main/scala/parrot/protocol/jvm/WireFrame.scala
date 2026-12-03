@@ -165,7 +165,7 @@ object WireFrame {
       .onUnmappableCharacter(CodingErrorAction.REPORT).decode(bytes).toString
     catch { case e: CharacterCodingException => throw new IllegalArgumentException("invalid UTF-8", e) }
 
-  private def utf8Bytes(value: String): Array[Byte] = {
+  private[jvm] def utf8Bytes(value: String): Array[Byte] = {
     val encoded = try UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
       .onUnmappableCharacter(CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(value))
     catch { case e: CharacterCodingException => throw new IllegalArgumentException("invalid Unicode", e) }

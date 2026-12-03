@@ -28,7 +28,7 @@ impl Actor for Ledger {
                     }
                 })
                 .await
-                .expect("Python must release ledger");
+                .expect("sender must release ledger");
             }
             self.entries.lock().unwrap().push(value);
             Ok(Box::new(()) as BoxedMessage)
@@ -42,6 +42,16 @@ impl Actor for Ledger {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Python TLS extras; run make test-python-delivery"]
 async fn python_sender_waits_for_rust_handler() {
+    outbound_ledger(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires built JVM gateway; run make test-jvm-delivery"]
+async fn jvm_sender_waits_for_rust_handler() {
+    outbound_ledger(true).await;
+}
+
+async fn outbound_ledger(jvm: bool) {
     let dir = tempfile::tempdir().unwrap();
     let entries = Arc::new(Mutex::new(Vec::new()));
     let facade = Arc::new(
@@ -66,12 +76,12 @@ async fn python_sender_waits_for_rust_handler() {
         )
         .await
         .unwrap();
-    let mut nodes =
-        tls_test_nodes(&[("rust.test", "rust.test"), ("python.test", "python.test")]).into_iter();
+    let peer = if jvm { "jvm.test" } else { "python.test" };
+    let mut nodes = tls_test_nodes(&[("rust.test", "rust.test"), (peer, peer)]).into_iter();
     let mut config = RemoteConfig::tcp("rust.test", Some(([127, 0, 0, 1], 0).into()))
         .with_mtls(nodes.next().unwrap(), []);
     config.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
-        [("/user/ledger".into(), ["python.test".into()].into())].into(),
+        [("/user/ledger".into(), [peer.into()].into())].into(),
     ));
     let server = RemoteActorSystem::new(config, Arc::new(Lookup { facade })).unwrap();
     server.start().await.unwrap();
@@ -83,27 +93,36 @@ async fn python_sender_waits_for_rust_handler() {
     ] {
         std::fs::write(dir.path().join(name), bytes).unwrap();
     }
-    let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python");
+    let mut command = if jvm {
+        let mut cmd = tokio::process::Command::new("java");
+        cmd.arg("-cp")
+            .arg(std::env::var_os("PARROT_JVM_CP").expect("JVM test classpath"))
+            .arg("parrot.protocol.jvm.RustDeliverySender");
+        cmd
+    } else {
+        let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python");
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.arg(python.join("tests/run_outbound_completion.py"))
+            .env("PYTHONPATH", python);
+        cmd
+    };
     let result = tokio::time::timeout(
         Duration::from_secs(35),
-        tokio::process::Command::new("python3")
-            .arg(python.join("tests/run_outbound_completion.py"))
+        command
             .arg(server.local_addr().unwrap().port().to_string())
             .arg(dir.path())
-            .env("PYTHONPATH", &python)
             .kill_on_drop(true)
             .output(),
     )
     .await;
     server.shutdown().await.unwrap();
-    let output = result
-        .expect("Python client deadline")
-        .expect("start Python");
+    let output = result.expect("client deadline").expect("start sender");
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(*entries.lock().unwrap(), [7, 11, 3, 5, 2]);
-    println!("PYTHON-SENDER PASS ledger=[7,11,3,5,2]");
+    let language = if jvm { "JVM" } else { "PYTHON" };
+    println!("{language}-SENDER PASS ledger=[7,11,3,5,2]");
 }
