@@ -482,9 +482,10 @@ check-py:
 	fi
 
 .PHONY: test-ray-mtls test-python-delivery
-test-python-delivery: ## Python outbound mTLS receipts and transactional crash recovery against Rust
+test-python-delivery: ## Python mTLS receipts and bidirectional transactional crash recovery against Rust
 	$(CARGO) test --locked -p parrot --test test_lite_interop python_delivery::python_sender_waits_for_rust_handler -- --exact --ignored --nocapture
 	$(CARGO) test --locked -p parrot --test test_cpp_outbox python_outbox_replays_after_both_processes_exit -- --exact --nocapture
+	$(CARGO) test --locked -p parrot --test test_cpp_outbox cpp_inbox::python_inbox_keeps_business_state_and_sequence_after_lost_receipt -- --exact --nocapture
 
 test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorization
 	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1

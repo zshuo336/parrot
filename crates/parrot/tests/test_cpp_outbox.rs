@@ -70,6 +70,21 @@ fn cpp_program(binary: &Path) -> Command {
     command
 }
 
+fn python_program(script: &str) -> Command {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python");
+    let library = std::env::current_exe().unwrap().with_file_name(format!(
+        "{}parrot_cpp_tls{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let mut command = Command::new("python3");
+    command
+        .env("PYTHONPATH", &package)
+        .arg(package.join("tests").join(script))
+        .arg(library);
+    command
+}
+
 #[tokio::test]
 async fn cpp_outbox_replays_after_both_processes_exit() {
     outbox_recovery("cpp_outbox_replays_after_both_processes_exit", false).await;
@@ -110,17 +125,7 @@ async fn outbox_recovery(test_name: &str, python: bool) {
     }
     let launch = |phase: &str, port: &str| {
         let mut command = if python {
-            let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python");
-            let library = executable.parent().unwrap().join(format!(
-                "{}parrot_cpp_tls{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            ));
-            let mut cmd = Command::new("python3");
-            cmd.env("PYTHONPATH", &package)
-                .arg(package.join("tests/run_durable_outbox.py"))
-                .arg(library);
-            cmd
+            python_program("run_durable_outbox.py")
         } else {
             cpp_program(&binary)
         };

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{compile_cpp, cpp_program, lite_tls::tls_test_nodes, wait_for_file};
+use super::{compile_cpp, cpp_program, lite_tls::tls_test_nodes, python_program, wait_for_file};
 use parrot_api::address::ActorRef;
 use parrot_remote::{
     LocalLookup, RemoteActorSystem, RemoteConfig,
@@ -68,10 +68,21 @@ fn address(root: &Path) -> SocketAddr {
 
 #[tokio::test]
 async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
+    inbox_recovery(false).await;
+}
+
+#[tokio::test]
+async fn python_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
+    inbox_recovery(true).await;
+}
+
+async fn inbox_recovery(python: bool) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let binary = root.join("receiver");
-    compile_cpp("test_durable_inbox.cpp", &binary).await;
+    if !python {
+        compile_cpp("test_durable_inbox.cpp", &binary).await;
+    }
     let [receiver, trusted, guest]: [TlsConfig; 3] = tls_test_nodes(&[
         ("cpp.test", "cpp.test"),
         ("rust.test", "rust.test"),
@@ -90,7 +101,12 @@ async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
         fs::write(tls.join(name), bytes).unwrap();
     }
     let launch = |phase: &str| {
-        cpp_program(&binary)
+        let mut command = if python {
+            python_program("run_durable_inbox.py")
+        } else {
+            cpp_program(&binary)
+        };
+        command
             .arg(root)
             .arg(phase)
             .kill_on_drop(true)
@@ -113,7 +129,7 @@ async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
         let mut first_outbox = outbox(&wal, &trusted, via, "ledger").await;
         assert_eq!(first_outbox.handle().enqueue("counter:add", &[7]).await.unwrap(), 1);
         wait_for_file(&mut first, &root.join("in-handler")).await;
-        // Drop both real sockets before allowing the C++ transition to finish.
+        // Drop both real sockets before allowing the transition to finish.
         proxy_task.abort();
         assert!(proxy_task.await.unwrap_err().is_cancelled());
         fs::write(root.join("disconnected"), []).unwrap();
@@ -136,7 +152,8 @@ async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
         require_rejection(&denied, 50, "actor access denied").await;
         denied.close().await.unwrap();
         guest.shutdown().await.unwrap();
-        for (value, error) in [(1, "omitted state"), (2, "transition failed"), (3, "transition failed"), (4, "transition failed")] {
+        let first_error = if python { "transition failed" } else { "omitted state" };
+        for (value, error) in [(1, first_error), (2, "transition failed"), (3, "transition failed"), (4, "transition failed")] {
             let mut rejected = outbox(&root.join(format!("bad-{value}")), &trusted, target, "bad-transition").await;
             require_rejection(&rejected, value, error).await;
             rejected.close().await.unwrap();
@@ -146,6 +163,7 @@ async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
         fs::write(root.join("finish"), []).unwrap();
         assert!(second.wait().await.unwrap().success());
         assert!(launch("inspect").wait().await.unwrap().success());
-        println!("CPP-INBOX PASS lost receipt at 7, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
-    }).await.expect("transactional C++ receiver deadline");
+        let language = if python { "PYTHON" } else { "CPP" };
+        println!("{language}-INBOX PASS lost receipt at 7, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
+    }).await.expect("transactional receiver deadline");
 }

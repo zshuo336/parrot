@@ -93,7 +93,7 @@ class _Outbox:
         sequence = c.c_uint64()
         with self._use() as handle:
             _check("submit", self._lib.pl_outbox_submit(handle, _text(request_id), _text(type_key),
-                                                        payload, len(payload), c.byref(sequence)))
+                                                        payload, memoryview(payload).nbytes, c.byref(sequence)))
         return sequence.value
 
     def wait(self, sequence, *, timeout_ms):
@@ -123,17 +123,21 @@ class _Outbox:
 _native_pid = None
 
 
-@contextmanager
-def durable_outbox(directory, *, library, source, peer, actor_path, session, tls_dir):
-    """Own a persistent sender until context exit. Calls may run on multiple threads."""
+def _claim_native_process():
     global _native_pid
     pid = os.getpid()
     if _native_pid is not None and _native_pid != pid:
-        raise RuntimeError("exec before opening an outbox after fork")
+        raise RuntimeError("exec before opening a durable endpoint after fork")
+    _native_pid = pid
+
+
+@contextmanager
+def durable_outbox(directory, *, library, source, peer, actor_path, session, tls_dir):
+    """Own a persistent sender until context exit. Calls may run on multiple threads."""
+    _claim_native_process()
     lib = _library(library)
     args = (_path(directory), _text(source), _text(peer), _text(actor_path), _text(session), _path(tls_dir))
     handle = c.c_void_p()
-    _native_pid = pid
     box = _Outbox(lib, handle)
     try:
         _check("open", lib.pl_outbox_open(*args, c.byref(handle)))
