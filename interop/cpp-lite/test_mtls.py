@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import uuid
+from unittest import mock
 from test_interop_cli import frame, receive
 from test_transport import frame as wire_frame, receive as read_body, tlv
 
@@ -145,11 +146,12 @@ def large_kv(lib, url, credentials, lanes=8, rounds=None, min_active=0, report=F
                 if pending():
                     raise AssertionError("pending call after reconnect reads")
                 lib.pl_close()
+                elapsed = time.monotonic() - start
                 if report:
                     print("KV-CLIENT", json.dumps(dict(round=epoch+1, write_peak_active=high,
-                          elapsed_s=round(time.monotonic()-start,3), **memory())), flush=True)
+                          elapsed_s=round(elapsed, 3), **memory())), flush=True)
                 epoch += 1
-                if seconds is not None and time.monotonic() - start >= seconds:
+                if seconds is not None and elapsed >= seconds:
                     break
     finally:
         lib.pl_close()
@@ -222,6 +224,24 @@ class MutualTls(unittest.TestCase):
 
     def test_large_kv_after_reconnect(self):
         large_kv(LIB, self.url, self.reader)
+
+    def test_duration_includes_a_completed_round_at_the_deadline(self):
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0.0
+        completed = []
+
+        def observe(label, *args, **kwargs):
+            if label == "KV-CLIENT":
+                row = json.loads(args[0])
+                if "round" in row:
+                    completed.append(row["elapsed_s"])
+                    self.assertLessEqual(len(completed), 2)
+                    # The clock crosses the deadline while reporting round one.
+                    clock.monotonic.return_value = 1.0
+
+        with mock.patch(__name__ + ".time", clock), mock.patch(__name__ + ".print", observe, create=True):
+            large_kv(LIB, self.url, self.reader, lanes=1, seconds=1, report=True)
+        self.assertEqual(completed, [0.0, 1.0])
 
     def test_echo_permissions_and_replacement(self):
         self.assertEqual(self.connect(), 0)
