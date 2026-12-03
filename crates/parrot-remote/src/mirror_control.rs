@@ -285,12 +285,16 @@ struct Session {
     // Retain every replaced group until it has really retired; Close must also
     // join old workers/encoders, not merely the latest registry generation.
     retiring: Vec<Arc<WireMirrorGroup>>,
+    retired_publication: bool,
     closing: bool,
 }
 struct State {
     open: bool,
     issued: u64,
     sessions: BTreeMap<u64, Session>,
+    // External Close may win before a controller asks for mailbox proof.
+    // Only remember owners whose complete session history never published.
+    retired_empty: BTreeMap<u64, String>,
 }
 pub(crate) struct MirrorControlStore {
     incarnation: [u8; 16],
@@ -304,6 +308,7 @@ impl MirrorControlStore {
                 open: true,
                 issued: 0,
                 sessions: BTreeMap::new(),
+                retired_empty: BTreeMap::new(),
             }),
         }
     }
@@ -383,18 +388,45 @@ impl MirrorControlStore {
                 if !state.open {
                     return Err("mirror control is shut down".into());
                 }
-                let value = state
-                    .sessions
-                    .get_mut(&session.sequence)
-                    .ok_or("legacy source admissions are unknown for a retired session")?;
-                if value.owner != *owner
-                    || !value.retiring.is_empty()
+                let Some(value) = state.sessions.get_mut(&session.sequence) else {
+                    if state.retired_empty.get(&session.sequence) == Some(owner) {
+                        return Ok(MirrorControlReply::LegacyAdmissions {
+                            session: *session,
+                            applied: false,
+                        });
+                    }
+                    return Err("legacy source admissions are unknown for a retired session".into());
+                };
+                if value.owner != *owner {
+                    return Err("legacy mirror ownership or revision changed".into());
+                }
+                if !value.retiring.is_empty()
                     || !(value.revision == 0 && value.group.is_none()
                         || value.revision == 1
                             && value.group.is_some()
                             && value.policies == *policies)
                 {
-                    return Err("legacy mirror ownership or revision changed".into());
+                    // An out-of-band revision can be retired without target
+                    // evidence only if no revision ever published a copy.
+                    if value.revision <= 1 || value.retired_publication {
+                        return Err("legacy mirror ownership or revision changed".into());
+                    }
+                    value.closing = true;
+                    for group in value.group.iter().chain(&value.retiring) {
+                        group.seal();
+                    }
+                    if value
+                        .group
+                        .iter()
+                        .chain(&value.retiring)
+                        .any(|g| g.published())
+                    {
+                        return Err("legacy mirror ownership or revision changed".into());
+                    }
+                    return Ok(MirrorControlReply::LegacyAdmissions {
+                        session: *session,
+                        applied: false,
+                    });
                 }
                 value.closing = true;
                 value.group.clone()
@@ -457,6 +489,7 @@ impl MirrorControlStore {
                         policies: vec![],
                         group: None,
                         retiring: vec![],
+                        retired_publication: false,
                         closing: false,
                     };
                     let reply = self.snapshot(session.sequence, &value);
@@ -485,6 +518,7 @@ impl MirrorControlStore {
                         policies: vec![],
                         group: None,
                         retiring: vec![],
+                        retired_publication: false,
                         closing: false,
                     };
                     let reply = self.snapshot(sequence, &value);
@@ -526,6 +560,7 @@ impl MirrorControlStore {
                     }
                     for group in std::mem::take(&mut value.retiring) {
                         if group.is_finished() {
+                            value.retired_publication |= group.published();
                             finished_groups.push(group);
                         } else {
                             value.retiring.push(group);
@@ -576,7 +611,19 @@ impl MirrorControlStore {
         })
         .await
         .map_err(|_| "mirror retirement timed out; retry close".to_string())?;
-        let removed = self.state.lock().unwrap().sessions.remove(&id.sequence);
+        let mut state = self.state.lock().unwrap();
+        let removed = state.sessions.remove(&id.sequence);
+        if let Some(session) = &removed {
+            if !session.retired_publication && !groups.iter().any(|g| g.published()) {
+                state
+                    .retired_empty
+                    .insert(id.sequence, session.owner.clone());
+                if state.retired_empty.len() > 64 {
+                    state.retired_empty.pop_first();
+                }
+            }
+        }
+        drop(state);
         drop(removed);
         Ok(MirrorControlReply::Retired { session: id })
     }

@@ -476,10 +476,19 @@ pub struct WireMirrorGroup {
     handles: Vec<WireMirrorHandle>,
 }
 impl WireMirrorGroup {
-    pub(crate) async fn confirm_legacy_admissions(&self) -> Result<(), String> {
+    pub(crate) fn seal(&self) {
         for handle in &self.handles {
             handle.0.admission.lock().unwrap().sealed = true;
         }
+    }
+    // Read after sealing or closing when using this as a retirement proof.
+    pub(crate) fn published(&self) -> bool {
+        self.handles
+            .iter()
+            .any(|h| h.0.admission.lock().unwrap().published)
+    }
+    pub(crate) async fn confirm_legacy_admissions(&self) -> Result<(), String> {
+        self.seal();
         for handle in &self.handles {
             let entry = &handle.0;
             // Once sealed, a never-published path has no mailbox to retire.

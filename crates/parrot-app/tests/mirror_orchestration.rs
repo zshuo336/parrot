@@ -40,7 +40,9 @@ type Seen = Arc<Mutex<Vec<(&'static str, u64, Option<TraceContext>)>>>;
 struct Observe {
     name: &'static str,
     seen: Seen,
+    hold: Option<Arc<tokio::sync::Notify>>,
 }
+struct MailboxBarrier;
 impl Actor for Observe {
     type Config = EmptyConfig;
     type Context = ThreadContext<Self>;
@@ -50,11 +52,17 @@ impl Actor for Observe {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if message.is::<MailboxBarrier>() {
+                return Ok(Box::new(()) as BoxedMessage);
+            }
             let work = message.downcast::<Work>().unwrap();
             self.seen
                 .lock()
                 .unwrap()
                 .push((self.name, work.0, TraceContext::current()));
+            if let Some(hold) = &self.hold {
+                hold.notified().await;
+            }
             Ok(Box::new(Work(work.0 + 1)) as BoxedMessage)
         })
     }
@@ -65,6 +73,20 @@ impl Actor for Observe {
 struct Lookup(Arc<ThreadActorSystem>);
 #[async_trait::async_trait]
 impl LocalLookup for Lookup {
+    fn mirror_path_mailbox_receipt(
+        &self,
+        _: &str,
+        target: &dyn ActorRef,
+    ) -> Option<BoxedFuture<'static, Result<(), String>>> {
+        let actor = target.clone_boxed();
+        Some(Box::pin(async move {
+            actor
+                .send(Box::new(MailboxBarrier))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }))
+    }
     async fn lookup(&self, path: &str) -> Option<Box<dyn ActorRef>> {
         self.0.get_actor_ref(path).map(|actor| actor.clone_boxed())
     }
@@ -77,6 +99,13 @@ struct Host {
 }
 impl Host {
     async fn new(tcp: bool, authorized: bool) -> Self {
+        Self::with_shadow_gate(tcp, authorized, None).await
+    }
+    async fn with_shadow_gate(
+        tcp: bool,
+        authorized: bool,
+        hold: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
         let engine = ThreadActorSystem::shared(Default::default());
         let seen: Seen = Default::default();
         for (name, path) in [
@@ -89,6 +118,7 @@ impl Host {
                     Observe {
                         name,
                         seen: seen.clone(),
+                        hold: if name == "shadow" { hold.clone() } else { None },
                     },
                     path,
                     None,
@@ -370,6 +400,108 @@ async fn memory_transport_survives_all_durable_boundaries() {
 async fn tcp_transport_survives_all_durable_boundaries() {
     durable_business(true).await;
 }
+
+async fn blocked_path_retirement(tcp: bool, separate: bool) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let target = Host::with_shadow_gate(tcp, true, Some(gate.clone())).await;
+    let source = if separate {
+        Some(Host::new(tcp, true).await)
+    } else {
+        None
+    };
+    let host = source.as_ref().unwrap_or(&target);
+    let mut state = observed(host);
+    if separate {
+        let target_id = &target.node.config.node_id;
+        let address = if tcp {
+            NodeAddr::tcp(target_id, target.node.local_addr().unwrap())
+        } else {
+            NodeAddr::mem(target_id)
+        };
+        host.node.connect(&address).await.unwrap();
+        state.live_nodes.push(target_id.clone());
+        state
+            .component_nodes
+            .insert("shadow".into(), target_id.clone());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut controller = owner(&dir);
+    converge(&mut controller, host, &state).await;
+    let node = &host.node.config.node_id;
+    let session = controller.responsibilities()[node].session;
+    let observer = Host::new(tcp, true).await;
+    let source_address = if tcp {
+        NodeAddr::tcp(node, host.node.local_addr().unwrap())
+    } else {
+        NodeAddr::mem(node)
+    };
+    observer.client.connect(&source_address).await.unwrap();
+    host.send(41).await;
+    target.wait("shadow", 41).await;
+    let mut removed = controller.desired().clone();
+    removed.mirrors.clear();
+    controller.submit(removed).unwrap();
+    {
+        let closing = controller.reconcile_once(&state, &host.client);
+        tokio::pin!(closing);
+        let fenced = async {
+            loop {
+                match observer
+                    .client
+                    .control_mirror(node, C::Status { session })
+                    .await
+                    .unwrap()
+                {
+                    R::Session {
+                        phase: Phase::Closing,
+                        ..
+                    } => break,
+                    R::Retired { .. } => {
+                        panic!("original mailbox handler still blocked at retirement")
+                    }
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut closing => panic!("original mailbox handler still blocked at close: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), fenced) => result.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut closing)
+                .await
+                .is_err(),
+            "original mailbox handler still blocked after source fence"
+        );
+    }
+    drop(controller);
+    let mut controller = owner(&dir);
+    assert_eq!(controller.responsibilities()[node].session, session);
+    gate.notify_one();
+    converge(&mut controller, host, &state).await;
+    assert!(controller.responsibilities().is_empty());
+    assert_eq!(
+        host.command(C::Status { session }).await,
+        R::Retired { session }
+    );
+    observer.close().await;
+    if let Some(source) = source {
+        source.close().await;
+    }
+    target.close().await;
+}
+#[tokio::test]
+async fn development_colocated_path_waits_for_handler() {
+    blocked_path_retirement(true, false).await;
+}
+#[tokio::test]
+async fn development_remote_path_waits_for_handler() {
+    blocked_path_retirement(true, true).await;
+}
+#[tokio::test]
+async fn memory_remote_path_waits_for_handler() {
+    blocked_path_retirement(false, true).await;
+}
 #[tokio::test]
 async fn retired_allocation_can_never_be_reopened_by_a_delayed_request() {
     let host = Host::new(true, true).await;
@@ -482,6 +614,54 @@ async fn stale_active_metadata_does_not_prove_current_policy_convergence() {
     assert_ne!(c.responsibilities()[&host.node.config.node_id].session, old);
     host.send(45).await;
     host.wait("shadow", 45).await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn external_revisions_cannot_erase_a_previous_publication() {
+    let host = Host::new(true, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = observed(&host);
+    let node = &host.node.config.node_id;
+    let entry = {
+        let mut c = owner(&dir);
+        converge(&mut c, &host, &state).await;
+        c.responsibilities()[node].clone()
+    };
+    let session = entry.session;
+    host.send(41).await;
+    host.wait("shadow", 41).await;
+    for revision in 2..=4 {
+        let mut policies = entry.policies.clone();
+        policies[0].capacity += revision as u32;
+        host.command(C::Apply {
+            session,
+            revision,
+            policies,
+        })
+        .await;
+    }
+    let mut c = owner(&dir);
+    let mut removed = c.desired().clone();
+    removed.mirrors.clear();
+    c.submit(removed).unwrap();
+    assert!(c
+        .reconcile_once(&state, &host.client)
+        .await
+        .unwrap_err()
+        .contains("ownership or revision changed"));
+    drop(c);
+    assert_eq!(
+        host.command(C::Close { session }).await,
+        R::Retired { session }
+    );
+    let mut c = owner(&dir);
+    assert!(c
+        .reconcile_once(&state, &host.client)
+        .await
+        .unwrap_err()
+        .contains("unknown for a retired session"));
+    assert_eq!(c.responsibilities()[node].session, session);
     host.close().await;
 }
 
@@ -744,7 +924,13 @@ async fn cancelling_each_network_wait_keeps_a_recoverable_responsibility() {
                             ..
                         })
                     ),
-                    MirrorIntentPhase::Closing => matches!(reply, Ok(R::Retired { .. })),
+                    MirrorIntentPhase::Closing => matches!(
+                        reply,
+                        Ok(R::Session {
+                            phase: Phase::Closing,
+                            ..
+                        })
+                    ),
                     _ => unreachable!(),
                 };
                 if reached {

@@ -63,6 +63,115 @@ async fn target_exit_after_sync_keeps_the_original_responsibility() {
     recover(false, PathCase::CrashAfterSync).await;
 }
 
+#[tokio::test]
+async fn development_nodes_keep_original_session_until_shadow_write() {
+    let temp = Temp::new();
+    let start = async |node: &str, seed: Option<&NodeAddr>| {
+        let dir = temp.0.join(node);
+        fs::create_dir(&dir).unwrap();
+        let seeds = seed
+            .map(|a| format!("seeds = ['tcp://{}@{}']", a.node_id, a.addr))
+            .unwrap_or_default();
+        fs::write(dir.join("target.toml"), format!(
+            "[remote.node]\nnode_id='{node}'\nscheme='tcp'\nbind='127.0.0.1:0'\n{seeds}\n[remote.security]\nmode='insecure-development'\n"
+        )).unwrap();
+        super::mirror_ledger::start_configured_ledger(&dir, &std::env::current_exe().unwrap(), node)
+            .await
+    };
+    let (mut target, target_addr) = start(TARGET, None).await;
+    let (mut source, source_addr) = start(SOURCE, Some(&target_addr)).await;
+    let operator = async |name: &str| {
+        let remote = RemoteActorSystem::new(
+            RemoteConfig::tcp(name, None).with_insecure_development(),
+            Arc::new(Empty),
+        )
+        .unwrap();
+        remote.start().await.unwrap();
+        remote.connect(&source_addr).await.unwrap();
+        remote
+    };
+    let client = operator("operator.test").await;
+    let observer = operator("observer.test").await;
+    client.connect(&target_addr).await.unwrap();
+    let manifest = ledger_manifest();
+    let state = deploy_and_observe(&client, &manifest, &[SOURCE, TARGET, TARGET]).await;
+    let journal = temp.0.join("journal");
+    fs::create_dir(&journal).unwrap();
+    let open = || {
+        MirrorSupervisor::open(
+            &journal,
+            manifest.clone(),
+            Arc::new(SystemClock),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let mut controller = open();
+    reconcile(&mut controller, &state, &client).await;
+    let session = controller.responsibilities()[SOURCE].session;
+    assert_eq!(increment(&client, SOURCE, "reader", 41).await, 41);
+    let dir = temp.0.join(TARGET);
+    wait_file(&dir.join("handling")).await;
+    let mut removed = manifest.clone();
+    removed.mirrors.clear();
+    controller.submit(removed).unwrap();
+    {
+        let closing = controller.reconcile_once(&state, &client);
+        tokio::pin!(closing);
+        let fence = async {
+            loop {
+                if matches!(
+                    observer
+                        .control_mirror(SOURCE, MirrorControl::Status { session })
+                        .await
+                        .unwrap(),
+                    MirrorControlReply::Session {
+                        phase: parrot_remote::mirror_control::MirrorSessionPhase::Closing,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut closing => panic!("original mailbox still blocked at close: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), fence) => result.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut closing)
+                .await
+                .is_err()
+        );
+    }
+    drop(controller);
+    let mut controller = open();
+    assert_eq!(controller.responsibilities()[SOURCE].session, session);
+    assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "");
+    fs::write(dir.join("release"), []).unwrap();
+    reconcile(&mut controller, &state, &client).await;
+    assert!(controller.responsibilities().is_empty());
+    assert_eq!(
+        observer
+            .control_mirror(SOURCE, MirrorControl::Status { session })
+            .await
+            .unwrap(),
+        MirrorControlReply::Retired { session }
+    );
+    observer.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+    for (node, child) in [(SOURCE, &mut source), (TARGET, &mut target)] {
+        fs::write(temp.0.join(node).join("finish"), []).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    }
+    assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "41\n");
+}
+
 async fn recover(colocated: bool, case: PathCase) {
     let used = case != PathCase::Unused;
     let empty_map = case == PathCase::Replaced;

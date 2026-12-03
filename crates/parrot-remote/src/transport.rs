@@ -905,6 +905,10 @@ where
         .map(|_| tell_window::Limits::configured(knobs));
     let handshake = async {
         let mtls = peer.authentication() == crate::PeerAuthentication::MutualTls;
+        let path_receipts = owner.is_some_and(|tasks| {
+            mtls || peer.authentication() == crate::PeerAuthentication::InProcess
+                || tasks.admission.development_path_receipts
+        });
         let requests_origin =
             |name: &str| mtls && owner.is_some_and(|tasks| tasks.actor_relays.contains(name));
         let replicas = owner.and_then(|t| t.admission.directory_replicas.get());
@@ -935,6 +939,8 @@ where
                 if mtls && owner.is_some() {
                     crate::handshake::offer_component_receipts(&mut body);
                     crate::handshake::offer_instance_shadow(&mut body);
+                }
+                if path_receipts {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
                     crate::handshake::offer_path_shadow_drain(&mut body);
                 }
@@ -1043,10 +1049,10 @@ where
                 if extensions.instance_shadow && mtls && owner.is_some() {
                     crate::handshake::offer_instance_shadow(&mut body);
                 }
-                if extensions.legacy_mirror_confirmation && mtls && owner.is_some() {
+                if extensions.legacy_mirror_confirmation && path_receipts {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
                 }
-                if extensions.path_shadow_drain && mtls && owner.is_some() {
+                if extensions.path_shadow_drain && path_receipts {
                     crate::handshake::offer_path_shadow_drain(&mut body);
                 }
                 if local_routes
@@ -1089,8 +1095,8 @@ where
             local_window.zip(extensions.tell_window),
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
-            extensions.legacy_mirror_confirmation && mtls && owner.is_some(),
-            extensions.path_shadow_drain && mtls && owner.is_some(),
+            extensions.legacy_mirror_confirmation && path_receipts,
+            extensions.path_shadow_drain && path_receipts,
             extensions.replicas,
             prefix_routes,
         ))

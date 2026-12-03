@@ -61,6 +61,7 @@ pub(crate) async fn notify_safely<F: Future>(future: F) -> F::Output {
 #[derive(Clone)]
 pub(crate) struct ConnectionAdmission {
     pub(crate) system_tell_window: bool,
+    pub(crate) development_path_receipts: bool,
     pub(crate) directory_replicas: Arc<std::sync::OnceLock<crate::handshake::DirectoryReplicas>>,
     pub(super) decode: Arc<Semaphore>,
     pub(super) outbound: super::OutboundBudget,
@@ -81,6 +82,7 @@ impl ConnectionAdmission {
         Self {
             outbound: super::OutboundBudget::new(knobs),
             system_tell_window: false,
+            development_path_receipts: false,
             directory_replicas: Default::default(),
             decode: Arc::new(Semaphore::new(knobs.decode_bytes.min(max))),
             connections: Arc::new(Semaphore::new(knobs.connection_capacity.min(max))),

@@ -490,16 +490,12 @@ impl MirrorSupervisor {
             entry.phase = MirrorIntentPhase::Closing;
             self.save(node, Some(entry.clone()))?;
         }
-        // Authenticated controllers can also reopen path-only journals from
-        // before instance tracking, including records with an empty slot map.
-        let untracked_path = matches!(
-            remote.config.security,
-            parrot_remote::RemoteSecurity::MutualTls { .. }
-        ) && entry.target_slots.as_ref().is_none_or(BTreeMap::is_empty)
-            && entry
-                .policies
-                .iter()
-                .any(|p| parrot_remote::mirror::parse_instance_shadow(&p.shadow_path).is_none());
+        // Development and in-process projections also publish by path. A
+        // worker's retirement alone cannot prove the destination handler ran.
+        let untracked_path = entry
+            .policies
+            .iter()
+            .any(|p| parrot_remote::mirror::parse_instance_shadow(&p.shadow_path).is_none());
         if (legacy_remote || untracked_path) && entry.phase == MirrorIntentPhase::Closing {
             let reply = remote
                 .control_mirror(
@@ -507,7 +503,7 @@ impl MirrorSupervisor {
                     MirrorControl::ConfirmLegacyAdmissions {
                         session: entry.session,
                         owner: entry.owner.clone(),
-                        policies: entry.policies.clone(),
+                        policies: entry.installed()?,
                     },
                 )
                 .await
@@ -515,8 +511,9 @@ impl MirrorSupervisor {
             let MirrorControlReply::LegacyAdmissions { applied, .. } = reply else {
                 return Err("missing legacy source admission receipt".into());
             };
-            entry.target_slots = Some(BTreeMap::new());
-            entry.phase = if applied
+            entry.target_slots.get_or_insert_with(BTreeMap::new);
+            entry.phase = if legacy_remote
+                && applied
                 && entry
                     .policies
                     .iter()
@@ -526,8 +523,10 @@ impl MirrorSupervisor {
             } else {
                 MirrorIntentPhase::ClosingConfirmed
             };
-            self.save(node, Some(entry))?;
-            return Ok(false);
+            self.save(node, Some(entry.clone()))?;
+            if entry.phase == MirrorIntentPhase::CapturingLegacyTargets {
+                return Ok(false);
+            }
         }
         if matches!(
             entry.phase,

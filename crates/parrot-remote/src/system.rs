@@ -1009,6 +1009,8 @@ impl RemoteActorSystem {
         let metrics = Arc::new(crate::metrics::TransportMetrics::default());
         let mut admission = crate::transport::ConnectionAdmission::new(knobs);
         admission.system_tell_window = true;
+        admission.development_path_receipts =
+            matches!(config.security, crate::RemoteSecurity::InsecureDevelopment);
         let transport: Box<dyn OwnedTransport> = match config.scheme {
             "mem" => Box::new(
                 crate::transport::memory::MemoryTransport::new(
@@ -2351,7 +2353,10 @@ impl RemoteActorSystem {
             command,
             crate::mirror_control::MirrorControl::ConfirmLegacyAdmissions { .. }
         ) {
-            peer = self.component_peer(node)?;
+            // This command can operate on path projections in trusted memory
+            // and explicit development mode. Bind the exchange to the exact
+            // direct connection which negotiated confirmation.
+            peer = self.direct_peer(node)?;
             if !peer.sender.legacy_mirror_confirmation {
                 return Err(RemoteError::Transport(
                     "peer lacks legacy mirror confirmation".into(),

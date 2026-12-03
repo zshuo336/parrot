@@ -114,14 +114,18 @@ impl ComponentRetirement<'_> {
 
 impl RemoteActorSystem {
     pub fn component_peer(self: &Arc<Self>, node: &str) -> Result<ComponentPeer, RemoteError> {
-        let sender = self
-            .direct_sender_of(node)
-            .ok_or_else(|| RemoteError::UnknownNode(node.into()))?;
-        if sender.authentication() != PeerAuthentication::MutualTls {
+        let peer = self.direct_peer(node)?;
+        if peer.sender.authentication() != PeerAuthentication::MutualTls {
             return Err(RemoteError::Transport(
                 "component reconciliation requires a direct mTLS peer".into(),
             ));
         }
+        Ok(peer)
+    }
+    pub(super) fn direct_peer(self: &Arc<Self>, node: &str) -> Result<ComponentPeer, RemoteError> {
+        let sender = self
+            .direct_sender_of(node)
+            .ok_or_else(|| RemoteError::UnknownNode(node.into()))?;
         Ok(ComponentPeer {
             system: self.clone(),
             node: node.into(),

@@ -92,9 +92,6 @@ async fn ledger_node(dir: PathBuf) {
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(dir.join("target.toml").into_os_string()),
         "PARROT_ACTORS" => Some("".into()),
-        "PARROT_ADMIN_NODES" => {
-            Some("operator.test,second-node.test,observer.test,z-source.test".into())
-        }
         _ => None,
     })
     .unwrap();
@@ -180,6 +177,7 @@ scheme = "tcp"
 bind = "127.0.0.1:0"
 [remote.security]
 mode = "mtls"
+admin_nodes = ["operator.test", "second-node.test", "observer.test", "z-source.test"]
 cert_path = "{d}/{TARGET}.crt"
 key_path = "{d}/{TARGET}.key"
 ca_path = "{d}/ca.pem"
@@ -188,6 +186,14 @@ ca_path = "{d}/ca.pem"
         ),
     )
     .unwrap();
+    start_configured_ledger(dir, binary, TARGET).await
+}
+
+pub(super) async fn start_configured_ledger(
+    dir: &Path,
+    binary: &Path,
+    node: &str,
+) -> (tokio::process::Child, NodeAddr) {
     let target_proc = tokio::process::Command::new(binary)
         .args([
             "--exact",
@@ -200,7 +206,7 @@ ca_path = "{d}/ca.pem"
         .unwrap();
     wait_file(&dir.join("ready")).await;
     let target_addr = NodeAddr::tcp(
-        TARGET,
+        node,
         fs::read_to_string(dir.join("ready"))
             .unwrap()
             .parse()
