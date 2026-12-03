@@ -20,7 +20,7 @@ impl Actor for Ledger {
             let &[value] = msg.downcast_ref::<LiteEcho>().unwrap().0.as_slice() else {
                 panic!("expected one ledger delta");
             };
-            if matches!(value, 11 | 3 | 5) {
+            if matches!(value, 11 | 3 | 5 | 9) {
                 std::fs::write(self.gates.join(format!("entered-{value}")), []).unwrap();
                 tokio::time::timeout(Duration::from_secs(10), async {
                     while !self.gates.join(format!("release-{value}")).exists() {
@@ -42,16 +42,22 @@ impl Actor for Ledger {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Python TLS extras; run make test-python-delivery"]
 async fn python_sender_waits_for_rust_handler() {
-    outbound_ledger(false).await;
+    outbound_ledger("python.test").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires built JVM gateway; run make test-jvm-delivery"]
 async fn jvm_sender_waits_for_rust_handler() {
-    outbound_ledger(true).await;
+    outbound_ledger("jvm.test").await;
 }
 
-async fn outbound_ledger(jvm: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-delivery"]
+async fn erlang_sender_waits_for_rust_handler() {
+    outbound_ledger("erlang.test").await;
+}
+
+async fn outbound_ledger(peer: &str) {
     let dir = tempfile::tempdir().unwrap();
     let entries = Arc::new(Mutex::new(Vec::new()));
     let facade = Arc::new(
@@ -76,7 +82,6 @@ async fn outbound_ledger(jvm: bool) {
         )
         .await
         .unwrap();
-    let peer = if jvm { "jvm.test" } else { "python.test" };
     let mut nodes = tls_test_nodes(&[("rust.test", "rust.test"), (peer, peer)]).into_iter();
     let mut config = RemoteConfig::tcp("rust.test", Some(([127, 0, 0, 1], 0).into()))
         .with_mtls(nodes.next().unwrap(), []);
@@ -93,11 +98,46 @@ async fn outbound_ledger(jvm: bool) {
     ] {
         std::fs::write(dir.path().join(name), bytes).unwrap();
     }
-    let mut command = if jvm {
+    let mut command = if peer == "jvm.test" {
         let mut cmd = tokio::process::Command::new("java");
         cmd.arg("-cp")
             .arg(std::env::var_os("PARROT_JVM_CP").expect("JVM test classpath"))
             .arg("parrot.protocol.jvm.RustDeliverySender");
+        cmd
+    } else if peer == "erlang.test" {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/erlang");
+        let compiled = tokio::process::Command::new("erlc")
+            .current_dir(&source)
+            .arg("-Werror")
+            .arg("-o")
+            .arg(dir.path())
+            .args([
+                "parrot_gw.erl",
+                "parrot_trace.erl",
+                "parrot_tls_crl.erl",
+                "parrot_delivery.erl",
+                "tests/test_delivery_sender.erl",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&compiled.stdout),
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let mut cmd = tokio::process::Command::new("erl");
+        cmd.args(["-noshell", "-pa"])
+            .arg(dir.path())
+            .args(["-s", "test_delivery_sender", "run", "-extra"])
+            .env("PARROT_SECURITY_MODE", "mtls")
+            .env("PARROT_NODE_ID", peer)
+            .env("PARROT_TLS_CA", dir.path().join("ca.pem"))
+            .env("PARROT_TLS_CERT", dir.path().join("cert.pem"))
+            .env("PARROT_TLS_KEY", dir.path().join("key.pem"))
+            .env("ERL_CRASH_DUMP", dir.path().join("crash.dump"));
         cmd
     } else {
         let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python");
@@ -119,10 +159,16 @@ async fn outbound_ledger(jvm: bool) {
     let output = result.expect("client deadline").expect("start sender");
     assert!(
         output.status.success(),
-        "{}",
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(*entries.lock().unwrap(), [7, 11, 3, 5, 2]);
-    let language = if jvm { "JVM" } else { "PYTHON" };
-    println!("{language}-SENDER PASS ledger=[7,11,3,5,2]");
+    let expected: &[u8] = if peer == "erlang.test" {
+        &[7, 11, 3, 5, 2, 9, 4]
+    } else {
+        &[7, 11, 3, 5, 2]
+    };
+    assert_eq!(entries.lock().unwrap().as_slice(), expected);
+    let language = peer.trim_end_matches(".test").to_ascii_uppercase();
+    println!("{language}-SENDER PASS ledger={expected:?}");
 }

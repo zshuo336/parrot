@@ -16,6 +16,7 @@
 -include_lib("public_key/include/public_key.hrl").
 -export([init/1, start_owned_work/1, start_owned_driver/3, start_owned_driver/4]).
 -export([artifact_source/2, load_beam/2]).
+-export([open_delivery_socket/2, parse_frame_full/2]).
 -export([main/1, start/1, start/2, start/3, service/2, service/3, service/4, build_frame/5, build_frame/6,
          build_frame/9, parse_frame/1, parse_frame_full/1,
          handshake_body/1, handshake_body/2, handshake_body_with_caps/2, handshake_ack_body/1,
@@ -1400,16 +1401,20 @@ gateway_security(Registers) ->
         _ -> erlang:error(unsupported_gateway_security_mode)
     end.
 
-check_local_purpose(#'OTPCertificate'{tbsCertificate=Tbs}, Registers) ->
+check_local_purpose(#'OTPCertificate'{tbsCertificate=Tbs}, Direction) ->
     case Tbs#'OTPTBSCertificate'.extensions of
         asn1_NOVALUE -> ok;
         Extensions ->
             case lists:keyfind(?'id-ce-extKeyUsage', #'Extension'.extnID, Extensions) of
                 false -> ok;
                 #'Extension'{extnValue=Uses} ->
+                    Required = case Direction of
+                        false -> [?'id-kp-serverAuth'];
+                        true -> [?'id-kp-serverAuth', ?'id-kp-clientAuth'];
+                        sender -> [?'id-kp-clientAuth']
+                    end,
                     true = lists:member(?'anyExtendedKeyUsage', Uses) orelse
-                        (lists:member(?'id-kp-serverAuth', Uses) andalso
-                         (not Registers orelse lists:member(?'id-kp-clientAuth', Uses))),
+                        lists:all(fun(Use) -> lists:member(Use, Uses) end, Required),
                     ok
             end
     end.
@@ -1554,6 +1559,39 @@ verify_server_name(#'OTPCertificate'{tbsCertificate=Tbs}=Cert, Name) ->
     end, Extensions),
     true = public_key:pkix_verify_hostname(Cert, [Reference]),
     ok.
+
+%% A standalone sender owns its TLS socket; it has no gateway listener or lease table.
+open_delivery_socket(Endpoint, Peer) ->
+    principal(Peer),
+    {Host, Port} = parse_endpoint(Endpoint),
+    Security = gateway_security(sender),
+    wire_require(is_map(Security), delivery_requires_mtls),
+    {ok, Raw} = connect_endpoint(Host, Port),
+    put(wire_deadline, now_ms() + 10000),
+    try
+        {{tls,Ssl}, Cert} = secure_socket(Raw, {direct,Peer}, Security),
+        try
+            Caps = caps_pb_only() bor ?CAPS_TELL_COMPLETION bor ?CAPS_TRACE_CONTEXT,
+            Body = iolist_to_binary(handshake_body_with_caps(gateway_node_id(), Caps)),
+            ok = ssl:send(Ssl, build_frame(?HANDSHAKE, 1, <<>>, <<"__handshake__">>, Body)),
+            <<N:32/little>> = delivery_handshake_read(Ssl, 4),
+            wire_require(N >= 28 andalso N =< ?GATEWAY_FRAME_LEN, invalid_handshake_length),
+            Ack = delivery_handshake_read(Ssl, N),
+            {ok, #{ft:=?HANDSHAKE_ACK, flags:=0, sequence:=0, payload:=Payload}, <<>>} =
+                parse_frame_full(<<N:32/little,Ack/binary>>, ?GATEWAY_FRAME_LEN),
+            #{node:=Peer, role:=Role, capabilities:=PeerCaps, limit:=Limit} = decode_handshake(Payload, true),
+            certificate_identity(Cert, Peer, Role),
+            wire_require(PeerCaps band ?CAPS_TELL_COMPLETION =/= 0, completion_not_negotiated),
+            {Ssl, min(Limit, ?GATEWAY_FRAME_LEN), PeerCaps band ?CAPS_TRACE_CONTEXT =/= 0}
+        catch C:R:Stack -> ssl:close(Ssl), erlang:raise(C,R,Stack) end
+    catch Class:Reason:Trace -> gen_tcp:close(Raw), erlang:raise(Class,Reason,Trace)
+    after erase(wire_deadline) end.
+
+delivery_handshake_read(Ssl, N) ->
+    Remaining = get(wire_deadline) - now_ms(),
+    wire_require(Remaining > 0, handshake_timeout),
+    {ok, Bytes} = ssl:recv(Ssl, N, Remaining),
+    Bytes.
 
 authenticate_wire(#{node:=Name, role:=Role}) ->
     case get(peer_certificate) of
