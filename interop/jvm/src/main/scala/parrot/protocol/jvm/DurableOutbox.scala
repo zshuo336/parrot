@@ -79,8 +79,8 @@ object DurableOutbox {
     case other => throw new Failure(operation, other)
   }
 
-  private def terminated(value: String): Array[Byte] = {
-    require(value != null && value.nonEmpty && !value.contains('\u0000'), "invalid outbox identifier or path")
+  private[jvm] def terminated(value: String): Array[Byte] = {
+    require(value != null && value.nonEmpty && !value.contains('\u0000'), "invalid identifier or path")
     val bytes = WireFrame.utf8Bytes(value)
     java.util.Arrays.copyOf(bytes, bytes.length + 1)
   }

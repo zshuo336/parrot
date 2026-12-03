@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{compile_cpp, cpp_program, lite_tls::tls_test_nodes, python_program, wait_for_file};
+use super::{
+    compile_cpp, cpp_program, jvm_program, lite_tls::tls_test_nodes, python_program, wait_for_file,
+};
 use parrot_api::address::ActorRef;
 use parrot_remote::{
     LocalLookup, RemoteActorSystem, RemoteConfig,
@@ -66,21 +68,34 @@ fn address(root: &Path) -> SocketAddr {
     .unwrap()
 }
 
+#[derive(Clone, Copy)]
+enum Receiver {
+    Cpp,
+    Python,
+    Jvm,
+}
+
 #[tokio::test]
 async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
-    inbox_recovery(false).await;
+    inbox_recovery(Receiver::Cpp).await;
 }
 
 #[tokio::test]
 async fn python_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
-    inbox_recovery(true).await;
+    inbox_recovery(Receiver::Python).await;
 }
 
-async fn inbox_recovery(python: bool) {
+#[tokio::test]
+#[ignore = "requires built JVM gateway; run make test-jvm-durable"]
+async fn jvm_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
+    inbox_recovery(Receiver::Jvm).await;
+}
+
+async fn inbox_recovery(language: Receiver) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let binary = root.join("receiver");
-    if !python {
+    if matches!(language, Receiver::Cpp) {
         compile_cpp("test_durable_inbox.cpp", &binary).await;
     }
     let [receiver, trusted, guest]: [TlsConfig; 3] = tls_test_nodes(&[
@@ -101,10 +116,10 @@ async fn inbox_recovery(python: bool) {
         fs::write(tls.join(name), bytes).unwrap();
     }
     let launch = |phase: &str| {
-        let mut command = if python {
-            python_program("run_durable_inbox.py")
-        } else {
-            cpp_program(&binary)
+        let mut command = match language {
+            Receiver::Cpp => cpp_program(&binary),
+            Receiver::Python => python_program("run_durable_inbox.py"),
+            Receiver::Jvm => jvm_program("parrot.protocol.jvm.RustInboxReceiver"),
         };
         command
             .arg(root)
@@ -147,23 +162,36 @@ async fn inbox_recovery(python: bool) {
         assert_eq!(handle.enqueue("counter:add", &[3]).await.unwrap(), 2);
         handle.wait_acked(2).await.unwrap();
         assert_eq!(handle.status().last_acked, 2);
+        if matches!(language, Receiver::Jvm) {
+            wait_for_file(&mut second, &root.join("checked-state")).await;
+        }
         let guest = sender("guest.test", guest).await;
         let mut denied = outbox(&root.join("guest-wal"), &guest, target, "ledger").await;
         require_rejection(&denied, 50, "actor access denied").await;
         denied.close().await.unwrap();
         guest.shutdown().await.unwrap();
-        let first_error = if python { "transition failed" } else { "omitted state" };
+        let first_error = if matches!(language, Receiver::Cpp) { "omitted state" } else { "transition failed" };
         for (value, error) in [(1, first_error), (2, "transition failed"), (3, "transition failed"), (4, "transition failed")] {
             let mut rejected = outbox(&root.join(format!("bad-{value}")), &trusted, target, "bad-transition").await;
             require_rejection(&rejected, value, error).await;
             rejected.close().await.unwrap();
         }
         recovered.close().await.unwrap();
+        if matches!(language, Receiver::Jvm) {
+            let mut closing = outbox(&root.join("closing"), &trusted, target, "closing").await;
+            closing.handle().enqueue("counter:add", &[9]).await.unwrap();
+            wait_for_file(&mut second, &root.join("closing-handler")).await;
+            fs::write(root.join("finish"), []).unwrap();
+            assert!(second.wait().await.unwrap().success());
+            assert_eq!(closing.handle().status().last_acked, 0);
+            closing.close().await.unwrap();
+        } else {
+            fs::write(root.join("finish"), []).unwrap();
+            assert!(second.wait().await.unwrap().success());
+        }
         trusted.shutdown().await.unwrap();
-        fs::write(root.join("finish"), []).unwrap();
-        assert!(second.wait().await.unwrap().success());
         assert!(launch("inspect").wait().await.unwrap().success());
-        let language = if python { "PYTHON" } else { "CPP" };
+        let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm => "JVM" };
         println!("{language}-INBOX PASS lost receipt at 7, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
     }).await.expect("transactional receiver deadline");
 }

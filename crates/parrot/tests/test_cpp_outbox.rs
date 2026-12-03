@@ -88,6 +88,16 @@ fn native_library() -> std::path::PathBuf {
     ))
 }
 
+fn jvm_program(main: &str) -> Command {
+    let mut command = Command::new("java");
+    command
+        .arg("-cp")
+        .arg(std::env::var_os("PARROT_JVM_CP").expect("JVM test classpath"))
+        .arg(main)
+        .arg(native_library());
+    command
+}
+
 #[derive(Clone, Copy)]
 enum Sender {
     Cpp,
@@ -147,14 +157,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
         let mut command = match sender {
             Sender::Python => python_program("run_durable_outbox.py"),
             Sender::Cpp => cpp_program(&binary),
-            Sender::Jvm => {
-                let mut cmd = Command::new("java");
-                cmd.arg("-cp")
-                    .arg(std::env::var_os("PARROT_JVM_CP").expect("JVM test classpath"))
-                    .arg("parrot.protocol.jvm.RustOutboxSender")
-                    .arg(native_library());
-                cmd
-            }
+            Sender::Jvm => jvm_program("parrot.protocol.jvm.RustOutboxSender"),
         };
         command
             .arg(dir)

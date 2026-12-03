@@ -234,7 +234,7 @@ test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖�
 .PHONY: test-jvm-durable
 test-jvm-durable: build-jvm ## JVM transactional WAL and mTLS recovery after both peers exit
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
-	$(CARGO) test --locked -p parrot --test test_cpp_outbox jvm_outbox_replays_after_both_processes_exit -- --ignored --exact --nocapture
+	$(CARGO) test --locked -p parrot --test test_cpp_outbox jvm_ -- --ignored --nocapture
 
 test-jvm-delivery: build-jvm ## JVM outbound mTLS completion, cancellation and timeout against a Rust actor
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/classes):$$(cat $(JVM_DIR)/target/cp.txt)" \
