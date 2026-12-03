@@ -103,20 +103,22 @@ async fn negotiated_zstd_records_wire_bytes_and_replays_the_business_payload() {
             original.text("stderr.log")
         );
         let mut kinds = Vec::new();
-        for line in original.text("frames.jsonl").lines() {
-            let record: serde_json::Value = serde_json::from_str(line).unwrap();
-            if record["type_key"] != KEY {
+        for record in parrot_app::debug::ReplayLog::load_capture(&capture)
+            .unwrap()
+            .records
+        {
+            if record.type_key != KEY {
                 continue;
             }
-            let flags = record["wire"]["flags"].as_u64().unwrap() as u16;
-            let payload = record["payload_hex"].as_str().unwrap();
+            let flags = record.wire.unwrap().flags;
+            let payload = record.payload_hex;
             assert_eq!(flags & flags::COMPRESSED_ZSTD != 0, enabled);
             if enabled {
                 assert!(payload.starts_with("28b52ffd") && payload.len() / 2 < 512);
             } else {
                 assert!(payload.len() / 2 >= 8192);
             }
-            let kind = record["frame_type"].as_u64().unwrap() as u8;
+            let kind = record.frame_type;
             if kind == frame_type::ASK {
                 assert_ne!(flags & flags::TRACE_CONTEXT, 0);
             }
