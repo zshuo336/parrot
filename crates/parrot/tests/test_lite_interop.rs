@@ -85,27 +85,11 @@ struct Lookup {
     facade: Arc<ParrotActorSystem>,
 }
 
-fn tls_test_nodes(names: &[(&str, &str)]) -> Vec<parrot_remote::tls::TlsConfig> {
-    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-    let mut ca = CertificateParams::default();
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let key = KeyPair::generate().unwrap();
-    let ca_pem = ca.self_signed(&key).unwrap().pem().into_bytes();
-    let issuer = Issuer::new(ca, key);
-    names
-        .iter()
-        .map(|&(cn, san)| {
-            let mut leaf = CertificateParams::new(vec![san.to_owned()]).unwrap();
-            leaf.distinguished_name.push(DnType::CommonName, cn);
-            let key = KeyPair::generate().unwrap();
-            parrot_remote::tls::TlsConfig {
-                ca_pem: ca_pem.clone(),
-                cert_pem: leaf.signed_by(&key, &issuer).unwrap().pem().into_bytes(),
-                key_pem: key.serialize_pem().into_bytes(),
-            }
-        })
-        .collect()
-}
+#[path = "support/lite_tls.rs"]
+mod lite_tls;
+use lite_tls::tls_test_nodes;
+#[path = "support/durable_counter.rs"]
+mod durable_counter;
 
 #[async_trait::async_trait]
 impl LocalLookup for Lookup {
@@ -157,7 +141,11 @@ async fn sqlite_inbox_restarts_with_rust_outbox() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lite_handshake_negotiation_with_rust() {
     if let Some(dir) = std::env::var_os("PARROT_TS_DURABLE_TEST_PEER") {
-        ts_durable::peer(std::path::Path::new(&dir)).await;
+        durable_counter::peer(
+            std::path::Path::new(&dir),
+            std::env::var_os("PARROT_TS_TEST_EXIT_AFTER_COMMIT").is_some(),
+        )
+        .await;
         return;
     }
     if network_support::skip_tcp("TypeScript TCP interop") {

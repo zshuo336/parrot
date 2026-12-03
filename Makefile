@@ -153,6 +153,7 @@ build-cpp-mtls: ## Build the authenticated C ABI and its TLS library together
 test-cpp-mtls: build-cpp-mtls ## Authenticate the C ABI against a real Rust node
 	$(CARGO) build --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot-node --bin parrot-node
 	python3 $(CPP_DIR)/test_mtls.py "$(CPP_TLS_OUT)/libparrot_lite.$(CPP_TLS_EXT)" "$(CPP_TLS_OUT)/parrot-node"
+	$(CARGO) test --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot --test test_cpp_outbox
 
 build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml package -DskipTests

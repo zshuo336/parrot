@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Private transport for the POSIX C++ lite ABI. One worker owns each TLS session.
 #![cfg(unix)]
+mod outbox;
 use parrot_remote::handshake::TopologyRole;
 use parrot_remote::tls::{client_connector, verify_node_identity, verify_node_role, TlsConfig};
 use rustls_pki_types::ServerName;

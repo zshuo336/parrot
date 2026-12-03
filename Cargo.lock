@@ -2002,6 +2002,7 @@ dependencies = [
  "parrot-api",
  "parrot-api-derive",
  "parrot-config",
+ "parrot-cpp-tls",
  "parrot-remote",
  "rcgen",
  "ringbuf",
@@ -2129,6 +2130,8 @@ dependencies = [
 name = "parrot-cpp-tls"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "parrot-api",
  "parrot-remote",
  "rustls-pki-types",
  "tokio",

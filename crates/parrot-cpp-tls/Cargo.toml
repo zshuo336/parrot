@@ -5,9 +5,11 @@ edition = "2021"
 license = "AGPL-3.0-only"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(unix)'.dependencies]
+async-trait.workspace = true
+parrot-api = { path = "../parrot-api" }
 parrot-remote = { path = "../parrot-remote" }
 tokio.workspace = true
 rustls-pki-types = "1"
