@@ -27,6 +27,10 @@ use tokio::{
 mod pki;
 use pki::Pki;
 
+#[path = "gateway_mtls/crl_fixture.rs"]
+mod crl_fixture;
+use crl_fixture::crl;
+
 const GATEWAY: &str = "erlang.test";
 const ACTOR: &str = "parrot://erlang.test/user/probe";
 fn gateway_command(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> Command {
@@ -254,6 +258,97 @@ async fn rsa_and_ed25519_gateway_keys_serve_real_requests() {
     })
     .await
     .expect("key algorithm interoperability exceeded deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
+async fn revocation_applies_to_listener_registration_and_direct_link() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = Pki::new().with_hub("hub.test");
+        let hub = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let direct = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut config = pki.node(GATEWAY);
+        config.ca_pem.extend(crl(&pki, 1, &[13, 14]));
+        let (mut process, port) = gateway(dir.path(), &config, Some(&hub)).await;
+        let revoked_hub = pki.issue("hub.test", "hub.test", Some("parrot-role:hub"), Some(13));
+        assert!(gateway_mtls::accept(GATEWAY, &hub, &revoked_hub)
+            .await
+            .is_err());
+        let mut registration = gateway_mtls::accept(GATEWAY, &hub, &pki.node("hub.test"))
+            .await
+            .unwrap();
+        registration
+            .send(Frame::handshake_ack(hello("hub.test", TopologyRole::Hub)))
+            .await
+            .unwrap();
+        registration.send(ping(41)).await.unwrap();
+        pong(registration.next().await.unwrap().unwrap(), 41);
+
+        let revoked_reader = pki.issue("reader.test", "reader.test", None, Some(14));
+        let normal = TopologyRole::Normal;
+        assert!(
+            gateway_mtls::connect(GATEWAY, port, &revoked_reader, "reader.test", normal)
+                .await
+                .is_err()
+        );
+        let fresh = pki.node("reader.test");
+        let mut reader = gateway_mtls::connect(GATEWAY, port, &fresh, "reader.test", normal)
+            .await
+            .unwrap();
+        reader.send(ping(42)).await.unwrap();
+        pong(reader.next().await.unwrap().unwrap(), 42);
+        let hint = Frame::try_route_hint("reader.test", &direct.local_addr().unwrap().to_string())
+            .unwrap();
+        registration.send(hint).await.unwrap();
+        assert!(gateway_mtls::accept(GATEWAY, &direct, &revoked_reader)
+            .await
+            .is_err());
+        let mut link = gateway_mtls::accept(GATEWAY, &direct, &fresh)
+            .await
+            .unwrap();
+        link.send(Frame::handshake_ack(hello("reader.test", normal)))
+            .await
+            .unwrap();
+        link.send(ping(43)).await.unwrap();
+        pong(link.next().await.unwrap().unwrap(), 43);
+        process.kill().await.unwrap();
+    })
+    .await
+    .expect("Erlang revocation contract exceeded deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
+async fn invalid_or_missing_revocation_data_rejects_startup() {
+    let pki = Pki::new();
+    let same = crl(&pki, 1, &[]);
+    for list in [
+        vec![],
+        crl(&Pki::new(), 1, &[]),
+        crl_fixture::dated_crl(&pki, 1, &[], 2010, 2011),
+        crl_fixture::dated_crl(&pki, 1, &[], 2098, 2099),
+        crl(&pki, 1, &[7]),
+        [same.as_slice(), &same].concat(),
+        b"-----BEGIN X509 CRL-----\nAA==\n".to_vec(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut creds = pki.issue(GATEWAY, GATEWAY, None, Some(7));
+        creds.ca_pem.extend(list);
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            gateway_command(dir.path(), &creds, None)
+                .env("PARROT_TLS_REQUIRE_CRL", "true")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("invalid trust data left gateway running")
+        .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("PARROT_ERL_PORT="));
+    }
 }
 
 #[tokio::test]

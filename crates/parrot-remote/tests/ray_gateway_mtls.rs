@@ -82,31 +82,9 @@ async fn stop(mut child: Child) {
         .success());
 }
 
-fn crl(pki: &Pki, number: u64, serials: &[u64]) -> Vec<u8> {
-    use rcgen::{date_time_ymd, CertificateRevocationListParams, KeyIdMethod, RevokedCertParams};
-    let issued = date_time_ymd(2020, 1, 1);
-    CertificateRevocationListParams {
-        this_update: issued,
-        next_update: date_time_ymd(2099, 1, 1),
-        crl_number: number.into(),
-        issuing_distribution_point: None,
-        key_identifier_method: KeyIdMethod::Sha256,
-        revoked_certs: serials
-            .iter()
-            .map(|&serial| RevokedCertParams {
-                serial_number: serial.into(),
-                revocation_time: issued,
-                reason_code: None,
-                invalidity_date: None,
-            })
-            .collect(),
-    }
-    .signed_by(&pki.issuer)
-    .unwrap()
-    .pem()
-    .unwrap()
-    .into_bytes()
-}
+#[path = "gateway_mtls/crl_fixture.rs"]
+mod crl_fixture;
+use crl_fixture::crl;
 
 async fn reload(dir: &Path, child: &mut Child, success: bool) {
     let path = dir.join("gateway.err");

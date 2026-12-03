@@ -33,7 +33,7 @@ def bundle(repository, destination):
         add(app/'deploy'/name, name)
     add(app/'deploy/ray_gateway.py', 'remote-ray.py')
     add(repository/'interop/jvm/target/parrot-protocol-jvm-0.1.0.jar', 'gw/parrot-protocol-jvm-0.1.0.jar')
-    for name in ['parrot_gw', 'parrot_trace', 'parrot_component_runtime', 'parrot_beam_snapshot', 'parrot_beam_guest', 'parrot_beam_host']:
+    for name in ['parrot_gw', 'parrot_trace', 'parrot_component_runtime', 'parrot_tls_crl', 'parrot_beam_snapshot', 'parrot_beam_guest', 'parrot_beam_host']:
         add(repository/'interop/erlang'/(name+'.erl'), 'gw_erl/'+name+'.erl')
     package = repository/'interop/python/parrot_protocol'
     if not (package/'__init__.py').is_file():

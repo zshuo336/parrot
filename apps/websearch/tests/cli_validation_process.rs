@@ -163,6 +163,7 @@ fn manifest_validation_is_effect_free_and_invalid_manifests_fail_before_startup(
         "runtime/interop/jvm/target/dependency.jar",
         "runtime/interop/erlang/parrot_gw.erl",
         "runtime/interop/erlang/parrot_component_runtime.erl",
+        "runtime/interop/erlang/parrot_tls_crl.erl",
         "runtime/interop/erlang/parrot_beam_snapshot.erl",
         "runtime/interop/erlang/parrot_trace.erl",
         "runtime/interop/erlang/parrot_beam_guest.erl",

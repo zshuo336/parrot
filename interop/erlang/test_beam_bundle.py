@@ -14,7 +14,7 @@ import test_connection as connection
 from test_connection import Peer, admin_v2, gateway_peer, wire
 
 MODULES = ('parrot_gw', 'parrot_trace', 'parrot_component_runtime', 'parrot_beam_guest',
-           'parrot_beam_host', 'parrot_beam_snapshot')
+           'parrot_beam_host', 'parrot_beam_snapshot', 'parrot_tls_crl')
 
 
 def wait_gone(pid):

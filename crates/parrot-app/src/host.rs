@@ -1057,6 +1057,7 @@ impl ProcessGatewayFactory {
                         "parrot_gw.erl",
                         "parrot_trace.erl",
                         "parrot_component_runtime.erl",
+                        "parrot_tls_crl.erl",
                         "parrot_beam_snapshot.erl",
                         "parrot_beam_guest.erl",
                         "parrot_beam_host.erl",

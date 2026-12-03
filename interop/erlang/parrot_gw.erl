@@ -1349,12 +1349,15 @@ gateway_node_id() ->
 %% its trust and ACLs, but authenticate the identity named in their own hint.
 gateway_security() ->
     Options = ["PARROT_TLS_CA", "PARROT_TLS_CERT", "PARROT_TLS_KEY",
-               "PARROT_TLS_PEER", "PARROT_ERL_ACTOR_ACL", "PARROT_ADMIN_NODES"],
+               "PARROT_TLS_PEER", "PARROT_TLS_REQUIRE_CRL", "PARROT_ERL_ACTOR_ACL", "PARROT_ADMIN_NODES"],
     case os:getenv("PARROT_SECURITY_MODE") of
         "mtls" ->
             {ok, _} = application:ensure_all_started(ssl),
-            CA = certificate_chain("PARROT_TLS_CA"),
             [Leaf | _] = Chain = certificate_chain("PARROT_TLS_CERT"),
+            RequireCRL = case os:getenv("PARROT_TLS_REQUIRE_CRL", "false") of
+                "true" -> true; "false" -> false; _ -> erlang:error(invalid_tls_require_crl)
+            end,
+            {CA, CRLOpts} = parrot_tls_crl:trust(tls_file("PARROT_TLS_CA"), Chain, RequireCRL),
             Cert = certificate_identity(Leaf, to_bin(gateway_node_id()), 0),
             Key = verified_private_key(Cert),
             Peer = case os:getenv("PARROT_TLS_PEER") of
@@ -1364,7 +1367,7 @@ gateway_security() ->
             %% Supervisor reports may print child arguments. Keep the private
             %% key inside the closure shared by this generation's connections.
             #{tls => fun() -> [{verify, verify_peer}, {cacerts, CA}, {cert, Chain}, {key, Key},
-                               {versions, ['tlsv1.3','tlsv1.2']}] end,
+                               {versions, ['tlsv1.3','tlsv1.2']} | CRLOpts] end,
               peer => Peer, actors => actor_acl(), admins => Admins};
         Mode when Mode =:= false; Mode =:= "insecure-development" ->
             case lists:any(fun(K) -> os:getenv(K) =/= false end, Options) of

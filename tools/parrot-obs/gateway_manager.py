@@ -116,7 +116,7 @@ def config_from_environment(directory, environment=None):
     if not node or len(node) > 128 or not all(c.isascii() and (c.isalnum() or c in '._-') for c in node):
         raise ValueError('GW_JVM_NODE must be 1..128 ASCII letters, digits, dot, underscore or hyphen')
     jar = ROOT / 'interop/jvm/target/parrot-protocol-jvm-0.1.0.jar'
-    for path in [jar, ROOT / 'interop/jvm/target/cp.txt', ROOT / 'interop/erlang/parrot_gw.beam', ROOT / 'interop/erlang/parrot_trace.beam', ROOT / 'interop/erlang/parrot_component_runtime.beam', ROOT / 'interop/erlang/parrot_beam_snapshot.beam', ROOT / 'interop/erlang/parrot_beam_guest.beam', ROOT / 'interop/erlang/parrot_beam_host.beam']:
+    for path in [jar, ROOT / 'interop/jvm/target/cp.txt', ROOT / 'interop/erlang/parrot_gw.beam', ROOT / 'interop/erlang/parrot_trace.beam', ROOT / 'interop/erlang/parrot_component_runtime.beam', ROOT / 'interop/erlang/parrot_tls_crl.beam', ROOT / 'interop/erlang/parrot_beam_snapshot.beam', ROOT / 'interop/erlang/parrot_beam_guest.beam', ROOT / 'interop/erlang/parrot_beam_host.beam']:
         if not path.is_file():
             raise ValueError(f'missing gateway artifact: {path}; run make build-jvm build-erl')
     classpath = (ROOT / 'interop/jvm/target/cp.txt').read_text().strip()
