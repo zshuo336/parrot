@@ -70,13 +70,14 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node>] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
     let mut direction = None;
     let mut tell_mode = None;
     let mut target_node = None;
+    let mut remote_node = None;
     let mut call_timeout = None;
     let mut allow_legacy = false;
     let mut manifest = None;
@@ -125,7 +126,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 }
                 trace_socket = Some(next_path(&mut args, "--trace-socket")?);
             }
-            Some("--trace-otlp") if !replay_mode && trace_endpoint.is_none() => {
+            Some("--trace-otlp") if trace_endpoint.is_none() => {
                 trace_endpoint = Some(
                     args.next()
                         .ok_or("--trace-otlp requires an endpoint")?
@@ -133,7 +134,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                         .map_err(|_| "--trace-otlp must be UTF-8")?,
                 );
             }
-            Some("--trace-capacity") if !replay_mode && trace_capacity.is_none() => {
+            Some("--trace-capacity") if trace_capacity.is_none() => {
                 let value = args.next().ok_or("--trace-capacity requires a value")?;
                 let value: usize = value
                     .to_str()
@@ -145,7 +146,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 }
                 trace_capacity = Some(value);
             }
-            Some("--trace-allow-http") if !replay_mode && !trace_allow_http => {
+            Some("--trace-allow-http") if !trace_allow_http => {
                 trace_allow_http = true;
             }
             Some("--input") if replay_mode && input.is_none() => {
@@ -172,20 +173,28 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                     },
                 );
             }
-            Some("--target-node") if replay_mode && target_node.is_none() => {
+            Some(flag @ ("--target-node" | "--remote-node")) if replay_mode => {
+                let slot = if flag == "--remote-node" {
+                    &mut remote_node
+                } else {
+                    &mut target_node
+                };
+                if slot.is_some() {
+                    return Err(format!("duplicate argument: {flag}").into());
+                }
                 let value = args
                     .next()
-                    .ok_or("--target-node requires a node")?
+                    .ok_or_else(|| format!("{flag} requires a node"))?
                     .into_string()
-                    .map_err(|_| "--target-node must be UTF-8")?;
+                    .map_err(|_| format!("{flag} must be UTF-8"))?;
                 if value.is_empty()
                     || value.len() > 1024
                     || value.contains('/')
                     || value.chars().any(char::is_control)
                 {
-                    return Err("invalid --target-node".into());
+                    return Err(format!("invalid {flag}").into());
                 }
-                target_node = Some(value);
+                *slot = Some(value);
             }
             Some("--call-timeout-ms") if replay_mode && call_timeout.is_none() => {
                 let value = args.next().ok_or("--call-timeout-ms requires a value")?;
@@ -267,6 +276,12 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         }
     }
     let manifest = manifest.ok_or("--manifest is required")?;
+    if replay_mode
+        && (trace_endpoint.is_some() || trace_allow_http || trace_capacity.is_some())
+        && (remote_node.is_none() || trace_endpoint.is_none())
+    {
+        return Err("replay tracing requires --remote-node and --trace-otlp".into());
+    }
     // Reject incomplete commands and invalid budgets before policy/capture I/O
     // or reserving the replay report. Effective manifest failures are reported
     // later through the ordinary replay teardown/report path.
@@ -311,7 +326,16 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         if let Some(timeout) = call_timeout {
             options.call_timeout = timeout;
         }
-        Some(replay_command::ReplayCommand::prepare(input, report, options, allow_legacy).await?)
+        Some(
+            replay_command::ReplayCommand::prepare(
+                input,
+                report,
+                options,
+                allow_legacy,
+                remote_node,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -441,10 +465,14 @@ async fn cmd_run(
     // Application overlay is the highest priority, including explicit --bind (Y3).
     let resolved = effective_config(&manifest, &base)?;
     let topology = LocalNodeTopology::from_resolved(&resolved);
-    let plan = plan(&manifest, &topology)?;
+    let local_plan = if replay.is_some_and(|command| command.remote_node.is_some()) {
+        None
+    } else {
+        Some(plan(&manifest, &topology)?)
+    };
     // Validate effective tracing before owning actors, sockets or files. Replay
     // keeps its original execution policy even when the manifest enables tracing.
-    let trace_config = if replay.is_none() {
+    let trace_config = if replay.is_none() || tracing.endpoint.is_some() {
         trace_session::configuration(&resolved.tracing, &manifest.name)?
     } else {
         None
@@ -587,7 +615,9 @@ async fn cmd_run(
                 result = async {
             let startup = async {
                 remote.start().await?;
-                context.assemble_with_admission(&plan, &deployer, &manifest, &base, admission.clone()).await?;
+                if let Some(plan) = &local_plan {
+                    context.assemble_with_admission(plan, &deployer, &manifest, &base, admission.clone()).await?;
+                }
                 if replay.is_none() {
                     let endpoint = if resolved.remote.node.scheme == "mem" {
                         format!("mem://{}", remote.config.node_id)
@@ -608,7 +638,11 @@ async fn cmd_run(
                 None => startup.await?,
             }
             if let Some(replay) = replay {
-                let result = replay.replay(&context, &thread).await;
+                let operation = replay.replay(&context, &thread, &remote);
+                let result = match &trace_session {
+                    Some(session) => session.replay(operation).await,
+                    None => operation.await,
+                };
                 let error = result.as_ref().err().map(ToString::to_string);
                 *replay_result = Some(result);
                 return match error { Some(error) => Err(error.into()), None => Ok(()) };

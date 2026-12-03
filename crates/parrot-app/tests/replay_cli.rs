@@ -214,6 +214,110 @@ fn replies(report: &serde_json::Value) -> Vec<i64> {
 const ASK: u8 = parrot_remote::frame::frame_type::ASK;
 const TELL: u8 = parrot_remote::frame::frame_type::TELL;
 #[test]
+fn remote_replay_routes_only_to_the_selected_process() {
+    let sender = Case::new("");
+    let receiver = Case::new("");
+    let configure = |case: &Case, node: &str, seed: Option<&str>| {
+        let mut manifest: toml::Value = std::fs::read_to_string(&case.manifest)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let config = manifest["config_overlay"]["remote"]["node"]
+            .as_table_mut()
+            .unwrap();
+        config.insert("node_id".into(), node.into());
+        config.insert("scheme".into(), "tcp".into());
+        if let Some(seed) = seed {
+            config.insert("seeds".into(), toml::Value::Array(vec![seed.into()]));
+        }
+        std::fs::write(&case.manifest, toml::to_string(&manifest).unwrap()).unwrap();
+    };
+    configure(&receiver, "replay-storage", None);
+    let mut server = start(
+        &[
+            "run".into(),
+            "--manifest".into(),
+            receiver.manifest.display().to_string(),
+        ],
+        receiver.dir.path(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let endpoint = loop {
+        let stdout = std::fs::read_to_string(receiver.dir.path().join("stdout.log")).unwrap();
+        if let Some(addr) = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("PARROT_APP_READY="))
+        {
+            break addr.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline && server.try_wait().unwrap().is_none(),
+            "receiver failed to start: {:?}",
+            std::fs::read_to_string(receiver.dir.path().join("stderr.log"))
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    configure(
+        &sender,
+        "replay-client",
+        Some(&format!("tcp://replay-storage@{endpoint}")),
+    );
+    assert!(run(
+        &["capture".into(), sender.input.display().to_string()],
+        sender.dir.path()
+    ));
+    let mut args = sender.args();
+    args.extend([
+        "--remote-node".into(),
+        "replay-storage".into(),
+        "--target-node".into(),
+        "wrong-source".into(),
+    ]);
+    assert!(!run(&args, sender.dir.path()));
+    assert_eq!(sender.read()["delivered"], 0);
+    assert_eq!(receiver.journal(), "started\n");
+    std::fs::remove_file(&sender.report).unwrap();
+    *args.last_mut().unwrap() = "capture-server".into();
+    assert!(run(&args, sender.dir.path()), "{:?}", sender.read());
+    let report = sender.read();
+    assert_eq!(report["remote_node"], "replay-storage");
+    assert_eq!(replies(&report), [2, 5, 9]);
+    assert!(!sender.journal.exists());
+    assert_eq!(
+        receiver.journal(),
+        "started\nhandling 2\nvalue 2\nhandling 3\nvalue 5\nhandling 4\nvalue 9\n"
+    );
+    // A later wrong destination invalidates the whole input before its first TELL.
+    std::fs::remove_file(&sender.input).unwrap();
+    std::fs::remove_file(&sender.report).unwrap();
+    args.push("--allow-legacy-log".into());
+    sender.legacy(&[
+        (7, TELL, "rx", "parrot://capture-server/user/counter"),
+        (11, ASK, "rx", "parrot://other/user/counter"),
+    ]);
+    assert!(!run(&args, sender.dir.path()));
+    assert_eq!(sender.read()["delivered"], 0);
+    assert!(receiver.journal().ends_with("value 9\n"));
+    std::fs::remove_file(&sender.input).unwrap();
+    std::fs::remove_file(&sender.report).unwrap();
+    sender.legacy(&[
+        (7, TELL, "rx", "parrot://capture-server/user/counter"),
+        (11, ASK, "rx", "parrot://capture-server/user/counter"),
+    ]);
+    assert!(run(&args, sender.dir.path()), "{:?}", sender.read());
+    let mixed = sender.read();
+    assert_eq!(mixed["delivered"], 2);
+    assert_eq!(
+        mixed["replies"][0]["type_key"],
+        parrot_remote::frame::TELL_COMPLETION_KEY
+    );
+    assert!(receiver
+        .journal()
+        .ends_with("handling 7\nvalue 16\nhandling 11\nvalue 27\n"));
+    assert!(!sender.journal.exists());
+}
+
+#[test]
 fn actual_capture_replays_into_fresh_actor_and_syncs_report() {
     let c = Case::new("");
     assert!(run(

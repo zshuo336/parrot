@@ -61,8 +61,11 @@ impl Case {
         std::fs::read_to_string(self.path(name)).unwrap_or_default()
     }
     fn start(&self, flags: &[&str]) -> tokio::process::Child {
+        self.start_command("run", flags)
+    }
+    fn start_command(&self, command: &str, flags: &[&str]) -> tokio::process::Child {
         let mut args = vec![
-            "run".to_owned(),
+            command.to_owned(),
             "--manifest".to_owned(),
             self.path("app.toml").to_str().unwrap().to_owned(),
         ];
@@ -261,6 +264,8 @@ struct Empty;
 
 #[path = "app_trace_cli/configuration.rs"]
 mod configuration;
+#[path = "app_trace_cli/remote_replay.rs"]
+mod remote_replay;
 
 #[async_trait::async_trait]
 impl LocalLookup for Empty {

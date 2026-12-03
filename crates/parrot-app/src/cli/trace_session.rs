@@ -10,9 +10,17 @@ fn record_startup<T>(
     root: TraceContext,
     startup: impl Future<Output = Result<T, Error>>,
 ) -> impl Future<Output = Result<T, Error>> {
+    record_operation(root, "/application/startup", startup)
+}
+
+fn record_operation<T, E>(
+    root: TraceContext,
+    path: &'static str,
+    operation: impl Future<Output = Result<T, E>>,
+) -> impl Future<Output = Result<T, E>> {
     parrot_api::trace::scope(Some(root), async move {
-        let recording = SpanGuard::current(SpanKind::Application, "/application/startup");
-        let result = startup.await;
+        let recording = SpanGuard::current(SpanKind::Application, path);
+        let result = operation.await;
         recording.finish(if result.is_ok() {
             SpanStatus::Ok
         } else {
@@ -118,6 +126,12 @@ impl Session {
         // One real startup operation, independent of incoming request roots.
         // Its scoped guard records cancellation or unwinding on disposal.
         record_startup(self.exporter.root(), startup)
+    }
+    pub(super) fn replay<T, E>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        record_operation(self.exporter.root(), "/application/replay", operation)
     }
     pub(super) async fn finish(self) -> Result<(), Error> {
         let Self {

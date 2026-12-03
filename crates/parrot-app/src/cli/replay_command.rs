@@ -14,6 +14,7 @@ pub(super) struct ReplayCommand {
     log: ReplayLog,
     options: ReplayOptions,
     report: File,
+    pub(super) remote_node: Option<String>,
 }
 pub(super) struct Execution<'a> {
     pub command: Option<&'a ReplayCommand>,
@@ -25,6 +26,7 @@ impl ReplayCommand {
         output: PathBuf,
         options: ReplayOptions,
         legacy: bool,
+        remote_node: Option<String>,
     ) -> Result<Self, Error> {
         // Validate the entire input before starting host resources or reserving
         // the report. The descriptor and allocation limits are enforced by the
@@ -51,14 +53,52 @@ impl ReplayCommand {
             log,
             options,
             report,
+            remote_node,
         })
     }
     pub async fn replay(
         &self,
         context: &AssemblingContext,
         thread: &Arc<parrot::thread::ThreadActorSystem>,
+        remote: &Arc<parrot_remote::RemoteActorSystem>,
     ) -> Result<ReplayReport, ReplayError> {
         let seq = self.log.all().first().map_or(0, |r| r.seq);
+        if let Some(node) = &self.remote_node {
+            let failure = |reason: String| ReplayError::Delivery {
+                seq,
+                completed: 0,
+                reason,
+            };
+            if node == &remote.config.node_id {
+                return Err(failure(
+                    "remote replay destination is the local node".into(),
+                ));
+            }
+            let connect = async {
+                let mut last = format!("no explicitly named seed for remote replay node {node}");
+                for seed in remote
+                    .config
+                    .seeds
+                    .iter()
+                    .filter(|s| s.identity_is_explicit && &s.node_id == node)
+                {
+                    match remote.connect(seed).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) => last = error.to_string(),
+                    }
+                }
+                Err(failure(last))
+            };
+            tokio::time::timeout(self.options.call_timeout, connect)
+                .await
+                .map_err(|_| {
+                    failure(format!("connection to remote replay node {node} timed out"))
+                })??;
+            return self
+                .log
+                .replay_remote(remote, node, self.options.clone())
+                .await;
+        }
         let mut lookup = Lookup {
             actors: Vec::new(),
             thread: thread.clone(),
@@ -105,6 +145,7 @@ impl ReplayCommand {
         let report = match result {
             Some(Ok(report)) => Report {
                 version: 1,
+                remote_node: self.remote_node,
                 status: if error.is_none() {
                     "succeeded"
                 } else {
@@ -125,6 +166,7 @@ impl ReplayCommand {
                 };
                 Report {
                     version: 1,
+                    remote_node: self.remote_node,
                     status: "failed",
                     direction: direction(&self.options),
                     tell_mode: tell_mode(&self.options),
@@ -137,6 +179,7 @@ impl ReplayCommand {
             }
             None => Report {
                 version: 1,
+                remote_node: self.remote_node,
                 status: "failed",
                 direction: direction(&self.options),
                 tell_mode: tell_mode(&self.options),
@@ -209,6 +252,8 @@ impl LocalLookup for Lookup {
 #[derive(Serialize)]
 struct Report {
     version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_node: Option<String>,
     status: &'static str,
     direction: &'static str,
     tell_mode: &'static str,

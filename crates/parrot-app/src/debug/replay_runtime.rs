@@ -1,8 +1,14 @@
 //! Replay decoded requests into an explicitly supplied local actor lookup.
 use super::{ReplayError, ReplayLimits, ReplayLog};
 use futures::FutureExt;
-use parrot_api::types::{BoxedActorRef, BoxedMessage};
-use parrot_remote::{codec_registry::CodecRegistry, frame::frame_type, LocalLookup};
+use parrot_api::{
+    address::ActorRef,
+    types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
+};
+use parrot_remote::{
+    codec_registry::CodecRegistry, frame::frame_type, LocalLookup, RemoteActorRef,
+    RemoteActorSystem,
+};
 use std::{
     future::Future,
     panic::AssertUnwindSafe,
@@ -84,8 +90,37 @@ struct Prepared<'a> {
     cid: u64,
     batch_index: Option<usize>,
     completion: bool,
-    actor: Owned<BoxedActorRef>,
+    actor: Owned<ReplayActor>,
     message: Owned<BoxedMessage>,
+}
+enum Destination<'a> {
+    Local(&'a dyn LocalLookup),
+    Remote(&'a Arc<RemoteActorSystem>, &'a str),
+}
+enum ReplayActor {
+    Local(BoxedActorRef),
+    Remote(Box<RemoteActorRef>),
+}
+impl ReplayActor {
+    fn actor(&self) -> &dyn ActorRef {
+        match self {
+            Self::Local(actor) => actor.as_ref(),
+            Self::Remote(actor) => actor.as_ref(),
+        }
+    }
+    fn complete(
+        &self,
+        message: BoxedMessage,
+        timeout: Duration,
+    ) -> BoxedFuture<'_, ActorResult<BoxedMessage>> {
+        match self {
+            Self::Local(actor) => actor.send_with_timeout(message, Some(timeout)),
+            Self::Remote(actor) => Box::pin(async move {
+                actor.deliver_with_ack(message, timeout).await?;
+                Ok(Box::new(()) as BoxedMessage)
+            }),
+        }
+    }
 }
 fn failed(seq: u64, completed: usize, reason: impl std::fmt::Display) -> ReplayError {
     // ActorError::Other can contain foreign Display and Drop implementations.
@@ -257,6 +292,38 @@ impl ReplayLog {
         lookup: &dyn LocalLookup,
         options: ReplayOptions,
     ) -> Result<ReplayReport, ReplayError> {
+        self.replay_to(Destination::Local(lookup), options).await
+    }
+
+    /// Deliver selected business requests to a connected node using this application's codecs.
+    /// The original destination must match `target_node` (default: the destination node).
+    /// Preflight checks the recording and routes; business rejection is observed at delivery.
+    pub async fn replay_remote(
+        &self,
+        remote: &Arc<RemoteActorSystem>,
+        node: &str,
+        mut options: ReplayOptions,
+    ) -> Result<ReplayReport, ReplayError> {
+        if node.is_empty()
+            || node.len() > 1024
+            || node.contains('/')
+            || node.chars().any(char::is_control)
+            || node == remote.config.node_id
+        {
+            return Err(ReplayError::InvalidPayload(
+                "invalid remote replay destination".into(),
+            ));
+        }
+        options.target_node.get_or_insert_with(|| node.to_owned());
+        self.replay_to(Destination::Remote(remote, node), options)
+            .await
+    }
+
+    async fn replay_to(
+        &self,
+        destination: Destination<'_>,
+        options: ReplayOptions,
+    ) -> Result<ReplayReport, ReplayError> {
         self.validate(options.limits)?;
         if options.call_timeout.is_zero() || options.call_timeout > Duration::from_secs(86_400) {
             return Err(ReplayError::InvalidTimeout);
@@ -368,6 +435,23 @@ impl ReplayLog {
                     }
                     &rest[node.len()..]
                 } else {
+                    if matches!(destination, Destination::Remote(..)) {
+                        let original =
+                            record
+                                .wire
+                                .as_ref()
+                                .and_then(|wire| match options.direction {
+                                    ReplayDirection::Rx => Some(wire.local_node.as_str()),
+                                    ReplayDirection::Tx => wire.peer_node.as_deref(),
+                                });
+                        if original.is_none() || original != options.target_node.as_deref() {
+                            return Err(failed(
+                                record.seq,
+                                0,
+                                "recorded destination does not match the remote replay mapping",
+                            ));
+                        }
+                    }
                     &member.path
                 };
                 if !path.starts_with('/')
@@ -397,16 +481,25 @@ impl ReplayLog {
                 .map_err(|payload| failed_panic(record.seq, 0, "codec panicked", payload))?
                 .map_err(|error| failed(record.seq, 0, error.name()))?;
                 let message = Owned::new(message, &cleanup_failed);
-                let actor = invoke(
-                    || lookup.lookup(path),
-                    &cleanup_failed,
-                    options.call_timeout,
-                    record.seq,
-                    0,
-                    CallKind::Lookup,
-                )
-                .await?
-                .ok_or_else(|| failed(record.seq, 0, "actor not found"))?;
+                let actor = match destination {
+                    Destination::Local(lookup) => ReplayActor::Local(
+                        invoke(
+                            || lookup.lookup(path),
+                            &cleanup_failed,
+                            options.call_timeout,
+                            record.seq,
+                            0,
+                            CallKind::Lookup,
+                        )
+                        .await?
+                        .ok_or_else(|| failed(record.seq, 0, "actor not found"))?,
+                    ),
+                    Destination::Remote(remote, node) => ReplayActor::Remote(Box::new(
+                        remote
+                            .remote_ref(&format!("parrot://{node}{path}"))
+                            .map_err(|error| failed(record.seq, 0, error))?,
+                    )),
+                };
                 let actor = Owned::new(actor, &cleanup_failed);
                 check_cleanup(&cleanup_failed, record.seq, 0)?;
                 prepared.push(Prepared {
@@ -436,11 +529,7 @@ impl ReplayLog {
                     && options.tell_mode == ReplayTellMode::Completion)
             {
                 let reply = invoke(
-                    || {
-                        actor
-                            .value()
-                            .send_with_timeout(message.take(), Some(options.call_timeout))
-                    },
+                    || actor.value().complete(message.take(), options.call_timeout),
                     &cleanup_failed,
                     options.call_timeout,
                     record.seq,
@@ -462,7 +551,7 @@ impl ReplayLog {
                 });
             } else if record.frame_type == frame_type::TELL {
                 invoke(
-                    || actor.value().deliver(message.take()),
+                    || actor.value().actor().deliver(message.take()),
                     &cleanup_failed,
                     options.call_timeout,
                     record.seq,
@@ -477,6 +566,7 @@ impl ReplayLog {
                     || {
                         actor
                             .value()
+                            .actor()
                             .send_with_timeout(message.take(), Some(options.call_timeout))
                     },
                     &cleanup_failed,
