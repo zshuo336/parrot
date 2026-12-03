@@ -231,6 +231,60 @@ async fn exercise(retire: bool) {
     )
     .await;
     assert_eq!(observed(), original);
+    for pass in 0..2 {
+        for target_side in [true, false] {
+            let target_dir = dir.join("receipts");
+            let (command, owner, journal) = if target_side {
+                ("archive-mirror-target", TARGET, &target_dir)
+            } else {
+                ("archive-mirror-dispatch", SOURCE, &source_dir)
+            };
+            let mut args: Vec<std::ffi::OsString> = vec![
+                command.into(),
+                "--directory".into(),
+                journal.into(),
+                "--node".into(),
+                owner.into(),
+            ];
+            if !target_side {
+                args.extend([
+                    "--target-directory".into(),
+                    target_dir.into_os_string(),
+                    "--target-node".into(),
+                    TARGET.into(),
+                ]);
+            }
+            if let Some(cli) = std::env::var_os("PARROT_TEST_RECEIPT_ARCHIVE_CLI") {
+                let out = tokio::process::Command::new(cli)
+                    .args(args)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(report["archived_slots"], u64::from(retire && pass == 0));
+                let expected = match (target_side, retire) {
+                    (true, true) => 7,
+                    (true, false) => 6,
+                    (false, true) => 3,
+                    (false, false) => 4,
+                };
+                assert_eq!(report["active_facts"], if retire { 0 } else { expected });
+                assert_eq!(
+                    report["released_facts"],
+                    if retire && pass == 0 { expected } else { 0 }
+                );
+                eprintln!("{command} retire={retire} pass={pass} {report}");
+            } else {
+                parrot_app::cli::execute(args).await.unwrap();
+            }
+            assert_eq!(observed(), original);
+        }
+    }
     fs::remove_file(dir.join("ready")).unwrap();
     let (mut replacement, addr) = start_ledger_node(dir).await;
     client.connect(&addr).await.unwrap();

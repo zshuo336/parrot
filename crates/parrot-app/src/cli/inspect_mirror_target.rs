@@ -12,7 +12,9 @@ const USAGE: &str =
 
 pub(super) async fn compact(args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), Error> {
     use parrot_remote::mirror_control::{path_journal, path_target, target_journal};
-    let (directory, node) = offline_args(args)?;
+    let OfflineArgs {
+        directory, node, ..
+    } = offline_args(args, false)?;
     let report = tokio::task::spawn_blocking(move || match mode {
         Mode::Path => path_journal::compact(&directory, &node),
         Mode::PathTarget => path_target::compact(&directory, &node),
@@ -23,12 +25,22 @@ pub(super) async fn compact(args: impl Iterator<Item = OsString>, mode: Mode) ->
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
+struct OfflineArgs {
+    directory: std::path::PathBuf,
+    node: String,
+    proof: Option<(std::path::PathBuf, String)>,
+}
 fn offline_args(
     mut args: impl Iterator<Item = OsString>,
-) -> Result<(std::path::PathBuf, String), Error> {
-    let usage =
-        "offline receipt maintenance requires --directory <receipt-directory> --node <owner-node>";
+    require_proof: bool,
+) -> Result<OfflineArgs, Error> {
+    let usage = if require_proof {
+        "archive-mirror-dispatch requires --directory <source-directory> --node <source-node> --target-directory <target-directory> --target-node <target-node>"
+    } else {
+        "offline receipt maintenance requires --directory <receipt-directory> --node <owner-node>"
+    };
     let (mut directory, mut node) = (None, None);
+    let (mut target_directory, mut target_node) = (None, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--directory") if directory.is_none() => {
@@ -37,29 +49,56 @@ fn offline_args(
             Some("--node") if node.is_none() => {
                 node = Some(args.next().ok_or(usage)?.into_string().map_err(|_| usage)?)
             }
+            Some("--target-directory") if require_proof && target_directory.is_none() => {
+                target_directory = Some(next_path(&mut args, "--target-directory")?)
+            }
+            Some("--target-node") if require_proof && target_node.is_none() => {
+                target_node = Some(args.next().ok_or(usage)?.into_string().map_err(|_| usage)?)
+            }
             _ => return Err(usage.into()),
         }
     }
     let directory = directory.ok_or(usage)?;
     let node = node.ok_or(usage)?;
-    Ok((directory, node))
+    let proof = if require_proof {
+        Some((target_directory.ok_or(usage)?, target_node.ok_or(usage)?))
+    } else {
+        None
+    };
+    Ok(OfflineArgs {
+        directory,
+        node,
+        proof,
+    })
 }
-pub(super) async fn archive(
-    args: impl Iterator<Item = OsString>,
-    target: bool,
-) -> Result<(), Error> {
-    let (directory, node) = offline_args(args)?;
+pub(super) async fn archive(args: impl Iterator<Item = OsString>, mode: Mode) -> Result<(), Error> {
+    let OfflineArgs {
+        directory,
+        node,
+        proof,
+    } = offline_args(args, matches!(mode, Mode::Dispatch))?;
     let report = tokio::task::spawn_blocking(move || -> Result<String, Error> {
-        use parrot_remote::mirror_control::{path_journal, path_target};
-        if target {
-            Ok(serde_json::to_string(&path_target::archive_drained(
-                &directory, &node,
-            )?)?)
-        } else {
-            Ok(serde_json::to_string(&path_journal::archive_settled(
-                &directory, &node,
-            )?)?)
-        }
+        use parrot_remote::mirror_control::{path_journal, path_target, target_journal};
+        Ok(match mode {
+            Mode::Path => {
+                serde_json::to_string(&path_journal::archive_settled(&directory, &node)?)?
+            }
+            Mode::PathTarget => {
+                serde_json::to_string(&path_target::archive_drained(&directory, &node)?)?
+            }
+            Mode::Target => {
+                serde_json::to_string(&target_journal::archive_target(&directory, &node)?)?
+            }
+            Mode::Dispatch => {
+                let (target_dir, target_node) = proof.ok_or("missing target journal")?;
+                serde_json::to_string(&target_journal::archive_dispatch(
+                    &directory,
+                    &node,
+                    &target_dir,
+                    &target_node,
+                )?)?
+            }
+        })
     })
     .await??;
     println!("{report}");

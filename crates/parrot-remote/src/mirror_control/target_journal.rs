@@ -5,16 +5,18 @@ use super::{MirrorSessionId, MirrorTarget};
 use crate::durable::{Wal, WalRecord};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
 };
+mod archive;
+pub use archive::{archive_dispatch, archive_target, ArchiveReport};
 
 const DIRECTORY: &str = "mirror-target-v1";
 const RECORD: &str = "parrot:mirror-target-receipt#v1";
 const PATH: &str = "/mirror-target";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Side {
     Target,
     Source,
@@ -58,7 +60,7 @@ enum Change {
     Retire,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct TargetDelivery {
     pub correlation: u64,
     pub type_key: String,
@@ -66,7 +68,7 @@ pub struct TargetDelivery {
     pub admitted: bool,
 }
 
-#[derive(Default, Serialize, Clone)]
+#[derive(Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct TargetInspection {
     pub retired: bool,
     pub deliveries: BTreeMap<u64, TargetDelivery>,
@@ -121,6 +123,7 @@ pub(crate) struct TargetJournal {
     side: Side,
     node: String,
     wal: Wal,
+    archived: BTreeSet<Scope>,
     index: Mutex<BTreeMap<Scope, TargetInspection>>,
     writer: Arc<tokio::sync::Mutex<Usage>>,
 }
@@ -133,19 +136,57 @@ impl TargetJournal {
         Self::open_for(node, parent, create, Side::Source)
     }
     fn open_for(node: &str, parent: &Path, create: bool, side: Side) -> Result<Self, String> {
-        let (directory, record_key, path) = side.format();
-        let wal = super::receipts::open_child(parent, directory, create)?;
+        Self::load(node, parent, create, side, Default::default(), |_, _| {})
+    }
+    fn load(
+        node: &str,
+        parent: &Path,
+        create: bool,
+        side: Side,
+        limits: crate::durable::WalLimits,
+        visit: impl FnMut(&Scope, TargetInspection),
+    ) -> Result<Self, String> {
+        let root = super::receipts::child_directory(parent, side.format().0, create)?;
+        let wal = Wal::open_selected(
+            &root,
+            64 * 1024 * 1024,
+            limits,
+            super::receipt_archive::active,
+        )?;
+        let (archived, minimum) = archive::history(&root, node, side, visit)?;
+        let (index, usage) = Self::replay(node, side, &wal, &archived)?;
+        if usage.next_sequence() - 1 < minimum {
+            return Err("incomplete active slot generation".into());
+        }
+        wal.sync()?;
+        Ok(Self {
+            side,
+            node: node.into(),
+            wal,
+            archived,
+            index: Mutex::new(index),
+            writer: Arc::new(tokio::sync::Mutex::new(usage)),
+        })
+    }
+    fn replay(
+        node: &str,
+        side: Side,
+        wal: &Wal,
+        archived: &BTreeSet<Scope>,
+    ) -> Result<(BTreeMap<Scope, TargetInspection>, Usage), String> {
+        let (_, record_key, path) = side.format();
         let mut index = BTreeMap::<Scope, TargetInspection>::new();
         let usage = Format {
             key: record_key,
             path,
         }
-        .replay(&wal, node, |payload| {
+        .replay(wal, node, |payload| {
             let (scope, change): (Scope, Change) =
                 serde_json::from_slice(payload).map_err(|e| e.to_string())?;
             if side.owner(&scope) != node
                 || (side == Side::Source && !matches!(change, Change::Begin { .. }))
                 || scope.slot.sequence == 0
+                || archived.contains(&scope)
             {
                 return Err("invalid target mirror record".into());
             }
@@ -155,22 +196,17 @@ impl TargetJournal {
             info.apply(change);
             Ok(())
         })?;
-        wal.sync()?;
-        Ok(Self {
-            side,
-            node: node.into(),
-            wal,
-            index: Mutex::new(index),
-            writer: Arc::new(tokio::sync::Mutex::new(usage)),
-        })
+        Ok((index, usage))
     }
 
     pub(crate) fn retired(&self, scope: &Scope) -> bool {
-        self.index
-            .lock()
-            .unwrap()
-            .get(scope)
-            .is_some_and(|s| s.retired)
+        self.archived.contains(scope)
+            || self
+                .index
+                .lock()
+                .unwrap()
+                .get(scope)
+                .is_some_and(|s| s.retired)
     }
     async fn record(self: &Arc<Self>, scope: Scope, change: Change) -> Result<(), String> {
         let guard = self.writer.clone().lock_owned().await;
@@ -178,9 +214,18 @@ impl TargetJournal {
         tokio::task::spawn_blocking(move || {
             let mut usage = guard;
             if journal.side.owner(&scope) != journal.node
+                || scope.slot.sequence == 0
                 || (journal.side == Side::Source && !matches!(change, Change::Begin { .. }))
             {
                 return Err("foreign target mirror scope".into());
+            }
+            scope.target.validate()?;
+            if journal.archived.contains(&scope) {
+                return if matches!(change, Change::Retire) {
+                    Ok(())
+                } else {
+                    Err("archived mirror slot is retired".into())
+                };
             }
             {
                 let index = journal.index.lock().unwrap();
@@ -288,13 +333,7 @@ pub fn inspect_dispatch(
     if slot.sequence == 0 {
         return Err("invalid source mirror scope".into());
     }
-    let journal = TargetJournal::open_dispatch(&target.source, directory, false)?;
-    let info = journal
-        .index
-        .lock()
-        .unwrap()
-        .remove(&Scope { slot, target })
-        .unwrap_or_default();
+    let info = inspect_scope(directory, Side::Source, Scope { slot, target })?;
     Ok(info
         .deliveries
         .into_iter()
@@ -324,14 +363,29 @@ pub fn inspect_target(
     if node != target.address.node || slot.sequence == 0 {
         return Err("invalid target mirror scope".into());
     }
-    let journal = TargetJournal::open(node, directory, false)?;
-    let result = journal
+    inspect_scope(directory, Side::Target, Scope { slot, target })
+}
+fn inspect_scope(directory: &Path, side: Side, scope: Scope) -> Result<TargetInspection, String> {
+    let mut old = None;
+    let journal = TargetJournal::load(
+        side.owner(&scope),
+        directory,
+        false,
+        side,
+        Default::default(),
+        |s, info| {
+            if *s == scope {
+                old = Some(info);
+            }
+        },
+    )?;
+    Ok(journal
         .index
-        .lock()
+        .into_inner()
         .unwrap()
-        .remove(&Scope { slot, target })
-        .unwrap_or_default();
-    Ok(result)
+        .remove(&scope)
+        .or(old)
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -339,7 +393,7 @@ mod tests {
     use super::*;
     use crate::component_instance::ComponentAddress;
 
-    fn scope() -> Scope {
+    pub(super) fn scope() -> Scope {
         Scope {
             slot: MirrorSessionId {
                 incarnation: [1; 16],
