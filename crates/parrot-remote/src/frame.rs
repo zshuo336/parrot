@@ -69,7 +69,7 @@ pub mod frame_type {
 }
 
 pub mod flags {
-    pub const COMPRESSED_ZSTD: u16 = 1 << 0; // P2
+    pub const COMPRESSED_ZSTD: u16 = 1 << 0;
     pub const TRACING: u16 = 1 << 1; // P2
     pub const BATCH: u16 = 1 << 2; // P4
     pub const URGENT: u16 = 1 << 3; // P2
@@ -127,6 +127,8 @@ pub enum FrameError {
     HopExceeded { count: u8, limit: u8 },
     #[error("unsupported payload flags: 0x{flags:04x}")]
     UnsupportedFlags { flags: u16 },
+    #[error("invalid or oversized zstd wire payload")]
+    InvalidCompression,
     #[error("invalid causal trace context prefix")]
     InvalidTraceContext,
     #[error("batch exceeds {what} budget ({max})")]
@@ -143,7 +145,8 @@ impl FrameError {
         match self {
             FrameError::Io { .. } => ErrCode::ConnectionLost,
             FrameError::Truncated { .. } => ErrCode::ProtocolViolation,
-            FrameError::UnsupportedFlags { .. }
+            FrameError::InvalidCompression
+            | FrameError::UnsupportedFlags { .. }
             | FrameError::BatchLimit { .. }
             | FrameError::InvalidTraceContext => ErrCode::ProtocolViolation,
             FrameError::TooLarge { .. } => ErrCode::ProtocolViolation,

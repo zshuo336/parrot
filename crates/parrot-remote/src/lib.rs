@@ -22,6 +22,7 @@ pub mod durable;
 pub mod envelope;
 pub mod error;
 pub mod frame;
+mod frame_compression;
 pub mod handshake;
 pub mod ingress;
 pub mod livekit;

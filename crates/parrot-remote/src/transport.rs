@@ -890,7 +890,7 @@ where
         .map(|o| o.admission.decode.clone())
         .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(knobs.decode_bytes)));
     let (read_io, write_io) = tokio::io::split(io);
-    let mut reader = FrameReader::new(read_io, decode);
+    let mut reader = FrameReader::new(read_io, decode.clone());
     let mut sink = tokio_util::codec::FramedWrite::new(write_io, NegotiatedFrameCodec::default());
     if [knobs.outbound_frames, knobs.outbound_bytes]
         .iter()
@@ -1221,7 +1221,7 @@ where
             let (last_seen, mut activity) =
                 tokio::sync::watch::channel(tokio::time::Instant::now());
             let read = async {
-                while let Ok(Some(frame)) = reader.next_frame().await {
+                while let Ok(Some(mut frame)) = reader.next_frame().await {
                     tracing::trace!(target: crate::durable::timing::TARGET, parent: None,
                         local_node = %timing_local, peer_node = %node_id_cb,
                         connection = timing_connection, cid = frame.header.correlation_id,
@@ -1238,7 +1238,8 @@ where
                     if tracing::enabled!(tracing::Level::TRACE) || crate::frame::trace_enabled() {
                         eprintln!("[parrot-trace] RX {}", frame.trace_line());
                     }
-                    if frame.header.frame_type == frame_type::ERROR {
+                    let compressed = frame.header.flags & crate::frame::flags::COMPRESSED_ZSTD != 0;
+                    if frame.header.frame_type == frame_type::ERROR && !compressed {
                         tracing::warn!(node = %node_id_cb, "remote terminal ERROR received");
                         // Preserve earlier queued replies before ingress closes this
                         // connection. Terminal frames cannot use application shedding.
@@ -1259,7 +1260,18 @@ where
                         // cancels IO and invokes the connection-bound cleanup hook.
                         return;
                     }
-                    let violation = if frame.validate_payload_flags().is_err()
+                    let violation = if compressed
+                        && (back_sender.negotiated_capabilities & crate::handshake::caps::ZSTD == 0
+                            || frame
+                                .expand_zstd_with_budget(
+                                    back_sender.max_frame_len,
+                                    usize::MAX,
+                                    Some(&decode),
+                                )
+                                .is_err())
+                    {
+                        Some("invalid or unnegotiated compressed payload")
+                    } else if frame.validate_payload_flags().is_err()
                         || back_sender
                             .check_features(&frame, back_sender.receive_actor_origin)
                             .is_err()
@@ -1413,7 +1425,10 @@ where
                             None => return,
                         },
                     };
-                    let Queued { frame, charge } = frame;
+                    let Queued { mut frame, charge } = frame;
+                    if back_sender.negotiated_capabilities & crate::handshake::caps::ZSTD != 0 {
+                        frame.compress_payload();
+                    }
                     if tracing::enabled!(tracing::Level::TRACE) || crate::frame::trace_enabled() {
                         eprintln!("[parrot-trace] TX {}", frame.trace_line());
                     }

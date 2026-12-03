@@ -367,6 +367,15 @@ impl ReplayLog {
                     return Err(failed(record.seq, 0, "unsupported wire version"));
                 }
                 frame
+                    .expand_zstd_payload(
+                        parrot_remote::frame::MAX_FRAME_LEN,
+                        options
+                            .limits
+                            .max_payload_bytes
+                            .min(options.limits.max_file_bytes.saturating_sub(expanded_bytes)),
+                    )
+                    .map_err(|e| failed(record.seq, 0, e))?;
+                frame
                     .validate_payload_flags()
                     .map_err(|e| failed(record.seq, 0, e))?;
             }
