@@ -535,6 +535,15 @@ impl Wal {
     pub fn pending_len(&self) -> Result<usize, String> {
         Ok(self.state()?.pending.len())
     }
+    /// A receipt journal validates its own sequence against physical append order.
+    pub(crate) fn records_in_append_order(&self) -> Result<Vec<WalRecord>, String> {
+        Ok(self
+            .state()?
+            .pending
+            .iter()
+            .map(|r| r.record.clone())
+            .collect())
+    }
 }
 fn reserve_watermark(
     previous: usize,

@@ -40,7 +40,7 @@ impl<'a> InstanceMessage<'a> {
 
 /// Identifies an instance across controllers and nodes. Possession conveys no
 /// network privileges. The receiver checks its actor ACL against the actual path.
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct ComponentAddress {
     pub node: String,
     pub component: String,

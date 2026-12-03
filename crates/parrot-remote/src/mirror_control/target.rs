@@ -40,7 +40,7 @@ impl Captured {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MirrorTarget {
     pub source: String,
     pub source_session: MirrorSessionId,
@@ -76,6 +76,7 @@ struct State {
 pub(crate) struct Targets {
     incarnation: [u8; 16],
     state: Mutex<State>,
+    pub(crate) journal: Option<Arc<super::target_journal::TargetJournal>>,
 }
 
 impl Default for Targets {
@@ -83,12 +84,23 @@ impl Default for Targets {
         Self {
             incarnation: *uuid::Uuid::new_v4().as_bytes(),
             state: Default::default(),
+            journal: None,
         }
     }
 }
 
 impl Targets {
     pub fn inspect(&self, session: MirrorSessionId, target: MirrorTarget) -> Result<Reply, String> {
+        if session.incarnation != self.incarnation
+            && self.journal.as_ref().is_some_and(|log| {
+                log.retired(&super::target_journal::Scope {
+                    slot: session,
+                    target: target.clone(),
+                })
+            })
+        {
+            return Ok(Reply::Retired { session });
+        }
         let state = self.state.lock().unwrap();
         if state.closed
             || session.incarnation != self.incarnation
@@ -193,7 +205,7 @@ impl Targets {
         source: &str,
         path: &str,
         message: &crate::component_instance::InstanceMessage<'_>,
-    ) -> Option<OwnedSemaphorePermit> {
+    ) -> Option<(OwnedSemaphorePermit, Option<super::target_journal::Scope>)> {
         let state = self.state.lock().unwrap();
         let entry = self.open_binding(&state, id)?;
         let target = &entry.target;
@@ -205,7 +217,13 @@ impl Targets {
         {
             return None;
         }
-        entry.admissions.clone().try_acquire_owned().ok()
+        Some((
+            entry.admissions.clone().try_acquire_owned().ok()?,
+            self.journal.as_ref().map(|_| super::target_journal::Scope {
+                slot: id,
+                target: target.clone(),
+            }),
+        ))
     }
 
     pub fn admit_local(
@@ -247,6 +265,16 @@ impl Targets {
         target: &MirrorTarget,
     ) -> Result<Reply, String> {
         let reply = Reply::Retired { session: id };
+        if id.incarnation != self.incarnation
+            && self.journal.as_ref().is_some_and(|log| {
+                log.retired(&super::target_journal::Scope {
+                    slot: id,
+                    target: target.clone(),
+                })
+            })
+        {
+            return Ok(reply);
+        }
         let (admissions, mailbox) = {
             let mut state = self.state.lock().unwrap();
             if id.incarnation != self.incarnation || id.sequence == 0 {
@@ -278,6 +306,14 @@ impl Targets {
         })
         .await
         .map_err(|_| "target mailbox retirement timed out")??;
+        if let Some(journal) = &self.journal {
+            journal
+                .retire(super::target_journal::Scope {
+                    slot: id,
+                    target: target.clone(),
+                })
+                .await?;
+        }
         let retired = self.state.lock().unwrap().bindings.remove(&id.sequence);
         drop(retired);
         Ok(reply)

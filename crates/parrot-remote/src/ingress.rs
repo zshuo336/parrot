@@ -734,6 +734,10 @@ impl Ingress {
             self.mirror_control
                 .open_receipts(node, directory)
                 .map_err(crate::RemoteError::Transport)?;
+            self.mirror_targets.journal = Some(Arc::new(
+                crate::mirror_control::target_journal::TargetJournal::open(node, directory, true)
+                    .map_err(crate::RemoteError::Transport)?,
+            ));
         }
         Ok(self)
     }
@@ -2471,13 +2475,31 @@ impl Ingress {
                 if let Err(error) = check() {
                     return Box::pin(async move { Err(error) });
                 }
-                let mut admission = target.deliver(decoded.take());
+                let journal = _admission
+                    .as_ref()
+                    .and_then(|(_, scope)| scope.as_ref())
+                    .zip(self.mirror_targets.journal.as_ref());
+                let decoded = &mut decoded;
                 Box::pin(async move {
+                    if let Some((scope, journal)) = journal {
+                        journal
+                            .begin(scope, cid, key, data)
+                            .await
+                            .map_err(parrot_api::errors::ActorError::InternalError)?;
+                        check()?;
+                    }
+                    let mut admission = target.deliver(decoded.take());
                     std::future::poll_fn(|cx| {
                         check()?;
                         admission.as_mut().poll(cx)
                     })
                     .await?;
+                    if let Some((scope, journal)) = journal {
+                        journal
+                            .admit(scope, cid)
+                            .await
+                            .map_err(parrot_api::errors::ActorError::InternalError)?;
+                    }
                     let drained = mailbox.is_some();
                     if let Some(mailbox) = mailbox {
                         mailbox

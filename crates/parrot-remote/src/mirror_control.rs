@@ -12,9 +12,10 @@ use std::{
 };
 mod receipts;
 pub(crate) mod target;
+pub mod target_journal;
 pub use target::MirrorTarget;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MirrorSessionId {
     pub incarnation: [u8; 16],
     pub sequence: u64,
