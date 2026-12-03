@@ -7,7 +7,8 @@ from .ray_environments import host_environment, validate_environment
 from .ray_artifacts import MAX_OWNED_BYTES, Snapshot, source_directory
 from .ray_job import DeploymentJob
 from .trace import capture_parent
-from .ray_gw import _ComponentRuntime, ParrotDispatcher, _detail, _logical_path, _kill_and_confirm, _require_trace_finish
+from .ray_gw import _ComponentRuntime, ParrotDispatcher, UnknownTypeKeyError, _detail, _logical_path, _kill_and_confirm, _require_trace_finish
+from .wire import ERR_UNKNOWN_TYPE_KEY
 
 MAX_HOSTS = 64
 
@@ -19,6 +20,14 @@ class _DeploymentHost(_ComponentRuntime):
         sys.path.insert(0, root)
         sys.dont_write_bytecode = True
         super().__init__(ParrotDispatcher(), prepared_root=root)
+
+    def ask(self, path, key, payload, *, _trace_operation='ask'):
+        try:
+            return super().ask(path, key, payload, _trace_operation=_trace_operation)
+        except UnknownTypeKeyError as error:
+            # Nested Ray calls can wrap the exception again before the gateway
+            # sees it. Preserve the Wire result at the owning component process.
+            return dict(ok=False, code=ERR_UNKNOWN_TYPE_KEY, detail=_detail(error))
 
 
 class IsolatedRuntime(_ComponentRuntime):
