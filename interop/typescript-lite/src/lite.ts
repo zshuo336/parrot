@@ -3,9 +3,10 @@ import {
   WireCodec, Frame, FrameDecoder, FT, MAX_FRAME_LEN, DEFAULT_HANDSHAKE_FRAME_LEN, buildFrame, handshakeBody,
   decodeHandshakeAck, newCid, splitReplyTo, withReplyToPrefix,
   decodeErrPayload, encodeErrPayload, ErrCode, validateIdentity,
-  DurableDelivery, durableEnvelope, TELL_ACK, TELL_COMPLETION, DURABLE_DELIVERY,
+  DurableDelivery, DurableMessage, durableEnvelope, decodeDurableEnvelope, TELL_ACK, TELL_COMPLETION, DURABLE_DELIVERY,
   COMPLETION_KEY, DURABLE_KEY, DURABLE_RECEIPT_KEY,
 } from "./wire.js";
+import type { DurableInbox } from "./inbox.js";
 
 export interface ParrotLiteOptions {
   url: string;
@@ -23,6 +24,8 @@ export interface ParrotLiteOptions {
   maxActors?: number;
   maxRegistrations?: number;
   maxBufferedBytes?: number;
+  /** Direct, authenticated deliveries from the configured TLS peer to these local inboxes. */
+  durableInboxes?: readonly DurableInbox[];
 }
 export interface MinimalWS {
   readyState: number;
@@ -89,6 +92,7 @@ export class ParrotLite {
   private readonly maxBufferedBytes: number;
   private readonly hello: Uint8Array;
   private readonly codec: WireCodec;
+  private readonly inboxes = new Map<string, DurableInbox>();
   private constructor(private readonly opts: ParrotLiteOptions) {
     if (!/^(tcp|parrot|tls|ws|wss):\/\//.test(opts.url)) throw new Error("unsupported transport URL");
     const url = new URL(opts.url);
@@ -106,7 +110,12 @@ export class ParrotLite {
       throw new Error("custom TLS credentials require a tls:// URL");
     }
     this.codec = opts.codec === undefined ? "pb" : opts.codec;
-    this.hello = handshakeBody(opts.nodeId, this.codec, TELL_COMPLETION);
+    for (const inbox of opts.durableInboxes ?? []) {
+      if (!opts.tls || inbox.receiver !== opts.nodeId || typeof inbox.commit !== "function" ||
+          !inbox.path.startsWith("/") || this.inboxes.has(inbox.path)) throw new Error("invalid durable inbox binding");
+      this.inboxes.set(inbox.path, inbox);
+    }
+    this.hello = handshakeBody(opts.nodeId, this.codec, TELL_COMPLETION | (this.inboxes.size ? DURABLE_DELIVERY : 0));
     this.connectTimeoutMs = positive(opts.connectTimeoutMs, 5000, "connect timeout");
     this.reconnectDelayMs = positive(opts.reconnectDelayMs, 1000, "reconnect delay");
     if (this.reconnectDelayMs > 30000) throw new Error("reconnect delay exceeds 30 seconds");
@@ -260,6 +269,11 @@ export class ParrotLite {
       return;
     }
     if (f.ft === 0x24 || f.ft === FT.SYSTEM_EVENT) return;
+    if (f.typeKey === DURABLE_KEY && this.inboxes.size) {
+      if (f.ft !== FT.TELL || (f.flags & ~2) !== TELL_ACK) throw new Error("invalid durable TELL frame");
+      this.onDurable(c, f);
+      return;
+    }
     const receiptRequested = f.ft === FT.TELL && (f.flags & TELL_ACK) !== 0;
     if (![FT.ASK,FT.TELL,FT.REPLY,FT.REPLY_ERR].some(type => type === f.ft) ||
         (f.flags & ~(receiptRequested ? 10 | TELL_ACK : 10)) || f.typeKey === DURABLE_KEY)
@@ -314,6 +328,39 @@ export class ParrotLite {
             if (f.ft === FT.ASK || receiptRequested) this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message);
             else this.retire(c, asError(error));
           } catch (failure) { this.retire(c, asError(failure)); }
+        }
+      } finally { --this.activeHandlers; }
+    })();
+  }
+  private onDurable(c: Connection, f: Frame): void {
+    let message: DurableMessage;
+    try { message = decodeDurableEnvelope(f.payload); }
+    catch (error) { this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message); return; }
+    if (f.hopCount !== 0 || message.source !== this.opts.tls!.serverName) {
+      this.replyError(c, f, ErrCode.Forbidden, "unauthorized durable source"); return;
+    }
+    if (message.receiver !== this.opts.nodeId || f.path !== `parrot://${message.receiver}${message.path}`) {
+      this.replyError(c, f, ErrCode.ProtocolViolation, "durable target mismatch"); return;
+    }
+    const inbox = this.inboxes.get(message.path);
+    if (!inbox) { this.replyError(c, f, ErrCode.ActorNotFound, "no durable receiver"); return; }
+    if (this.activeHandlers >= this.maxHandlers) {
+      this.replyError(c, f, ErrCode.Overloaded, "handler limit reached"); return;
+    }
+    ++this.activeHandlers;
+    const sequence = message.sequence;
+    void (async () => {
+      try {
+        await inbox.commit(message);
+        if (this.live(c)) {
+          const receipt = new Uint8Array(8);
+          new DataView(receipt.buffer).setBigUint64(0, sequence, true);
+          this.send(c, buildFrame(FT.REPLY, f.cid, "", DURABLE_RECEIPT_KEY, receipt, 0, 0, 8, 0, c.peerLimit));
+        }
+      } catch (error) {
+        if (this.live(c)) {
+          try { this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message); }
+          catch (failure) { this.retire(c, asError(failure)); }
         }
       } finally { --this.activeHandlers; }
     })();

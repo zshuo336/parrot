@@ -467,6 +467,11 @@ check-ts:
 		echo "==> [npm] ERROR：未安装 npm" >&2; exit 1; \
 	fi
 
+.PHONY: check-ts-inbox
+check-ts-inbox:
+	cd $(TS_DIR) && npm run test:inbox
+	$(CARGO) test --locked -p parrot --test test_lite_interop sqlite_inbox_restarts_with_rust_outbox -- --exact --ignored --nocapture
+
 check-py:
 	@if command -v python3 >/dev/null 2>&1; then \
 		echo "==> [python3] pytest 协议向量测试"; \

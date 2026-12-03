@@ -411,10 +411,42 @@ export interface DurableDelivery {
   sequence: bigint;
 }
 
+export interface DurableMessage extends DurableDelivery {
+  source: string;
+  path: string;
+  typeKey: string;
+  payload: Uint8Array;
+}
+const durableLimits = [1024, 1024, 1024, 4096, 1024];
+function checkDurableRouting(source: string, id: DurableDelivery, path: string, key: string): void {
+  const invalidNode = /[\p{White_Space}\p{Cc}/@?#]/u;
+  if (invalidNode.test(source) || invalidNode.test(id.receiver) || !path.startsWith("/") ||
+      [DURABLE_KEY, DURABLE_RECEIPT_KEY, "#ack"].includes(key)) throw new Error("invalid durable routing identity");
+  if (typeof id.sequence !== "bigint" || id.sequence <= 0n || id.sequence > 0xffffffffffffffffn)
+    throw new Error("invalid durable sequence");
+}
+
+export function decodeDurableEnvelope(body: Uint8Array): DurableMessage {
+  if (body.length < 19 || body.length > MAX_FRAME_LEN || body[0] !== 1) throw new Error("invalid durable envelope");
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  let offset = 19;
+  const [source, session, receiver, path, typeKey] = durableLimits.map((limit, i) => {
+    const size = view.getUint16(9 + 2*i, true);
+    if (!size || size > limit || size > body.length - offset) throw new Error("invalid durable field length");
+    const field = identityDecoder.decode(body.subarray(offset, offset + size));
+    if (field.includes("\0")) throw new Error("invalid durable identity");
+    offset += size;
+    return field;
+  });
+  const message = {source, session, receiver, path, typeKey, sequence:view.getBigUint64(1, true), payload:body.subarray(offset)};
+  checkDurableRouting(source, message, path, typeKey);
+  return message;
+}
+
 export function durableEnvelope(source: string, id: DurableDelivery, path: string, key: string,
                                payload: Uint8Array, frameLimit: number): Uint8Array {
   const fields = [source, id.session, id.receiver, path, key];
-  const limits = [1024, 1024, 1024, 4096, 1024];
+  const limits = durableLimits;
   const encoded = fields.map((v, i) => {
     if (typeof v !== "string" || v.length > limits[i]) throw new Error("invalid durable field length");
     validateIdentity(v, true);
@@ -422,11 +454,7 @@ export function durableEnvelope(source: string, id: DurableDelivery, path: strin
     if (data.length > limits[i]) throw new Error("invalid durable field length");
     return data;
   });
-  const invalidNode = /[\p{White_Space}\p{Cc}/@?#]/u;
-  if (invalidNode.test(source) || invalidNode.test(id.receiver) || !path.startsWith("/") ||
-      [DURABLE_KEY, DURABLE_RECEIPT_KEY, "#ack"].includes(key)) throw new Error("invalid durable routing identity");
-  if (typeof id.sequence !== "bigint" || id.sequence <= 0n || id.sequence > 0xffffffffffffffffn)
-    throw new Error("invalid durable sequence");
+  checkDurableRouting(source, id, path, key);
   bytes(payload);
   const length = encoded.reduce((n, f) => n + f.length, 19 + payload.length);
   const outer = BODY_FIXED_OVERHEAD + "parrot://".length + encoded[2].length + encoded[3].length + DURABLE_KEY.length;

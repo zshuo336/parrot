@@ -12,6 +12,8 @@ mod network_support;
 mod ts_completion;
 #[path = "support/ts_durable.rs"]
 mod ts_durable;
+#[path = "support/ts_inbox.rs"]
+mod ts_inbox;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,28 +114,11 @@ impl LocalLookup for Lookup {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lite_handshake_negotiation_with_rust() {
-    if let Some(dir) = std::env::var_os("PARROT_TS_DURABLE_TEST_PEER") {
-        ts_durable::peer(std::path::Path::new(&dir)).await;
-        return;
-    }
-    if network_support::skip_tcp("TypeScript TCP interop") {
-        return;
-    }
-    struct OwnedBuild(std::path::PathBuf);
-    impl Drop for OwnedBuild {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+async fn compile_lite() -> (std::path::PathBuf, tempfile::TempDir) {
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/typescript-lite");
-    let build = OwnedBuild(
-        std::env::temp_dir().join(format!("parrot-ts-interop-{}", uuid::Uuid::new_v4())),
-    );
-    std::fs::create_dir(&build.0).expect("create owned TypeScript build directory");
-    std::fs::write(build.0.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    let build = tempfile::tempdir().unwrap();
+    std::fs::write(build.path().join("package.json"), r#"{"type":"module"}"#).unwrap();
     let compilation = tokio::time::timeout(
         Duration::from_secs(30),
         tokio::process::Command::new("node")
@@ -141,7 +126,7 @@ async fn lite_handshake_negotiation_with_rust() {
             .arg("-p")
             .arg(source.join("tsconfig.json"))
             .arg("--outDir")
-            .arg(&build.0)
+            .arg(build.path())
             .kill_on_drop(true)
             .output(),
     )
@@ -154,6 +139,31 @@ async fn lite_handshake_negotiation_with_rust() {
         String::from_utf8_lossy(&compilation.stdout),
         String::from_utf8_lossy(&compilation.stderr)
     );
+    (source, build)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node with node:sqlite; run make check-ts-inbox"]
+async fn sqlite_inbox_restarts_with_rust_outbox() {
+    let (source, build) = compile_lite().await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        ts_inbox::restart(&source, build.path()),
+    )
+    .await
+    .expect("TypeScript SQLite recovery deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lite_handshake_negotiation_with_rust() {
+    if let Some(dir) = std::env::var_os("PARROT_TS_DURABLE_TEST_PEER") {
+        ts_durable::peer(std::path::Path::new(&dir)).await;
+        return;
+    }
+    if network_support::skip_tcp("TypeScript TCP interop") {
+        return;
+    }
+    let (source, build) = compile_lite().await;
     let facade = Arc::new(
         ParrotActorSystem::new(ActorSystemConfig::default())
             .await
@@ -190,7 +200,7 @@ async fn lite_handshake_negotiation_with_rust() {
         tokio::process::Command::new("node")
             .arg(manifest)
             .arg(port.to_string())
-            .arg(&build.0)
+            .arg(build.path())
             .kill_on_drop(true)
             .output(),
     )
@@ -255,7 +265,7 @@ async fn lite_handshake_negotiation_with_rust() {
         tokio::process::Command::new("node")
             .arg(source.join("tests/mtls_with_rust.mjs"))
             .arg(server.local_addr().unwrap().port().to_string())
-            .arg(&build.0)
+            .arg(build.path())
             .arg(fixture.path())
             .arg(effects.path())
             .kill_on_drop(true)
@@ -274,7 +284,7 @@ async fn lite_handshake_negotiation_with_rust() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stdout.ends_with(b"LITE-MTLS PASS\n"));
-    ts_durable::restart(&source, &build.0).await;
+    ts_durable::restart(&source, build.path()).await;
 }
 
 /// Rust 侧自环（不依赖 node——CI 基线）：echo 语义回归锚点。

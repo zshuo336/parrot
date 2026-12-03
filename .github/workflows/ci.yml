@@ -457,6 +457,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run test:package
+      - name: TypeScript SQLite transactions
+        if: matrix.node == '22'
+        run: npm run test:inbox
       - run: npm audit --audit-level=moderate
 
   typed-lifecycle-legacy:
@@ -511,6 +514,9 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests -p test_runtime_gate.py -v
       - name: Complete runtime package tests and strict lint
         run: sh scripts/check_typed_lifecycle.sh '${{ matrix.profile }}' '${{ matrix.envelope }}'
+      - name: Rust outbox to TypeScript SQLite crash recovery
+        if: matrix.profile == 'debug' && matrix.envelope == 'default'
+        run: make check-ts-inbox
 
   mqtt-bridge:
     name: MQTT bridge mTLS, ACL and durable recovery
