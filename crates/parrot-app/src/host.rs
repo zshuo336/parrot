@@ -594,8 +594,30 @@ pub struct HostLookup {
     pub ts: Arc<ThreadActorSystem>,
 }
 
+fn mirror_descendant(
+    engine: &ThreadActorSystem,
+    root: &str,
+    root_id: uuid::Uuid,
+    path: &str,
+    recipient: uuid::Uuid,
+) -> bool {
+    engine
+        .owned_descendant(root, root_id, path)
+        .and_then(|(_, child)| child.death_watch())
+        .is_some_and(|watch| watch.id() == recipient)
+}
+
 #[async_trait::async_trait]
 impl LocalLookup for HostLookup {
+    fn owns_mirror_descendant(
+        &self,
+        root: &str,
+        root_id: uuid::Uuid,
+        path: &str,
+        recipient: uuid::Uuid,
+    ) -> bool {
+        mirror_descendant(&self.ts, root, root_id, path, recipient)
+    }
     async fn lookup(&self, path: &str) -> Option<Box<dyn parrot_api::address::ActorRef>> {
         // registry 直查（thread 引擎本地段）
         self.ts
@@ -638,6 +660,15 @@ pub struct ApplicationLookup {
 }
 #[async_trait::async_trait]
 impl LocalLookup for ApplicationLookup {
+    fn owns_mirror_descendant(
+        &self,
+        root: &str,
+        root_id: uuid::Uuid,
+        path: &str,
+        recipient: uuid::Uuid,
+    ) -> bool {
+        mirror_descendant(&self.ts, root, root_id, path, recipient)
+    }
     async fn lookup(&self, path: &str) -> Option<BoxedActorRef> {
         if !self.routes.host_open() {
             return None;

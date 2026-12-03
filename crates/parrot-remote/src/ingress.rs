@@ -51,6 +51,34 @@ pub static REORDER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 本地 actor 解析出口（trait 倒置：parrot facade 在应用层注入实现）。
 #[async_trait::async_trait]
 pub trait LocalLookup: Send + Sync + 'static {
+    /// Prove that the resolved recipient belongs to the originally deployed source.
+    fn owns_mirror_source(
+        &self,
+        root: &str,
+        owner: &dyn parrot_api::address::ActorRef,
+        path: &str,
+        recipient: &dyn parrot_api::address::ActorRef,
+    ) -> bool {
+        owner
+            .death_watch()
+            .zip(recipient.death_watch())
+            .is_some_and(|(a, b)| {
+                if root == path {
+                    a.id() == b.id()
+                } else {
+                    self.owns_mirror_descendant(root, a.id(), path, b.id())
+                }
+            })
+    }
+    fn owns_mirror_descendant(
+        &self,
+        _root: &str,
+        _root_id: uuid::Uuid,
+        _path: &str,
+        _recipient: uuid::Uuid,
+    ) -> bool {
+        false
+    }
     /// Capture the exact resolved actor's mailbox before path mirror delivery.
     /// Its death-watch ID must identify the same owned lifetime across lookups.
     /// Poll after the deliveries covered by this receipt have been admitted.
@@ -1828,21 +1856,25 @@ impl Ingress {
             crate::mirror::WireMirrorOptions,
         )>,
         owners: &std::collections::BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>,
+        bind_sources: bool,
     ) -> Result<crate::mirror::WireMirrorGroup, crate::mirror::WireMirrorError> {
         self.mirrors.replace_group_deferred(
             None,
             policies,
             &mut Default::default(),
             None,
-            Some(owners),
+            Some(crate::mirror::AssemblyOwners {
+                actors: owners,
+                bind_sources,
+            }),
         )
     }
 
-    fn mirror_application(&self, frame: &Frame) {
+    fn select_application_mirror(&self, frame: &Frame) -> Option<crate::mirror::WireMirrorHandle> {
         if !self.mirrors.is_enabled()
             || frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0
         {
-            return;
+            return None;
         }
         // A qualified destination is eligible only when an installed router
         // proves it is this node. Transit/unknown authorities are not local.
@@ -1854,7 +1886,7 @@ impl Ingress {
                 .as_ref()
                 .is_some_and(|r| r.self_node() == node)
             {
-                return;
+                return None;
             }
         }
         if matches!(
@@ -1866,15 +1898,18 @@ impl Ingress {
                 | crate::roles::directory::membership::KEY
                 | crate::roles::directory::network::RAFT_KEY
         ) {
-            return;
+            return None;
         }
+        self.mirrors.select(local_path(&frame.path))
+    }
+
+    fn offer_application_mirror(handle: &crate::mirror::WireMirrorHandle, frame: &Frame) {
         if frame.header.frame_type == frame_type::ASK {
             if let Ok(payload) = frame.borrowed_ask_payload() {
-                self.mirrors
-                    .offer(local_path(&frame.path), frame.application_key(), payload);
+                handle.offer_bytes(local_path(&frame.path), frame.application_key(), payload);
             }
         } else {
-            self.mirrors.offer(
+            handle.offer_bytes(
                 local_path(&frame.path),
                 frame.application_key(),
                 &frame.payload,
@@ -1882,16 +1917,78 @@ impl Ingress {
         }
     }
 
+    fn application_forward(&self, frame: &Frame) -> Option<String> {
+        if self.is_remote_target(&frame.path) {
+            return None;
+        }
+        self.local
+            .forwarding_target(local_path(&frame.path))
+            .filter(|target| self.is_remote_target(target))
+    }
+
     fn resolve_application_path(&self, frame: &mut Frame) {
-        if !self.is_remote_target(&frame.path) {
-            if let Some(target) = self.local.forwarding_target(local_path(&frame.path)) {
-                // A bad resolver must not redirect a local actor to another local
-                // alias or silently decode its payload at the wrong destination.
-                if self.is_remote_target(&target) {
-                    frame.path = target;
+        if let Some(target) = self.application_forward(frame) {
+            frame.path = target;
+        }
+    }
+
+    fn prepare_application(
+        &self,
+        frame: &mut Frame,
+        forward: bool,
+    ) -> Option<crate::mirror::WireMirrorHandle> {
+        let bound = self.select_application_mirror(frame).filter(|handle| {
+            if handle.source_owner().is_some() {
+                true
+            } else {
+                Self::offer_application_mirror(handle, frame);
+                false
+            }
+        });
+        if let Some(target) = forward.then(|| self.application_forward(frame)).flatten() {
+            if let Some(handle) = &bound {
+                if let Some((root, owner)) = handle.source_owner() {
+                    if root == local_path(&frame.path)
+                        && Cleanup::default().call(|| owner.path() == target) == Ok(true)
+                    {
+                        Self::offer_application_mirror(handle, frame);
+                    }
+                }
+            }
+            frame.path = target;
+            return None;
+        }
+        bound
+    }
+
+    async fn pin_mirror_source<'a>(
+        &self,
+        handle: Option<&crate::mirror::WireMirrorHandle>,
+        frame: &Frame,
+        pinned: Option<ordered::PinnedActor>,
+        cleanup: &'a Cleanup,
+    ) -> Option<unwind::Owned<'a, Result<Option<parrot_api::types::BoxedActorRef>, ()>>> {
+        if handle.is_none() && pinned.is_none() {
+            return None;
+        }
+        let path = local_path(&frame.path);
+        let target = cleanup.owned(match pinned {
+            Some(actor) => Ok(Some(actor.take())),
+            None => unwind::run(cleanup, || self.local.lookup(path)).await,
+        });
+        if let (Some(handle), Ok(Some(actor))) = (handle, target.value()) {
+            if let Some((root, owner)) = handle.source_owner() {
+                if !cleanup.failed()
+                    && Cleanup::default().call(|| {
+                        self.local
+                            .owns_mirror_source(root, owner, path, actor.as_ref())
+                    }) == Ok(true)
+                {
+                    Self::offer_application_mirror(handle, frame);
                 }
             }
         }
+        Some(target)
     }
 
     fn admit_request(self: &Arc<Self>, frame: Frame, back: &FrameSender) {
@@ -2144,6 +2241,7 @@ impl Ingress {
             ));
             return;
         }
+        let mut source_mirror = None;
         if shadow {
             let path = local_path(&frame.path);
             let local = target_node(&frame.path).is_none_or(|node| {
@@ -2167,8 +2265,7 @@ impl Ingress {
                 return;
             }
         } else if !bound {
-            self.mirror_application(&frame);
-            self.resolve_application_path(&mut frame);
+            source_mirror = self.prepare_application(&mut frame, true);
         }
         let cid = frame.header.correlation_id;
         let completion = frame.header.frame_type == frame_type::TELL;
@@ -2322,6 +2419,9 @@ impl Ingress {
                 (m.key, m.payload)
             });
         let cleanup = Cleanup::default();
+        let pinned = self
+            .pin_mirror_source(source_mirror.as_ref(), &frame, None, &cleanup)
+            .await;
         let decoded = match cleanup.call(|| CodecRegistry::global().decode_incoming(key, data)) {
             Ok(Ok(message)) => message,
             outcome => {
@@ -2358,6 +2458,10 @@ impl Ingress {
             })
             .await
             .map(|target| target.map(Destination::Actor)),
+            None if pinned.is_some() => pinned
+                .unwrap()
+                .take()
+                .map(|target| target.map(Destination::Actor)),
             None => unwind::run(&cleanup, || self.local.lookup(path))
                 .await
                 .map(|target| target.map(Destination::Actor)),
@@ -3813,10 +3917,7 @@ impl Ingress {
         pinned: Option<ordered::PinnedActor>,
         queued_source: Option<&str>,
     ) {
-        self.mirror_application(&frame);
-        if forward {
-            self.resolve_application_path(&mut frame);
-        }
+        let source_mirror = self.prepare_application(&mut frame, forward);
         if self.is_remote_target(&frame.path) {
             if !self.try_relay_tell(&frame, back, queued_source) {
                 DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3824,6 +3925,9 @@ impl Ingress {
             return;
         }
         let cleanup = Cleanup::default();
+        let pinned = self
+            .pin_mirror_source(source_mirror.as_ref(), &frame, pinned, &cleanup)
+            .await;
         frame.forward_actor_origin(None);
         let decoded = match cleanup
             .call(|| CodecRegistry::global().decode_incoming(&frame.type_key, &frame.payload))
@@ -3845,7 +3949,7 @@ impl Ingress {
         let mut decoded = cleanup.owned(decoded);
         let mut failed = false;
         let target = match pinned {
-            Some(actor) => Ok(Some(actor.take())),
+            Some(mut target) => target.take(),
             None => unwind::run(&cleanup, || self.local.lookup(local_path(&frame.path))).await,
         };
         match target {

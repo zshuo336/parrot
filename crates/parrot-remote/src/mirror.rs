@@ -272,7 +272,7 @@ struct Job {
 }
 struct Entry {
     policy: WireMirrorPolicy,
-    local_owner: Option<Arc<dyn parrot_api::address::ActorRef>>,
+    owners: LocalOwners,
     source_session: Option<crate::mirror_control::MirrorSessionId>,
     instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
@@ -287,6 +287,17 @@ struct Entry {
     closed: watch::Receiver<bool>,
     done: watch::Sender<bool>,
     counters: Arc<Counters>,
+}
+
+type LocalActor = Arc<dyn parrot_api::address::ActorRef>;
+#[derive(Default)]
+struct LocalOwners {
+    source: Option<LocalActor>,
+    target: Option<LocalActor>,
+}
+pub(crate) struct AssemblyOwners<'a> {
+    pub actors: &'a BTreeMap<String, LocalActor>,
+    pub bind_sources: bool,
 }
 // A worker may be destroyed while a synchronous encoder runs on another thread.
 // The shared receipt and worker slot retire only after both owners have finished.
@@ -685,7 +696,14 @@ impl WireMirrorRegistry {
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireMirrorError::RegistryFull)?;
-        let entry = self.spawn(policy, options, permit, &runtime, None, None);
+        let entry = self.spawn(
+            policy,
+            options,
+            permit,
+            &runtime,
+            None,
+            LocalOwners::default(),
+        );
         if let Some(old) = state
             .entries
             .insert(entry.policy.source_prefix.clone(), entry.clone())
@@ -702,7 +720,7 @@ impl WireMirrorRegistry {
         permit: OwnedSemaphorePermit,
         runtime: &tokio::runtime::Handle,
         source_session: Option<crate::mirror_control::MirrorSessionId>,
-        local_owner: Option<Arc<dyn parrot_api::address::ActorRef>>,
+        owners: LocalOwners,
     ) -> Arc<Entry> {
         let (sender, receiver) = mpsc::channel(options.capacity);
         let (done, closed) = watch::channel(false);
@@ -723,7 +741,7 @@ impl WireMirrorRegistry {
                     )
                 }),
             instance,
-            local_owner,
+            owners,
             source_session,
             track_remote_mailbox,
             path_mailboxes: Default::default(),
@@ -777,7 +795,7 @@ impl WireMirrorRegistry {
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
         retiring: &mut RetireMirrors,
         source_session: Option<crate::mirror_control::MirrorSessionId>,
-        local_owners: Option<&BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>>,
+        local_owners: Option<AssemblyOwners<'_>>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         if policies.len() > 64 {
             return Err(WireMirrorError::RegistryFull);
@@ -787,8 +805,10 @@ impl WireMirrorRegistry {
         let mut sources = std::collections::BTreeSet::new();
         for (policy, options) in &policies {
             policy.validate()?;
-            if local_owners.is_some_and(|owners| {
-                !canonical(&policy.shadow_path) || !owners.contains_key(&policy.shadow_path)
+            if local_owners.as_ref().is_some_and(|owners| {
+                !canonical(&policy.shadow_path)
+                    || !owners.actors.contains_key(&policy.shadow_path)
+                    || (owners.bind_sources && !owners.actors.contains_key(&policy.source_prefix))
             }) {
                 return Err(WireMirrorError::InvalidPolicy);
             }
@@ -847,16 +867,21 @@ impl WireMirrorRegistry {
             }
         }
         for (policy, options) in policies {
-            let owner = local_owners
-                .and_then(|owners| owners.get(&policy.shadow_path))
-                .cloned();
+            let owners = local_owners
+                .as_ref()
+                .map_or_else(LocalOwners::default, |owners| LocalOwners {
+                    source: owners
+                        .bind_sources
+                        .then(|| owners.actors[&policy.source_prefix].clone()),
+                    target: Some(owners.actors[&policy.shadow_path].clone()),
+                });
             let entry = self.spawn(
                 policy,
                 options,
                 permits.split(1).expect("reserved worker"),
                 &runtime,
                 source_session,
-                owner,
+                owners,
             );
             state
                 .entries
@@ -884,23 +909,40 @@ impl WireMirrorRegistry {
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
     }
-    pub(crate) fn offer(&self, source: &str, type_key: &str, payload: &[u8]) {
+    pub(crate) fn select(&self, source: &str) -> Option<WireMirrorHandle> {
         if !self.enabled.load(Ordering::Acquire) || !canonical(source) {
-            return;
+            return None;
         }
-        // Fence selection, bounded copy and queue admission with replacement/close.
         let state = self.state.lock().unwrap();
         if !state.open {
-            return;
+            return None;
         }
-        let Some(entry) = state
+        state
             .entries
             .values()
             .filter(|e| matches(&e.policy.source_prefix, source))
             .max_by_key(|e| e.policy.source_prefix.len())
-        else {
-            return;
-        };
+            .cloned()
+            .map(WireMirrorHandle)
+    }
+    #[cfg(test)]
+    pub(crate) fn offer(&self, source: &str, type_key: &str, payload: &[u8]) {
+        if let Some(handle) = self.select(source) {
+            handle.offer_bytes(source, type_key, payload);
+        }
+    }
+}
+impl WireMirrorHandle {
+    pub(crate) fn source_owner(&self) -> Option<(&str, &dyn parrot_api::address::ActorRef)> {
+        self.0
+            .owners
+            .source
+            .as_deref()
+            .map(|owner| (self.0.policy.source_prefix.as_str(), owner))
+    }
+    pub(crate) fn offer_bytes(&self, source: &str, type_key: &str, payload: &[u8]) {
+        let entry = &self.0;
+        // Replacement fences this exact entry before releasing the registry lock.
         let mut gate = entry.admission.lock().unwrap();
         if source == entry.policy.shadow_path || gate.closed || gate.sealed {
             return;
@@ -949,11 +991,12 @@ impl WireMirrorRegistry {
             entry.counters.full.fetch_add(1, Ordering::Relaxed);
         }
         drop(gate);
-        drop(state);
         let cleanup = Cleanup::default();
         cleanup.dispose(wakes);
         cleanup.dispose(result);
     }
+}
+impl WireMirrorRegistry {
     pub(crate) fn close_admission(&self) {
         let mut state = self.state.lock().unwrap();
         state.open = false;
@@ -1257,7 +1300,7 @@ async fn deliver_local(
     }
     // Keep the inbound gate on the resolved reference. Actors without a watch
     // receive through the assembly's captured, admission-checked reference.
-    let target = if let Some(owner) = &entry.local_owner {
+    let target = if let Some(owner) = &entry.owners.target {
         match cleanup.call(|| owner.death_watch().map(|watch| watch.id())) {
             Ok(Some(id)) => {
                 if cleanup.call(|| target.value().death_watch().map(|watch| watch.id()))

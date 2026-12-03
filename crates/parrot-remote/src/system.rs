@@ -1745,7 +1745,20 @@ impl RemoteActorSystem {
         owners: &std::collections::BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>,
     ) -> Result<crate::mirror::WireMirrorGroup, crate::mirror::WireMirrorError> {
         self.ingress
-            .register_local_component_mirrors(policies, owners)
+            .register_local_component_mirrors(policies, owners, false)
+    }
+
+    /// Bind both ends of local manifest mirrors to the installed component instances.
+    pub fn register_assembly_mirrors(
+        &self,
+        policies: Vec<(
+            crate::mirror::WireMirrorPolicy,
+            crate::mirror::WireMirrorOptions,
+        )>,
+        owners: &std::collections::BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>,
+    ) -> Result<crate::mirror::WireMirrorGroup, crate::mirror::WireMirrorError> {
+        self.ingress
+            .register_local_component_mirrors(policies, owners, true)
     }
 
     /// 解析远程路径拿 ref（校验 parrot:// 前缀 + node 在表）。

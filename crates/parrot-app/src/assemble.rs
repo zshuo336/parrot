@@ -968,7 +968,8 @@ impl AssemblingContext {
         let mut receipts = Vec::new();
         let mut owners = std::collections::BTreeMap::new();
         for (name, actors) in &self.registry {
-            if !manifest.mirrors.iter().any(|mirror| mirror.shadow == *name) {
+            let shadow = manifest.mirrors.iter().any(|mirror| mirror.shadow == *name);
+            if !shadow && !manifest.mirrors.iter().any(|mirror| mirror.source == *name) {
                 continue;
             }
             for (path, actor) in self.paths[name].iter().zip(actors) {
@@ -980,6 +981,9 @@ impl AssemblingContext {
                     path.clone(),
                     std::sync::Arc::new(bound) as std::sync::Arc<dyn parrot_api::address::ActorRef>,
                 );
+                if !shadow {
+                    continue;
+                }
                 let receipt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     spawner.mirror_mailbox_receipt(path, actor)
                 }))
@@ -1009,7 +1013,7 @@ impl AssemblingContext {
             }
         }
         self.mirror_group = Some(
-            host.register_local_component_mirrors(policies, &owners)
+            host.register_assembly_mirrors(policies, &owners)
                 .map_err(|e| DeployError::Engine(e.to_string()))?,
         );
         self.mirror_receipts = receipts;

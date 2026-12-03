@@ -52,6 +52,51 @@ async fn ask(peer: &Host, path: &str, n: u64) -> ActorResult<u64> {
         .0)
 }
 
+#[tokio::test]
+async fn only_owned_children_activate_a_manifest_source_prefix() {
+    let mut app = manifest();
+    app.components[0].artifact = parrot_app::ArtifactRef::Props {
+        factory: "app.shared-tree".into(),
+    };
+    let mut host = Host::new();
+    host.remote.start().await.unwrap();
+    host.assemble(&app).await.unwrap();
+    let child = host
+        .engine
+        .get_actor_ref("/user/primary")
+        .unwrap()
+        .send(Box::new(()))
+        .await
+        .unwrap()
+        .downcast::<String>()
+        .unwrap();
+    let other = "/user/primary/independent";
+    let independent = tree(host.engine.clone(), other.into(), None).await.unwrap();
+    let peer = Host::new();
+    peer.remote.start().await.unwrap();
+    let node = &host.remote.config.node_id;
+    peer.remote
+        .connect(&NodeAddr::tcp(node, host.remote.local_addr().unwrap()))
+        .await
+        .unwrap();
+    for (path, value) in [(child.as_str(), 31), (other, 37)] {
+        let actor = peer
+            .remote
+            .remote_ref(&format!("parrot://{node}{path}"))
+            .unwrap();
+        let reply = actor.send(Box::new(Work(value))).await.unwrap();
+        assert_eq!(reply.downcast::<Work>().unwrap().0, value + 1);
+    }
+    assert_eq!(
+        host.context.mirror_stats("/user/primary").unwrap().enqueued,
+        1
+    );
+    assert_eq!(host.expect_count("/user/shadow", 1).await[0].value, 31);
+    independent.stop().await.unwrap();
+    peer.close().await;
+    host.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn draining_one_shared_tree_closes_only_its_owned_ingress() {
     let ts = ThreadActorSystem::shared(Default::default());
