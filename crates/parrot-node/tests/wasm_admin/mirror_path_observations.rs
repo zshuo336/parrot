@@ -195,6 +195,67 @@ async fn exercise(colocated: bool, exit: Exit, previous: Option<(&std::path::Pat
         child.wait().await.unwrap();
     }
     let report = inspect(&receipt_dir, &file, false, None).await.unwrap();
+    let old_reader = std::env::var_os("PARROT_TEST_PRE_COMPACT_CLI");
+    for pass in 0..2 {
+        if let Some(old) = &old_reader {
+            let out = tokio::process::Command::new(old)
+                .arg("inspect-mirror-path")
+                .arg("--directory")
+                .arg(&receipt_dir)
+                .arg("--scope")
+                .arg(&file)
+                .output()
+                .await
+                .unwrap();
+            if pass == 0 {
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+                    report
+                );
+            } else {
+                assert!(!out.status.success());
+                assert!(String::from_utf8_lossy(&out.stderr)
+                    .contains("invalid mirror path journal record"));
+            }
+        }
+        let sizes = if let Some(exe) = std::env::var_os("PARROT_TEST_COMPACT_CLI") {
+            let out = tokio::process::Command::new(&exe)
+                .arg("compact-mirror-path")
+                .arg("--directory")
+                .arg(&receipt_dir)
+                .args(["--node", node])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        } else {
+            let dir = receipt_dir.clone();
+            let node = node.to_owned();
+            let compacted = tokio::task::spawn_blocking(move || {
+                parrot_remote::mirror_control::path_journal::compact(&dir, &node)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            serde_json::to_value(compacted).unwrap()
+        };
+        assert_eq!(sizes["segments_replaced"], if pass == 0 { 1 } else { 0 });
+        assert_eq!(
+            inspect(&receipt_dir, &file, false, None).await.unwrap(),
+            report
+        );
+        eprintln!("compact exit={exit:?} colocated={colocated} pass={pass} {sizes}");
+    }
     assert_eq!(report["scope"], scope);
     let groups = report["groups"].as_object().unwrap();
     assert_eq!(groups.len(), 1);

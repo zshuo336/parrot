@@ -10,6 +10,31 @@ use std::{collections::BTreeMap, ffi::OsString, io::Read};
 const USAGE: &str =
     "parrot-app inspect-mirror-target --directory <target-directory> --scope <json-file> [--source-directory <source-directory>]";
 
+pub(super) async fn compact(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
+    let usage =
+        "parrot-app compact-mirror-path --directory <source-directory> --node <source-node>";
+    let (mut directory, mut node) = (None, None);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--directory") if directory.is_none() => {
+                directory = Some(next_path(&mut args, "--directory")?)
+            }
+            Some("--node") if node.is_none() => {
+                node = Some(args.next().ok_or(usage)?.into_string().map_err(|_| usage)?)
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    let directory = directory.ok_or(usage)?;
+    let node = node.ok_or(usage)?;
+    let report = tokio::task::spawn_blocking(move || {
+        parrot_remote::mirror_control::path_journal::compact(&directory, &node)
+    })
+    .await??;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scope {

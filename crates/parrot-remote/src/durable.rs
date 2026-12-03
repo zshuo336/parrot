@@ -535,6 +535,98 @@ impl Wal {
     pub fn pending_len(&self) -> Result<usize, String> {
         Ok(self.state()?.pending.len())
     }
+    /// Receipt journals have no ACKs or wrappers. Inspect their physical frames
+    /// before interpreting history so a generic WAL control record cannot hide data.
+    pub(crate) fn visit_receipt_frames(
+        &self,
+        mut visit: impl FnMut(WalRecord) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _guard = self.state()?;
+        for sid in list_segments(&self.dir, self.limits.max_segments)? {
+            scan_segment(
+                &segment_path(&self.dir, sid),
+                self.limits,
+                false,
+                &mut visit,
+            )?;
+        }
+        Ok(())
+    }
+    pub(crate) fn reserve_receipt_fact(
+        &self,
+        count: usize,
+        used: usize,
+        record: &WalRecord,
+        key: &str,
+        payload_len: usize,
+    ) -> Result<usize, String> {
+        if count >= self.limits.max_pending_records {
+            return Err("mirror path logical count budget exceeded".into());
+        }
+        let header = record_memory(record) - record.payload.len() - record.type_key.len();
+        [header, key.len(), payload_len]
+            .into_iter()
+            .try_fold(used, usize::checked_add)
+            .filter(|n| *n <= self.limits.max_pending_bytes)
+            .ok_or_else(|| "mirror path logical byte budget exceeded".into())
+    }
+    /// The consumed handle holds the stable writer lock until every published
+    /// replacement is synced. Each segment must be independently replay-equivalent.
+    pub(crate) fn repack_receipt_segments(
+        self,
+        mut pack: impl FnMut(Vec<WalRecord>) -> Result<Vec<WalRecord>, String>,
+    ) -> Result<(usize, u64, u64), String> {
+        self.sync()?;
+        let temporary = self.dir.join(".mirror-pack.next");
+        match std::fs::symlink_metadata(&temporary) {
+            Ok(meta) if meta.is_file() => {
+                std::fs::remove_file(&temporary).map_err(|e| e.to_string())?
+            }
+            Ok(_) => return Err("invalid mirror packing temporary file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let (mut replaced, mut before, mut after) = (0, 0, 0);
+        for sid in list_segments(&self.dir, self.limits.max_segments)? {
+            let path = segment_path(&self.dir, sid);
+            let mut input = Vec::new();
+            let scan = scan_segment(&path, self.limits, false, |r| {
+                input.push(r);
+                Ok(())
+            })?;
+            let output = pack(input)?;
+            let size = output.iter().try_fold(0u64, |n, r| {
+                Ok::<_, String>(n + encoded_size(r, self.limits)? as u64)
+            })?;
+            before += scan.length;
+            if size >= scan.length {
+                after += scan.length;
+                continue;
+            }
+            let mut temp = open_regular(&temporary, OpenKind::New)?;
+            for r in &output {
+                temp.write_all(&encode_record(r, self.limits)?)
+                    .map_err(|e| e.to_string())?;
+            }
+            temp.sync_all().map_err(|e| e.to_string())?;
+            drop(temp);
+            let mut expected = output.iter();
+            scan_segment(&temporary, self.limits, false, |r| {
+                if expected.next() != Some(&r) {
+                    return Err("mirror packing verification failed".into());
+                }
+                Ok(())
+            })?;
+            if expected.next().is_some() {
+                return Err("incomplete mirror packing".into());
+            }
+            std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+            sync_dir(&self.dir)?;
+            replaced += 1;
+            after += size;
+        }
+        Ok((replaced, before, after))
+    }
     /// A receipt journal validates its own sequence against physical append order.
     pub(crate) fn records_in_append_order(&self) -> Result<Vec<WalRecord>, String> {
         Ok(self
