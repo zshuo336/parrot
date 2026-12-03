@@ -75,6 +75,18 @@ impl Default for WalLimits {
     }
 }
 impl WalLimits {
+    pub(crate) fn with_completion_capacity(self, facts_per_delivery: usize) -> Self {
+        let capacity = |limit: usize| {
+            limit
+                .saturating_mul(facts_per_delivery)
+                .min(isize::MAX as usize - 1)
+        };
+        Self {
+            max_pending_records: capacity(self.max_pending_records),
+            max_pending_bytes: capacity(self.max_pending_bytes),
+            ..self
+        }
+    }
     pub(crate) fn reserve_receipt_fact(
         self,
         count: usize,

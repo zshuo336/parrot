@@ -66,8 +66,9 @@ fn archive(
 ) -> Result<ArchiveReport, String> {
     parrot_config::endpoint::validate_node_id(node).map_err(error)?;
     let root = super::super::receipts::child_directory(parent, "mirror-path-v1", false)?;
-    let wal = Wal::open_selected(&root, segment_max, limits, active)?;
-    let (all, usage) = PathJournal::checked(parent, node, &wal, |_| Ok(()))?;
+    let physical = limits.with_completion_capacity(FACTS_PER_DELIVERY);
+    let wal = Wal::open_selected(&root, segment_max, physical, active)?;
+    let (all, usage) = PathJournal::checked(parent, node, &wal, limits, |_| Ok(()))?;
     let (settled, pending): (Histories, Histories) =
         all.into_iter().partition(|(_, (_, g))| g.group_drained);
     let archived_groups = settled.len();
@@ -83,7 +84,7 @@ fn archive(
         .prefix(".mirror-archive-")
         .tempdir_in(&root)
         .map_err(error)?;
-    let next = Wal::open_with_limits(staged.path(), segment_max, limits)?;
+    let next = Wal::open_with_limits(staged.path(), segment_max, physical)?;
     let mut sequence = 0;
     wal.visit_receipt_frames(|mut row| {
         let (id, _, facts) = decode(&row)?;
@@ -96,8 +97,8 @@ fn archive(
     })?;
     next.sync()?;
     drop(next);
-    let next = Wal::open_with_limits(staged.path(), segment_max, limits)?;
-    let (restored, active_usage) = PathJournal::replay(node, &next)?;
+    let next = Wal::open_with_limits(staged.path(), segment_max, physical)?;
+    let (restored, active_usage) = PathJournal::replay(node, &next, limits)?;
     if restored != pending || active_usage.facts as u64 != sequence {
         return Err("active mirror copy differs".into());
     }
@@ -169,13 +170,13 @@ mod tests {
         let mut append = |id, fact| {
             seq += 1;
             batch.push(row(id, seq, fact));
-            if batch.len() == PAGE_FACTS || seq == 100_000 {
+            if batch.len() == PAGE_FACTS || seq == 99_999 {
                 for packed in pack_segment(std::mem::take(&mut batch)).unwrap() {
                     wal.append(packed).unwrap();
                 }
             }
         };
-        for cid in 1..=49_999 {
+        for cid in 1..=49_998 {
             append(
                 settled,
                 Fact::Dispatch {
@@ -194,6 +195,14 @@ mod tests {
             );
         }
         append(pending, dispatch());
+        append(
+            pending,
+            Fact::Dispatch {
+                cid: 8,
+                key: "work".into(),
+                digest: hex::encode(Sha256::digest(b"eight")),
+            },
+        );
         append(settled, Fact::Drained);
         wal.sync().unwrap();
         drop(wal);
@@ -206,11 +215,17 @@ mod tests {
             PathStream::new(journal, s.session, &s.source_prefix, &s.shadow_path)
         };
         let stream = open();
+        stream.dispatch(0, "work", b"last").await.unwrap();
         assert!(stream
             .dispatch(1, "work", b"new")
             .await
             .unwrap_err()
             .contains("logical count budget"));
+        let mailbox = Uuid::new_v4();
+        stream.resolved(0, mailbox).await.unwrap();
+        stream.admission(0, false, None).await.unwrap();
+        stream.drained().await.unwrap();
+        let completed = stream.id;
         drop(stream);
         let before = inspect_path(parent, &scope()).unwrap();
         let output =
@@ -227,8 +242,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["released_facts"], 99_999);
-        assert_eq!(report["active_facts"], 1);
+        assert_eq!(report["released_facts"], 100_001);
+        assert_eq!(report["active_facts"], 2);
         let stream = open();
         stream.dispatch(1, "work", b"new").await.unwrap();
         let new = stream.id;
@@ -236,10 +251,12 @@ mod tests {
         let mut after = inspect_path(parent, &scope()).unwrap();
         assert_eq!(after.remove(&new).unwrap().deliveries.len(), 1);
         assert!(after == before);
-        assert_eq!(after[&settled].deliveries.len(), 49_999);
+        assert_eq!(after[&settled].deliveries.len(), 49_998);
+        assert_eq!(after[&completed].deliveries[&0].mailbox, Some(mailbox));
+        assert!(after[&completed].group_drained);
         assert!(!after[&pending].deliveries[&7].admitted);
         eprintln!(
-            "DEFAULT_CAPACITY {report} settled_deliveries=49999 pending_deliveries=1 appended=1"
+            "DEFAULT_CAPACITY {report} settled_deliveries=49999 pending_deliveries=2 post_limit_completions=3 appended=1"
         );
     }
     #[tokio::test]
@@ -301,11 +318,12 @@ mod tests {
             .unwrap()
             .contains("invalid segment name"));
         let wal = open();
-        let (_, usage) = PathJournal::checked(parent, "source", &wal, |_| Ok(())).unwrap();
+        let (_, usage) = PathJournal::checked(parent, "source", &wal, limits, |_| Ok(())).unwrap();
         let target = Arc::new(
             super::super::super::path_target::Journal::open("source", parent, true).unwrap(),
         );
         let journal = Arc::new(PathJournal {
+            admission_limits: limits,
             node: "source".into(),
             target,
             wal,

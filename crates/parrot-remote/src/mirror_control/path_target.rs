@@ -2,7 +2,7 @@
 //! Target observations, written before delivery, after admission and after drain.
 use super::receipt_packing::{Format, Usage};
 use super::{path_journal::PathScope, MirrorSessionId};
-use crate::durable::{Wal, WalRecord};
+use crate::durable::{Wal, WalLimits, WalRecord};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,8 @@ pub use archive::{archive_drained, ArchiveReport};
 const DIRECTORY: &str = "mirror-path-target-v1";
 const KEY: &str = "parrot:mirror-path-target#v1";
 const PATH: &str = "/mirror-path-target";
+// Begin, admission, and either an individual or group drain.
+const FACTS_PER_DELIVERY: usize = 3;
 const FORMAT: Format = Format {
     key: KEY,
     path: PATH,
@@ -170,6 +172,7 @@ fn target_node(scope: &PathScope) -> &str {
 pub(crate) struct Journal {
     node: String,
     wal: Wal,
+    admission_limits: WalLimits,
     retired: Retired,
     index: Mutex<Option<(Index, Usage)>>,
 }
@@ -193,9 +196,14 @@ impl Journal {
         visit: impl FnMut(&Identity, Deliveries) -> Result<(), String>,
     ) -> Result<Self, String> {
         let root = super::receipts::child_directory(directory, DIRECTORY, create)?;
-        let wal = Wal::open_selected(&root, segment_max, limits, super::receipt_archive::active)?;
+        let wal = Wal::open_selected(
+            &root,
+            segment_max,
+            limits.with_completion_capacity(FACTS_PER_DELIVERY),
+            super::receipt_archive::active,
+        )?;
         let (retired, minimum) = archive::history(&root, node, visit)?;
-        let (index, usage) = Self::replay(node, &wal, &retired)?;
+        let (index, usage) = Self::replay(node, &wal, &retired, limits)?;
         if usage.next_sequence() - 1 < minimum {
             return Err("incomplete active target mirror generation".into());
         }
@@ -203,18 +211,34 @@ impl Journal {
         Ok(Self {
             node: node.into(),
             wal,
+            admission_limits: limits,
             retired,
             index: Mutex::new(Some((index, usage))),
         })
     }
-    fn replay(node: &str, wal: &Wal, retired: &Retired) -> Result<(Index, Usage), String> {
+    fn replay(
+        node: &str,
+        wal: &Wal,
+        retired: &Retired,
+        limits: WalLimits,
+    ) -> Result<(Index, Usage), String> {
         let mut index = Index::new();
-        let usage = FORMAT.replay(wal, node, |payload| {
+        let usage = FORMAT.replay_frames(wal, node, |frame, payload, previous| {
             let (id, cid, change): (Identity, u64, Change) =
                 serde_json::from_slice(payload).map_err(|e| e.to_string())?;
             id.scope.validate()?;
             if target_node(&id.scope) != node {
                 return Err("invalid target path journal".into());
+            }
+            let needs_normal = match change {
+                Change::Begin { .. } => true,
+                Change::LocalGroupDrained => !index
+                    .get(&(id.scope.source.clone(), id.group))
+                    .is_some_and(|(_, rows)| rows.values().any(|r| !r.drained)),
+                _ => false,
+            };
+            if needs_normal {
+                previous.check(limits, frame, KEY, payload.len())?;
             }
             apply_live(&mut index, retired, id, cid, change)
         })?;
@@ -262,6 +286,9 @@ impl Journal {
                 seq: usage.next_sequence(),
                 payload: bytes.into(),
             };
+            if matches!(change, Change::Begin { .. }) {
+                usage.check(log.admission_limits, &record, KEY, record.payload.len())?;
+            }
             let next = usage.reserve(&log.wal, &record, KEY, record.payload.len())?;
             apply_live(index, &log.retired, id, cid, change)?;
             let result = log.wal.append(record).and_then(|_| log.wal.sync());

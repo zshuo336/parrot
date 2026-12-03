@@ -29,13 +29,7 @@ impl Side {
         }
         // Each admitted Begin can still need one Admit and one slot Retire.
         // Their envelopes are smaller than Begin. Disk and segment limits stay fixed.
-        let completion_capacity =
-            |limit: usize| limit.saturating_mul(3).min(isize::MAX as usize - 1);
-        WalLimits {
-            max_pending_records: completion_capacity(normal.max_pending_records),
-            max_pending_bytes: completion_capacity(normal.max_pending_bytes),
-            ..normal
-        }
+        normal.with_completion_capacity(3)
     }
     fn format(self) -> (&'static str, &'static str, &'static str) {
         match self {

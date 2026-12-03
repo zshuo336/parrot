@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Source observations for managed mirrors addressed by path.
 use super::MirrorSessionId;
-use crate::durable::{Wal, WalRecord};
+use crate::durable::{Wal, WalLimits, WalRecord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -11,6 +11,8 @@ const KEY: &str = "parrot:mirror-path-observation#v1";
 const PAGE: &str = "parrot:mirror-path-history#v1";
 const PAGE_FACTS: usize = 256;
 const PAGE_BYTES: usize = 512 * 1024;
+// Dispatch, optional mailbox resolution, admission, and at most one group drain.
+const FACTS_PER_DELIVERY: usize = 4;
 mod archive;
 pub use archive::{archive_settled, ArchiveReport};
 
@@ -71,7 +73,11 @@ pub struct PathHistory {
     pub deliveries: BTreeMap<u64, PathDelivery>,
 }
 impl PathHistory {
-    fn apply(&mut self, fact: Fact) -> Result<(), String> {
+    fn apply(
+        &mut self,
+        fact: Fact,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.group_drained && !matches!(fact, Fact::Drained) {
             return Err("mirror path record after drain".into());
         }
@@ -80,6 +86,7 @@ impl PathHistory {
                 if self.deliveries.contains_key(&cid) {
                     return Err("duplicate mirror path dispatch".into());
                 }
+                persist()?;
                 self.deliveries.insert(
                     cid,
                     PathDelivery {
@@ -99,6 +106,7 @@ impl PathHistory {
                 if d.admitted || d.mailbox.is_some() {
                     return Err("duplicate mailbox resolution".into());
                 }
+                persist()?;
                 d.mailbox = Some(mailbox);
             }
             Fact::Admission {
@@ -113,6 +121,7 @@ impl PathHistory {
                 if d.admitted || (mailbox.is_some() && (d.mailbox.is_some() || !drained)) {
                     return Err("duplicate mirror path admission".into());
                 }
+                persist()?;
                 d.admitted = true;
                 d.drained = drained;
                 if mailbox.is_some() {
@@ -123,6 +132,7 @@ impl PathHistory {
                 if self.deliveries.is_empty() || self.deliveries.values().any(|d| !d.admitted) {
                     return Err("incomplete mirror path admissions".into());
                 }
+                persist()?;
                 self.group_drained = true;
                 for d in self.deliveries.values_mut() {
                     d.drained = true;
@@ -137,6 +147,7 @@ pub(crate) struct PathJournal {
     node: String,
     target: Arc<super::path_target::Journal>,
     wal: Wal,
+    admission_limits: WalLimits,
     writer: Arc<tokio::sync::Mutex<Usage>>,
 }
 #[derive(Default, Clone, Copy)]
@@ -158,11 +169,11 @@ impl PathJournal {
         Wal::open_selected(
             &root,
             64 * 1024 * 1024,
-            Default::default(),
+            WalLimits::default().with_completion_capacity(FACTS_PER_DELIVERY),
             super::receipt_archive::active,
         )
     }
-    fn replay(node: &str, wal: &Wal) -> Result<(Histories, Usage), String> {
+    fn replay(node: &str, wal: &Wal, limits: WalLimits) -> Result<(Histories, Usage), String> {
         let mut histories = Histories::new();
         let mut usage = Usage::default();
         wal.visit_receipt_frames(|record| {
@@ -177,8 +188,8 @@ impl PathJournal {
             if scope.source != node {
                 return Err("foreign mirror path scope".into());
             }
-            if record.type_key == KEY {
-                usage.charge(wal, &record, record.payload.len())?;
+            let prefix = if record.type_key == KEY {
+                None
             } else {
                 // Each original payload was [id,scope,fact]. Count its shared
                 // prefix for every fact, without materializing the expanded page.
@@ -186,11 +197,8 @@ impl PathJournal {
                     .map_err(|e| e.to_string())?
                     .len()
                     + 1;
-                for fact in &facts {
-                    let length = serde_json::to_vec(fact).map_err(|e| e.to_string())?.len();
-                    usage.charge(wal, &record, prefix + length)?;
-                }
-            }
+                Some(prefix)
+            };
             let entry = match histories.entry(id) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((scope, PathHistory::default()))
@@ -201,7 +209,15 @@ impl PathJournal {
                 _ => return Err("mirror path group identity changed".into()),
             };
             for fact in facts {
-                entry.1.apply(fact)?;
+                let length = match prefix {
+                    Some(n) => n + serde_json::to_vec(&fact).map_err(|e| e.to_string())?.len(),
+                    None => record.payload.len(),
+                };
+                if matches!(fact, Fact::Dispatch { .. }) || entry.1.group_drained {
+                    limits.reserve_receipt_fact(usage.facts, usage.bytes, &record, KEY, length)?;
+                }
+                usage.charge(wal, &record, length)?;
+                entry.1.apply(fact, || Ok(()))?;
             }
             Ok(())
         })?;
@@ -213,12 +229,13 @@ impl PathJournal {
         target: Arc<super::path_target::Journal>,
     ) -> Result<Self, String> {
         let wal = Self::open_wal(parent, true)?;
-        let (_, usage) = Self::checked(parent, node, &wal, |_| Ok(()))?;
+        let (_, usage) = Self::checked(parent, node, &wal, Default::default(), |_| Ok(()))?;
         wal.sync()?;
         Ok(Self {
             node: node.into(),
             target,
             wal,
+            admission_limits: Default::default(),
             writer: Arc::new(tokio::sync::Mutex::new(usage)),
         })
     }
@@ -226,9 +243,10 @@ impl PathJournal {
         parent: &Path,
         node: &str,
         wal: &Wal,
+        limits: WalLimits,
         mut inspect: impl FnMut(Histories) -> Result<(), String>,
     ) -> Result<(Histories, Usage), String> {
-        let (live, usage) = Self::replay(node, wal)?;
+        let (live, usage) = Self::replay(node, wal, limits)?;
         let minimum = archive::visit(parent, node, |old| {
             if old.keys().any(|id| live.contains_key(id)) {
                 return Err("settled group present in active WAL".into());
@@ -249,7 +267,7 @@ pub(crate) struct PathStream {
     journal: Arc<PathJournal>,
     pub(crate) scope: Arc<PathScope>,
     pub(crate) id: Uuid,
-    closed: Arc<std::sync::atomic::AtomicBool>,
+    history: Arc<tokio::sync::Mutex<PathHistory>>,
 }
 impl PathStream {
     pub(crate) fn new(
@@ -268,7 +286,7 @@ impl PathStream {
             journal,
             scope,
             id: Uuid::new_v4(),
-            closed: Default::default(),
+            history: Default::default(),
         }
     }
     async fn record(&self, fact: Fact) -> Result<(), String> {
@@ -277,16 +295,16 @@ impl PathStream {
         tokio::task::spawn_blocking(move || {
             let mut usage = guard;
             let log = &stream.journal;
-            use std::sync::atomic::Ordering;
             let closing = matches!(fact, Fact::Drained);
-            if stream.closed.load(Ordering::Relaxed) {
+            let mut history = stream.history.blocking_lock();
+            if history.group_drained {
                 return if closing {
                     Ok(())
                 } else {
                     Err("mirror path group already drained".into())
                 };
             }
-            let payload = serde_json::to_vec(&(stream.id, stream.scope.as_ref(), fact))
+            let payload = serde_json::to_vec(&(stream.id, stream.scope.as_ref(), &fact))
                 .map_err(|e| e.to_string())?;
             let record = WalRecord {
                 endpoint: log.node.clone(),
@@ -297,12 +315,23 @@ impl PathStream {
                 payload: payload.into(),
             };
             let mut next = *usage;
+            if matches!(fact, Fact::Dispatch { .. }) {
+                log.admission_limits.reserve_receipt_fact(
+                    usage.facts,
+                    usage.bytes,
+                    &record,
+                    KEY,
+                    record.payload.len(),
+                )?;
+            }
             next.charge(&log.wal, &record, record.payload.len())?;
-            log.wal.append(record)?;
-            *usage = next;
-            log.wal.sync()?;
+            history.apply(fact, || {
+                log.wal.append(record)?;
+                *usage = next;
+                log.wal.sync()
+            })?;
             if closing {
-                stream.closed.store(true, Ordering::Relaxed);
+                history.deliveries.clear();
             }
             Ok(())
         })
@@ -335,7 +364,7 @@ impl PathStream {
     }
     pub(crate) async fn drained(&self) -> Result<(), String> {
         if crate::mirror::canonical(&self.scope.shadow_path)
-            && !self.closed.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.history.lock().await.group_drained
         {
             self.journal
                 .target
@@ -469,7 +498,7 @@ pub fn compact(parent: &Path, node: &str) -> Result<Compaction, String> {
     parrot_config::endpoint::validate_node_id(node).map_err(|e| e.to_string())?;
     let wal = PathJournal::open_wal(parent, false)?;
     // Validate group identities and all state transitions before touching any segment.
-    PathJournal::checked(parent, node, &wal, |_| Ok(()))?;
+    PathJournal::checked(parent, node, &wal, Default::default(), |_| Ok(()))?;
     let (segments_replaced, bytes_before, bytes_after) =
         wal.repack_receipt_segments(pack_segment)?;
     Ok(Compaction {
@@ -486,14 +515,20 @@ pub fn inspect_path(
     scope.validate()?;
     let wal = PathJournal::open_wal(parent, false)?;
     let mut result = BTreeMap::new();
-    let (histories, _) = PathJournal::checked(parent, &scope.source, &wal, |archived| {
-        for (id, (key, history)) in archived {
-            if key == *scope && result.insert(id, history).is_some() {
-                return Err("duplicate archived mirror group".into());
+    let (histories, _) = PathJournal::checked(
+        parent,
+        &scope.source,
+        &wal,
+        Default::default(),
+        |archived| {
+            for (id, (key, history)) in archived {
+                if key == *scope && result.insert(id, history).is_some() {
+                    return Err("duplicate archived mirror group".into());
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     result.extend(
         histories
             .into_iter()
@@ -535,6 +570,72 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn source_can_finish_existing_dispatch_at_capacity() {
+        let s = scope();
+        let first = intent(1, Uuid::new_v4(), &s);
+        let one_dispatch = WalLimits::default()
+            .reserve_receipt_fact(0, 0, &first, KEY, first.payload.len())
+            .unwrap();
+        for limits in [
+            WalLimits {
+                max_pending_records: 1,
+                ..Default::default()
+            },
+            WalLimits {
+                max_pending_bytes: one_dispatch,
+                ..Default::default()
+            },
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let wal = Wal::open_with_limits(
+                parent.path().join("mirror-path-v1"),
+                4096,
+                limits.with_completion_capacity(FACTS_PER_DELIVERY),
+            )
+            .unwrap();
+            let target = Arc::new(
+                super::super::path_target::Journal::open("source", parent.path(), true).unwrap(),
+            );
+            let journal = Arc::new(PathJournal {
+                node: "source".into(),
+                target,
+                wal,
+                admission_limits: limits,
+                writer: Default::default(),
+            });
+            let stream = PathStream::new(journal, s.session, &s.source_prefix, &s.shadow_path);
+            stream.dispatch(1, "app:increment", b"a").await.unwrap();
+            assert!(stream
+                .dispatch(2, "app:increment", b"b")
+                .await
+                .unwrap_err()
+                .contains("budget"));
+            assert!(stream
+                .admission(2, true, None)
+                .await
+                .unwrap_err()
+                .contains("unknown"));
+            assert!(stream.drained().await.unwrap_err().contains("incomplete"));
+            stream.resolved(1, Uuid::new_v4()).await.unwrap();
+            assert!(stream
+                .resolved(1, Uuid::new_v4())
+                .await
+                .unwrap_err()
+                .contains("duplicate"));
+            stream.admission(1, true, None).await.unwrap();
+            stream.drained().await.unwrap();
+            stream.drained().await.unwrap();
+            let id = stream.id;
+            drop(stream);
+            compact(parent.path(), "source").unwrap();
+            let wal = PathJournal::open_wal(parent.path(), false).unwrap();
+            assert_eq!(wal.pending_len().unwrap(), 1);
+            let (histories, usage) = PathJournal::replay("source", &wal, limits).unwrap();
+            assert_eq!(usage.facts, 4);
+            assert!(histories[&id].1.group_drained);
+        }
+    }
+    #[tokio::test]
     async fn packed_facts_charge_original_record_and_byte_limits_on_replay_and_append() {
         use crate::durable::WalLimits;
         let scope = scope();
@@ -563,12 +664,13 @@ mod tests {
             let path = dir.path().join("mirror-path-v1");
             let wal = Wal::open_with_limits(&path, 4096, limits).unwrap();
             wal.append(page.clone()).unwrap();
-            let (_, usage) = PathJournal::replay("source", &wal).unwrap();
+            let (_, usage) = PathJournal::replay("source", &wal, limits).unwrap();
             assert_eq!((usage.facts, usage.bytes), (3, original.bytes));
             let target = Arc::new(
                 super::super::path_target::Journal::open("source", dir.path(), true).unwrap(),
             );
             let journal = Arc::new(PathJournal {
+                admission_limits: limits,
                 node: "source".into(),
                 target,
                 wal,
@@ -600,7 +702,7 @@ mod tests {
             };
             let wal = Wal::open_with_limits(&path, 4096, smaller).unwrap();
             assert_eq!(wal.pending_len().unwrap(), 1);
-            assert!(PathJournal::replay("source", &wal)
+            assert!(PathJournal::replay("source", &wal, smaller)
                 .err()
                 .unwrap()
                 .contains(if by_count {

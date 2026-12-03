@@ -111,7 +111,8 @@ fn archive(
         .prefix(".mirror-archive-")
         .tempdir_in(&root)
         .map_err(error)?;
-    let next = Wal::open_with_limits(staged.path(), segment_max, limits)?;
+    let physical = limits.with_completion_capacity(FACTS_PER_DELIVERY);
+    let next = Wal::open_with_limits(staged.path(), segment_max, physical)?;
     let mut sequence = 0;
     // A local group drain settles every admission preceding it. Only Begin
     // and Admit can belong to a delivery that is still pending in this group.
@@ -132,8 +133,8 @@ fn archive(
     })?;
     next.sync()?;
     drop(next);
-    let next = Wal::open_with_limits(staged.path(), segment_max, limits)?;
-    let (restored, usage) = Journal::replay(node, &next, &journal.retired)?;
+    let next = Wal::open_with_limits(staged.path(), segment_max, physical)?;
+    let (restored, usage) = Journal::replay(node, &next, &journal.retired, limits)?;
     if pending != restored || usage.next_sequence() - 1 != sequence {
         return Err("active target mirror copy differs".into());
     }
@@ -178,6 +179,61 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn target_can_finish_existing_delivery_at_capacity() {
+        let key = "w".repeat(1024);
+        for limits in [
+            WalLimits {
+                max_pending_records: 1,
+                ..Default::default()
+            },
+            WalLimits {
+                max_pending_bytes: 2048,
+                ..Default::default()
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let id = identity();
+            let open = || {
+                Arc::new(
+                    Journal::load("node", dir.path(), true, 4096, limits, |_, _| Ok(())).unwrap(),
+                )
+            };
+            let log = open();
+            log.begin(&id, 1, &key, b"a", None).await.unwrap();
+            assert!(log
+                .begin(&id, 2, &key, b"b", None)
+                .await
+                .unwrap_err()
+                .contains("budget"));
+            assert!(log.admit(&id, 2).await.unwrap_err().contains("transition"));
+            assert!(log
+                .local_group_drained(&id)
+                .await
+                .unwrap_err()
+                .contains("incomplete"));
+            log.admit(&id, 1).await.unwrap();
+            drop(log);
+            let log = open();
+            log.local_group_drained(&id).await.unwrap();
+            log.local_group_drained(&id).await.unwrap();
+            drop(log);
+            compact(dir.path(), "node").unwrap();
+            let log = open();
+            assert_eq!(
+                log.index
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .next_sequence(),
+                4
+            );
+            drop(log);
+            assert!(inspect(dir.path(), &id.scope).unwrap()[&id.group][&1].drained);
+        }
+    }
     #[tokio::test]
     async fn partial_group_preserves_dedup_and_pending_transitions_across_generations() {
         let tmp = tempfile::tempdir().unwrap();
@@ -292,21 +348,27 @@ mod tests {
             digest: hex::encode(Sha256::digest(cid.to_le_bytes())),
             mailbox: None,
         };
-        for cid in 0..33_333 {
+        for cid in 0..33_332 {
             append(cid, begin(cid));
             append(cid, Change::Admit);
             append(cid, Change::Drain);
         }
+        append(33_332, begin(33_332));
+        append(33_332, Change::Admit);
         append(33_333, begin(33_333));
+        append(33_334, begin(33_334));
         wal.sync().unwrap();
         drop(wal);
         let open = || Arc::new(Journal::open("node", parent, true).unwrap());
         let log = open();
         assert!(log
-            .begin(&id, 33_334, "work", b"new", None)
+            .begin(&id, 33_335, "work", b"new", None)
             .await
             .unwrap_err()
             .contains("budget"));
+        log.drain(&id, 33_332).await.unwrap();
+        log.admit(&id, 33_333).await.unwrap();
+        log.drain(&id, 33_333).await.unwrap();
         drop(log);
         let before = inspect(parent, &id.scope).unwrap();
         let out = std::process::Command::new(std::env::var_os("PARROT_TEST_ARCHIVE_CLI").unwrap())
@@ -323,21 +385,22 @@ mod tests {
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             report,
-            serde_json::json!({"archived_deliveries":33333,"released_facts":99999,"active_facts":1})
+            serde_json::json!({"archived_deliveries":33334,"released_facts":100002,"active_facts":1})
         );
         assert!(inspect(parent, &id.scope).unwrap() == before);
         let log = open();
         assert!(log.begin(&id, 0, "work", b"old", None).await.is_err());
-        assert!(log.begin(&id, 33_333, "work", b"old", None).await.is_err());
-        log.admit(&id, 33_333).await.unwrap();
-        log.begin(&id, 33_334, "work", b"new", None).await.unwrap();
+        assert!(log.begin(&id, 33_334, "work", b"old", None).await.is_err());
+        log.admit(&id, 33_334).await.unwrap();
+        log.begin(&id, 33_335, "work", b"new", None).await.unwrap();
         drop(log);
         let result = inspect(parent, &id.scope).unwrap();
-        assert_eq!(result[&id.group].len(), 33_335);
-        assert!(result[&id.group][&33_333].admitted && !result[&id.group][&33_333].drained);
-        assert!(!result[&id.group][&33_334].admitted);
+        assert_eq!(result[&id.group].len(), 33_336);
+        assert!(result[&id.group][&33_333].drained);
+        assert!(result[&id.group][&33_334].admitted && !result[&id.group][&33_334].drained);
+        assert!(!result[&id.group][&33_335].admitted);
         eprintln!(
-            "TARGET_DEFAULT_CAPACITY {report} duplicate_rejected=2 pending_admitted=1 appended=1"
+            "TARGET_DEFAULT_CAPACITY {report} duplicate_rejected=2 pending_admitted=1 post_limit_completions=3 appended=1"
         );
     }
 }

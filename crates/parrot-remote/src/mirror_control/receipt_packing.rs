@@ -50,6 +50,7 @@ impl Usage {
 }
 
 impl Format {
+    #[cfg(test)]
     pub fn replay(
         self,
         wal: &Wal,
