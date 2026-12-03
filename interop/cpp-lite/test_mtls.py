@@ -38,15 +38,21 @@ def issue(directory, name, san=None, role=None):
     return target
 
 
-def large_kv(lib, url, credentials, lanes=8, rounds=1, min_active=0, report=False):
+def large_kv(lib, url, credentials, lanes=8, rounds=None, min_active=0, report=False, seconds=None):
     """Overwrite a fixed working set, reconnect and check every exact-boundary value."""
     path = b"/user/kv"
     put = b"bin:deploy::NPut#v1"
     get = b"bin:deploy::NGet#v1"
     name = b"reader.test"
     alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    if not 1 <= lanes <= len(alphabet) or rounds < 1 or not 0 <= min_active <= lanes:
-        raise ValueError("expected 1..64 lanes, positive rounds and 0..lanes minimum active calls")
+    if not 1 <= lanes <= len(alphabet) or not 0 <= min_active <= lanes:
+        raise ValueError("expected 1..64 lanes and 0..lanes minimum active calls")
+    if rounds is None and seconds is None:
+        rounds = 1
+    if rounds is not None and (rounds < 1 or seconds is not None):
+        raise ValueError("specify positive rounds or a duration")
+    if seconds is not None and seconds < 1:
+        raise ValueError("duration must be at least one second")
     prefix = uuid.uuid4().hex.encode()
     # The small bincode string length fits in one byte. The large string uses
     # marker 252 and a little-endian u32. Both are included in the frame body.
@@ -107,12 +113,13 @@ def large_kv(lib, url, credentials, lanes=8, rounds=1, min_active=0, report=Fals
         key, value = record(lane, epoch)
         ask(get, key, b"\x01" + string(value))
 
-    start = time.monotonic()
     if report:
         print("KV-CLIENT", json.dumps(dict(stage="start", **memory())), flush=True)
+    start = time.monotonic()
+    epoch = 0
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as pool:
-            for epoch in range(rounds):
+            while rounds is None or epoch < rounds:
                 connect()
                 if epoch == 0:
                     for lane in range(lanes):
@@ -141,11 +148,15 @@ def large_kv(lib, url, credentials, lanes=8, rounds=1, min_active=0, report=Fals
                 if report:
                     print("KV-CLIENT", json.dumps(dict(round=epoch+1, write_peak_active=high,
                           elapsed_s=round(time.monotonic()-start,3), **memory())), flush=True)
+                epoch += 1
+                if seconds is not None and time.monotonic() - start >= seconds:
+                    break
     finally:
         lib.pl_close()
-    print(f"CABI-MTLS-KV PASS lanes={lanes} rounds={rounds} body_bytes={1 << 20} "
-          f"value_bytes={len(record(0,0)[1])} writes={lanes*rounds} "
-          f"oversize_rejected={lanes*rounds} reconnect_reads={lanes*rounds}", flush=True)
+    print(f"CABI-MTLS-KV PASS lanes={lanes} rounds={epoch} body_bytes={1 << 20} "
+          f"value_bytes={len(record(0,0)[1])} writes={lanes*epoch} "
+          f"oversize_rejected={lanes*epoch} reconnect_reads={lanes*epoch} "
+          f"elapsed_s={time.monotonic()-start:.3f}", flush=True)
 
 
 class MutualTls(unittest.TestCase):
@@ -382,7 +393,9 @@ if __name__ == "__main__":
     target.add_argument("node", nargs="?", type=Path)
     target.add_argument("--remote-kv", nargs=2, metavar=("URL", "READER_CERT_DIR"))
     parser.add_argument("--kv-lanes", type=int, default=8)
-    parser.add_argument("--kv-rounds", type=int, default=1)
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--kv-rounds", type=int)
+    length.add_argument("--kv-seconds", type=int, help="run full rounds until at least this many seconds elapse")
     parser.add_argument("--kv-min-active", type=int, default=0,
                         help="minimum sampled simultaneous full writes in every remote round")
     args = parser.parse_args()
@@ -403,7 +416,8 @@ if __name__ == "__main__":
     LIB.pl_pending_status.argtypes = [c.POINTER(c.c_size_t)] * 2
     if args.remote_kv:
         url, credentials = args.remote_kv
-        large_kv(LIB, url.encode(), credentials, args.kv_lanes, args.kv_rounds, args.kv_min_active, report=True)
+        large_kv(LIB, url.encode(), credentials, args.kv_lanes, args.kv_rounds, args.kv_min_active,
+                 report=True, seconds=args.kv_seconds)
     else:
         NODE = args.node.resolve(strict=True)
         unittest.main(argv=[sys.argv[0]], verbosity=2)
