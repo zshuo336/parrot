@@ -16,6 +16,12 @@ const payload = Uint8Array.of(0, 1, 127, 255);
 const allowed = await connect('reader.test', reader);
 try {
   assert.deepEqual(await allowed.ask('/user/echo', 'bin:u:Echo', payload), payload);
+  const path = '/user/echo', key = 'bin:u:Echo';
+  const size = (1 << 20) - 28 - 4 - Buffer.byteLength(path + key + 'reader.test/lite');
+  const full = Uint8Array.from({length:size}, (_, i) => i % 251);
+  await assert.rejects(allowed.ask(path, key, new Uint8Array(size + 1)), /frame too large/);
+  assert.deepEqual(await allowed.ask(path, key, full), full);
+  console.log(`LITE-MTLS full ASK body=1048576 payload=${size} verified after oversized rejection`);
   await checkCompletion(allowed, effects);
   const denied = await connect('guest.test', guest);
   try {

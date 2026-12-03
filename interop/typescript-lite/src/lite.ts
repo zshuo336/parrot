@@ -1,7 +1,7 @@
 /** Single-connection Wire client. Each dial owns its decoder, timer and replies. */
 import {
   WireCodec, Frame, FrameDecoder, FT, MAX_FRAME_LEN, DEFAULT_HANDSHAKE_FRAME_LEN, buildFrame, handshakeBody,
-  decodeHandshakeAck, newCid, splitReplyTo, withReplyToPrefix,
+  decodeHandshakeAck, newCid, splitReplyTo,
   decodeErrPayload, encodeErrPayload, ErrCode, validateIdentity,
   DurableDelivery, DurableMessage, durableEnvelope, decodeDurableEnvelope, TELL_ACK, TELL_COMPLETION, DURABLE_DELIVERY,
   COMPLETION_KEY, DURABLE_KEY, DURABLE_RECEIPT_KEY,
@@ -409,7 +409,7 @@ export class ParrotLite {
   /** Aborting releases the local wait. An already sent request can still run remotely. */
   async ask(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<Uint8Array> {
     return this.request(timeoutMs, signal, "ask", (c, cid) => buildFrame(FT.ASK, cid, path, typeKey,
-      withReplyToPrefix(`${this.opts.nodeId}/lite`, payload), 0, 0, 8, 0, c.peerLimit));
+      payload, 0, 0, 8, 0, c.peerLimit, `${this.opts.nodeId}/lite`));
   }
   /** Wait for handler completion. Aborting after send leaves the remote outcome unknown. */
   async tellWithAck(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {

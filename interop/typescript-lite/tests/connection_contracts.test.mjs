@@ -125,6 +125,42 @@ test('pending count and byte admission return capacity after replies and timeout
     } finally {node.close();}
   }
 });
+
+test('ASK checks its complete negotiated size before copying business bytes', async () => {
+  const {sockets, connecting} = fixture({nodeId:'客户'});
+  await until(() => sockets[0]?.sent.length);
+  sockets[0].deliver(ack(ackBody(256)));
+  const node = await connecting;
+  const path = '/业务', key = 'pb:键', replyTo = '客户/lite';
+  const size = 256 - 28 - Buffer.byteLength(path + key + replyTo) - 4;
+  const exact = Buffer.alloc(size, 97), large = Buffer.alloc(size + 1, 98);
+  // Count payload-sized writes only inside the synchronous encode and send path.
+  const original = Uint8Array.prototype.set;
+  const copied = [];
+  function observedAsk(payload) {
+    Uint8Array.prototype.set = function(source, offset) {
+      if (source.length >= size) copied.push(source.length);
+      return original.call(this, source, offset);
+    };
+    try { return node.ask(path, key, payload, 2000); }
+    finally { Uint8Array.prototype.set = original; }
+  }
+  try {
+    const before = sockets[0].sent.length;
+    await assert.rejects(observedAsk(large), /too large/);
+    assert.deepEqual(copied, [], 'oversize business payload copied before rejection');
+    assert.equal(sockets[0].sent.length, before);
+    const result = observedAsk(exact);
+    result.catch(() => {});
+    assert.deepEqual(copied, [size], 'accepted business payload encoded more than once');
+    const wire = sockets[0].sent.at(-1);
+    assert.equal(wire.length, 260);
+    const cid = decode(wire).cid;
+    assert.deepEqual(wire, buildFrame(FT.ASK, cid, path, key, withReplyToPrefix(replyTo, exact)));
+    sockets[0].deliver(buildFrame(FT.REPLY, cid, '', '', Buffer.from([42])));
+    assert.deepEqual(Array.from(await result), [42]);
+  } finally { node.close(); }
+});
 test('buffer, actor and registration limits reject before transport publication',async()=>{
   const {node,sockets}=await ready({maxBufferedBytes:2000,maxActors:1,maxRegistrations:1});try {
     node.spawn('x',{});assert.throws(()=>node.spawn('y',{}),/limit/);node.spawn('x',{});

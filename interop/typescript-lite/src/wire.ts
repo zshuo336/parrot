@@ -71,6 +71,7 @@ export function buildFrame(
   hopLimit = 8,
   sequence = 0,
   maxFrameLen = MAX_FRAME_LEN,
+  replyTo?: string,
 ): Uint8Array {
   validateIdentity(path); validateIdentity(typeKey); bytes(payload);
   if (!knownFrameTypes.has(ft)) throw new Error("unknown frame type");
@@ -82,7 +83,14 @@ export function buildFrame(
   if (maxFrameLen < BODY_FIXED_OVERHEAD) throw new Error("invalid frame limit");
   const pathB = enc.encode(path);
   const keyB = enc.encode(typeKey);
-  const bodyLen = BODY_FIXED_OVERHEAD + pathB.length + keyB.length + payload.length;
+  let replyToBytes: Uint8Array | undefined;
+  if (replyTo !== undefined) {
+    if (ft !== FT.ASK) throw new Error("reply address requires an ASK");
+    validateIdentity(replyTo);
+    replyToBytes = enc.encode(replyTo);
+  }
+  const prefixLen = replyToBytes ? 4 + replyToBytes.length : 0;
+  const bodyLen = BODY_FIXED_OVERHEAD + pathB.length + keyB.length + prefixLen + payload.length;
   if (bodyLen > maxFrameLen) throw new Error(`frame too large: ${bodyLen}`);
   const out = new Uint8Array(4 + bodyLen);
   const dv = new DataView(out.buffer);
@@ -100,7 +108,12 @@ export function buildFrame(
   const keyOff = 28 + pathB.length;
   dv.setUint32(keyOff, keyB.length, true);
   out.set(keyB, keyOff + 4);
-  out.set(payload, keyOff + 4 + keyB.length);
+  const dataOff = keyOff + 4 + keyB.length;
+  if (replyToBytes) {
+    dv.setUint32(dataOff, replyToBytes.length, true);
+    out.set(replyToBytes, dataOff + 4);
+  }
+  out.set(payload, dataOff + prefixLen);
   return out;
 }
 
