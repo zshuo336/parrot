@@ -1821,6 +1821,23 @@ impl Ingress {
         self.mirrors.remove(prefix)
     }
 
+    pub(crate) fn register_local_component_mirrors(
+        &self,
+        policies: Vec<(
+            crate::mirror::WireMirrorPolicy,
+            crate::mirror::WireMirrorOptions,
+        )>,
+        owners: &std::collections::BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>,
+    ) -> Result<crate::mirror::WireMirrorGroup, crate::mirror::WireMirrorError> {
+        self.mirrors.replace_group_deferred(
+            None,
+            policies,
+            &mut Default::default(),
+            None,
+            Some(owners),
+        )
+    }
+
     fn mirror_application(&self, frame: &Frame) {
         if !self.mirrors.is_enabled()
             || frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0

@@ -966,11 +966,20 @@ impl AssemblingContext {
         let policies =
             crate::mirror::expand(manifest, &self.limits).map_err(DeployError::Config)?;
         let mut receipts = Vec::new();
+        let mut owners = std::collections::BTreeMap::new();
         for (name, actors) in &self.registry {
             if !manifest.mirrors.iter().any(|mirror| mirror.shadow == *name) {
                 continue;
             }
             for (path, actor) in self.paths[name].iter().zip(actors) {
+                let bound = crate::wiring::WiredRef::owned_component(
+                    actor.clone(),
+                    self.wire_admission.clone(),
+                );
+                owners.insert(
+                    path.clone(),
+                    std::sync::Arc::new(bound) as std::sync::Arc<dyn parrot_api::address::ActorRef>,
+                );
                 let receipt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     spawner.mirror_mailbox_receipt(path, actor)
                 }))
@@ -1000,7 +1009,7 @@ impl AssemblingContext {
             }
         }
         self.mirror_group = Some(
-            host.register_wire_mirror_group(policies)
+            host.register_local_component_mirrors(policies, &owners)
                 .map_err(|e| DeployError::Engine(e.to_string()))?,
         );
         self.mirror_receipts = receipts;

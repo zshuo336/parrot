@@ -272,6 +272,7 @@ struct Job {
 }
 struct Entry {
     policy: WireMirrorPolicy,
+    local_owner: Option<Arc<dyn parrot_api::address::ActorRef>>,
     source_session: Option<crate::mirror_control::MirrorSessionId>,
     instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
@@ -684,7 +685,7 @@ impl WireMirrorRegistry {
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireMirrorError::RegistryFull)?;
-        let entry = self.spawn(policy, options, permit, &runtime, None);
+        let entry = self.spawn(policy, options, permit, &runtime, None, None);
         if let Some(old) = state
             .entries
             .insert(entry.policy.source_prefix.clone(), entry.clone())
@@ -701,6 +702,7 @@ impl WireMirrorRegistry {
         permit: OwnedSemaphorePermit,
         runtime: &tokio::runtime::Handle,
         source_session: Option<crate::mirror_control::MirrorSessionId>,
+        local_owner: Option<Arc<dyn parrot_api::address::ActorRef>>,
     ) -> Arc<Entry> {
         let (sender, receiver) = mpsc::channel(options.capacity);
         let (done, closed) = watch::channel(false);
@@ -721,6 +723,7 @@ impl WireMirrorRegistry {
                     )
                 }),
             instance,
+            local_owner,
             source_session,
             track_remote_mailbox,
             path_mailboxes: Default::default(),
@@ -766,7 +769,7 @@ impl WireMirrorRegistry {
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         let mut retiring = RetireMirrors::default();
-        self.replace_group_deferred(previous, policies, &mut retiring, None)
+        self.replace_group_deferred(previous, policies, &mut retiring, None, None)
     }
     pub(crate) fn replace_group_deferred(
         &self,
@@ -774,6 +777,7 @@ impl WireMirrorRegistry {
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
         retiring: &mut RetireMirrors,
         source_session: Option<crate::mirror_control::MirrorSessionId>,
+        local_owners: Option<&BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         if policies.len() > 64 {
             return Err(WireMirrorError::RegistryFull);
@@ -783,6 +787,11 @@ impl WireMirrorRegistry {
         let mut sources = std::collections::BTreeSet::new();
         for (policy, options) in &policies {
             policy.validate()?;
+            if local_owners.is_some_and(|owners| {
+                !canonical(&policy.shadow_path) || !owners.contains_key(&policy.shadow_path)
+            }) {
+                return Err(WireMirrorError::InvalidPolicy);
+            }
             self.check_target(policy, source_session)?;
             options.validate()?;
             if !sources.insert(policy.source_prefix.as_str()) {
@@ -838,12 +847,16 @@ impl WireMirrorRegistry {
             }
         }
         for (policy, options) in policies {
+            let owner = local_owners
+                .and_then(|owners| owners.get(&policy.shadow_path))
+                .cloned();
             let entry = self.spawn(
                 policy,
                 options,
                 permits.split(1).expect("reserved worker"),
                 &runtime,
                 source_session,
+                owner,
             );
             state
                 .entries
@@ -1242,6 +1255,27 @@ async fn deliver_local(
     if cleanup.failed() {
         return Outcome::Failed;
     }
+    // Keep the inbound gate on the resolved reference. Actors without a watch
+    // receive through the assembly's captured, admission-checked reference.
+    let target = if let Some(owner) = &entry.local_owner {
+        match cleanup.call(|| owner.death_watch().map(|watch| watch.id())) {
+            Ok(Some(id)) => {
+                if cleanup.call(|| target.value().death_watch().map(|watch| watch.id()))
+                    != Ok(Some(id))
+                {
+                    return Outcome::Failed;
+                }
+                target
+            }
+            Ok(None) => match cleanup.call(|| owner.clone_boxed()) {
+                Ok(bound) => cleanup.owned(bound),
+                Err(()) => return Outcome::Failed,
+            },
+            Err(()) => return Outcome::Failed,
+        }
+    } else {
+        target
+    };
     if let Some(outcome) = entry.interruption(job.deadline) {
         return outcome;
     }

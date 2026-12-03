@@ -1735,6 +1735,19 @@ impl RemoteActorSystem {
         self.ingress.remove_wire_mirror(prefix)
     }
 
+    /// Install local assembly mirrors bound to the component reference at each shadow path.
+    pub fn register_local_component_mirrors(
+        &self,
+        policies: Vec<(
+            crate::mirror::WireMirrorPolicy,
+            crate::mirror::WireMirrorOptions,
+        )>,
+        owners: &std::collections::BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>,
+    ) -> Result<crate::mirror::WireMirrorGroup, crate::mirror::WireMirrorError> {
+        self.ingress
+            .register_local_component_mirrors(policies, owners)
+    }
+
     /// 解析远程路径拿 ref（校验 parrot:// 前缀 + node 在表）。
     /// 星型放宽（07 §6）：node 不在直连表但有 uplink hub → 仍可建 ref
     /// （默认路由——帧先发 hub，由其中转到目标）。

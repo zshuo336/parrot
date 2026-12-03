@@ -206,7 +206,31 @@ async fn teardown_keeps_independently_replaced_shadow_alive() {
     let replacement = spawn(host.engine.clone(), "/user/shadow".into(), None)
         .await
         .unwrap();
+    let primary = host.context.component_ref("primary").unwrap();
+    let reply = primary.send(Box::new(Work(47))).await.unwrap();
+    assert_eq!(reply.downcast::<Work>().unwrap().0, 48);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let stats = host.context.mirror_stats("/user/primary").unwrap();
+            if stats.delivered + stats.failed + stats.timed_out + stats.cancelled == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
     host.teardown().await;
+    let after: Vec<_> = host
+        .seen("/user/shadow")
+        .await
+        .into_iter()
+        .map(|m| m.value)
+        .collect();
+    assert!(
+        after.is_empty(),
+        "retired assembly target was replaced but its mirror delivered {after:?}"
+    );
     assert_eq!(
         replacement
             .send(Box::new(Work(10)))
