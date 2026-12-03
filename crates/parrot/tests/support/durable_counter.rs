@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use parrot_api::address::ActorRef;
 use parrot_remote::{
+    LocalLookup, RemoteActorSystem, RemoteConfig,
     bytes::Bytes,
     durable::{
         DurableEnvelope, DurableReceiver, InboxError, InboxHandle, InboxLimits, TransactionalInbox,
     },
     tls::TlsConfig,
-    LocalLookup, RemoteActorSystem, RemoteConfig,
 };
 use std::{fs, path::Path, sync::Arc};
 
@@ -50,9 +50,11 @@ pub(super) async fn open(dir: &Path) -> TransactionalInbox {
             if message.type_key != "counter:add" || message.payload.len() != 1 {
                 return Err("invalid counter message".into());
             }
-            Ok(Bytes::from(vec![state[0]
-                .checked_add(message.payload[0])
-                .ok_or("counter overflow")?]))
+            Ok(Bytes::from(vec![
+                state[0]
+                    .checked_add(message.payload[0])
+                    .ok_or("counter overflow")?,
+            ]))
         },
     )
     .await
