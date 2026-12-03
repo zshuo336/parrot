@@ -135,6 +135,8 @@ async fn negotiated_zstd_records_wire_bytes_and_replays_the_business_payload() {
             &[
                 "--input",
                 capture.to_str().unwrap(),
+                "--target-node",
+                "app-host",
                 "--report",
                 report.to_str().unwrap(),
             ],
