@@ -47,6 +47,9 @@ mod mirror_target_crash;
 #[path = "wasm_admin/mirror_target_journal.rs"]
 mod mirror_target_journal;
 #[cfg(unix)]
+#[path = "wasm_admin/mirror_upgrade.rs"]
+mod mirror_upgrade;
+#[cfg(unix)]
 #[path = "wasm_admin/recovery.rs"]
 mod recovery;
 #[path = "wasm_admin/staging.rs"]

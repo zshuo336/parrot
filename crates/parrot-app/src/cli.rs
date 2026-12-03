@@ -49,6 +49,14 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inspect-mirror-path") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Path).await,
             Some("inspect-mirror-path-target") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::PathTarget).await,
             #[cfg(unix)]
+            Some("prepare-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Prepare).await,
+            #[cfg(unix)]
+            Some("resume-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Resume).await,
+            #[cfg(unix)]
+            Some("cancel-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Cancel).await,
+            #[cfg(unix)]
+            Some("inspect-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Inspect).await,
+            #[cfg(unix)]
             Some("migrate-inbox-set") => return migrate_inbox_set::execute(args).await,
             #[cfg(unix)]
             Some("inbox-authority") => return inbox_authority::execute(args).await,
@@ -341,6 +349,8 @@ mod inspect_mirror_target;
 mod migrate_inbox;
 #[cfg(unix)]
 mod migrate_inbox_set;
+#[cfg(unix)]
+mod mirror_upgrade;
 mod remote_deploy;
 mod replay_command;
 #[cfg(unix)]

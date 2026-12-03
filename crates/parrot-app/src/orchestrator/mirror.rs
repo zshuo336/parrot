@@ -244,6 +244,90 @@ pub struct MirrorSupervisor {
 }
 #[cfg(unix)]
 impl MirrorSupervisor {
+    fn upgrade_store(
+        directory: &std::path::Path,
+        app: &str,
+        limits: ApplicationLimits,
+    ) -> Result<(Arc<super::FileStateStore>, super::DesiredStateRecord), String> {
+        use super::DesiredStateStore;
+        let store = Arc::new(super::FileStateStore::open_for_mirror_upgrade(
+            directory, limits,
+        )?);
+        let state = store
+            .latest()?
+            .ok_or("mirror upgrade requires existing desired state")?;
+        if state.manifest.name != app {
+            return Err("mirror upgrade application identity mismatch".into());
+        }
+        Ok((store, state))
+    }
+    /// Fence ordinary controllers, then retire the original sessions using their live proofs.
+    pub async fn prepare_upgrade(
+        directory: &std::path::Path,
+        app: &str,
+        remote: &Arc<RemoteActorSystem>,
+        limits: ApplicationLimits,
+    ) -> Result<u64, String> {
+        let (store, state) = Self::upgrade_store(directory, app, limits)?;
+        store.set_mirror_hold(true)?;
+        let mut controller = Self {
+            inner: AppSupervisor::with_executor(
+                state.manifest,
+                store,
+                Arc::new(super::SystemClock),
+                limits,
+                true,
+            )?,
+        };
+        while !controller.responsibilities().is_empty() {
+            let before = controller.revision();
+            let nodes = controller
+                .responsibilities()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut errors = Vec::new();
+            for node in nodes {
+                let desired = controller.responsibilities()[&node].desired.clone();
+                if let Err(error) = controller.progress(&node, None, &desired, remote).await {
+                    controller.inner.require_current()?;
+                    errors.push(format!("{node}: {error}"));
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors.join("; "));
+            }
+            if before == controller.revision() {
+                return Err("mirror retirement made no progress".into());
+            }
+        }
+        Ok(controller.revision())
+    }
+    pub(crate) fn release_upgrade(
+        directory: &std::path::Path,
+        app: &str,
+        revision: u64,
+        require_retirement: bool,
+        limits: ApplicationLimits,
+    ) -> Result<(), String> {
+        let (store, state) = Self::upgrade_store(directory, app, limits)?;
+        if state.revision != revision {
+            return Err("mirror upgrade revision mismatch".into());
+        }
+        if require_retirement && !state.mirrors.is_empty() {
+            return Err("original mirror responsibilities still require retirement".into());
+        }
+        store.set_mirror_hold(false)
+    }
+    pub(crate) fn inspect_upgrade(
+        directory: &std::path::Path,
+        app: &str,
+    ) -> Result<serde_json::Value, String> {
+        let (store, state) = Self::upgrade_store(directory, app, Default::default())?;
+        Ok(
+            serde_json::json!({"app":app,"held":store.mirror_hold()?,"revision":state.revision,"responsibilities":state.mirrors}),
+        )
+    }
     pub fn open(
         directory: impl AsRef<std::path::Path>,
         manifest: AppManifest,
