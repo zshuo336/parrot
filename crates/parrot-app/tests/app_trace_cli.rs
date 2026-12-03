@@ -231,9 +231,12 @@ impl Collector {
         }
     }
     fn spans(&self, case: &Case) -> Vec<serde_json::Value> {
+        self.service_spans(case, "documents.json", "trace-case")
+    }
+    fn service_spans(&self, case: &Case, file: &str, service: &str) -> Vec<serde_json::Value> {
         let documents = self.documents.lock().unwrap();
         std::fs::write(
-            case.path("documents.json"),
+            case.path(file),
             serde_json::to_vec_pretty(&*documents).unwrap(),
         )
         .unwrap();
@@ -245,9 +248,7 @@ impl Collector {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(
-                        |a| a["key"] == "service.name" && a["value"]["stringValue"] == "trace-case"
-                    ));
+                    .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == service));
                 r["scopeSpans"].as_array().unwrap()
             })
             .flat_map(|s| s["spans"].as_array().unwrap())
@@ -264,6 +265,8 @@ struct Empty;
 
 #[path = "app_trace_cli/configuration.rs"]
 mod configuration;
+#[path = "app_trace_cli/python_sampling.rs"]
+mod python_sampling;
 #[path = "app_trace_cli/remote_replay.rs"]
 mod remote_replay;
 
@@ -274,11 +277,14 @@ impl LocalLookup for Empty {
     }
 }
 async fn client(endpoint: &str) -> Arc<RemoteActorSystem> {
+    client_at("app-host", endpoint).await
+}
+async fn client_at(node: &str, endpoint: &str) -> Arc<RemoteActorSystem> {
     let client =
         RemoteActorSystem::new(RemoteConfig::tcp("trace-client", None), Arc::new(Empty)).unwrap();
     client.start().await.unwrap();
     client
-        .connect(&NodeAddr::tcp("app-host", endpoint.parse().unwrap()))
+        .connect(&NodeAddr::tcp(node, endpoint.parse().unwrap()))
         .await
         .unwrap();
     client

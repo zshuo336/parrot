@@ -39,6 +39,7 @@ FT_ERROR = 0x7F  # Connection-terminal protocol error, distinct from REPLY_ERR.
 # flags 位
 FLAG_TELL_ACK = 0x0010  # Rust frame::flags::TELL_ACK; bit 0 is compression.
 FLAG_TRACE_CONTEXT = 1 << 6
+FLAG_BATCH = 1 << 2
 TRACE_CONTEXT_BYTES = 25
 
 # 错误码（与 error.rs ErrCode 一致）
@@ -77,7 +78,7 @@ class Frame:
     def with_trace_parent(self, parent: TraceParent):
         if not isinstance(parent, TraceParent):
             raise TypeError("expected TraceParent")
-        if self.ft not in (FT_ASK, FT_TELL) or self.flags & (4 | FLAG_TRACE_CONTEXT):
+        if self.ft not in (FT_ASK, FT_TELL) or self.flags & (FLAG_BATCH | FLAG_TRACE_CONTEXT):
             raise ValueError("causal context requires an unmarked single request")
         if (BODY_FIXED_OVERHEAD + len(self.path.encode()) + len(self.type_key.encode()) +
                 len(self.payload) + TRACE_CONTEXT_BYTES > MAX_FRAME_LEN):
@@ -88,7 +89,7 @@ class Frame:
     def take_trace_parent(self):
         if not self.flags & FLAG_TRACE_CONTEXT:
             return None
-        if self.ft not in (FT_ASK, FT_TELL) or self.flags & 4:
+        if self.ft not in (FT_ASK, FT_TELL) or self.flags & FLAG_BATCH:
             raise ValueError("invalid causal context frame")
         parent = TraceParent.decode(self.payload[:TRACE_CONTEXT_BYTES])
         self.payload = self.payload[TRACE_CONTEXT_BYTES:]
@@ -264,6 +265,8 @@ def trace_request(frame: Frame, negotiated_capabilities: int) -> Frame:
             raise ValueError("unnegotiated causal context")
         # Validate without removing or adding another prefix.
         replace(frame).take_trace_parent()
+        return frame
+    if frame.ft not in (FT_ASK, FT_TELL) or frame.flags & FLAG_BATCH:
         return frame
     parent = current_parent()
     if parent is None or not negotiated_capabilities & CAPS_TRACE_CONTEXT:
