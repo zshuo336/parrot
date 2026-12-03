@@ -230,18 +230,22 @@ impl Targets {
         &self,
         id: MirrorSessionId,
         address: &ComponentAddress,
+        source_session: Option<MirrorSessionId>,
     ) -> Option<OwnedSemaphorePermit> {
         let state = self.state.lock().unwrap();
-        self.local_binding(&state, id, address)?
-            .admissions
-            .clone()
-            .try_acquire_owned()
-            .ok()
+        let binding = self.local_binding(&state, id, address, source_session)?;
+        binding.admissions.clone().try_acquire_owned().ok()
     }
 
-    pub fn has_local_binding(&self, id: MirrorSessionId, address: &ComponentAddress) -> bool {
+    pub fn has_local_binding(
+        &self,
+        id: MirrorSessionId,
+        address: &ComponentAddress,
+        source_session: Option<MirrorSessionId>,
+    ) -> bool {
         let state = self.state.lock().unwrap();
-        self.local_binding(&state, id, address).is_some()
+        self.local_binding(&state, id, address, source_session)
+            .is_some()
     }
 
     fn local_binding<'a>(
@@ -249,9 +253,13 @@ impl Targets {
         state: &'a State,
         id: MirrorSessionId,
         address: &ComponentAddress,
+        source_session: Option<MirrorSessionId>,
     ) -> Option<&'a Binding> {
-        self.open_binding(state, id)
-            .filter(|entry| entry.target.source == address.node && entry.target.address == *address)
+        self.open_binding(state, id).filter(|entry| {
+            entry.target.source == address.node
+                && entry.target.address == *address
+                && source_session.is_none_or(|session| session == entry.target.source_session)
+        })
     }
 
     fn open_binding<'a>(&self, state: &'a State, id: MirrorSessionId) -> Option<&'a Binding> {
@@ -425,15 +433,24 @@ mod tests {
             .is_none());
         let mut replaced = original.clone();
         replaced.generation[0] ^= 1;
-        assert!(targets.admit_local(slot, &replaced).is_none());
-        let permit = targets.admit_local(slot, original).unwrap();
+        assert!(targets.admit_local(slot, &replaced, None).is_none());
+        let mut wrong_source = binding.source_session;
+        wrong_source.sequence += 1;
+        assert!(!targets.has_local_binding(slot, original, Some(wrong_source)));
+        assert!(targets.has_local_binding(slot, original, Some(binding.source_session)));
+        assert!(targets
+            .admit_local(slot, original, Some(wrong_source))
+            .is_none());
+        let permit = targets
+            .admit_local(slot, original, Some(binding.source_session))
+            .unwrap();
         let mut close = Box::pin(targets.retire(slot, &binding));
         assert!(futures::poll!(&mut close).is_pending());
-        assert!(targets.admit_local(slot, original).is_none());
+        assert!(targets.admit_local(slot, original, None).is_none());
         drop(permit);
         local.done.notify_one();
         close.await.unwrap();
-        assert!(targets.admit_local(slot, original).is_none());
+        assert!(targets.admit_local(slot, original, None).is_none());
     }
 
     #[tokio::test]

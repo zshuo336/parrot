@@ -611,7 +611,11 @@ impl WireMirrorRegistry {
     pub(crate) fn attach_remote(&self, system: Weak<crate::RemoteActorSystem>) {
         *self.remote.lock().unwrap() = system;
     }
-    fn check_target(&self, policy: &WireMirrorPolicy) -> Result<(), WireMirrorError> {
+    fn check_target(
+        &self,
+        policy: &WireMirrorPolicy,
+        source_session: Option<crate::mirror_control::MirrorSessionId>,
+    ) -> Result<(), WireMirrorError> {
         let instance = bound_instance(&policy.shadow_path);
         if let Some(node) = instance
             .as_ref()
@@ -636,7 +640,7 @@ impl WireMirrorRegistry {
                 return system
                     .ingress
                     .mirror_targets
-                    .has_local_binding(slot, address)
+                    .has_local_binding(slot, address, source_session)
                     .then_some(())
                     .ok_or(WireMirrorError::RemoteUnavailable);
             }
@@ -655,7 +659,7 @@ impl WireMirrorRegistry {
         options: WireMirrorOptions,
     ) -> Result<WireMirrorHandle, WireMirrorError> {
         policy.validate()?;
-        self.check_target(&policy)?;
+        self.check_target(&policy, None)?;
         options.validate()?;
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| WireMirrorError::NoRuntime)?;
@@ -762,7 +766,7 @@ impl WireMirrorRegistry {
         let mut sources = std::collections::BTreeSet::new();
         for (policy, options) in &policies {
             policy.validate()?;
-            self.check_target(policy)?;
+            self.check_target(policy, source_session)?;
             options.validate()?;
             if !sources.insert(policy.source_prefix.as_str()) {
                 return Err(WireMirrorError::Conflict);
@@ -1053,24 +1057,8 @@ async fn deliver(
         let Some(system) = remote.upgrade() else {
             return Outcome::Failed;
         };
-        if let Some(address) = entry
-            .instance
-            .as_ref()
-            .filter(|a| a.node == system.config.node_id)
-        {
-            let Some(permit) = split_session(path)
-                .and_then(|(slot, _)| system.ingress.mirror_targets.admit_local(slot, address))
-            else {
-                return Outcome::Failed;
-            };
-            drop(system);
-            let result = deliver_local(local, entry, job, cleanup, Some(address)).await;
-            drop(permit);
-            return result;
-        }
         let slot = split_session(path).map(|(slot, _)| slot);
-        let mut dispatch_cid = None;
-        if let (Some(journal), Some(source_session), Some(slot), Some(address)) = (
+        let dispatch = if let (Some(journal), Some(source_session), Some(slot), Some(address)) = (
             &system.ingress.mirror_dispatch,
             entry.source_session,
             slot,
@@ -1092,7 +1080,43 @@ async fn deliver(
                 tracing::warn!(%error, cid, "mirror dispatch intent could not be persisted");
                 return Outcome::Failed;
             }
-            dispatch_cid = Some(cid);
+            Some((scope, cid))
+        } else {
+            None
+        };
+        if let Some(address) = entry
+            .instance
+            .as_ref()
+            .filter(|a| a.node == system.config.node_id)
+        {
+            let Some(_permit) = slot.and_then(|slot| {
+                system
+                    .ingress
+                    .mirror_targets
+                    .admit_local(slot, address, entry.source_session)
+            }) else {
+                return Outcome::Failed;
+            };
+            let journal = system.ingress.mirror_targets.journal.clone();
+            drop(system);
+            let receipt = dispatch.as_ref().zip(journal.as_ref());
+            if let Some(((scope, cid), journal)) = receipt {
+                if let Err(error) = journal
+                    .begin(scope, *cid, &job.type_key, &job.payload)
+                    .await
+                {
+                    tracing::warn!(%error, cid, "local mirror intent could not be persisted");
+                    return Outcome::Failed;
+                }
+            }
+            let result = deliver_local(local, entry, job, cleanup, Some(address)).await;
+            if let (Outcome::Delivered, Some(((scope, cid), journal))) = (&result, receipt) {
+                if let Err(error) = journal.admit(scope, *cid).await {
+                    tracing::warn!(%error, cid, "local mirror admission could not be persisted");
+                    return Outcome::Failed;
+                }
+            }
+            return result;
         }
         let target = match &entry.instance {
             Some(address) => system
@@ -1113,7 +1137,7 @@ async fn deliver(
                 job.deadline,
                 slot,
                 entry.track_remote_mailbox,
-                dispatch_cid,
+                dispatch.map(|(_, cid)| cid),
             )
             .await;
         return match result {
