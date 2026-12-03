@@ -156,5 +156,50 @@ async fn negotiated_zstd_records_wire_bytes_and_replays_the_business_payload() {
         );
         assert_eq!(original.text("actor.log"), expected);
         assert_eq!(replay.text("actor.log"), expected);
+        if enabled {
+            assert_truncated_ask_prevents_replay(&original).await;
+        }
     }
+}
+
+async fn assert_truncated_ask_prevents_replay(original: &Case) {
+    let replay = ledger_case(false);
+    let input = replay.path("truncated.jsonl");
+    let mut file = std::fs::File::create(&input).unwrap();
+    let mut damaged_seq = None;
+    for line in original.text("frames.jsonl").lines() {
+        let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+        if row["frame"]["frame_type"].as_u64() == Some(u64::from(frame_type::ASK)) {
+            let ask = &mut row["frame"];
+            assert!(damaged_seq.is_none());
+            damaged_seq = Some(ask["seq"].as_u64().unwrap());
+            let payload = ask["payload_hex"].as_str().unwrap();
+            ask["payload_hex"] = payload[..payload.len() - 2].into();
+        }
+        writeln!(file, "{row}").unwrap();
+    }
+    drop(file);
+    let seq = damaged_seq.expect("capture contains a compressed ASK after a valid TELL");
+    let report = replay.path("report.json");
+    let mut child = replay.start_command(
+        "replay",
+        &[
+            "--input",
+            input.to_str().unwrap(),
+            "--target-node",
+            "app-host",
+            "--report",
+            report.to_str().unwrap(),
+        ],
+    );
+    assert!(!replay.wait(&mut child).await);
+    let result: serde_json::Value = serde_json::from_str(&replay.text("report.json")).unwrap();
+    assert_eq!(result["failure_seq"], seq);
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["delivered"], 0);
+    assert!(result["error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid or oversized zstd wire payload"));
+    assert!(std::fs::read(replay.path("actor.log")).unwrap().is_empty());
 }
