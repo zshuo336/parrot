@@ -82,6 +82,30 @@ struct Lookup {
 
 struct AckForwarder(std::sync::Weak<RemoteActorSystem>);
 
+struct MeasuredEcho(std::sync::Weak<RemoteActorSystem>);
+
+impl Actor for MeasuredEcho {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let server = self.0.upgrade().unwrap();
+            let probe = server.remote_ref("parrot://cpp-large/user/sample").unwrap();
+            probe
+                .deliver_with_ack(Box::new(CppEcho(vec![1])), Duration::from_secs(5))
+                .await?;
+            Ok(message)
+        })
+    }
+    fn state(&self) -> parrot_api::actor::ActorState {
+        parrot_api::actor::ActorState::Running
+    }
+}
+
 impl Actor for AckForwarder {
     type Config = EmptyConfig;
     type Context = ThreadContext<Self>;
@@ -129,9 +153,16 @@ impl Drop for CppBuildDir {
     }
 }
 async fn bounded_cpp(command: &mut tokio::process::Command) -> std::process::Output {
-    tokio::time::timeout(Duration::from_secs(60), command.kill_on_drop(true).output())
+    run_bounded_cpp(command, Duration::from_secs(60)).await
+}
+
+async fn run_bounded_cpp(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+) -> std::process::Output {
+    tokio::time::timeout(timeout, command.kill_on_drop(true).output())
         .await
-        .expect("C++ child exceeded 60 seconds")
+        .expect("C++ child exceeded its timeout")
         .expect("spawn C++ child")
 }
 /// Await children without occupying a Tokio worker needed by the actual peer.
@@ -157,7 +188,17 @@ async fn run_cpp(port: u16, source: &str) -> (bool, String) {
         "C++ build failed:\n{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let out = bounded_cpp(tokio::process::Command::new(&bin).arg(port.to_string())).await;
+    let timeout =
+        if source == "test_large_ask.cpp" && std::env::var_os("PL_CPP_LARGE_SOAK").is_some() {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(60)
+        };
+    let out = run_bounded_cpp(
+        tokio::process::Command::new(&bin).arg(port.to_string()),
+        timeout,
+    )
+    .await;
     if source == "test_perf.cpp" && out.status.success() {
         for (value, expected) in [
             ("1000000000000", "requested throughput floor"),
@@ -199,11 +240,7 @@ async fn run_cpp(port: u16, source: &str) -> (bool, String) {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cpp_interop_ask() {
-    if network_support::skip_tcp("C++ TCP interop") {
-        return;
-    }
+async fn cpp_peer() -> Arc<RemoteActorSystem> {
     let facade = Arc::new(
         ParrotActorSystem::new(ActorSystemConfig::default())
             .await
@@ -230,7 +267,36 @@ async fn cpp_interop_ask() {
     )
     .await
     .unwrap();
+    ts.spawn_at(
+        MeasuredEcho(Arc::downgrade(&server)),
+        "/user/measured",
+        None,
+        ThreadActorConfig::default(),
+    )
+    .await
+    .unwrap();
     server.start().await.unwrap();
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpp_large_ask() {
+    if network_support::skip_tcp("large C++ ASK") {
+        return;
+    }
+    let server = cpp_peer().await;
+    let (ok, output) = run_cpp(server.local_addr().unwrap().port(), "test_large_ask.cpp").await;
+    server.shutdown().await.expect("retire Rust peer");
+    println!("{output}");
+    assert!(ok && output.contains("CABI-LARGE PASS"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpp_interop_ask() {
+    if network_support::skip_tcp("C++ TCP interop") {
+        return;
+    }
+    let server = cpp_peer().await;
     let port = server.local_addr().expect("bound").port();
 
     let (ok, stdout) = run_cpp(port, "test_interop.cpp").await;

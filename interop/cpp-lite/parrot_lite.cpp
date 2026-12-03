@@ -150,11 +150,8 @@ struct RuntimeCleanup {
 };
 
 
-void put_u32le(std::vector<uint8_t> *o, uint32_t v) {
-  o->push_back(v & 0xFF);
-  o->push_back((v >> 8) & 0xFF);
-  o->push_back((v >> 16) & 0xFF);
-  o->push_back((v >> 24) & 0xFF);
+void put_u32le(uint8_t *out, uint32_t value) {
+  for (unsigned i = 0; i < 4; ++i) out[i] = static_cast<uint8_t>(value >> (8 * i));
 }
 
 uint32_t read_u32(const uint8_t *p) {
@@ -249,11 +246,14 @@ std::vector<uint8_t> encode_frame(uint8_t ft, uint64_t cid, uint16_t flags,
                                   const std::string &key,
                                   const uint8_t *payload, size_t len,
                                   uint8_t hop_count = 0, uint8_t hop_limit = PL_DEFAULT_HOP_LIMIT,
-                                  uint32_t sequence = 0, size_t limit = PL_MAX_FRAME_LEN) {
+                                  uint32_t sequence = 0, size_t limit = PL_MAX_FRAME_LEN,
+                                  const std::string &reply_to = {}) {
   if ((!payload && len) || !known_type(ft) || !hop_limit || hop_count >= hop_limit)
     throw std::invalid_argument("invalid frame input");
-  if (len > payload_budget(path, key, limit)) throw std::length_error("frame exceeds negotiated limit");
-  const size_t body = 28 + path.size() + key.size() + len;
+  const size_t budget = payload_budget(path, key, limit);
+  const size_t prefix = reply_to.empty() ? 0 : 4 + reply_to.size();
+  if (prefix > budget || len > budget - prefix) throw std::length_error("frame exceeds negotiated limit");
+  const size_t body = 28 + path.size() + key.size() + prefix + len;
   std::vector<uint8_t> out(4 + body, 0);
   uint32_t bl = static_cast<uint32_t>(body);
   out[0] = bl & 0xFF; out[1] = (bl >> 8) & 0xFF;
@@ -275,20 +275,12 @@ std::vector<uint8_t> encode_frame(uint8_t ft, uint64_t cid, uint16_t flags,
   out[key_off] = kl & 0xFF; out[key_off + 1] = (kl >> 8) & 0xFF;
   out[key_off + 2] = (kl >> 16) & 0xFF; out[key_off + 3] = (kl >> 24) & 0xFF;
   memcpy(out.data() + key_off + 4, key.data(), kl);
-  if (len) memcpy(out.data() + key_off + 4 + kl, payload, len);
-  return out;
-}
-
-// ASK 载荷 reply_to 前缀（Rust split_reply_to / TS withReplyToPrefix 同构）
-std::vector<uint8_t> with_reply_to(const std::string &reply_to,
-                                   const uint8_t *payload, size_t len) {
-  if ((!payload && len) || reply_to.size() > PL_MAX_FRAME_LEN - 4 ||
-      len > PL_MAX_FRAME_LEN - 4 - reply_to.size()) throw std::length_error("ASK prefix exceeds limit");
-  std::vector<uint8_t> out;
-  out.reserve(4 + reply_to.size() + len);
-  put_u32le(&out, static_cast<uint32_t>(reply_to.size()));
-  out.insert(out.end(), reply_to.begin(), reply_to.end());
-  if (len) out.insert(out.end(), payload, payload + len);
+  uint8_t *data = out.data() + key_off + 4 + kl;
+  if (prefix) {
+    put_u32le(data, static_cast<uint32_t>(reply_to.size()));
+    memcpy(data + 4, reply_to.data(), reply_to.size());
+  }
+  if (len) memcpy(data + prefix, payload, len);
   return out;
 }
 
@@ -933,27 +925,21 @@ static int paired_request(bool completion, const char *target_path, const char *
   const auto cid = registration.cid;
   auto p = std::make_shared<pl::Pending>(deadline);
   p->expect_completion = completion;
-  std::vector<uint8_t> body;
-  if (!completion) {
-    const auto reply_to = c->node_id + "/lite";
-    const size_t budget = pl::payload_budget(target_path, type_key, c->peer_max_frame_len);
-    if (reply_to.size() > budget || budget - reply_to.size() < 4 || len > budget - reply_to.size() - 4) return -1;
-    body = pl::with_reply_to(reply_to, payload, len);
-    payload = body.data();
-    len = body.size();
-  }
-  const auto frame = pl::encode_frame(completion ? PL_FT_TELL : PL_FT_ASK, cid,
-      completion ? PL_FLAG_TELL_ACK : 0, target_path, type_key, payload, len,
-      0, PL_DEFAULT_HOP_LIMIT, 0, c->peer_max_frame_len);
+  // A fully written request only needs its correlation entry while waiting.
   {
-    std::lock_guard<std::mutex> lock(pl::g_mu);
-    if (token && token->cancelled.load()) return PL_CANCELLED;
-    if (pl::g_conn != c) return -2;
-    // Register before publishing bytes: another pump may receive an immediate reply.
-    c->pending[cid] = p;
+    const auto frame = pl::encode_frame(completion ? PL_FT_TELL : PL_FT_ASK, cid,
+        completion ? PL_FLAG_TELL_ACK : 0, target_path, type_key, payload, len,
+        0, PL_DEFAULT_HOP_LIMIT, 0, c->peer_max_frame_len, completion ? "" : c->node_id + "/lite");
+    {
+      std::lock_guard<std::mutex> lock(pl::g_mu);
+      if (token && token->cancelled.load()) return PL_CANCELLED;
+      if (pl::g_conn != c) return -2;
+      // Register before publishing bytes: another pump may receive an immediate reply.
+      c->pending[cid] = p;
+    }
+    const int sent = pl::send_frame(c, frame, deadline, token);
+    if (sent) return sent;
   }
-  const int sent = pl::send_frame(c, frame, deadline, token);
-  if (sent) return sent;
 
   std::vector<pl::Event> events;
   for (;;) {

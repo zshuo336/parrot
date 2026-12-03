@@ -601,7 +601,10 @@ test-jvm-apps: ## JVM 应用真实 actor 请求边界、失败恢复与排名存
 	bash apps/test_support/test_jvm_requests.sh
 	bash apps/websearch/jvm/test.sh
 
-.PHONY: check-cpp-perf
+.PHONY: check-cpp-perf check-cpp-large-frames
+check-cpp-large-frames: ## 两分钟 C++ 大帧 ASK、业务配对与资源回收回归
+	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_LARGE_SOAK=1 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_large_ask -- --exact --nocapture
+
 check-cpp-perf: ## 独立release性能门禁（20k ASK/s、decoder 300ms；需记录运行环境）
 	PL_CPP_MIN_QPS=20000 PL_CPP_MAX_DECODE_MS=300 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_interop_ask -- --exact --nocapture
 

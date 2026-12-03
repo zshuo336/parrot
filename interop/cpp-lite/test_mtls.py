@@ -1,4 +1,5 @@
 """Exercise the C ABI against a real authenticated Rust node."""
+import argparse
 import concurrent.futures
 import ctypes as c
 import json
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from test_interop_cli import frame, receive
 from test_transport import frame as wire_frame, receive as read_body, tlv
 
@@ -34,6 +36,67 @@ def issue(directory, name, san=None, role=None):
     return target
 
 
+def large_kv(lib, url, credentials):
+    """Exercise exact-boundary writes and reconnect/readback on the same Rust KV actor."""
+    path = b"/user/kv"
+    put = b"bin:deploy::NPut#v1"
+    get = b"bin:deploy::NGet#v1"
+    name = b"reader.test"
+    lanes = 8
+    prefix = uuid.uuid4().hex.encode()
+    # The small bincode string length fits in one byte. The large string uses
+    # marker 252 and a little-endian u32. Both are included in the frame body.
+    def record(lane):
+        key = prefix + bytes([65 + lane])
+        field = bytes([len(key)]) + key
+        n = (1 << 20) - 28 - len(path + put) - 4 - len(name + b"/lite") - len(field) - 5
+        value = bytes([65 + lane]) * n
+        return field, value
+
+    def string(value):
+        return b"\xfc" + struct.pack("<I", len(value)) + value
+
+    def ask(method, payload, expected, expected_rc=0):
+        out, size = c.c_void_p(), c.c_size_t()
+        rc = lib.pl_ask(path, method, payload, len(payload), c.byref(out), c.byref(size), 20000)
+        try:
+            if rc != expected_rc:
+                raise AssertionError(f"{method!r}: rc={rc}, expected={expected_rc}")
+            if rc:
+                if out.value or size.value:
+                    raise AssertionError("rejected write returned output")
+            elif not out.value or size.value != len(expected) or c.string_at(out, size.value) != expected:
+                raise AssertionError(f"{method!r}: KV reply mismatch, length={size.value}")
+        finally:
+            lib.pl_free(out)
+
+    def write(lane):
+        key, value = record(lane)
+        ask(get, key, b"\x00")
+        ask(put, key + string(value), b"\x01" + string(value))
+        ask(put, key + string(b"!" + value), None, expected_rc=-1)
+
+    def read(lane):
+        key, value = record(lane)
+        ask(get, key, b"\x01" + string(value))
+
+    try:
+        for operation in (write, read):
+            rc = lib.pl_connect_mtls(url, name, b"server.test", os.fsencode(credentials))
+            if rc or lib.pl_set_pending_limit(lanes):
+                raise AssertionError(f"mTLS connection or pending limit failed, connect rc={rc}")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as pool:
+                list(pool.map(operation, range(lanes)))
+            active, limit = c.c_size_t(), c.c_size_t()
+            if lib.pl_pending_status(c.byref(active), c.byref(limit)) or active.value or limit.value != lanes:
+                raise AssertionError(f"in-flight after {operation.__name__}: {active.value}/{limit.value}")
+            lib.pl_close()
+    finally:
+        lib.pl_close()
+    print(f"CABI-MTLS-KV PASS lanes={lanes} body_bytes={1 << 20} value_bytes={len(record(0)[1])} "
+          f"writes={lanes} oversize_rejected={lanes} reconnect_reads={lanes}", flush=True)
+
+
 class MutualTls(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -51,10 +114,11 @@ class MutualTls(unittest.TestCase):
             '[remote.codec]\nextra_caps=2\n[remote.security]\nmode="mtls"\n' +
             ''.join(k + '=' + json.dumps(str(server / f)) + '\n' for k, f in [
                 ('ca_path', 'ca.pem'), ('cert_path', 'cert.pem'), ('key_path', 'key.pem')]) +
-            '[remote.security.actor_acl]\n"/user/echo"=["reader.test"]\n"/user/counter"=["reader.test"]\n')
+            '[remote.security.actor_acl]\n"/user/echo"=["reader.test"]\n"/user/counter"=["reader.test"]\n'
+            '"/user/kv"=["reader.test"]\n')
         ready = self.root / "ready"
         env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
-        env.update(PARROT_CONFIG=str(config), PARROT_READY_FILE=str(ready), PARROT_ACTORS="echo,counter")
+        env.update(PARROT_CONFIG=str(config), PARROT_READY_FILE=str(ready), PARROT_ACTORS="echo,counter,kv")
         self.node = subprocess.Popen([NODE], cwd=self.root, env=env)
         self.addCleanup(self.stop_node)
         self.addCleanup(LIB.pl_close)
@@ -93,6 +157,9 @@ class MutualTls(unittest.TestCase):
                 self.assertEqual(size.value, 0)
         finally:
             LIB.pl_free(out)
+
+    def test_large_kv_after_reconnect(self):
+        large_kv(LIB, self.url, self.reader)
 
     def test_echo_permissions_and_replacement(self):
         self.assertEqual(self.connect(), 0)
@@ -258,8 +325,13 @@ class MutualTls(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    LIB = c.CDLL(str(Path(sys.argv[1]).resolve()))
-    NODE = Path(sys.argv[2]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library", type=Path)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("node", nargs="?", type=Path)
+    target.add_argument("--remote-kv", nargs=2, metavar=("URL", "READER_CERT_DIR"))
+    args = parser.parse_args()
+    LIB = c.CDLL(str(args.library.resolve(strict=True)))
     LIB.pl_connect.argtypes = [c.c_char_p] * 3
     LIB.pl_connect_mtls.argtypes = [c.c_char_p] * 4
     LIB.pl_ask.argtypes = [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t,
@@ -272,4 +344,11 @@ if __name__ == "__main__":
     LIB.pl_cancel_request.restype = LIB.pl_cancel_free.restype = None
     LIB.pl_tell_with_ack_cancelable.argtypes = LIB.pl_tell_with_ack.argtypes + [c.c_void_p]
     LIB.pl_free.restype = LIB.pl_close.restype = None
-    unittest.main(argv=[sys.argv[0]], verbosity=2)
+    LIB.pl_set_pending_limit.argtypes = [c.c_size_t]
+    LIB.pl_pending_status.argtypes = [c.POINTER(c.c_size_t)] * 2
+    if args.remote_kv:
+        url, credentials = args.remote_kv
+        large_kv(LIB, url.encode(), credentials)
+    else:
+        NODE = args.node.resolve(strict=True)
+        unittest.main(argv=[sys.argv[0]], verbosity=2)
