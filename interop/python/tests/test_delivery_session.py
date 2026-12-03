@@ -21,7 +21,7 @@ def credentials(tmp_path_factory):
 
 
 @asynccontextmanager
-async def peer(credentials, handler, caps=wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION):
+async def peer(credentials, handler, caps=wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION, **limits):
     cert, key = credentials
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
@@ -58,9 +58,11 @@ async def peer(credentials, handler, caps=wire.CAPS_BIN_PB | wire.CAPS_TELL_COMP
             writer.close()
 
     async with await asyncio.start_server(serve, '127.0.0.1', 0, ssl=tls) as server:
-        yield delivery_session('127.0.0.1', server.sockets[0].getsockname()[1], node_id='peer.test',
-                               peer_id='peer.test', ca_path=cert, cert_path=cert, key_path=key, max_pending=2)
-        await asyncio.wait_for(finished, 3)
+        try:
+            yield delivery_session('127.0.0.1', server.sockets[0].getsockname()[1], node_id='peer.test',
+                                   peer_id='peer.test', ca_path=cert, cert_path=cert, key_path=key, max_pending=2, **limits)
+        finally:
+            await asyncio.wait_for(finished, 3)
 
 
 def test_concurrent_success_and_failure_pair_by_id(credentials):
@@ -114,4 +116,31 @@ def test_peer_without_completion_never_receives_business_bytes(credentials):
                 async with connection:
                     pytest.fail('connection without negotiated completion')
             assert rejected.value.code == wire.ERR_NOT_REMOTABLE
+    asyncio.run(exercise())
+
+
+def test_traced_byte_budget_includes_outer_length_and_releases_after_reply(credentials):
+    from parrot_protocol.trace import TraceParent, parent_scope
+    path, key, data = '/账本', 'bin:值', b'data'
+    parent = TraceParent(bytes(range(16)), bytes(range(8)))
+    limit = 4 + wire.BODY_FIXED_OVERHEAD + len((path + key).encode()) + wire.TRACE_CONTEXT_BYTES + len(data)
+
+    async def accept(receive, writer):
+        for _ in range(2):
+            call = await receive()
+            assert len(call.encode()) == limit
+            assert call.take_trace_parent() == parent and call.payload == data
+            writer.write(wire.build_frame(wire.FT_REPLY, call.cid, '', wire.TELL_COMPLETION_KEY, b''))
+            await writer.drain()
+
+    async def exercise():
+        caps = wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION | wire.CAPS_TRACE_CONTEXT
+        async with peer(credentials, accept, caps, max_pending_bytes=limit) as conn, conn as client:
+            with parent_scope(parent):
+                with pytest.raises(DeliveryError) as refused:
+                    await client.deliver_with_ack(path, key, data + b'x')
+                assert refused.value.code == wire.ERR_OVERLOADED
+                for _ in range(2):
+                    await client.deliver_with_ack(path, key, data)
+                    assert client.pending_bytes == 0 and client.pending_count == 0
     asyncio.run(exercise())

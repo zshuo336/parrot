@@ -6,6 +6,7 @@ use std::sync::Mutex;
 struct Ledger {
     gates: PathBuf,
     entries: Arc<Mutex<Vec<u8>>>,
+    full_rounds: Arc<Mutex<[u32; 8]>>,
 }
 
 impl Actor for Ledger {
@@ -17,8 +18,22 @@ impl Actor for Ledger {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
-            let &[value] = msg.downcast_ref::<LiteEcho>().unwrap().0.as_slice() else {
-                panic!("expected one ledger delta");
+            let bytes = &msg.downcast_ref::<LiteEcho>().unwrap().0;
+            let &[value] = bytes.as_slice() else {
+                assert_eq!(
+                    bytes.len(),
+                    (1 << 20) - 28 - "/user/ledger".len() - "bin:u:Echo".len()
+                );
+                let round = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let lane = usize::from(bytes[4]);
+                assert!(lane < 8 && bytes[5..].iter().all(|&byte| usize::from(byte) == lane + 1));
+                let mut counts = self.full_rounds.lock().unwrap();
+                assert_eq!(
+                    counts[lane], round,
+                    "missing, stale or duplicated full delivery"
+                );
+                counts[lane] += 1;
+                return Ok(Box::new(()) as BoxedMessage);
             };
             if matches!(value, 11 | 3 | 5 | 9) {
                 std::fs::write(self.gates.join(format!("entered-{value}")), []).unwrap();
@@ -60,6 +75,7 @@ async fn erlang_sender_waits_for_rust_handler() {
 async fn outbound_ledger(peer: &str) {
     let dir = tempfile::tempdir().unwrap();
     let entries = Arc::new(Mutex::new(Vec::new()));
+    let full_rounds = Arc::new(Mutex::new([0; 8]));
     let facade = Arc::new(
         ParrotActorSystem::new(ActorSystemConfig::default())
             .await
@@ -75,6 +91,7 @@ async fn outbound_ledger(peer: &str) {
             Ledger {
                 gates: dir.path().into(),
                 entries: entries.clone(),
+                full_rounds: full_rounds.clone(),
             },
             "/user/ledger",
             None,
@@ -146,8 +163,17 @@ async fn outbound_ledger(peer: &str) {
             .env("PYTHONPATH", python);
         cmd
     };
+    let seconds: u64 = if peer == "python.test" {
+        std::env::var("PARROT_PYTHON_FULL_SECONDS")
+            .unwrap_or_else(|_| "0".into())
+            .parse()
+            .unwrap()
+    } else {
+        0
+    };
+    assert!(seconds <= 3600);
     let result = tokio::time::timeout(
-        Duration::from_secs(35),
+        Duration::from_secs(35 + seconds),
         command
             .arg(server.local_addr().unwrap().port().to_string())
             .arg(dir.path())
@@ -169,6 +195,19 @@ async fn outbound_ledger(peer: &str) {
         &[7, 11, 3, 5, 2]
     };
     assert_eq!(entries.lock().unwrap().as_slice(), expected);
+    if peer == "python.test" {
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let line = stdout
+            .lines()
+            .find_map(|s| s.strip_prefix("PYTHON-FULL-PASS "))
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_str(line).unwrap();
+        let rounds = u32::try_from(report["rounds"].as_u64().unwrap()).unwrap();
+        assert!(rounds >= 2);
+        assert_eq!(*full_rounds.lock().unwrap(), [rounds; 8]);
+        print!("{stdout}");
+        println!("RUST-FULL-LEDGER {:?}", *full_rounds.lock().unwrap());
+    }
     let language = peer.trim_end_matches(".test").to_ascii_uppercase();
     println!("{language}-SENDER PASS ledger={expected:?}");
 }

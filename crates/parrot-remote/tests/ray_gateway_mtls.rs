@@ -21,6 +21,8 @@ mod gateway_mtls;
 mod pki;
 #[path = "gateway_mtls/ray_completion.rs"]
 mod ray_completion;
+#[path = "gateway_mtls/ray_full_frames.rs"]
+mod ray_full_frames;
 use gateway_mtls::{accept, admin, connect, forbidden, hello};
 use pki::Pki;
 
@@ -138,7 +140,12 @@ fn pong(reply: Frame) -> u64 {
 #[tokio::test]
 #[ignore = "requires real Ray; run make test-ray-mtls"]
 async fn listener_enforces_identity_actor_and_admin_permissions() {
-    tokio::time::timeout(Duration::from_secs(120), async {
+    let seconds: u64 = std::env::var("PARROT_RAY_FULL_SECONDS")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .unwrap();
+    assert!(seconds <= 3600);
+    tokio::time::timeout(Duration::from_secs(120 + seconds), async {
         let dir = tempfile::tempdir().unwrap();
         let pki = Pki::new().with_hub("hub.test");
         let mut child = gateway(dir.path(), &pki.node(NODE), None);
@@ -198,11 +205,24 @@ async fn listener_enforces_identity_actor_and_admin_permissions() {
             artifact.join("counter.py"),
             r#"from parrot_protocol.ray_gw import ParrotDispatcher
 from pathlib import Path
+import json
+import os
 import time
 
 def parrot_entry(ctx):
     dispatch = ParrotDispatcher()
     count = 0
+    full_rounds = [0] * 8
+    @dispatch.handler('full')
+    def full(key, payload):
+        lane = payload[4]
+        if full_rounds[lane] != int.from_bytes(payload[:4], 'little'):
+            raise ValueError('unexpected full-frame round')
+        full_rounds[lane] += 1
+        return 'full', payload
+    @dispatch.handler('full-stats')
+    def full_stats(key, payload):
+        return 'full-stats', json.dumps([os.getpid(), full_rounds]).encode()
     @dispatch.handler('inc')
     def increment(key, payload):
         nonlocal count
@@ -293,6 +313,7 @@ def parrot_entry(ctx):
         );
         assert_eq!(count.payload.as_ref(), 22u64.to_le_bytes());
         eprintln!("RAY-COMPLETION PASS total=22 callbacks=0");
+        ray_full_frames::exercise(&mut reader, child.id().unwrap(), seconds).await;
         let next_server = pki.node(NODE);
         std::fs::write(dir.path().join("PARROT_TLS_KEY"), &next_server.key_pem).unwrap();
         reload(dir.path(), &mut child, false).await;

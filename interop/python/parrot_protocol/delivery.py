@@ -35,10 +35,12 @@ async def _read_frame(reader, decoder):
 
 
 class _DeliverySession:
-    def __init__(self, writer, decoder, max_pending, caps):
+    def __init__(self, writer, decoder, max_pending, max_pending_bytes, caps):
         self._writer = writer
         self._decoder = decoder
         self._max_pending = max_pending
+        self._max_pending_bytes = max_pending_bytes
+        self._pending_bytes = 0
         self._caps = caps
         self._next_id = 1
         self._pending = {}
@@ -48,6 +50,11 @@ class _DeliverySession:
     @property
     def pending_count(self):
         return len(self._pending)
+
+    @property
+    def pending_bytes(self):
+        """Complete Wire bytes charged to calls still waiting for a receipt."""
+        return self._pending_bytes
 
     async def _send(self, frame):
         async with self._write_lock:
@@ -76,12 +83,19 @@ class _DeliverySession:
         size = wire.BODY_FIXED_OVERHEAD + len(path.encode()) + len(type_key.encode()) + len(payload)
         if size > self._decoder.max_frame_len:
             raise ValueError("delivery exceeds negotiated frame limit")
-        if self._caps & wire.CAPS_TRACE_CONTEXT and current_parent() is not None:
-            if size + wire.TRACE_CONTEXT_BYTES > self._decoder.max_frame_len:
+        parent = current_parent() if self._caps & wire.CAPS_TRACE_CONTEXT else None
+        if parent is not None:
+            size += wire.TRACE_CONTEXT_BYTES
+            if size > self._decoder.max_frame_len:
                 raise ValueError("traced delivery exceeds negotiated frame limit")
-            frame = wire.trace_request(frame, self._caps)
+        charge = size + 4
+        if charge > self._max_pending_bytes - self._pending_bytes:
+            raise DeliveryError(wire.ERR_OVERLOADED, "local pending delivery byte limit")
+        if parent is not None:
+            frame = frame.with_trace_parent(parent)
         done = asyncio.get_running_loop().create_future()
         self._pending[cid] = done
+        self._pending_bytes += charge
 
         async def exchange():
             await self._send(frame)
@@ -93,6 +107,7 @@ class _DeliverySession:
             await asyncio.wait_for(exchange(), deadline)
         finally:
             self._pending.pop(cid, None)
+            self._pending_bytes -= charge
             done.cancel()
 
     def _finish(self, error):
@@ -128,13 +143,15 @@ class _DeliverySession:
 
 @asynccontextmanager
 async def delivery_session(host, port, *, node_id, peer_id, ca_path, cert_path, key_path,
-                           max_pending=64, timeout=10, require_crl=False):
+                           max_pending=64, max_pending_bytes=None, timeout=10, require_crl=False):
     """Open an authenticated connection to a Parrot peer. Requires the tls extra."""
     from .ray_credentials import load
     principal(node_id)
     principal(peer_id)
     if type(max_pending) is not int or not 1 <= max_pending <= 256:
         raise ValueError("max_pending must be an integer between 1 and 256")
+    if max_pending_bytes is not None and (type(max_pending_bytes) is not int or max_pending_bytes < 1):
+        raise ValueError("max_pending_bytes must be a positive integer")
     _timeout(timeout)
     caps = wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION | wire.CAPS_TRACE_CONTEXT
     writer = pump = session = None
@@ -161,7 +178,8 @@ async def delivery_session(host, port, *, node_id, peer_id, ca_path, cert_path, 
         if not peer["capabilities"] & wire.CAPS_TELL_COMPLETION:
             raise DeliveryError(wire.ERR_NOT_REMOTABLE, "peer does not support completion TELL")
         decoder.max_frame_len = min(wire.DEFAULT_HANDSHAKE_FRAME_LEN, peer["max_frame_len"])
-        return reader, _DeliverySession(writer, decoder, max_pending, caps & peer["capabilities"])
+        byte_limit = max_pending_bytes if max_pending_bytes is not None else max_pending * (decoder.max_frame_len + 4)
+        return reader, _DeliverySession(writer, decoder, max_pending, byte_limit, caps & peer["capabilities"])
 
     try:
         reader, session = await asyncio.wait_for(connect(), timeout)

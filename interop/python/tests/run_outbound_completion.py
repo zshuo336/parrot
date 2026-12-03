@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from parrot_protocol import DeliveryError, delivery_session, wire
+from full_deliveries import run_full_deliveries
 
 
 async def entered(root, value):
@@ -45,7 +46,7 @@ async def run(port, root):
             pass
         else:
             raise AssertionError('cancelled send returned a receipt')
-        assert client.pending_count == 0
+        assert (client.pending_count, client.pending_bytes) == (0, 0)
         second = asyncio.create_task(add(3))
         (root/'release-11').touch()
         await asyncio.wait_for(entered(root, 3), 4)
@@ -65,10 +66,11 @@ async def run(port, root):
             pass
         else:
             raise AssertionError('blocked handler reported completion before release')
-        assert client.pending_count == 0
+        assert (client.pending_count, client.pending_bytes) == (0, 0)
         (root/'release-5').touch()
         await add(2)
         assert client.pending_count == 0
+    await run_full_deliveries(port, root)
 
 
 if __name__ == '__main__':
