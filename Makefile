@@ -188,6 +188,7 @@ test-container: ## 构建Linux镜像，验证非root健康检查、真实组网/
 	python3 scripts/verify_container.py
 
 test-app-startup-shutdown: build-jvm ## Real CLI TERM/INT during first/partial startup and independent retirement oracle
+	python3 -BO crates/parrot-app/tests/test_cli_shutdown_observer.py
 	CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py
 
 test-app-host: build-jvm ## 应用配置、真实 JVM 组件及 CLI 业务链路（依赖缺失即失败）

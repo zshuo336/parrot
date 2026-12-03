@@ -760,7 +760,9 @@ jobs:
       - name: Crawler direct and registry launcher contracts
         run: python3 apps/crawler-lab/tests/run_launcher_integration.py
       - name: Generic CLI startup signal and retirement contracts
-        run: CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py --output /tmp/parrot-cli-shutdown
+        run: |
+          python3 -BO crates/parrot-app/tests/test_cli_shutdown_observer.py
+          CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py --output /tmp/parrot-cli-shutdown
       - name: Retain generic CLI startup signal evidence
         if: always()
         uses: actions/upload-artifact@v4
