@@ -44,6 +44,9 @@ def test_local_dispatch_and_missing_actor_need_no_ray(ray_imports):
     assert runtime.deliver('/user/local', 'bin:local', b'tell') is None
     assert calls == [('bin:local', b'ask'), ('bin:local', b'tell')]
     assert runtime.ask('/user/missing', 'bin:unknown', b'')['code'] == 1
+    assert runtime.deliver_with_ack('/user/local', 'bin:local', b'ack') == dict(ok=True)
+    assert calls[-1] == ('bin:local', b'ack')
+    assert runtime.deliver_with_ack('/user/missing', 'bin:unknown', b'')['code'] == 1
     assert ray_imports == []
 
 

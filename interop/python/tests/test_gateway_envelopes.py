@@ -66,8 +66,8 @@ def connection(monkeypatch, *, initiator=False, ready=None, tcp=False, reply_pay
                 return None
             decoder.feed(data)
 
-    def handshake(flags=0):
-        peer.sendall(wire.build_frame(wire.FT_HANDSHAKE, 1, '', '', wire.handshake_body('envelope'), flags))
+    def handshake(flags=0, capabilities=wire.CAPS_BIN_PB):
+        peer.sendall(wire.build_frame(wire.FT_HANDSHAKE, 1, '', '', wire.handshake_body('envelope', capabilities), flags))
         return receive()
 
     try:
@@ -135,6 +135,17 @@ def test_ordinary_tell_has_no_ask_prefix(monkeypatch):
         peer.sendall(wire.build_frame(wire.FT_HEARTBEAT, 7, '', '', b''))
         assert receive().ft == wire.FT_HEARTBEAT_ACK
         assert calls == [('tell', 'bin:tell', b'raw')]
+
+
+@pytest.mark.parametrize('cid,sequence', [(0, 0), (4, 1)])
+def test_completion_requires_ordinary_sequence_and_live_correlation(monkeypatch, cid, sequence):
+    with connection(monkeypatch) as (peer, calls, receive, handshake):
+        ack = handshake(capabilities=wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION)
+        assert wire.decode_handshake(ack.payload, acknowledgement=True)['capabilities'] & wire.CAPS_TELL_COMPLETION
+        peer.sendall(wire.build_frame(wire.FT_TELL, cid, '/user/test', 'bin:tell', b'raw',
+                                      wire.FLAG_TELL_ACK, sequence=sequence))
+        assert receive() is None
+        assert calls == []
 
 
 def test_durable_envelope_cannot_run_without_durable_support(monkeypatch):

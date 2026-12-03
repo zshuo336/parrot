@@ -2,7 +2,7 @@
 
 Admin deployment creates path-owned dispatchers or native Ray actor handles.
 ASK selects /user/{name}[-{i}] (also /ray/user/... and full Parrot URIs).
-TELL selects the same path without a Wire completion receipt.
+Ordinary TELL is one-way. Negotiated TELL_ACK waits for the selected handler.
 
 CLI: python3 -m parrot_protocol.ray_gw [port] [parrot=host:port] [--trace-export-endpoint URL]
 """
@@ -27,6 +27,9 @@ from .wire import (
     MAX_FRAME_LEN,
     DEFAULT_HANDSHAKE_FRAME_LEN,
     CAPS_BIN_PB,
+    CAPS_TELL_COMPLETION,
+    TELL_COMPLETION_KEY,
+    FLAG_TELL_ACK,
     CAPS_MEASURED_METRICS,
     CAPS_TRACE_CONTEXT,
     FLAG_TRACE_CONTEXT,
@@ -67,7 +70,7 @@ if not 1 <= RAY_GW_ASK_WORKERS <= 128:
 
 # ---------------- 观测五件套：网关级指标注册表 ----------------
 # 全部链路（listen + 反拨）共用的线程安全计数器；进程启动时刻固定。
-_GATEWAY_CAPABILITIES = CAPS_BIN_PB | CAPS_MEASURED_METRICS | CAPS_TRACE_CONTEXT
+_GATEWAY_CAPABILITIES = CAPS_BIN_PB | CAPS_MEASURED_METRICS | CAPS_TRACE_CONTEXT | CAPS_TELL_COMPLETION
 
 
 class _GatewayMetrics:
@@ -1116,8 +1119,22 @@ class _ComponentRuntime:
             return dict(ok=True, key=reply_key, payload=reply)
 
     def deliver(self, path, key, payload):
-        # A native actor may distinguish delivery from request/reply. Completion
-        # remains internal: normal TELL emits no Wire success/failure receipt.
+        self._deliver_result(path, key, payload)
+
+    def deliver_with_ack(self, path, key, payload, parent=None):
+        try:
+            with transferred_scope(parent):
+                return self._deliver_result(path, key, payload)
+        except BaseException as error:
+            # Capture the handler's reason at its owner, before another Ray RPC
+            # wraps it in a traceback. A native actor already crossed one RPC.
+            ray_task_error = getattr(getattr(self._ray, 'exceptions', None), 'RayTaskError', ())
+            if isinstance(error, ray_task_error) and isinstance(error.cause, BaseException):
+                error = error.cause
+            code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
+            return dict(ok=False, code=code, detail=_detail(error))
+
+    def _deliver_result(self, path, key, payload):
         with self._lock:
             entry = self._entries.get(_logical_path(path))
             if entry is not None and entry['state'] == 'running' and not _is_dispatcher(entry['handle']):
@@ -1127,12 +1144,13 @@ class _ComponentRuntime:
                     if not callable(getattr(method, 'remote', None)):
                         raise TypeError('native actor requires TraceActor or AsyncTraceActor')
                     self.ray.get(method.remote(key, payload, parent))
-                    return
+                    return dict(ok=True)
                 method = getattr(entry['handle'], 'deliver', None)
                 if callable(getattr(method, 'remote', None)):
                     self.ray.get(method.remote(key, payload))
-                    return
-            self.ask(path, key, payload, _trace_operation='tell')
+                    return dict(ok=True)
+            result = self.ask(path, key, payload, _trace_operation='tell')
+            return dict(ok=True) if result['ok'] else result
 
 
 class GatewayCleanupError(RuntimeError):
@@ -1577,18 +1595,24 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         pool = ThreadPoolExecutor(max_workers=RAY_GW_ASK_WORKERS)
         connection.callback(pool.shutdown, wait=False, cancel_futures=True)
 
-        def run_ask(cid, reply_to, path, type_key, payload, parent):
+        def run_request(cid, reply_to, path, type_key, payload, parent, receipt):
             try:
                 result = admin_state.route_error(path)
                 if result is None:
                     with transferred_scope(parent):
-                        if worker is None:
+                        if receipt and worker is None:
+                            result = admin._runtime().deliver_with_ack(path, type_key, payload, parent)
+                        elif receipt:
+                            result = ray.get(worker.deliver_with_ack.remote(path, type_key, payload, parent))
+                        elif worker is None:
                             result = admin._runtime().ask(path, type_key, payload)
                         elif parent is None:
                             result = ray.get(worker.ask.remote(path, type_key, payload))
                         else:
                             result = ray.get(worker.ask_traced.remote(path, type_key, payload, parent))
-                if result['ok']:
+                if result['ok'] and receipt:
+                    out.put(build_frame(FT_REPLY, cid, "", TELL_COMPLETION_KEY, b""))
+                elif result['ok']:
                     out.put(build_frame(FT_REPLY, cid, reply_to, result['key'], result['payload']))
                 else:
                     out.put(build_frame(FT_REPLY_ERR, cid, reply_to, '',
@@ -1615,6 +1639,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         last_inbound = time.monotonic()
         handshake_done = False
         trace_capable = False
+        completion_capable = False
         if initiator:
             sock.settimeout(max(0.001, deadline - time.monotonic()))
             encoded = build_frame(FT_HANDSHAKE, 1, "", "__handshake__",
@@ -1646,10 +1671,10 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                 if frame.ft == FT_ERROR:
                     # Retire outside the recoverable application-dispatch boundary.
                     raise ValueError("remote terminal ERROR")
-                # Decoding is structurally lossless; execution admits only
-                # metadata flags. Batch/compression/encryption/completion and
-                # durable envelopes require semantics not implemented here.
-                if frame.flags & ~(2 | 8 | FLAG_TRACE_CONTEXT) or frame.type_key == "parrot:durable#v1":
+                receipt = bool(frame.flags & FLAG_TELL_ACK)
+                if receipt and (not completion_capable or frame.ft != FT_TELL or not frame.cid or frame.sequence):
+                    raise ValueError("invalid or unnegotiated TELL completion")
+                if frame.flags & ~(2 | 8 | FLAG_TRACE_CONTEXT | FLAG_TELL_ACK) or frame.type_key == "parrot:durable#v1":
                     raise ValueError("unsupported execution envelope")
                 encoded_size = (4 + BODY_FIXED_OVERHEAD + len(frame.path.encode('utf-8')) +
                                 len(frame.type_key.encode('utf-8')) + len(frame.payload))
@@ -1682,6 +1707,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                     lease.complete()
                     handshake_done = True
                     trace_capable = bool(peer['capabilities'] & CAPS_TRACE_CONTEXT)
+                    completion_capable = bool(peer['capabilities'] & CAPS_TELL_COMPLETION)
                     sock.settimeout(None if idle_timeout is None else min(5.0, idle_timeout))
                     if ready is not None:
                         ready()
@@ -1689,16 +1715,18 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                 if frame.ft in (FT_HANDSHAKE, FT_HANDSHAKE_ACK):
                     raise ValueError("duplicate Wire handshake")
                 try:
-                    if frame.ft == FT_ASK:
-                        try:
-                            request = split_reply_to(frame.payload)
-                        except UnicodeError:
-                            request = None
-                        if request is None:
-                            out.put(build_frame(FT_REPLY_ERR, frame.cid, "", "",
-                                encode_err_payload(ERR_PROTOCOL_VIOLATION, "invalid ASK reply_to prefix")))
-                            continue
-                        reply_to, payload = request
+                    if frame.ft == FT_ASK or receipt:
+                        reply_to, payload = "", frame.payload
+                        if frame.ft == FT_ASK:
+                            try:
+                                request = split_reply_to(payload)
+                            except UnicodeError:
+                                request = None
+                            if request is None:
+                                out.put(build_frame(FT_REPLY_ERR, frame.cid, "", "",
+                                    encode_err_payload(ERR_PROTOCOL_VIOLATION, "invalid ASK reply_to prefix")))
+                                continue
+                            reply_to, payload = request
                         if security and not security.allows_actor(peer_identity, frame, _logical_path(frame.path)):
                             out.put(build_frame(FT_REPLY_ERR, frame.cid, reply_to, "",
                                                 encode_err_payload(ERR_FORBIDDEN, "actor access denied")))
@@ -1709,7 +1737,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                                 encode_err_payload(ERR_OVERLOADED, "gateway ASK capacity exhausted")))
                             continue
                         try:
-                            pending = pool.submit(run_ask, frame.cid, reply_to, frame.path, frame.type_key, payload, parent)
+                            pending = pool.submit(run_request, frame.cid, reply_to, frame.path, frame.type_key,
+                                                  payload, parent, receipt)
                         except BaseException as error:
                             permit.release()
                             if not isinstance(error, Exception):

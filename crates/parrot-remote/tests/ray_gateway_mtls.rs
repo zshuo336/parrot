@@ -19,6 +19,8 @@ use tokio::{
 mod gateway_mtls;
 #[path = "ordered_sessions/pki.rs"]
 mod pki;
+#[path = "gateway_mtls/ray_completion.rs"]
+mod ray_completion;
 use gateway_mtls::{accept, admin, connect, forbidden, hello};
 use pki::Pki;
 
@@ -195,6 +197,8 @@ async fn listener_enforces_identity_actor_and_admin_permissions() {
         std::fs::write(
             artifact.join("counter.py"),
             r#"from parrot_protocol.ray_gw import ParrotDispatcher
+from pathlib import Path
+import time
 
 def parrot_entry(ctx):
     dispatch = ParrotDispatcher()
@@ -207,8 +211,25 @@ def parrot_entry(ctx):
     @dispatch.handler('count')
     def read(key, payload):
         return 'count', count.to_bytes(8, 'little')
+    @dispatch.handler('bin:ray_contract::Add#v1')
+    def add(key, payload):
+        nonlocal count
+        value, = payload
+        if value == 0:
+            raise ValueError('zero rejected')
+        if value == 11:
+            root = Path(__GATE_DIR__)
+            (root / 'entered').touch()
+            deadline = time.monotonic() + 15
+            while not (root / 'release').exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('test gate not released')
+                time.sleep(.01)
+        count += value
+        return 'count', count.to_bytes(8, 'little')
     return dispatch
-"#,
+"#
+            .replace("__GATE_DIR__", &serde_json::to_string(dir.path()).unwrap()),
         )
         .unwrap();
         let deployed = admin(
@@ -260,6 +281,18 @@ def parrot_entry(ctx):
             (frame_type::REPLY, 6, "count")
         );
         assert_eq!(count.payload.as_ref(), 1u64.to_le_bytes());
+        ray_completion::exercise(port, &reader_cert, dir.path()).await;
+        reader
+            .send(Frame::ask(17, "/user/state", "count", Bytes::new(), None))
+            .await
+            .unwrap();
+        let count = reader.next().await.unwrap().unwrap();
+        assert_eq!(
+            (count.header.frame_type, count.header.correlation_id),
+            (frame_type::REPLY, 17)
+        );
+        assert_eq!(count.payload.as_ref(), 22u64.to_le_bytes());
+        eprintln!("RAY-COMPLETION PASS total=22 callbacks=0");
         let next_server = pki.node(NODE);
         std::fs::write(dir.path().join("PARROT_TLS_KEY"), &next_server.key_pem).unwrap();
         reload(dir.path(), &mut child, false).await;
@@ -297,7 +330,7 @@ def parrot_entry(ctx):
             (preserved.header.frame_type, preserved.header.correlation_id),
             (frame_type::REPLY, 11)
         );
-        assert_eq!(preserved.payload.as_ref(), 1u64.to_le_bytes());
+        assert_eq!(preserved.payload.as_ref(), 22u64.to_le_bytes());
         for bad in [
             reader_cert.ca_pem.clone(),
             [reader_cert.ca_pem.as_slice(), &crl(&pki, 1, &[])].concat(),

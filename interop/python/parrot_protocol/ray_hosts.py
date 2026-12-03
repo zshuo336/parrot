@@ -239,14 +239,12 @@ class IsolatedRuntime(_ComponentRuntime):
             return self.ray.get(host.ask.remote(path, key, payload) if parent is None else
                                 host.ask_traced.remote(path, key, payload, parent))
 
-    def deliver(self, path, key, payload):
+    def _deliver_result(self, path, key, payload):
         with self._lock:
             if self._closing:
-                return
+                return dict(ok=False, code=3, detail='gateway runtime is closing')
             entry = self._entries.get(_logical_path(path))
             if entry is None or entry['state'] != 'running':
-                return super().deliver(path, key, payload)
+                return super()._deliver_result(path, key, payload)
             host = self._deployments[entry['owner']]['host']
-            parent = capture_parent()
-            self.ray.get(host.deliver.remote(path, key, payload) if parent is None else
-                         host.deliver_traced.remote(path, key, payload, parent))
+            return self.ray.get(host.deliver_with_ack.remote(path, key, payload, capture_parent()))
