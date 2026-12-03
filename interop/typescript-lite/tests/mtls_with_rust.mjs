@@ -6,8 +6,9 @@ import { createServer } from 'node:tls';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkCompletion } from './completion_with_rust.mjs';
+import { checkFullAsks } from './full_asks_with_rust.mjs';
 
-const [port, build, fixture, effects] = process.argv.slice(2);
+const [port, build, fixture, effects, soakSeconds = '0'] = process.argv.slice(2);
 const { ParrotLite } = await import(pathToFileURL(path.join(build, 'lite.js')));
 const { credentials: [reader, guest, wrongCN, wrongSAN], otherCa } = JSON.parse(await readFile(fixture, 'utf8'));
 const url = `tls://127.0.0.1:${port}`;
@@ -40,6 +41,8 @@ try {
 } finally {
   allowed.close();
 }
+
+await checkFullAsks(ParrotLite, url, reader, Number(soakSeconds));
 
 const { buildFrame, FT, handshakeAckBody } = await import(pathToFileURL(path.join(build, 'wire.js')));
 for (const [credential, ackName, expected] of [

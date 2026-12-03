@@ -161,6 +161,40 @@ test('ASK checks its complete negotiated size before copying business bytes', as
     assert.deepEqual(Array.from(await result), [42]);
   } finally { node.close(); }
 });
+test('pending byte exhaustion rejects each request before copying its payload', async () => {
+  const f = fixture({maxPending: 8, maxPendingBytes: 400});
+  await until(() => f.sockets[0]?.sent.length);
+  const ws = f.sockets[0];
+  ws.deliver(ack(codecAck(0x302, 'pb')));
+  const node = await f.connecting;
+  const payload = new Uint8Array(256);
+  const id = {receiver:'peer', session:'s', sequence:1n};
+  const methods = [
+    () => node.ask('/x', 'pb:k', payload),
+    () => node.tellWithAck('/x', 'pb:k', payload),
+    () => node.tellDurable(id, '/x', 'pb:k', payload),
+  ];
+  try {
+    const held = methods[0]();
+    held.catch(() => {});
+    const first = decode(ws.sent.at(-1)), sent = ws.sent.length;
+    const copies = [];
+    const original = Uint8Array.prototype.set;
+    for (const send of methods) {
+      let rejected;
+      Uint8Array.prototype.set = function(source, offset) {
+        if (source === payload) copies.push(source.length);
+        return original.call(this, source, offset);
+      };
+      try { rejected = send(); } finally { Uint8Array.prototype.set = original; }
+      await assert.rejects(rejected, /pending byte limit reached/);
+    }
+    assert.deepEqual(copies, [], 'byte-budget rejection copied business payload');
+    assert.equal(ws.sent.length, sent);
+    ws.deliver(buildFrame(FT.REPLY, first.cid, '', '', payload));
+    assert.deepEqual(await held, payload);
+  } finally { node.close(); }
+});
 test('buffer, actor and registration limits reject before transport publication',async()=>{
   const {node,sockets}=await ready({maxBufferedBytes:2000,maxActors:1,maxRegistrations:1});try {
     node.spawn('x',{});assert.throws(()=>node.spawn('y',{}),/limit/);node.spawn('x',{});

@@ -408,28 +408,28 @@ export class ParrotLite {
   }
   /** Aborting releases the local wait. An already sent request can still run remotely. */
   async ask(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<Uint8Array> {
-    return this.request(timeoutMs, signal, "ask", (c, cid) => buildFrame(FT.ASK, cid, path, typeKey,
-      payload, 0, 0, 8, 0, c.peerLimit, `${this.opts.nodeId}/lite`));
+    return this.request(timeoutMs, signal, "ask", (c, cid, available) => buildFrame(FT.ASK, cid, path, typeKey,
+      payload, 0, 0, 8, 0, c.peerLimit, `${this.opts.nodeId}/lite`, available));
   }
   /** Wait for handler completion. Aborting after send leaves the remote outcome unknown. */
   async tellWithAck(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
-    await this.request(timeoutMs, signal, "tell", (c, cid) => {
+    await this.request(timeoutMs, signal, "tell", (c, cid, available) => {
       if (!(c.peerCapabilities & TELL_COMPLETION)) throw new Error("peer lacks TELL completion");
-      return buildFrame(FT.TELL, cid, path, typeKey, payload, TELL_ACK, 0, 8, 0, c.peerLimit);
+      return buildFrame(FT.TELL, cid, path, typeKey, payload, TELL_ACK, 0, 8, 0, c.peerLimit, undefined, available);
     }, reply => reply.typeKey === COMPLETION_KEY && reply.payload.length === 0);
   }
   /** One attempt using a caller-persisted identity. Retry the identical delivery after an ambiguous result. */
   async tellDurable(id: DurableDelivery, path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
     const sequence = id.sequence;
-    await this.request(timeoutMs, signal, "durable tell", (c, cid) => {
+    await this.request(timeoutMs, signal, "durable tell", (c, cid, available) => {
       const required = TELL_COMPLETION | DURABLE_DELIVERY;
       if ((c.peerCapabilities & required) !== required) throw new Error("peer lacks durable delivery");
-      const body = durableEnvelope(this.opts.nodeId, id, path, typeKey, payload, c.peerLimit);
-      return buildFrame(FT.TELL, cid, `parrot://${id.receiver}${path}`, DURABLE_KEY, body, TELL_ACK, 0, 8, 0, c.peerLimit);
+      const body = durableEnvelope(this.opts.nodeId, id, path, typeKey, payload, c.peerLimit, available);
+      return buildFrame(FT.TELL, cid, `parrot://${id.receiver}${path}`, DURABLE_KEY, body, TELL_ACK, 0, 8, 0, c.peerLimit, undefined, available);
     }, reply => reply.typeKey === DURABLE_RECEIPT_KEY && reply.payload.length === 8 &&
       new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true) === sequence);
   }
-  private request(timeoutMs: number, signal: AbortSignal | undefined, operation: string, encode: (c: Connection, cid: bigint) => Uint8Array,
+  private request(timeoutMs: number, signal: AbortSignal | undefined, operation: string, encode: (c: Connection, cid: bigint, available: number) => Uint8Array,
                   receipt?: (reply: Frame) => boolean): Promise<Uint8Array> {
     positive(timeoutMs, 5000, operation + " timeout");
     signal?.throwIfAborted();
@@ -437,7 +437,7 @@ export class ParrotLite {
     const c = this.ready();
     if (this.pending.size >= this.maxPending) throw new Error("pending limit reached");
     const cid = newCid();
-    const frame = encode(c, cid);
+    const frame = encode(c, cid, this.maxPendingBytes - this.pendingBytes);
     const timeout = () => new Error(operation + " timeout");
     if (now() >= deadline) throw timeout();
     const charge = frame.length;

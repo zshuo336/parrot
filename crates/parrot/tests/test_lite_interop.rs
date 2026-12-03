@@ -250,14 +250,26 @@ async fn lite_handshake_negotiation_with_rust() {
         }),
     )
     .unwrap();
+    let soak_seconds = std::env::var("PARROT_TS_FULL_ASK_SECONDS")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("invalid TypeScript soak duration")
+        })
+        .unwrap_or(0);
+    assert!(
+        soak_seconds <= 3600,
+        "TypeScript soak duration exceeds one hour"
+    );
     let result = tokio::time::timeout(
-        Duration::from_secs(40),
+        Duration::from_secs(40 + soak_seconds),
         tokio::process::Command::new("node")
             .arg(source.join("tests/mtls_with_rust.mjs"))
             .arg(server.local_addr().unwrap().port().to_string())
             .arg(build.path())
             .arg(fixture.path())
             .arg(effects.path())
+            .arg(soak_seconds.to_string())
             .kill_on_drop(true)
             .output(),
     )

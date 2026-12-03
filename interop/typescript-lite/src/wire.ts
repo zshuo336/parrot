@@ -72,6 +72,7 @@ export function buildFrame(
   sequence = 0,
   maxFrameLen = MAX_FRAME_LEN,
   replyTo?: string,
+  availableWireBytes = Infinity,
 ): Uint8Array {
   validateIdentity(path); validateIdentity(typeKey); bytes(payload);
   if (!knownFrameTypes.has(ft)) throw new Error("unknown frame type");
@@ -92,6 +93,7 @@ export function buildFrame(
   const prefixLen = replyToBytes ? 4 + replyToBytes.length : 0;
   const bodyLen = BODY_FIXED_OVERHEAD + pathB.length + keyB.length + prefixLen + payload.length;
   if (bodyLen > maxFrameLen) throw new Error(`frame too large: ${bodyLen}`);
+  if (bodyLen + 4 > availableWireBytes) throw new Error("pending byte limit reached");
   const out = new Uint8Array(4 + bodyLen);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, bodyLen, true);
@@ -457,7 +459,7 @@ export function decodeDurableEnvelope(body: Uint8Array): DurableMessage {
 }
 
 export function durableEnvelope(source: string, id: DurableDelivery, path: string, key: string,
-                               payload: Uint8Array, frameLimit: number): Uint8Array {
+                               payload: Uint8Array, frameLimit: number, availableWireBytes = Infinity): Uint8Array {
   const fields = [source, id.session, id.receiver, path, key];
   const limits = durableLimits;
   const encoded = fields.map((v, i) => {
@@ -472,6 +474,7 @@ export function durableEnvelope(source: string, id: DurableDelivery, path: strin
   const length = encoded.reduce((n, f) => n + f.length, 19 + payload.length);
   const outer = BODY_FIXED_OVERHEAD + "parrot://".length + encoded[2].length + encoded[3].length + DURABLE_KEY.length;
   if (length + outer > Math.min(frameLimit, MAX_FRAME_LEN)) throw new Error("durable frame too large");
+  if (length + outer + 4 > availableWireBytes) throw new Error("pending byte limit reached");
   const out = new Uint8Array(length);
   const view = new DataView(out.buffer);
   out[0] = 1;
