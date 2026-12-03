@@ -117,9 +117,15 @@ async fn exercise(relay_rate: u32, leaf_rate: u32) {
             assert_eq!(span["status"]["code"], if i == 4 { 2 } else { 1 });
         }
     }
-    assert!(case
-        .text("actor.log")
-        .ends_with("value 28\nhandling -1\nstopped\ndisposed\n"));
+    let journal = case.text("actor.log");
+    let retirement = journal
+        .strip_prefix(concat!(
+            "started\nhandling 7\nvalue 7\nhandling 7\nvalue 14\n",
+            "handling 7\nvalue 21\nhandling 7\nvalue 28\nhandling -1\n"
+        ))
+        .expect("counter must process every forwarded request exactly once");
+    // A failed actor can be disposed before the normal pre-stop hook.
+    assert!(matches!(retirement, "disposed\n" | "stopped\ndisposed\n"));
     let receipt: Value = serde_json::from_str(&case.text("relay-receipt.json")).unwrap();
     assert_eq!(receipt["ok"], true);
     assert_eq!(receipt["dropped"], 0);
