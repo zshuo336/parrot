@@ -92,8 +92,8 @@ class Peer:
                 raise AssertionError('gateway closed before reply')
             self.decoder.feed(chunk)
 
-    def ack(self, *tail, node='hub'):
-        data = wire.build_frame(wire.FT_HANDSHAKE_ACK, 1, '', '', wire.handshake_ack_body(node))
+    def ack(self, *tail, node='hub', caps=wire.CAPS_BIN_PB):
+        data = wire.build_frame(wire.FT_HANDSHAKE_ACK, 1, '', '', wire.handshake_ack_body(node, caps))
         self.send(data + b''.join(tail))
 
     def send(self, data):
@@ -186,7 +186,7 @@ class Registration(unittest.TestCase):
             try:
                 self.assertTrue(peer.capabilities & (1 << 8))
                 self.assertFalse(peer.capabilities & (1 << 9))
-                peer.ack()
+                peer.ack(caps=wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION)
                 peer.send(wire.build_frame(wire.FT_TELL, 100, '/u', 'bin:u:Ping', struct.pack('<Q', 7), flags=16))
                 reply = peer.read()
                 self.assertEqual((reply.ft, reply.cid, reply.type_key, reply.payload),
@@ -285,7 +285,8 @@ class Registration(unittest.TestCase):
                     hub.send(wire.build_frame(wire.FT_ROUTE_HINT, 10, '', '', hint))
                     peer = Peer(direct)
                     try:
-                        peer.ack(wire.build_frame(wire.FT_HEARTBEAT, 11, '', '', b''), node=actual)
+                        peer.ack(wire.build_frame(wire.FT_HEARTBEAT, 11, '', '', b''), node=actual,
+                                 caps=wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION)
                         if expected == actual:
                             reply = peer.read()
                             self.assertEqual((reply.ft, reply.cid), (wire.FT_HEARTBEAT_ACK, 11))

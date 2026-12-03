@@ -13,6 +13,19 @@ parrot_init(C) ->
     T=ets:new(private_counter,[private,set]),ets:insert(T,{count,0}),
     {ok,#{table=>T,prefix=>Prefix,context=>C}}.
 parrot_service(<<"inc">>,_,#{table:=T}=S) -> reply(ets:update_counter(T,count,1),S);
+parrot_service(<<"bin:erl_contract::Add#v1">>,<<0>>,_) -> error(zero_rejected);
+parrot_service(<<"bin:erl_contract::Add#v1">>,<<N>>,#{context:=C}=S) ->
+    <<Len:32/big,Dir:Len/binary,_/binary>> = maps:get(config,C),
+    case N of
+        Gated when Gated =:= 11; Gated =:= 3 ->
+            Suffix=integer_to_list(N),
+            ok=file:write_file(filename:join(Dir,"entered-"++Suffix),<<>>),
+            wait_file(filename:join(Dir,"release-"++Suffix));
+        _ -> ok
+    end,
+    Ledger=maps:get(ledger,S,<<>>),
+    reply(N,S#{ledger=><<Ledger/binary,N>>});
+parrot_service(<<"ledger">>,_,S) -> {reply,{<<"ledger">>,maps:get(ledger,S,<<>>)},S};
 parrot_service(<<"count">>,_,#{table:=T}=S) -> [{count,N}]=ets:lookup(T,count),reply(N,S);
 parrot_service(<<"magic">>,_,S) -> reply(?MAGIC,S);
 parrot_service(<<"identity">>,_,S) -> {reply,{<<"pid">>,list_to_binary(os:getpid())},S};

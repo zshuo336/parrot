@@ -110,7 +110,7 @@ exercise(Port,Prefix,Gate,{Role,Mode,Cause}) ->
 
 client(Port) ->
     {ok,S}=gen_tcp:connect("127.0.0.1",Port,[binary,{active,false}]),track(S),
-    ok=gen_tcp:send(S,parrot_gw:build_frame(1,1,<<>>,<<>>,iolist_to_binary(parrot_gw:handshake_body("worker-peer")))) ,
+    ok=gen_tcp:send(S,parrot_gw:build_frame(1,1,<<>>,<<>>,iolist_to_binary(parrot_gw:handshake_body_with_caps("worker-peer",3 bor 256)))) ,
     {2,1,_,_}=recv(S),S.
 direct(Parent) ->
     {ok,L}=gen_tcp:listen(0,[binary,{active,false},{ip,{127,0,0,1}}]),track(L),
@@ -119,7 +119,8 @@ direct(Parent) ->
     Hint = <<(byte_size(Node)):16/little,Node/binary,(byte_size(Addr)):16/little,Addr/binary>>,
     ok=gen_tcp:send(Parent,parrot_gw:build_frame(16#24,7,<<>>,<<>>,Hint)),
     {ok,S}=gen_tcp:accept(L,3000),track(S),{1,1,_,_}=recv(S),
-    ok=gen_tcp:send(S,parrot_gw:build_frame(2,1,<<>>,<<>>,iolist_to_binary(parrot_gw:handshake_ack_body(Node)))),
+    Ack=[parrot_gw:handshake_body_with_caps(Node,3 bor 256),<<9,2:16/little,"pb">>],
+    ok=gen_tcp:send(S,parrot_gw:build_frame(2,1,<<>>,<<>>,iolist_to_binary(Ack))),
     ok=gen_tcp:send(S,heartbeat()),{4,91,_,_}=recv(S),S.
 track(S) -> put(case_sockets,[S|get(case_sockets)]),ok.
 heartbeat() -> parrot_gw:build_frame(3,91,<<>>,<<>>,<<>>).

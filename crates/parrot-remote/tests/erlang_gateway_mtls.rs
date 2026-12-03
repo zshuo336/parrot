@@ -12,6 +12,8 @@ use parrot_remote::{
     tls::TlsConfig,
 };
 mod gateway_mtls;
+#[path = "gateway_mtls/erlang_completion.rs"]
+mod completion;
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -167,7 +169,7 @@ async fn incomplete_handshake(port: u16, cert: &TlsConfig) -> tokio::net::TcpStr
     );
     tcp
 }
-async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Client) {
+async fn deploy_state(dir: &Path, operator: &mut Client) {
     let artifact = dir.join("artifact");
     std::fs::create_dir(&artifact).unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -202,6 +204,10 @@ async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Clie
         matches!(deployed, AdminReplyV2::Deployed { .. }),
         "{deployed:?}"
     );
+}
+
+async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Client) {
+    deploy_state(dir, operator).await;
     let path = "/user/state";
     reader
         .send(Frame::tell_with_ack(51, path, "inc", Bytes::new()))

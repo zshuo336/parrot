@@ -23,6 +23,8 @@ pub fn hello(name: &str, role: TopologyRole) -> Bytes {
     HandshakeBody {
         node_id: name.into(),
         topology_role: role,
+        capabilities: parrot_remote::handshake::caps::BIN
+            | parrot_remote::handshake::caps::TELL_COMPLETION,
         ..Default::default()
     }
     .encode_tlv(&mut body)

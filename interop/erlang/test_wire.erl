@@ -281,10 +281,11 @@ gw_recv_frame(S, Buf) ->
             gw_recv_frame(S, <<Buf/binary, Data/binary>>)
     end.
 
-gw_connect(Port) ->
+gw_connect(Port) -> gw_connect(Port, 3 bor 256).
+gw_connect(Port, Caps) ->
     {ok, S} = gen_tcp:connect("127.0.0.1", Port, [binary, {packet, raw},
                                                    {active, false}, {nodelay, true}]),
-    Body = iolist_to_binary(parrot_gw:handshake_body("test-peer")),
+    Body = iolist_to_binary(parrot_gw:handshake_body_with_caps("test-peer", Caps)),
     Hs = parrot_gw:build_frame(16#01, 1, <<>>, <<"__handshake__">>, Body),
     ok = gen_tcp:send(S, Hs),
     {16#02, _} = gw_recv_ft(S),
@@ -838,6 +839,7 @@ t_acceptor_handoff_death() ->
 %% the test, so a heartbeat alone cannot accidentally make a slow test pass.
 delivery_cases() ->
     [{"completion capability on actual gateway only", fun t_completion_capability/0},
+     {"completion follows each peer's handshake", fun t_completion_negotiation/0},
      {"completion waits for success and preserves plain TELL", fun t_completion_success/0},
      {"completion reports handler exceptions and explicit errors", fun t_completion_errors/0},
      {"completion overload replies without closing admitted work", fun t_completion_capacity/0},
@@ -879,6 +881,22 @@ t_completion_capability() ->
         256 = maps:get(capabilities,Peer) band 256,
         0 = maps:get(capabilities,Peer) band 512
     after gen_tcp:close(S) end.
+
+t_completion_negotiation() ->
+    Parent = self(), Tag = make_ref(),
+    Service = fun(_, Payload) -> Parent ! {Tag, Payload}, ok end,
+    {ok,Port} = parrot_gw:start(0,Service),
+    {ok,Plain} = gw_connect(Port,3), {ok,Capable} = gw_connect(Port,3 bor 256),
+    try
+        ok = gen_tcp:send(Plain,parrot_gw:build_frame(16#13,0,<<"/u">>,<<"test">>,<<"plain">>)),
+        receive {Tag,<<"plain">>} -> ok after 3000 -> error(plain_tell_lost) end,
+        ok = gen_tcp:send(Plain,completion_frame(1,<<"unnegotiated">>)),
+        {error,closed} = gen_tcp:recv(Plain,0,3000),
+        ok = gen_tcp:send(Capable,completion_frame(2,<<"negotiated">>)),
+        {?REPLY,0,2,<<>>,<<"parrot:completion#v1">>,<<>>} = delivery_recv(Capable),
+        receive {Tag,<<"negotiated">>} -> ok after 3000 -> error(completion_lost) end,
+        receive {Tag,<<"unnegotiated">>} -> error(unnegotiated_delivery) after 0 -> ok end
+    after gen_tcp:close(Plain),gen_tcp:close(Capable) end.
 
 t_completion_success() ->
     Parent = self(), Tag = make_ref(),
@@ -1060,7 +1078,8 @@ t_completion_reply_budget() ->
     {ok,Port}=parrot_gw:start(0,Svc),
     {ok,S}=gen_tcp:connect("127.0.0.1",Port,[binary,{active,false}],1000),
     try
-        Body=hs_pack(lists:keyreplace(5,1,hs_fields(),{5,<<32:32/little>>})),
+        Fields=lists:keyreplace(4,1,hs_fields(),{4,<<(3 bor 256):32/little>>}),
+        Body=hs_pack(lists:keyreplace(5,1,Fields,{5,<<32:32/little>>})),
         ok=gen_tcp:send(S,parrot_gw:build_frame(1,1,<<>>,<<>>,Body)),
         {2,1}=gw_recv_ft_cid(S),
         Driver=accepted_driver(S), {dictionary,Dictionary}=process_info(Driver,dictionary),

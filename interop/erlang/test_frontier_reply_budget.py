@@ -35,7 +35,7 @@ class GatewayBudget:
     def reconnect(self, limit=1048576):
         self.peer.sock.close()
         self.peer = Peer(self.listener)
-        fields = wire.parse_tlv(wire.handshake_ack_body('hub'))
+        fields = wire.parse_tlv(wire.handshake_ack_body('hub', wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION))
         body = b''.join(struct.pack('<BH', tag, len(value)) + value
                         for tag, value in [(tag, struct.pack('<I', limit) if tag == 5 else value)
                                            for tag, value in fields])

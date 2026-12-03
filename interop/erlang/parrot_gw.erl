@@ -18,7 +18,7 @@
 -export([artifact_source/2, load_beam/2]).
 -export([main/1, start/1, start/2, start/3, service/2, service/3, service/4, build_frame/5, build_frame/6,
          build_frame/9, parse_frame/1, parse_frame_full/1,
-         handshake_body/1, handshake_body/2, handshake_ack_body/1,
+         handshake_body/1, handshake_body/2, handshake_body_with_caps/2, handshake_ack_body/1,
          err_payload/2, parse_port/1, decode_handshake/2,
          %% B4（DEV_09）：admin-v2 编解码 + 四命令（测试直呼）
          encode_admin_cmd_v2/1, decode_admin_cmd_v2/1,
@@ -42,6 +42,7 @@
 -define(TELL_ACK, 16#10).
 -define(TRACE_CONTEXT, 16#40).
 -define(CAPS_TRACE_CONTEXT, 8192).
+-define(CAPS_TELL_COMPLETION, 256).
 -define(TELL_COMPLETION_KEY, <<"parrot:completion#v1">>).
 -define(HANDSHAKE, 16#01).
 -define(HANDSHAKE_ACK, 16#02).
@@ -156,9 +157,11 @@ parse_received_frame(Buf) ->
             Supported = 2 bor 8 bor ?TELL_ACK bor ?TRACE_CONTEXT,
             wire_require(Flags band (bnot Supported) =:= 0, unsupported_payload_flags),
             wire_require(Flags band ?TRACE_CONTEXT =:= 0 orelse
-                         (get(peer_trace) =:= true andalso (Ft =:= ?ASK orelse Ft =:= ?TELL)),
+                         (peer_supports(?CAPS_TRACE_CONTEXT) andalso (Ft =:= ?ASK orelse Ft =:= ?TELL)),
                          causal_context_not_negotiated_or_business),
             case Flags band ?TRACE_CONTEXT of 0 -> ok; _ -> parrot_trace:split(Payload) end,
+            wire_require(Flags band ?TELL_ACK =:= 0 orelse
+                         peer_supports(?CAPS_TELL_COMPLETION), completion_not_negotiated),
             wire_require(Flags band ?TELL_ACK =:= 0 orelse
                          (Ft =:= ?TELL andalso Cid =/= 0 andalso Sequence =:= 0),
                          invalid_completion_identity),
@@ -177,10 +180,13 @@ caps_pb_only() -> 16#03.  %% bin+pb 双栈（07 §8.1 原始 pb-only；crawler-l
                            %% 起 bin: 裸键载荷也走本网关——能力位放宽为双栈）
 
 handshake_body(NodeId) ->
+    handshake_body_with_caps(NodeId, caps_pb_only()).
+
+handshake_body_with_caps(NodeId, Caps) when is_integer(Caps), Caps >= 0, Caps =< 16#ffffffff ->
     Id = to_bin(NodeId),
     wire_node_id(Id),
     [tlv(1, Id),
-     tlv(4, <<(caps_pb_only()):32/little>>),
+     tlv(4, <<Caps:32/little>>),
      tlv(5, <<?GATEWAY_FRAME_LEN:32/little>>),
      tlv(6, <<0:8>>),
      tlv(7, <<8:8>>)].
@@ -238,10 +244,13 @@ handshake_ack_body(NodeId, Codec) ->
 %% Actual gateway capabilities; generic handshake helpers promise neither
 %% admin metrics nor handler completion.
 gateway_handshake_body(NodeId) ->
-    [case Field of
-        <<4, 4:16/little, Caps:32/little>> -> tlv(4, <<(Caps bor 1024 bor 256 bor ?CAPS_TRACE_CONTEXT):32/little>>);
-        _ -> Field
-     end || Field <- handshake_body(NodeId)].
+    handshake_body_with_caps(NodeId, caps_pb_only() bor 1024 bor ?CAPS_TELL_COMPLETION bor ?CAPS_TRACE_CONTEXT).
+
+peer_supports(Cap) ->
+    case get(peer_capabilities) of
+        Caps when is_integer(Caps) -> Caps band Cap =/= 0;
+        _ -> false
+    end.
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
@@ -249,11 +258,13 @@ begin_connection() ->
     put(wire_phase, handshake),
     put(wire_deadline, now_ms() + 10000),
     put(last_inbound, now_ms()),
-    put(peer_trace, false),
+    put(peer_capabilities, 0),
     put(peer_limit, ?MAX_FRAME_LEN),
     lease_call(begin_lease).
 
-complete_connection() ->
+activate_peer(Peer) ->
+    put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
+    put(peer_capabilities, maps:get(capabilities, Peer)),
     ok = lease_call(complete),
     put(wire_phase, active),
     put(last_inbound, now_ms()),
@@ -386,9 +397,7 @@ client_handshake(Sock, ExpectedNode) ->
     Peer = decode_handshake(Payload, true),
     authenticate_wire(Peer),
     wire_require(ExpectedNode =:= any orelse maps:get(node, Peer) =:= to_bin(ExpectedNode), wrong_direct_peer),
-    put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
-    put(peer_trace, maps:get(capabilities,Peer) band ?CAPS_TRACE_CONTEXT =/= 0),
-    complete_connection(),
+    activate_peer(Peer),
     Tail.
 
 %% ============ B4（DEV_09）：admin-v2 编解码 + Beam 热加载 ============
@@ -1913,9 +1922,7 @@ handle(Sock, #{ft:=Ft, flags:=Flags, cid:=Cid, path:=Path, key:=Key, payload:=Pa
             authenticate_wire(Peer),
             AckBody = iolist_to_binary(handshake_ack_body(gateway_node_id(), maps:get(codec, Peer))),
             ok = wire_send(Sock, build_frame(?HANDSHAKE_ACK, Cid, <<>>, <<"__handshake__">>, AckBody)),
-            put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
-            put(peer_trace, maps:get(capabilities,Peer) band ?CAPS_TRACE_CONTEXT =/= 0),
-            complete_connection();
+            activate_peer(Peer);
         {active, ?HANDSHAKE} -> erlang:error(repeated_handshake);
         {active, ?HANDSHAKE_ACK} -> erlang:error(unexpected_ack);
         {active, _} ->
@@ -2043,12 +2050,21 @@ business_result(ask, _) -> {error, 12, invalid_handler_reply};
 business_result(_, Value) -> {ok, Value}.
 
 send_business_error(Sock, Cid, Code, Reason) ->
-    %% Bound remote diagnostics independently of arbitrary handler terms.
-    Detail = unicode:characters_to_binary(io_lib:format("~P", [Reason, 8], [{chars_limit, 1024}])),
+    Detail = business_diagnostic(Reason),
     %% A valid small negotiated frame must still carry a minimal error receipt.
     %% Drop the entire optional diagnostic rather than split a UTF-8 codepoint.
     Bounded=case get(peer_limit) of L when is_integer(L),byte_size(Detail)+32>L -> <<>>; _ -> Detail end,
     wire_send(Sock, build_frame(?REPLY_ERR, Cid, <<>>, <<>>, err_payload(Code, Bounded))).
+
+%% The isolated guest has already rendered its exception. Formatting the
+%% nested host exception a second time truncates even short business errors.
+business_diagnostic({error,{component_error,Text}}) when is_binary(Text), byte_size(Text) =< 4096 ->
+    case unicode:characters_to_binary(Text,utf8,utf8) of
+        Text -> Text;
+        _ -> <<"invalid component diagnostic">>
+    end;
+business_diagnostic(Reason) ->
+    unicode:characters_to_binary(io_lib:format("~P", [Reason, 8], [{chars_limit, 1024}])).
 
 split_reply_to(<<Len:32/little, ReplyTo:Len/binary, Rest/binary>>) ->
     case unicode:characters_to_binary(ReplyTo, utf8, utf8) of
