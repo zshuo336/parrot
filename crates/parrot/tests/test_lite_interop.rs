@@ -8,6 +8,8 @@
 
 #[path = "support/network.rs"]
 mod network_support;
+#[path = "support/python_delivery.rs"]
+mod python_delivery;
 #[path = "support/ts_completion.rs"]
 mod ts_completion;
 #[path = "support/ts_durable.rs"]

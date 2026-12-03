@@ -481,7 +481,10 @@ check-py:
 		echo "==> [python3] ERROR：未安装 python3" >&2; exit 1; \
 	fi
 
-.PHONY: test-ray-mtls
+.PHONY: test-ray-mtls test-python-delivery
+test-python-delivery: ## Python outbound mTLS receipts against a real Rust actor
+	$(CARGO) test --locked -p parrot --test test_lite_interop python_delivery::python_sender_waits_for_rust_handler -- --exact --ignored --nocapture
+
 test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorization
 	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1
 

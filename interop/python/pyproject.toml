@@ -15,6 +15,7 @@ build-backend = "setuptools.build_meta"
 include = ["parrot_protocol*"]
 
 [project.optional-dependencies]
+tls = ["cryptography>=45", "pyOpenSSL>=25.1"]
 ray = ["ray>=2.9", "virtualenv!=20.21.1,>=20.0.24", "cryptography>=45", "pyOpenSSL>=25.1"]
 test = ["pytest>=7", "psutil>=5.9", "cryptography>=45", "pyOpenSSL>=25.1"]
 
