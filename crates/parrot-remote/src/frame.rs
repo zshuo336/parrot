@@ -36,6 +36,7 @@ pub const MAX_BATCH_ITEMS: usize = 1024;
 pub const TELL_COMPLETION_KEY: &str = "parrot:completion#v1";
 /// Remote shadow receipt confirms raw mailbox admission, not handler completion.
 pub const MIRROR_ADMISSION_KEY: &str = "parrot:mirror-admitted#v1";
+pub(crate) const MIRROR_PATH_DRAINED_KEY: &str = "parrot:mirror-path-drained#v1";
 /// v1 prefix: one version byte, 16 trace ID bytes, 8 parent span ID bytes.
 pub const TRACE_CONTEXT_BYTES: usize = 25;
 /// frame_len → reserved 定长段（不含 path_len）
@@ -80,6 +81,7 @@ pub mod flags {
     /// Negotiated ordinary direct TELL serial in the otherwise unused correlation field.
     pub const DIRECT_SERIAL: u16 = 1 << 9;
     pub const TELL_WINDOW: u16 = 1 << 10;
+    pub const PATH_SHADOW_DRAIN: u16 = 1 << 11;
 }
 
 /// 端到端序列号哨兵：0 = 本帧不参与重排（旧实现/异构网关发的帧——
@@ -737,6 +739,7 @@ impl Frame {
             | flags::BATCH
             | flags::TRACE_CONTEXT
             | flags::MIRROR_SHADOW
+            | flags::PATH_SHADOW_DRAIN
             | flags::ACTOR_ORIGIN
             | flags::DIRECT_SERIAL
             | flags::TELL_WINDOW;
@@ -808,6 +811,12 @@ impl Frame {
             && (self.header.frame_type != frame_type::TELL
                 || self.header.flags & flags::TELL_ACK == 0))
             || self.header.flags & !supported != 0
+            || (self.header.flags & flags::PATH_SHADOW_DRAIN != 0
+                && (self.header.flags & flags::MIRROR_SHADOW == 0
+                    || matches!(
+                        self.type_key.as_str(),
+                        crate::component_instance::KEY | crate::mirror_control::target::KEY
+                    )))
             || (self.header.flags & flags::MIRROR_SHADOW != 0
                 && (self.header.frame_type != frame_type::TELL
                     || self.header.flags & flags::TELL_ACK == 0

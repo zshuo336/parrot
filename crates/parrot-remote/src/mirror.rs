@@ -275,6 +275,7 @@ struct Entry {
     instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
     path_mailboxes: path_mailboxes::PathMailboxes,
+    track_remote_mailbox: bool,
     options: WireMirrorOptions,
     sender: mpsc::Sender<Job>,
     slots: Arc<Semaphore>,
@@ -291,6 +292,7 @@ struct Admission {
     closed: bool,
     sealed: bool,
     published: bool,
+    unconfirmed_remote_path: bool,
     encoders: usize,
     worker_done: bool,
     permit: Option<OwnedSemaphorePermit>,
@@ -480,17 +482,9 @@ impl WireMirrorGroup {
         }
         for handle in &self.handles {
             let entry = &handle.0;
-            // A path can refer to different mailboxes over the lifetime of the
-            // policy. Once sealed, only a never-published path needs no receipt.
-            if entry.instance.is_none() {
-                if !entry.admission.lock().unwrap().published {
-                    continue;
-                }
-                if remote_shadow(&entry.policy.shadow_path).is_some() {
-                    return Err(
-                        "legacy mirror published to a path without a target generation".into(),
-                    );
-                }
+            // Once sealed, a never-published path has no mailbox to retire.
+            if entry.instance.is_none() && !entry.admission.lock().unwrap().published {
+                continue;
             }
             // Each encoder, queued copy and active delivery owns a slot until
             // its outcome is recorded. Let pending receipts arrive before close.
@@ -505,7 +499,13 @@ impl WireMirrorGroup {
                 return Err("legacy mirror delivery lacks a target admission receipt".into());
             }
             if entry.instance.is_none() {
-                entry.path_mailboxes.wait().await?;
+                if remote_shadow(&entry.policy.shadow_path).is_none() {
+                    entry.path_mailboxes.wait().await?;
+                } else if !entry.track_remote_mailbox
+                    || entry.admission.lock().unwrap().unconfirmed_remote_path
+                {
+                    return Err("legacy mirror lacks an exact remote path mailbox receipt".into());
+                }
             }
         }
         Ok(())
@@ -664,7 +664,7 @@ impl WireMirrorRegistry {
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireMirrorError::RegistryFull)?;
-        let entry = self.spawn(policy, options, permit, &runtime);
+        let entry = self.spawn(policy, options, permit, &runtime, false);
         if let Some(old) = state
             .entries
             .insert(entry.policy.source_prefix.clone(), entry.clone())
@@ -680,11 +680,16 @@ impl WireMirrorRegistry {
         options: WireMirrorOptions,
         permit: OwnedSemaphorePermit,
         runtime: &tokio::runtime::Handle,
+        managed: bool,
     ) -> Arc<Entry> {
         let (sender, receiver) = mpsc::channel(options.capacity);
         let (done, closed) = watch::channel(false);
+        let instance = bound_instance(&policy.shadow_path);
+        let track_remote_mailbox =
+            managed && instance.is_none() && remote_shadow(&policy.shadow_path).is_some();
         let entry = Arc::new(Entry {
-            instance: bound_instance(&policy.shadow_path),
+            instance,
+            track_remote_mailbox,
             path_mailboxes: Default::default(),
             policy,
             admission: Mutex::new(Admission {
@@ -728,13 +733,14 @@ impl WireMirrorRegistry {
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         let mut retiring = RetireMirrors::default();
-        self.replace_group_deferred(previous, policies, &mut retiring)
+        self.replace_group_deferred(previous, policies, &mut retiring, false)
     }
     pub(crate) fn replace_group_deferred(
         &self,
         previous: Option<&WireMirrorGroup>,
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
         retiring: &mut RetireMirrors,
+        managed: bool,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         if policies.len() > 64 {
             return Err(WireMirrorError::RegistryFull);
@@ -804,6 +810,7 @@ impl WireMirrorRegistry {
                 options,
                 permits.split(1).expect("reserved worker"),
                 &runtime,
+                managed,
             );
             state
                 .entries
@@ -1067,10 +1074,16 @@ async fn deliver(
                 &job.payload,
                 job.deadline,
                 split_session(path).map(|(slot, _)| slot),
+                entry.track_remote_mailbox,
             )
             .await;
         return match result {
-            Ok(()) => Outcome::Delivered,
+            Ok(drained) => {
+                if entry.track_remote_mailbox && !drained {
+                    entry.admission.lock().unwrap().unconfirmed_remote_path = true;
+                }
+                Outcome::Delivered
+            }
             Err(error) => {
                 cleanup.dispose(error);
                 Outcome::Failed

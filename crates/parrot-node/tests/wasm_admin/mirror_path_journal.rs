@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
     mirror_generation::{deploy_and_observe, reconcile, SOURCE, TARGET},
-    mirror_ledger::{increment, ledger_manifest, start_ledger_node, wait_file},
+    mirror_ledger::{
+        increment, ledger_manifest, start_ledger_binary, start_ledger_node, wait_file,
+    },
     *,
 };
 use parrot_app::orchestrator::{
@@ -10,24 +12,61 @@ use parrot_app::orchestrator::{
 use parrot_remote::mirror_control::{MirrorControl, MirrorControlReply};
 use std::fs;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathCase {
+    Unused,
+    Published,
+    Replaced,
+    AdmissionOnly,
+    OldSource,
+    CrashBeforeSync,
+    CrashAfterSync,
+}
+
 #[tokio::test]
 async fn unused_remote_path_migrates_and_delivers_to_an_instance() {
-    recover(false, false, false).await;
+    recover(false, PathCase::Unused).await;
 }
 #[tokio::test]
-async fn used_remote_path_keeps_the_original_responsibility() {
-    recover(false, true, false).await;
+async fn used_remote_path_waits_for_its_original_mailbox() {
+    recover(false, PathCase::Published).await;
+}
+#[tokio::test]
+async fn replaced_remote_path_never_waits_on_the_new_mailbox() {
+    recover(false, PathCase::Replaced).await;
 }
 #[tokio::test]
 async fn used_colocated_path_waits_for_its_original_mailbox() {
-    recover(true, true, false).await;
+    recover(true, PathCase::Published).await;
 }
 #[tokio::test]
 async fn replaced_colocated_path_never_waits_on_the_new_mailbox() {
-    recover(true, true, true).await;
+    recover(true, PathCase::Replaced).await;
 }
 
-async fn recover(colocated: bool, used: bool, empty_map: bool) {
+#[tokio::test]
+#[ignore = "requires a pre-drain wasm_admin executable in PARROT_TEST_PRE_DRAIN_LEDGER"]
+async fn old_target_admits_without_proving_retirement() {
+    recover(false, PathCase::AdmissionOnly).await;
+}
+#[tokio::test]
+#[ignore = "requires a pre-drain parrot-node executable in PARROT_TEST_PRE_DRAIN_SOURCE"]
+async fn old_source_preserves_legacy_path_responsibility() {
+    recover(false, PathCase::OldSource).await;
+}
+#[tokio::test]
+async fn target_exit_before_sync_keeps_the_original_responsibility() {
+    recover(false, PathCase::CrashBeforeSync).await;
+}
+#[tokio::test]
+async fn target_exit_after_sync_keeps_the_original_responsibility() {
+    recover(false, PathCase::CrashAfterSync).await;
+}
+
+async fn recover(colocated: bool, case: PathCase) {
+    let used = case != PathCase::Unused;
+    let empty_map = case == PathCase::Replaced;
+    let crash = matches!(case, PathCase::CrashBeforeSync | PathCase::CrashAfterSync);
     let temp = Temp::new();
     let dir = &temp.0;
     let issue = issue_credentials(&temp);
@@ -38,15 +77,35 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
         Arc::new(Empty),
     )
     .unwrap();
-    let (mut target, addr) = start_ledger_node(dir).await;
+    let (mut target, addr) = if case == PathCase::AdmissionOnly {
+        let binary =
+            std::env::var_os("PARROT_TEST_PRE_DRAIN_LEDGER").expect("old test executable required");
+        start_ledger_binary(dir, std::path::Path::new(&binary)).await
+    } else {
+        start_ledger_node(dir).await
+    };
     client.start().await.unwrap();
     client.connect(&addr).await.unwrap();
-    let (node, mut source) = if colocated {
-        (TARGET, None)
+    let (node, mut source, control_addr) = if colocated {
+        (TARGET, None, addr.clone())
     } else {
-        let (child, source_addr) = start_node(&temp, SOURCE, "tcp", Some(&addr)).await;
+        let (child, source_addr) = if case == PathCase::OldSource {
+            let binary = std::env::var_os("PARROT_TEST_PRE_DRAIN_SOURCE")
+                .expect("old node executable required");
+            start_node_binary(
+                &temp,
+                SOURCE,
+                "tcp",
+                Some(&addr),
+                "operator.test,deploy.test",
+                std::path::Path::new(&binary),
+            )
+            .await
+        } else {
+            start_node(&temp, SOURCE, "tcp", Some(&addr)).await
+        };
         client.connect(&source_addr).await.unwrap();
-        (SOURCE, Some(child))
+        (SOURCE, Some(child), source_addr)
     };
     let manifest = ledger_manifest();
     let state = deploy_and_observe(&client, &manifest, &[node, TARGET, TARGET]).await;
@@ -99,26 +158,53 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
     store.commit(Some(revision), &saved).unwrap();
     drop(store);
     let ledger = dir.join("ledger");
+    if case == PathCase::CrashAfterSync {
+        fs::write(dir.join("hold-after-sync"), []).unwrap();
+        fs::write(dir.join("release"), []).unwrap();
+    }
     if used {
         assert_eq!(increment(&client, node, "reader", 41).await, 41);
-        wait_file(&dir.join("handling")).await;
-        assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "");
+        let after_sync = case == PathCase::CrashAfterSync;
+        wait_file(&dir.join(if after_sync { "synced" } else { "handling" })).await;
+        assert_eq!(
+            fs::read_to_string(&ledger).unwrap(),
+            if after_sync { "41\n" } else { "" }
+        );
     }
     let mut removed = manifest.clone();
     removed.mirrors.clear();
     open().submit(removed).unwrap();
-    if used && colocated {
+    if crash || matches!(case, PathCase::AdmissionOnly | PathCase::OldSource) {
+        if crash {
+            target.kill().await.unwrap();
+            assert!(!target.wait().await.unwrap().success());
+        } else {
+            fs::write(dir.join("release"), []).unwrap();
+        }
+        for _ in 0..2 {
+            let error = open().reconcile_once(&state, &client).await.unwrap_err();
+            let expected = match case {
+                PathCase::OldSource => "published to a path without a target generation",
+                PathCase::AdmissionOnly => "lacks an exact remote path mailbox receipt",
+                _ => "lacks a target admission receipt",
+            };
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(open().responsibilities()[node].session, session);
+            eprintln!("{case:?} retained original session: {error}");
+        }
+        assert_eq!(increment(&client, node, "reader", 53).await, 94);
+    } else if used {
         let mut replacement = None;
         if empty_map {
             fs::write(dir.join("release"), []).unwrap();
-            client.stop_component(node, "/user/ledger").await.unwrap();
+            client.stop_component(TARGET, "/user/ledger").await.unwrap();
             assert_eq!(fs::read_to_string(&ledger).unwrap(), "41\n");
             let deployment = manifest
                 .component("ledger")
                 .unwrap()
                 .deployment_with_limits(&manifest.version, &Default::default())
                 .unwrap();
-            client.deploy_component(node, deployment).await.unwrap();
+            client.deploy_component(TARGET, deployment).await.unwrap();
             fs::remove_file(dir.join("release")).unwrap();
             fs::remove_file(dir.join("handling")).unwrap();
             let caller = client.clone();
@@ -128,13 +214,18 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
             wait_file(&dir.join("handling")).await;
         } else {
             // Observe the source fence before dropping the pending controller.
+            let identity = if colocated {
+                "observer.test"
+            } else {
+                "deploy.test"
+            };
             let observer = RemoteActorSystem::new(
-                RemoteConfig::tcp("observer.test", None).with_mtls(issue("observer.test"), []),
+                RemoteConfig::tcp(identity, None).with_mtls(issue(identity), []),
                 Arc::new(Empty),
             )
             .unwrap();
             observer.start().await.unwrap();
-            observer.connect(&addr).await.unwrap();
+            observer.connect(&control_addr).await.unwrap();
             let mut controller = open();
             let closing = controller.reconcile_once(&state, &client);
             tokio::pin!(closing);
@@ -197,21 +288,6 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
             fs::write(dir.join("release"), []).unwrap();
             assert_eq!(request.await.unwrap(), 41);
         }
-    } else if used {
-        for _ in 0..2 {
-            let result = open().reconcile_once(&state, &client).await;
-            let reopened = open();
-            assert_eq!(
-                reopened.responsibilities().get(node).map(|e| e.session),
-                Some(session),
-                "used path lost its original session: {result:?}"
-            );
-            assert!(result
-                .unwrap_err()
-                .contains("published to a path without a target generation"));
-        }
-        assert_eq!(increment(&client, node, "reader", 53).await, 94);
-        fs::write(dir.join("release"), []).unwrap();
     } else {
         // Reopen after every remote step so a completed confirmation must be durable.
         for _ in 0..12 {
@@ -245,7 +321,9 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
         );
         assert_eq!(increment(&client, node, "reader", 53).await, 53);
     }
-    let expected = if used && colocated && empty_map {
+    let expected = if case == PathCase::CrashBeforeSync {
+        ""
+    } else if used && empty_map {
         "41\n41\n"
     } else if used {
         "41\n"
@@ -262,13 +340,15 @@ async fn recover(colocated: bool, used: bool, empty_map: bool) {
     if let Some(child) = source.as_mut() {
         stop_node(child, "legacy path source").await;
     }
-    fs::write(dir.join("finish"), []).unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(30), target.wait())
-        .await
-        .unwrap()
-        .unwrap()
-        .success());
+    if !crash {
+        fs::write(dir.join("finish"), []).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(30), target.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    }
     assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), expected);
-    eprintln!("colocated={colocated} used={used} empty_map={empty_map} ledger={expected:?}");
+    eprintln!("colocated={colocated} case={case:?} ledger={expected:?}");
     client.shutdown().await.unwrap();
 }

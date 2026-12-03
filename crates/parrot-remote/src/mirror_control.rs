@@ -536,7 +536,12 @@ impl MirrorControlStore {
                         .map(MirrorPolicySpec::expand)
                         .collect::<Result<Vec<_>, _>>()?;
                     let group = registry
-                        .replace_group_deferred(value.group.as_deref(), expanded, &mut retiring)
+                        .replace_group_deferred(
+                            value.group.as_deref(),
+                            expanded,
+                            &mut retiring,
+                            true,
+                        )
                         .map_err(|e| e.to_string())?;
                     if let Some(old) = value.group.replace(Arc::new(group)) {
                         value.retiring.push(old);

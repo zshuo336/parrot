@@ -480,17 +480,20 @@ impl RemoteActorRef {
             },
         )
         .await
+        .map(drop)
     }
 
     /// One best-effort direct shadow attempt. The distinct receipt proves raw
-    /// mailbox admission. Cancellation/timeout cannot retract bytes already sent.
+    /// mailbox admission, or exact mailbox drain when requested and supported.
+    /// Returns true only for the negotiated drain receipt.
     pub(crate) async fn deliver_shadow_before(
         &self,
         key: &str,
         payload: &[u8],
         deadline: tokio::time::Instant,
         slot: Option<crate::mirror_control::MirrorSessionId>,
-    ) -> ActorResult<()> {
+        request_path_drain: bool,
+    ) -> ActorResult<bool> {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
             .filter(|d| !d.is_zero())
@@ -529,12 +532,17 @@ impl RemoteActorRef {
             ReceiptExpectation {
                 required: crate::handshake::caps::TELL_COMPLETION
                     | crate::handshake::caps::MIRROR_SHADOW,
-                key: crate::frame::MIRROR_ADMISSION_KEY,
+                key: if request_path_drain {
+                    crate::frame::MIRROR_PATH_DRAINED_KEY
+                } else {
+                    crate::frame::MIRROR_ADMISSION_KEY
+                },
                 payload: &[],
                 shadow: true,
             },
         )
         .await
+        .map(|key| key == crate::frame::MIRROR_PATH_DRAINED_KEY)
     }
 
     pub(crate) async fn deliver_durable_before(
@@ -562,6 +570,7 @@ impl RemoteActorRef {
         )
         .instrument(span)
         .await
+        .map(drop)
     }
 
     async fn deliver_receipted_before(
@@ -570,7 +579,7 @@ impl RemoteActorRef {
         payload: bytes::Bytes,
         deadline: tokio::time::Instant,
         receipt: ReceiptExpectation<'_>,
-    ) -> ActorResult<()> {
+    ) -> ActorResult<String> {
         if tokio::time::Instant::now() >= deadline {
             return Err(ActorError::Timeout);
         }
@@ -629,6 +638,11 @@ impl RemoteActorRef {
             if receipt.shadow {
                 frame.header.flags |= crate::frame::flags::MIRROR_SHADOW;
             }
+            let request_drain = receipt.key == crate::frame::MIRROR_PATH_DRAINED_KEY;
+            let negotiated_drain = request_drain && sender.path_shadow_drain;
+            if negotiated_drain {
+                frame.header.flags |= crate::frame::flags::PATH_SHADOW_DRAIN;
+            }
             let frame = sender
                 .trace_request(frame)
                 .map_err(|e| e.to_actor_error())?;
@@ -647,9 +661,16 @@ impl RemoteActorRef {
             waiting.finish(reply.is_ok());
             match reply? {
                 ReplyPayload::Ok(bytes, key)
-                    if key == receipt.key && bytes.as_ref() == receipt.payload =>
+                    if bytes.as_ref() == receipt.payload
+                        && if request_drain {
+                            key == crate::frame::MIRROR_ADMISSION_KEY
+                                || (negotiated_drain
+                                    && key == crate::frame::MIRROR_PATH_DRAINED_KEY)
+                        } else {
+                            key == receipt.key
+                        } =>
                 {
-                    Ok(())
+                    Ok(key)
                 }
                 ReplyPayload::Ok(_, _) => {
                     Err(ErrCode::ProtocolViolation

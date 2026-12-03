@@ -258,6 +258,25 @@ async fn start_node_with_admins(
     seed: Option<&NodeAddr>,
     admins: &str,
 ) -> (tokio::process::Child, NodeAddr) {
+    start_node_binary(
+        temp,
+        node,
+        scheme,
+        seed,
+        admins,
+        std::path::Path::new(env!("CARGO_BIN_EXE_parrot-node")),
+    )
+    .await
+}
+
+async fn start_node_binary(
+    temp: &Temp,
+    node: &str,
+    scheme: &str,
+    seed: Option<&NodeAddr>,
+    admins: &str,
+    binary: &std::path::Path,
+) -> (tokio::process::Child, NodeAddr) {
     let policy = temp.0.join("node-acl.toml");
     std::fs::write(
         &policy,
@@ -277,7 +296,7 @@ async fn start_node_with_admins(
 "#,
     )
     .unwrap();
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_parrot-node"));
+    let mut command = tokio::process::Command::new(binary);
     for (key, _) in
         std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("PARROT_"))
     {

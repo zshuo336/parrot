@@ -51,9 +51,9 @@ pub static REORDER_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 本地 actor 解析出口（trait 倒置：parrot facade 在应用层注入实现）。
 #[async_trait::async_trait]
 pub trait LocalLookup: Send + Sync + 'static {
-    /// Capture the exact resolved actor's mailbox before a local path mirror
-    /// delivers. Its death-watch ID must identify the same owned lifetime
-    /// across lookups. Poll the receipt after all policy admissions finish.
+    /// Capture the exact resolved actor's mailbox before path mirror delivery.
+    /// Its death-watch ID must identify the same owned lifetime across lookups.
+    /// Poll after the deliveries covered by this receipt have been admitted.
     fn mirror_path_mailbox_receipt(
         &self,
         _path: &str,
@@ -1017,6 +1017,8 @@ impl Ingress {
                 && !back.supports_trace_for(&frame))
             || (frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0
                 && (!back.supports_mirror_shadow() || !self.control_policy.allows(back)))
+            || (frame.header.flags & crate::frame::flags::PATH_SHADOW_DRAIN != 0
+                && !back.path_shadow_drain)
         {
             back.close();
             return;
@@ -2446,6 +2448,17 @@ impl Ingress {
                 if let Err(error) = check() {
                     return Box::pin(async move { Err(error) });
                 }
+                // Capture before delivery; a later lookup could resolve a replacement.
+                let mailbox = if frame.header.flags & crate::frame::flags::PATH_SHADOW_DRAIN != 0 {
+                    self.local
+                        .mirror_path_mailbox_receipt(path, target.as_ref())
+                        .map(crate::mirror_control::target::share_mailbox)
+                } else {
+                    None
+                };
+                if let Err(error) = check() {
+                    return Box::pin(async move { Err(error) });
+                }
                 let mut admission = target.deliver(decoded.take());
                 Box::pin(async move {
                     std::future::poll_fn(|cx| {
@@ -2453,7 +2466,13 @@ impl Ingress {
                         admission.as_mut().poll(cx)
                     })
                     .await?;
-                    Ok(Box::new(()) as parrot_api::types::BoxedMessage)
+                    let drained = mailbox.is_some();
+                    if let Some(mailbox) = mailbox {
+                        mailbox
+                            .await
+                            .map_err(parrot_api::errors::ActorError::InternalError)?;
+                    }
+                    Ok(Box::new(drained) as parrot_api::types::BoxedMessage)
                 })
                     as parrot_api::types::BoxedFuture<
                         '_,
@@ -2483,12 +2502,14 @@ impl Ingress {
             Ok(Ok(reply)) => {
                 let mut reply = cleanup.owned(reply);
                 let response = if shadow {
-                    Frame::reply(
-                        cid,
-                        "",
-                        crate::frame::MIRROR_ADMISSION_KEY,
-                        bytes::Bytes::new(),
-                    )
+                    let key = if frame.header.flags & crate::frame::flags::PATH_SHADOW_DRAIN != 0
+                        && reply.value().downcast_ref::<bool>() == Some(&true)
+                    {
+                        crate::frame::MIRROR_PATH_DRAINED_KEY
+                    } else {
+                        crate::frame::MIRROR_ADMISSION_KEY
+                    };
+                    Frame::reply(cid, "", key, bytes::Bytes::new())
                 } else if completion {
                     Frame::tell_completed(cid)
                 } else {

@@ -163,6 +163,13 @@ enum Journal {
 }
 
 pub(super) async fn start_ledger_node(dir: &Path) -> (tokio::process::Child, NodeAddr) {
+    start_ledger_binary(dir, &std::env::current_exe().unwrap()).await
+}
+
+pub(super) async fn start_ledger_binary(
+    dir: &Path,
+    binary: &Path,
+) -> (tokio::process::Child, NodeAddr) {
     fs::write(
         dir.join("target.toml"),
         format!(
@@ -181,7 +188,7 @@ ca_path = "{d}/ca.pem"
         ),
     )
     .unwrap();
-    let target_proc = tokio::process::Command::new(std::env::current_exe().unwrap())
+    let target_proc = tokio::process::Command::new(binary)
         .args([
             "--exact",
             "mirror_ledger::accepted_shadow_finishes_before_target_responsibility_is_released",

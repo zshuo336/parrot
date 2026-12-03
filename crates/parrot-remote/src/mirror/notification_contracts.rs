@@ -361,6 +361,7 @@ fn detached(registry: &WireMirrorRegistry) -> (WireMirrorHandle, mpsc::Receiver<
     let entry = Arc::new(Entry {
         instance: None,
         path_mailboxes: Default::default(),
+        track_remote_mailbox: false,
         policy: policy("/source").0,
         admission: Mutex::new(Admission {
             permit: Some(registry.workers.clone().try_acquire_owned().unwrap()),

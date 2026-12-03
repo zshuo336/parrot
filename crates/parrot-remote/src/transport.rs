@@ -59,6 +59,7 @@ pub struct FrameSender {
     pub(crate) component_receipts: bool,
     pub(crate) instance_shadow: bool,
     pub(crate) legacy_mirror_confirmation: bool,
+    pub(crate) path_shadow_drain: bool,
     pub(crate) prefix_routes: Option<Arc<crate::system::prefix_routes::PeerRoutes>>,
     /// Immutable bound negotiated by this connection, shared by sender clones.
     max_frame_len: u32,
@@ -131,6 +132,7 @@ impl FrameSender {
             component_receipts: false,
             instance_shadow: false,
             legacy_mirror_confirmation: false,
+            path_shadow_drain: false,
             prefix_routes: None,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
@@ -421,6 +423,8 @@ impl FrameSender {
                 && !self.supports_trace_for(frame))
             || (frame.header.flags & crate::frame::flags::MIRROR_SHADOW != 0
                 && !self.supports_mirror_shadow())
+            || (frame.header.flags & crate::frame::flags::PATH_SHADOW_DRAIN != 0
+                && !self.path_shadow_drain)
         {
             return Err(crate::frame::FrameError::UnsupportedFlags {
                 flags: frame.header.flags,
@@ -932,6 +936,7 @@ where
                     crate::handshake::offer_component_receipts(&mut body);
                     crate::handshake::offer_instance_shadow(&mut body);
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
+                    crate::handshake::offer_path_shadow_drain(&mut body);
                 }
                 if local_routes {
                     crate::handshake::offer_prefix_routes(&mut body);
@@ -1041,6 +1046,9 @@ where
                 if extensions.legacy_mirror_confirmation && mtls && owner.is_some() {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
                 }
+                if extensions.path_shadow_drain && mtls && owner.is_some() {
+                    crate::handshake::offer_path_shadow_drain(&mut body);
+                }
                 if local_routes
                     && extensions.prefix_routes
                     && supports_routes(
@@ -1082,6 +1090,7 @@ where
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
             extensions.legacy_mirror_confirmation && mtls && owner.is_some(),
+            extensions.path_shadow_drain && mtls && owner.is_some(),
             extensions.replicas,
             prefix_routes,
         ))
@@ -1096,6 +1105,7 @@ where
         component_receipts,
         instance_shadow,
         legacy_mirror_confirmation,
+        path_shadow_drain,
         peer_replicas,
         prefix_routes,
     ) = tokio::select! {
@@ -1141,6 +1151,7 @@ where
     back_sender.component_receipts = component_receipts;
     back_sender.instance_shadow = instance_shadow;
     back_sender.legacy_mirror_confirmation = legacy_mirror_confirmation;
+    back_sender.path_shadow_drain = path_shadow_drain;
     back_sender.prefix_routes = prefix_routes.then(Default::default);
     back_sender.peer_role = peer_role;
     if let Some(replicas) = peer_replicas {
