@@ -2,7 +2,7 @@
 -module(parrot_tls_crl).
 -behaviour(ssl_crl_cache_api).
 -include_lib("public_key/include/public_key.hrl").
--export([trust/3, lookup/3, select/2, fresh_crl/2]).
+-export([trust/3, successor/2, lookup/3, select/2, fresh_crl/2]).
 
 trust(Pem, Chain, Require) ->
     Entries = pem_entries(string:trim(Pem), [], 0),
@@ -10,14 +10,39 @@ trust(Pem, Chain, Require) ->
     Lists = [Der || {'CertificateList', Der, not_encrypted} <- Entries],
     true = Roots =/= [] andalso (not Require orelse Lists =/= []),
     case Lists of
-        [] -> {Roots, []};
+        [] ->
+            true = lists:any(fun(Root) -> valid_local_path(Root, Chain, #{}) end, Roots),
+            {Roots, [], #{}};
         _ ->
             Issuers = [public_key:pkix_decode_cert(C, otp) || C <- Roots ++ tl(Chain)],
             CRLs = lists:foldl(fun(Der, Acc) -> add_crl(Der, Issuers, Acc) end, #{}, Lists),
             true = lists:any(fun(Root) -> valid_local_path(Root, Chain, CRLs) end, Roots),
-            {Roots, [{crl_check, true}, {crl_cache, {?MODULE, {CRLs, []}}},
-                     {reuse_sessions, false}]}
+            {Roots, [{crl_check, true}, {crl_cache, {?MODULE, {CRLs, []}}}],
+             maps:map(fun(_, Der) -> version(Der) end, CRLs)}
     end.
+
+version(Der) ->
+    {'CertificateList', Tbs, _, _} = public_key:der_decode('CertificateList', Der),
+    Number = case extension(?'id-ce-cRLNumber', extensions(Tbs#'TBSCertList'.crlExtensions)) of
+        undefined -> undefined;
+        Encoded ->
+            N = public_key:der_decode('CRLNumber', Encoded),
+            true = is_integer(N) andalso N >= 0, N
+    end,
+    {seconds(Tbs#'TBSCertList'.thisUpdate), Number, crypto:hash(sha256, Der)}.
+
+successor(Previous, Next) ->
+    maps:fold(fun(Name, Old, ok) ->
+        case maps:find(Name, Next) of
+            {ok, Old} -> ok;
+            {ok, New} -> true = advances(Old, New), ok;
+            error -> erlang:error(missing_previous_crl)
+        end
+    end, ok, Previous).
+
+advances({Time, undefined, _}, {Next, _, _}) -> Next > Time;
+advances({Time, Number, _}, {Next, NewNumber, _}) ->
+    is_integer(NewNumber) andalso NewNumber > Number andalso Next >= Time.
 
 %% pem_decode ignores unrecognized text. A partial last CRL must never turn
 %% a trust bundle into a valid certificates-only configuration.
@@ -83,7 +108,7 @@ seconds({generalTime, Str}) ->
 valid_local_path(Root, Chain, CRLs) ->
     Path = lists:reverse(lists:takewhile(fun(C) -> C =/= Root end, Chain)),
     case public_key:pkix_path_validation(Root, Path, []) of
-        {ok, _} -> check_local_revocation(Root, Path, CRLs);
+        {ok, _} -> map_size(CRLs) =:= 0 orelse check_local_revocation(Root, Path, CRLs);
         {error, _} -> false
     end.
 

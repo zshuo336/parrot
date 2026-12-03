@@ -14,5 +14,5 @@ main(Args) ->
                 end;
             Error -> io:format(standard_error,"compile ~p failed: ~p~n",[M,Error]),halt(2)
         end
-     end || M <- [parrot_trace,parrot_component_runtime,parrot_gw,parrot_beam_guest,parrot_tls_crl,parrot_beam_snapshot,parrot_beam_host]],
+     end || M <- [parrot_trace,parrot_component_runtime,parrot_gw,parrot_beam_guest,parrot_tls_crl,parrot_tls_runtime,parrot_beam_snapshot,parrot_beam_host]],
     parrot_gw:main(Args).

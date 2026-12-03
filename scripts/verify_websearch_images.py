@@ -121,7 +121,7 @@ class Acceptance:
         self.protocol = {str(p.relative_to(ROOT/'interop/python/parrot_protocol')): digest(p)
                          for p in (ROOT/'interop/python/parrot_protocol').rglob('*.py')}
         self.erlang = {p.name: digest(p) for p in (ROOT/'interop/erlang').glob('parrot_*.erl')
-                       if p.name in ('parrot_gw.erl', 'parrot_trace.erl', 'parrot_component_runtime.erl', 'parrot_tls_crl.erl', 'parrot_beam_snapshot.erl',
+                       if p.name in ('parrot_gw.erl', 'parrot_trace.erl', 'parrot_component_runtime.erl', 'parrot_tls_crl.erl', 'parrot_tls_runtime.erl', 'parrot_beam_snapshot.erl',
                                      'parrot_beam_guest.erl', 'parrot_beam_host.erl')}
         self.report['packaged_python_sha256'] = self.protocol
         self.report['packaged_erlang_source_sha256'] = self.erlang

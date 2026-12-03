@@ -40,7 +40,7 @@ def checkout(root):
     # without a newline (Maven commonly produces this format).
     a=put('cache/a/same.jar','first');b=put('cache/b/same.jar','second')
     put('interop/jvm/target/cp.txt',str(a)+':'+str(b))
-    for name in ['parrot_gw','parrot_trace','parrot_component_runtime','parrot_tls_crl','parrot_beam_snapshot','parrot_beam_guest','parrot_beam_host']:
+    for name in ['parrot_gw','parrot_trace','parrot_component_runtime','parrot_tls_crl', 'parrot_tls_runtime','parrot_beam_snapshot','parrot_beam_guest','parrot_beam_host']:
         put('interop/erlang/'+name+'.erl')
     put('interop/python/parrot_protocol/__init__.py')
     put('interop/python/parrot_protocol/nested/helper.py')

@@ -661,7 +661,7 @@ def build(root):
         [sys.executable, "-c", "import ray, jieba"],
         ["make", "build-jvm"],
         ["erlc", "-o", "interop/erlang", "interop/erlang/parrot_gw.erl", "interop/erlang/parrot_component_runtime.erl",
-         "interop/erlang/parrot_tls_crl.erl", "interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_trace.erl", "interop/erlang/parrot_beam_guest.erl",
+         "interop/erlang/parrot_tls_crl.erl", "interop/erlang/parrot_tls_runtime.erl", "interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_trace.erl", "interop/erlang/parrot_beam_guest.erl",
          "interop/erlang/parrot_beam_host.erl"],
         ["bash", "apps/websearch/build.sh", "--profile", "dev", "--bin", "websearch", "--message-format=json"],
         ["bash", "apps/websearch/jvm/test.sh"],

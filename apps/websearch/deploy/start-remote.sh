@@ -61,7 +61,7 @@ case "$ROLE" in
     echo "==> erl frontier 网关 → 注册 $APP_TARGET"
     # 宿主网关源码编译（distribute.sh 分发的是 .erl——目标机 OTP 版本自洽）
     erlc -o "$NODE_ROOT/gw_erl" "$NODE_ROOT/gw_erl/parrot_gw.erl" \
-      "$NODE_ROOT/gw_erl/parrot_trace.erl" "$NODE_ROOT/gw_erl/parrot_component_runtime.erl" "$NODE_ROOT/gw_erl/parrot_tls_crl.erl" "$NODE_ROOT/gw_erl/parrot_beam_snapshot.erl" "$NODE_ROOT/gw_erl/parrot_beam_guest.erl" "$NODE_ROOT/gw_erl/parrot_beam_host.erl"
+      "$NODE_ROOT/gw_erl/parrot_trace.erl" "$NODE_ROOT/gw_erl/parrot_component_runtime.erl" "$NODE_ROOT/gw_erl/parrot_tls_crl.erl" "$NODE_ROOT/gw_erl/parrot_tls_runtime.erl" "$NODE_ROOT/gw_erl/parrot_beam_snapshot.erl" "$NODE_ROOT/gw_erl/parrot_beam_guest.erl" "$NODE_ROOT/gw_erl/parrot_beam_host.erl"
     # 业务 beam 同理（OTP 版本对齐——容器形态踩过 badfile）
     erlc -o "$NODE_ROOT/erlang" "$NODE_ROOT/erlang/frontier.erl"
     exec env WS_APP_TARGET="$APP_TARGET" PARROT_NODE_ID=erl-gw-1 erl -noshell -pa "$NODE_ROOT/erlang" "$NODE_ROOT/gw_erl" \

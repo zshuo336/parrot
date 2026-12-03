@@ -48,7 +48,7 @@ func TestNodeContextExcludesUnrelatedSources(t *testing.T) {
 func TestErlangRuntimeSourcesReachBuildContext(t *testing.T) {
 	m := matcher(t, "deploy/images/gw-erl.Dockerfile")
 	for _, path := range []string{"interop/erlang/parrot_gw.erl", "interop/erlang/parrot_component_runtime.erl",
-		"interop/erlang/parrot_tls_crl.erl", "interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_beam_guest.erl", "interop/erlang/parrot_beam_host.erl"} {
+		"interop/erlang/parrot_tls_crl.erl", "interop/erlang/parrot_tls_runtime.erl", "interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_beam_guest.erl", "interop/erlang/parrot_beam_host.erl"} {
 		t.Run(path, func(t *testing.T) {
 			excluded, err := m.MatchesOrParentMatches(path)
 			if err != nil || excluded {

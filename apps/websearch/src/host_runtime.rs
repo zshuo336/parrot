@@ -92,6 +92,7 @@ impl Runtime {
                 "parrot_component_runtime",
                 "parrot_beam_snapshot",
                 "parrot_tls_crl",
+                "parrot_tls_runtime",
                 "parrot_beam_guest",
                 "parrot_beam_host",
             ] {

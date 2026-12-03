@@ -27,6 +27,7 @@ impl Fixture {
             "runtime/interop/erlang/parrot_gw.erl",
             "runtime/interop/erlang/parrot_component_runtime.erl",
             "runtime/interop/erlang/parrot_tls_crl.erl",
+            "runtime/interop/erlang/parrot_tls_runtime.erl",
             "runtime/interop/erlang/parrot_beam_snapshot.erl",
             "runtime/interop/erlang/parrot_trace.erl",
             "runtime/interop/erlang/parrot_beam_guest.erl",

@@ -41,7 +41,7 @@ class HostPackageContracts(unittest.TestCase):
         self.assertEqual([(target/p).read_text() for p in (target/'cp.txt').read_text().strip().split(':')],['first','second'])
         for name in ['runtime/tools/parrot-obs/gateway_worker.py','runtime/tools/parrot-obs/ray_gateway.py',
                      'runtime/interop/erlang/parrot_gw.erl','runtime/interop/erlang/parrot_trace.erl',
-                     'runtime/interop/erlang/parrot_tls_crl.erl',
+                     'runtime/interop/erlang/parrot_tls_crl.erl', 'runtime/interop/erlang/parrot_tls_runtime.erl',
                      'runtime/interop/python/parrot_protocol/__init__.py',
                      'websearch.app.toml','install_bundle.py','HOST_README.txt']:
             self.assertIn(name,manifest)

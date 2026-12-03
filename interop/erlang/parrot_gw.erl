@@ -260,8 +260,15 @@ complete_connection() ->
     ok.
 
 with_connection(Raw, Direction, F) ->
+    Source = get(gateway_security),
     try
         begin_connection(),
+        case Source of
+            {live_tls, _, _} ->
+                {Config, ChildSource, Ticket} = parrot_tls_runtime:acquire(Source, Raw),
+                put(gateway_security, Config), put(child_security, ChildSource), put(tls_ticket, Ticket);
+            _ -> put(child_security, Source)
+        end,
         {Sock, PeerCert} = secure_socket(Raw, Direction, get(gateway_security)),
         put(peer_certificate, PeerCert),
         try
@@ -275,9 +282,14 @@ with_connection(Raw, Direction, F) ->
         after socket_close(Sock) end
     catch C:R -> log("connection exit ~p:~p~n", [C, R])
     after
-        gen_tcp:close(Raw),
-        retire_connection_tasks(),
-        lease_call(retire)
+        try
+            gen_tcp:close(Raw),
+            retire_connection_tasks(),
+            lease_call(retire)
+        after
+            put(gateway_security, Source), erase(child_security),
+            case erase(tls_ticket) of undefined -> ok; T -> parrot_tls_runtime:release(T) end
+        end
     end.
 
 %% A real OTP tree: a direct connection is a child supervisor, so parent
@@ -318,7 +330,7 @@ admit_direct(Node, Addr) ->
         true -> ok;
         false when length(Direct) < ?MAX_DIRECT_CHILDREN ->
             supervisor:start_child(Sup, #{id => {direct, Node},
-                start => {supervisor, start_link, [?MODULE, {direct, Node, Addr, get(gateway_security)}]},
+                start => {supervisor, start_link, [?MODULE, {direct, Node, Addr, get(child_security)}]},
                 restart => temporary, shutdown => infinity, type => supervisor});
         false -> {error, overloaded}
     end.
@@ -1347,7 +1359,9 @@ gateway_node_id() ->
 
 %% Configuration is captured before publishing the listener. Direct links reuse
 %% its trust and ACLs, but authenticate the identity named in their own hint.
-gateway_security() ->
+gateway_security() -> gateway_security(false).
+
+gateway_security(Registers) ->
     Options = ["PARROT_TLS_CA", "PARROT_TLS_CERT", "PARROT_TLS_KEY",
                "PARROT_TLS_PEER", "PARROT_TLS_REQUIRE_CRL", "PARROT_ERL_ACTOR_ACL", "PARROT_ADMIN_NODES"],
     case os:getenv("PARROT_SECURITY_MODE") of
@@ -1357,8 +1371,9 @@ gateway_security() ->
             RequireCRL = case os:getenv("PARROT_TLS_REQUIRE_CRL", "false") of
                 "true" -> true; "false" -> false; _ -> erlang:error(invalid_tls_require_crl)
             end,
-            {CA, CRLOpts} = parrot_tls_crl:trust(tls_file("PARROT_TLS_CA"), Chain, RequireCRL),
+            {CA, CRLOpts, Versions} = parrot_tls_crl:trust(tls_file("PARROT_TLS_CA"), Chain, RequireCRL),
             Cert = certificate_identity(Leaf, to_bin(gateway_node_id()), 0),
+            check_local_purpose(Cert, Registers),
             Key = verified_private_key(Cert),
             Peer = case os:getenv("PARROT_TLS_PEER") of
                 false -> any; Name -> principal(to_bin(Name))
@@ -1367,13 +1382,27 @@ gateway_security() ->
             %% Supervisor reports may print child arguments. Keep the private
             %% key inside the closure shared by this generation's connections.
             #{tls => fun() -> [{verify, verify_peer}, {cacerts, CA}, {cert, Chain}, {key, Key},
-                               {versions, ['tlsv1.3','tlsv1.2']} | CRLOpts] end,
-              peer => Peer, actors => actor_acl(), admins => Admins};
+                               {reuse_sessions, false}, {versions, ['tlsv1.3','tlsv1.2']} | CRLOpts] end,
+              peer => Peer, actors => actor_acl(), admins => Admins, crl_versions => Versions};
         Mode when Mode =:= false; Mode =:= "insecure-development" ->
             case lists:any(fun(K) -> os:getenv(K) =/= false end, Options) of
                 false -> plain; true -> erlang:error(security_options_require_mtls)
             end;
         _ -> erlang:error(unsupported_gateway_security_mode)
+    end.
+
+check_local_purpose(#'OTPCertificate'{tbsCertificate=Tbs}, Registers) ->
+    case Tbs#'OTPTBSCertificate'.extensions of
+        asn1_NOVALUE -> ok;
+        Extensions ->
+            case lists:keyfind(?'id-ce-extKeyUsage', #'Extension'.extnID, Extensions) of
+                false -> ok;
+                #'Extension'{extnValue=Uses} ->
+                    true = lists:member(?'anyExtendedKeyUsage', Uses) orelse
+                        (lists:member(?'id-kp-serverAuth', Uses) andalso
+                         (not Registers orelse lists:member(?'id-kp-clientAuth', Uses))),
+                    ok
+            end
     end.
 
 certificate_chain(Variable) ->
@@ -1557,7 +1586,11 @@ socket_close(S) -> gen_tcp:close(S).
 main(Args) ->
     try
         {Port, Bind, Target} = gateway_arguments(Args),
-        Security = gateway_security(),
+        Load = fun() -> gateway_security(Target =/= undefined) end,
+        Security = case Load() of
+            plain -> plain;
+            Initial -> parrot_tls_runtime:start(Initial, Load)
+        end,
         {ok, RealPort} = start_bound(Port, Bind, fun ?MODULE:service/3, Security),
         io:format("PARROT_ERL_PORT=~p~n", [RealPort]),
         case Target of undefined -> ok; _ -> register_parrot(Target, Security) end,

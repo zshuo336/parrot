@@ -41,7 +41,7 @@ fn gateway_command(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> 
         .args(["0", "listen=127.0.0.1"])
         .kill_on_drop(true)
         .stdout(std::fs::File::create(dir.join("gateway.log")).unwrap())
-        .stderr(Stdio::inherit());
+        .stderr(std::fs::File::create(dir.join("gateway.err")).unwrap());
     for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_"))
     {
         command.env_remove(key);
@@ -86,7 +86,8 @@ async fn gateway(dir: &Path, creds: &TlsConfig, hub: Option<&TcpListener>) -> (C
         }
         assert!(
             child.try_wait().unwrap().is_none(),
-            "gateway exited before readiness: {line}"
+            "gateway exited before readiness: {line} {}",
+            std::fs::read_to_string(dir.join("gateway.err")).unwrap()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
@@ -109,6 +110,62 @@ fn pong(reply: Frame, cid: u64) {
     );
     assert_eq!(reply.type_key, "bin:u:Pong");
     assert_eq!(reply.payload.as_ref(), 42u64.to_le_bytes());
+}
+
+async fn reload(dir: &Path, process: &mut Child, expect_success: bool) {
+    let log = dir.join("gateway.err");
+    let offset = std::fs::metadata(&log).unwrap().len() as usize;
+    assert!(Command::new("sh")
+        .args(["-c", "kill -HUP \"$1\"", "sh"])
+        .arg(process.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap()
+        .success());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let bytes = std::fs::read(&log).unwrap();
+            let tail = String::from_utf8_lossy(&bytes[offset..]);
+            if let Some(line) = tail.lines().find(|line| line.starts_with("[erl-gw] mTLS ")) {
+                assert_eq!(
+                    line,
+                    if expect_success {
+                        "[erl-gw] mTLS credentials reloaded"
+                    } else {
+                        "[erl-gw] mTLS credential reload rejected"
+                    }
+                );
+                break;
+            }
+            assert!(
+                process.try_wait().unwrap().is_none(),
+                "gateway exited on HUP: {tail}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway did not finish credential reload");
+}
+
+async fn incomplete_handshake(port: u16, cert: &TlsConfig) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let config = parrot_remote::tls::client_config(cert).unwrap();
+    let mut tls =
+        tokio_rustls::rustls::ClientConnection::new(config.into(), GATEWAY.try_into().unwrap())
+            .unwrap();
+    let mut hello = Vec::new();
+    tls.write_tls(&mut hello).unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tcp.write_all(&hello).await.unwrap();
+    assert_eq!(
+        tcp.read_u8().await.unwrap(),
+        22,
+        "expected TLS handshake record"
+    );
+    tcp
 }
 async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Client) {
     let artifact = dir.join("artifact");
@@ -182,11 +239,14 @@ async fn check_tell_effects(dir: &Path, reader: &mut Client, operator: &mut Clie
         (frame_type::REPLY, 53, "count")
     );
     assert_eq!(count.payload.as_ref(), 1u64.to_le_bytes());
+}
+
+async fn stop_component(operator: &mut Client) {
     let stopped = admin(
         operator,
         AdminCommandV2::StopComponent {
             req_id: 54,
-            path_prefix: path.into(),
+            path_prefix: "/user/state".into(),
         },
     )
     .await;
@@ -262,6 +322,180 @@ async fn rsa_and_ed25519_gateway_keys_serve_real_requests() {
 
 #[tokio::test]
 #[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
+async fn credential_purpose_matches_the_enabled_directions() {
+    use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
+    let pki = Pki::new();
+    let reader = pki.node("reader.test");
+    let hub = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    for (usages, outbound, accepts) in [
+        (vec![ClientAuth], false, false),
+        (vec![ServerAuth], true, false),
+        (vec![ServerAuth], false, true),
+        (vec![ServerAuth, ClientAuth], true, true),
+    ] {
+        let mut params = rcgen::CertificateParams::new(vec![GATEWAY.into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, GATEWAY);
+        params.extended_key_usages = usages;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let config = TlsConfig {
+            ca_pem: reader.ca_pem.clone(),
+            key_pem: key.serialize_pem().into_bytes(),
+            cert_pem: params
+                .signed_by(&key, &pki.issuer)
+                .unwrap()
+                .pem()
+                .into_bytes(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = outbound.then_some(&hub);
+        if !accepts {
+            let failed = tokio::time::timeout(
+                Duration::from_secs(7),
+                gateway_command(dir.path(), &config, upstream)
+                    .stdout(Stdio::piped())
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(failed.status.code(), Some(2));
+            assert!(!String::from_utf8_lossy(&failed.stdout).contains("PARROT_ERL_PORT="));
+            continue;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut child, port) = gateway(dir.path(), &config, upstream).await;
+            if let Some(upstream) = upstream {
+                let hub_cert = pki.node_with_grant("hub.test", Some("parrot-role:hub"));
+                let mut peer = gateway_mtls::accept(GATEWAY, upstream, &hub_cert)
+                    .await
+                    .unwrap();
+                peer.send(Frame::handshake_ack(hello("hub.test", TopologyRole::Hub)))
+                    .await
+                    .unwrap();
+                peer.send(ping(61)).await.unwrap();
+                pong(peer.next().await.unwrap().unwrap(), 61);
+            }
+            let mut client =
+                gateway_mtls::connect(GATEWAY, port, &reader, "reader.test", TopologyRole::Normal)
+                    .await
+                    .unwrap();
+            client.send(ping(62)).await.unwrap();
+            pong(client.next().await.unwrap().unwrap(), 62);
+            child.kill().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
+async fn live_reload_preserves_state_and_retires_incomplete_handshakes() {
+    use tokio::io::AsyncReadExt;
+    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = Pki::new();
+        let old_reader = pki.issue("reader.test", "reader.test", None, Some(19));
+        let operator_cert = pki.node("operator.test");
+        let initial = pki.node(GATEWAY);
+        let (mut child, port) = gateway(dir.path(), &initial, None).await;
+        let normal = TopologyRole::Normal;
+        let mut reader = gateway_mtls::connect(GATEWAY, port, &old_reader, "reader.test", normal)
+            .await
+            .unwrap();
+        let mut operator =
+            gateway_mtls::connect(GATEWAY, port, &operator_cert, "operator.test", normal)
+                .await
+                .unwrap();
+        check_tell_effects(dir.path(), &mut reader, &mut operator).await;
+        let next = pki.node(GATEWAY);
+        std::fs::write(dir.path().join("PARROT_TLS_KEY"), &next.key_pem).unwrap();
+        reload(dir.path(), &mut child, false).await;
+        reader.send(ping(50)).await.unwrap();
+        pong(reader.next().await.unwrap().unwrap(), 50);
+        std::fs::write(dir.path().join("PARROT_TLS_KEY"), &initial.key_pem).unwrap();
+        std::fs::write(
+            dir.path().join("PARROT_TLS_CA"),
+            Pki::new().node(GATEWAY).ca_pem,
+        )
+        .unwrap();
+        reload(dir.path(), &mut child, false).await;
+        reader.send(ping(50)).await.unwrap();
+        pong(reader.next().await.unwrap().unwrap(), 50);
+        let mut handshake = incomplete_handshake(port, &old_reader).await;
+        let trust = dir.path().join("PARROT_TLS_CA");
+        std::fs::write(dir.path().join("PARROT_TLS_CERT"), &next.cert_pem).unwrap();
+        std::fs::write(dir.path().join("PARROT_TLS_KEY"), &next.key_pem).unwrap();
+        std::fs::write(&trust, [&initial.ca_pem[..], &crl(&pki, 2, &[19])].concat()).unwrap();
+        reload(dir.path(), &mut child, true).await;
+        assert!(!matches!(reader.next().await, Some(Ok(_))));
+        assert!(!matches!(operator.next().await, Some(Ok(_))));
+        let remaining = handshake.read_to_end(&mut Vec::new()).await;
+        assert!(
+            remaining.is_ok()
+                || remaining.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset
+        );
+        assert!(
+            gateway_mtls::connect(GATEWAY, port, &old_reader, "reader.test", normal)
+                .await
+                .is_err()
+        );
+        reader = gateway_mtls::connect(
+            GATEWAY,
+            port,
+            &pki.node("reader.test"),
+            "reader.test",
+            normal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reader.get_ref().get_ref().1.peer_certificates().unwrap()[0],
+            CertificateDer::from_pem_slice(&next.cert_pem).unwrap()
+        );
+        reader
+            .send(Frame::ask(51, "/user/state", "count", Bytes::new(), None))
+            .await
+            .unwrap();
+        let count = reader.next().await.unwrap().unwrap();
+        assert_eq!(
+            (
+                count.header.frame_type,
+                count.type_key.as_str(),
+                count.payload.as_ref()
+            ),
+            (frame_type::REPLY, "count", &1u64.to_le_bytes()[..])
+        );
+        for invalid in [
+            next.ca_pem.clone(),
+            [&next.ca_pem[..], &crl(&pki, 1, &[])].concat(),
+            [&next.ca_pem[..], &crl(&pki, 2, &[])].concat(),
+        ] {
+            std::fs::write(&trust, invalid).unwrap();
+            reload(dir.path(), &mut child, false).await;
+            assert!(
+                gateway_mtls::connect(GATEWAY, port, &old_reader, "reader.test", normal)
+                    .await
+                    .is_err()
+            );
+            reader.send(ping(52)).await.unwrap();
+            pong(reader.next().await.unwrap().unwrap(), 52);
+        }
+        operator = gateway_mtls::connect(GATEWAY, port, &operator_cert, "operator.test", normal)
+            .await
+            .unwrap();
+        stop_component(&mut operator).await;
+        child.kill().await.unwrap();
+    })
+    .await
+    .expect("Erlang listener reload exceeded deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires Erlang OTP 27+; run make test-erl-mtls"]
 async fn revocation_applies_to_listener_registration_and_direct_link() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir().unwrap();
@@ -275,7 +509,8 @@ async fn revocation_applies_to_listener_registration_and_direct_link() {
         assert!(gateway_mtls::accept(GATEWAY, &hub, &revoked_hub)
             .await
             .is_err());
-        let mut registration = gateway_mtls::accept(GATEWAY, &hub, &pki.node("hub.test"))
+        let active_hub = pki.issue("hub.test", "hub.test", Some("parrot-role:hub"), Some(15));
+        let mut registration = gateway_mtls::accept(GATEWAY, &hub, &active_hub)
             .await
             .unwrap();
         registration
@@ -292,7 +527,7 @@ async fn revocation_applies_to_listener_registration_and_direct_link() {
                 .await
                 .is_err()
         );
-        let fresh = pki.node("reader.test");
+        let fresh = pki.issue("reader.test", "reader.test", None, Some(16));
         let mut reader = gateway_mtls::connect(GATEWAY, port, &fresh, "reader.test", normal)
             .await
             .unwrap();
@@ -300,7 +535,7 @@ async fn revocation_applies_to_listener_registration_and_direct_link() {
         pong(reader.next().await.unwrap().unwrap(), 42);
         let hint = Frame::try_route_hint("reader.test", &direct.local_addr().unwrap().to_string())
             .unwrap();
-        registration.send(hint).await.unwrap();
+        registration.send(hint.clone()).await.unwrap();
         assert!(gateway_mtls::accept(GATEWAY, &direct, &revoked_reader)
             .await
             .is_err());
@@ -312,6 +547,38 @@ async fn revocation_applies_to_listener_registration_and_direct_link() {
             .unwrap();
         link.send(ping(43)).await.unwrap();
         pong(link.next().await.unwrap().unwrap(), 43);
+        std::fs::write(
+            dir.path().join("PARROT_TLS_CA"),
+            [&active_hub.ca_pem[..], &crl(&pki, 2, &[13, 14, 15, 16])].concat(),
+        )
+        .unwrap();
+        reload(dir.path(), &mut process, true).await;
+        assert!(!matches!(registration.next().await, Some(Ok(_))));
+        assert!(!matches!(link.next().await, Some(Ok(_))));
+        assert!(gateway_mtls::accept(GATEWAY, &hub, &active_hub)
+            .await
+            .is_err());
+        let mut registration = gateway_mtls::accept(GATEWAY, &hub, &pki.node("hub.test"))
+            .await
+            .unwrap();
+        registration
+            .send(Frame::handshake_ack(hello("hub.test", TopologyRole::Hub)))
+            .await
+            .unwrap();
+        registration.send(hint).await.unwrap();
+        assert!(gateway_mtls::accept(GATEWAY, &direct, &fresh)
+            .await
+            .is_err());
+        registration.send(ping(44)).await.unwrap();
+        pong(registration.next().await.unwrap().unwrap(), 44);
+        let mut link = gateway_mtls::accept(GATEWAY, &direct, &pki.node("reader.test"))
+            .await
+            .unwrap();
+        link.send(Frame::handshake_ack(hello("reader.test", normal)))
+            .await
+            .unwrap();
+        link.send(ping(45)).await.unwrap();
+        pong(link.next().await.unwrap().unwrap(), 45);
         process.kill().await.unwrap();
     })
     .await
@@ -419,6 +686,7 @@ async fn listener_authenticates_and_applies_separate_permissions() {
         operator.send(tell()).await.unwrap();
         forbidden(operator.next().await.unwrap().unwrap(), 39);
         check_tell_effects(dir.path(), &mut reader, &mut operator).await;
+        stop_component(&mut operator).await;
         let hub = pki.node("hub.test");
         assert!(
             gateway_mtls::connect(GATEWAY, port, &hub, "hub.test", TopologyRole::Hub)
