@@ -1239,7 +1239,7 @@ where
                         eprintln!("[parrot-trace] RX {}", frame.trace_line());
                     }
                     let compressed = frame.header.flags & crate::frame::flags::COMPRESSED_ZSTD != 0;
-                    if frame.header.frame_type == frame_type::ERROR && !compressed {
+                    if frame.header.frame_type == frame_type::ERROR {
                         tracing::warn!(node = %node_id_cb, "remote terminal ERROR received");
                         // Preserve earlier queued replies before ingress closes this
                         // connection. Terminal frames cannot use application shedding.
