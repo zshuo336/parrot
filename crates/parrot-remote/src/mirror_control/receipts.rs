@@ -201,6 +201,7 @@ impl ReceiptLog {
         .map_err(|e| e.to_string())?
     }
 }
+#[cfg(test)]
 pub(super) fn open_child(
     parent: &std::path::Path,
     directory: &str,
