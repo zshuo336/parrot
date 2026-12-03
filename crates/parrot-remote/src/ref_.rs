@@ -129,6 +129,7 @@ pub struct RemoteActorRef {
     path: String,
     node_id: String,
     inner: Arc<RemoteInner>,
+    preserve_reply_errors: bool,
     pub(crate) component: Option<Arc<crate::component_instance::ComponentAddress>>,
     pub(crate) source_drain: Option<crate::component_instance::WireDrain>,
     pub(crate) component_system: std::sync::Weak<crate::RemoteActorSystem>,
@@ -163,6 +164,7 @@ impl RemoteActorRef {
             path: path.into(),
             node_id: node_id.into(),
             inner,
+            preserve_reply_errors: false,
             component: None,
             source_drain: None,
             component_system: Default::default(),
@@ -171,6 +173,30 @@ impl RemoteActorRef {
 
     pub fn node_id(&self) -> &str {
         &self.node_id
+    }
+
+    /// Retain the wire code and detail from ASK and completion TELL replies.
+    /// Use this handle when a handler propagates a downstream receipt with `?`.
+    /// Peer rejections are carried in `ActorError::Other` as
+    /// [`crate::error::WireReplyError`]. Local admission errors retain their usual types.
+    #[must_use]
+    pub fn for_forwarding(mut self) -> Self {
+        self.preserve_reply_errors = true;
+        self
+    }
+
+    fn reply_error(&self, code: ErrCode, detail: String) -> ActorError {
+        if self.preserve_reply_errors {
+            ActorError::Other(
+                crate::error::WireReplyError {
+                    code: code as u16,
+                    detail,
+                }
+                .into(),
+            )
+        } else {
+            code.to_actor_error(detail)
+        }
     }
 
     /// Observe the final qualified path and receiver incarnation through the configured
@@ -626,7 +652,7 @@ impl RemoteActorRef {
                     Err(ErrCode::ProtocolViolation
                         .to_actor_error("invalid completion receipt".into()))
                 }
-                ReplyPayload::Err(code, detail) => Err(code.to_actor_error(detail)),
+                ReplyPayload::Err(code, detail) => Err(self.reply_error(code, detail)),
             }
         };
         let result = tokio::time::timeout_at(deadline, request)
@@ -669,7 +695,7 @@ impl RemoteActorRef {
                     .map_err(|c| c.to_actor_error(key.clone()))?;
                 Ok(msg)
             }
-            ReplyPayload::Err(code, detail) => Err(code.to_actor_error(detail)),
+            ReplyPayload::Err(code, detail) => Err(self.reply_error(code, detail)),
         }
     }
 }
@@ -1161,6 +1187,28 @@ mod tests {
         assert!(err.to_string().contains("not remotable"), "got {err:?}");
         // 回调表零残留（未发帧）
         assert!(r.inner.callbacks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forwarded_ask_retains_every_wire_code_and_detail() {
+        let (inner, _rx) = test_inner_with_sender();
+        let reference = RemoteActorRef::new("/x", "n1", inner);
+        let forwarding = reference.clone().for_forwarding();
+        for number in 1..=13 {
+            let code = ErrCode::from_u16(number).unwrap();
+            let detail = format!("peer {number}: forbidden: Closed");
+            let error = forwarding
+                .reply_to_result(ReplyPayload::Err(code, detail.clone()))
+                .unwrap_err();
+            assert_eq!(ErrCode::from_actor_error(&error), (code, detail));
+        }
+        let error = reference
+            .reply_to_result(ReplyPayload::Err(ErrCode::Forbidden, "denied".into()))
+            .unwrap_err();
+        assert!(
+            matches!(error, ActorError::MessageHandlingError(ref text) if text == "forbidden: denied")
+        );
+        assert_eq!(ErrCode::from_actor_error(&error).0, ErrCode::CodecError);
     }
 
     // ASK 无链路 → InternalError（send/deliver/stop 三入口）

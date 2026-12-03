@@ -4,6 +4,7 @@
 //! 码值冻结，禁止重排（errcode_table_frozen 测试守卫）。
 
 use parrot_api::errors::ActorError;
+pub use parrot_api::errors::WireReplyError;
 
 /// 07 §2.5 结构化错误码（X4 裁定：13 项，冻结）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,7 +108,13 @@ impl ErrCode {
                 (Self::Stopped, format!("reply channel closed: {s}"))
             }
             ActorError::Panic(s) => (Self::ProtocolViolation, s.clone()),
-            ActorError::Other(e) => (Self::ProtocolViolation, e.to_string()),
+            ActorError::Other(e) => match e.downcast_ref::<WireReplyError>() {
+                Some(reply) => (
+                    Self::from_u16(reply.code).unwrap_or(Self::ProtocolViolation),
+                    reply.detail.clone(),
+                ),
+                None => (Self::ProtocolViolation, e.to_string()),
+            },
         }
     }
 }

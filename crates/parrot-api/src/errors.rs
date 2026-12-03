@@ -46,6 +46,15 @@
 
 use thiserror::Error;
 
+/// Original numeric status and UTF-8 detail of a forwarded remote actor reply.
+/// The transport validates the numeric code against its protocol when encoding.
+#[derive(Clone, Debug, Error)]
+#[error("remote reply {code}: {detail}")]
+pub struct WireReplyError {
+    pub code: u16,
+    pub detail: String,
+}
+
 /// Core error type for the actor system.
 ///
 /// This enum represents all possible error conditions that can occur

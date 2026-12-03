@@ -2407,24 +2407,28 @@ impl Ingress {
                     // A completion TELL must not require a serializable actor reply.
                     let deadline = std::time::Duration::from_secs(5);
                     let message = decoded.take();
-                    if completion {
-                        return Box::pin(async move {
-                            instance.tell(message, deadline).await?;
-                            Ok(Box::new(()) as parrot_api::types::BoxedMessage)
-                        }) as parrot_api::types::BoxedFuture<'_, _>;
-                    }
-                    return instance.0.send_with_options(
-                        message,
-                        parrot_api::message::MessageOptions {
-                            timeout: Some(deadline),
-                            priority: if frame.header.flags & crate::frame::flags::URGENT != 0 {
-                                parrot_api::message::MessagePriority::HIGH
-                            } else {
-                                Default::default()
-                            },
-                            ..Default::default()
-                        },
-                    );
+                    let target = instance.0.clone().for_forwarding();
+                    let urgent = frame.header.flags & crate::frame::flags::URGENT != 0;
+                    return Box::pin(async move {
+                        if completion {
+                            target.deliver_with_ack(message, deadline).await?;
+                            return Ok(Box::new(()) as parrot_api::types::BoxedMessage);
+                        }
+                        target
+                            .send_with_options(
+                                message,
+                                parrot_api::message::MessageOptions {
+                                    timeout: Some(deadline),
+                                    priority: if urgent {
+                                        parrot_api::message::MessagePriority::HIGH
+                                    } else {
+                                        Default::default()
+                                    },
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                    });
                 }
             };
             if let Some(deadline) = shadow_deadline {

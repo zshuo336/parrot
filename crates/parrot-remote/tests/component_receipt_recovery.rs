@@ -157,6 +157,76 @@ impl LocalLookup for Wires {
 fn config(name: &str, tls: TlsConfig) -> RemoteConfig {
     RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(tls, [])
 }
+
+#[tokio::test]
+async fn component_wire_preserves_target_rejection_for_ask_and_tell() {
+    let pki = pki::Pki::new();
+    let worker = ComponentAddress {
+        node: TARGET.into(),
+        component: "worker".into(),
+        generation: [1; 16],
+        path: "/user/worker".into(),
+    };
+    let alias = ComponentAddress {
+        node: SOURCE.into(),
+        component: "reader".into(),
+        generation: [7; 16],
+        path: "/wiring/reader/worker".into(),
+    };
+    let restricted = |node, path: &str| {
+        let mut cfg = config(node, pki.node(node));
+        cfg.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
+            [(path.to_owned(), [CLIENT.into()].into())].into(),
+        ));
+        cfg
+    };
+    let wires = Arc::new(Wires::default());
+    let worker_state = Worker::default();
+    let target = RemoteActorSystem::new(
+        restricted(TARGET, &worker.path),
+        Arc::new(worker_state.clone()),
+    )
+    .unwrap();
+    let source = RemoteActorSystem::new(restricted(SOURCE, &alias.path), wires.clone()).unwrap();
+    let client =
+        RemoteActorSystem::new(config(CLIENT, pki.node(CLIENT)), Arc::new(Wires::default()))
+            .unwrap();
+    for node in [&target, &source, &client] {
+        node.start().await.unwrap();
+    }
+    let target_addr = NodeAddr::tcp(TARGET, target.local_addr().unwrap());
+    client.connect(&target_addr).await.unwrap();
+    source.connect(&target_addr).await.unwrap();
+    client
+        .connect(&NodeAddr::tcp(SOURCE, source.local_addr().unwrap()))
+        .await
+        .unwrap();
+    assert!(wires.worker.set(worker.connect(&source).unwrap()).is_ok());
+    let direct = worker.connect(&client).unwrap();
+    direct.tell(Box::new(Command::Release), WAIT).await.unwrap();
+    direct.ask(Box::new(Command::Work), WAIT).await.unwrap();
+    let via = alias.connect(&client).unwrap();
+    let (ask, tell) = tokio::join!(
+        via.ask(Box::new(Command::Work), WAIT),
+        via.tell(Box::new(Command::Work), WAIT)
+    );
+    for error in [
+        ask.err().expect("forwarded ASK rejection"),
+        tell.expect_err("forwarded TELL rejection"),
+    ] {
+        assert!(
+            matches!(error, parrot_api::errors::ActorError::MessageHandlingError(ref detail)
+            if detail == "forbidden: actor access denied"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(worker_state.0.started.load(SeqCst), 1);
+    assert_eq!(worker_state.0.completed.load(SeqCst), 1);
+    for node in [&client, &source, &target] {
+        node.shutdown().await.unwrap();
+    }
+}
+
 async fn start_target(tls: TlsConfig) -> Arc<RemoteActorSystem> {
     let target = RemoteActorSystem::new(config(TARGET, tls), Arc::new(Worker::default())).unwrap();
     target.start().await.unwrap();

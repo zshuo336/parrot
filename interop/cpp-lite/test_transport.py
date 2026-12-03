@@ -526,6 +526,11 @@ class TransportContracts(unittest.TestCase):
     def test_timely_reply_survives_delayed_callback_return(self):
         self.reply_deadline('reply-deadline-timely-reply')
 
+    def test_paired_results_survive_later_cancel(self):
+        for result in ('reply', 'error'):
+            with self.subTest(result=result):
+                self.reply_deadline('reply-deadline-cancel-' + result)
+
     def test_timely_error_survives_delayed_callback_return(self):
         self.reply_deadline('reply-deadline-timely-error')
 
@@ -676,7 +681,7 @@ class TransportContracts(unittest.TestCase):
                         self.assertLessEqual(struct.unpack('<I', prefix)[0], 1<<20)
                     if mode == 'heartbeat-backpressure': sock.sendall(frame(3,cid=77))
                     proc.stdin.write(b'g'); proc.stdin.flush()
-                    if mode in ('queued-recovery', 'heartbeat-backpressure'):
+                    if mode in ('queued-recovery', 'heartbeat-backpressure', 'cancel-queued'):
                         self.assertEqual(proc.stdout.read(1), b'r')
                         size = struct.unpack('<I', prefix)[0]
                         data = bytearray()
@@ -771,6 +776,12 @@ class TransportContracts(unittest.TestCase):
 
     def test_ask_deadline_includes_blocked_write(self):
         self.backpressure('ask-write-deadline')
+
+    def test_partial_frame_cancellation_retires_connection(self):
+        self.backpressure('cancel-partial')
+
+    def test_queued_cancellation_preserves_owner_write(self):
+        self.backpressure('cancel-queued')
 
     def test_close_interrupts_blocked_write(self):
         self.backpressure('close-write')

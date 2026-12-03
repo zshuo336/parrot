@@ -140,7 +140,25 @@ class MutualTls(unittest.TestCase):
                 LIB.pl_free(out)
 
         self.assertEqual(self.connect(), 0)
-        self.assertEqual(add(7), 0)
+        def attempt(token, n):
+            return LIB.pl_tell_with_ack_cancelable(b"/user/counter", b"bin:deploy::NInc#v1",
+                                                  bytes([n]), 1, 3000, token)
+
+        token = LIB.pl_cancel_new()
+        self.assertTrue(token)
+        try:
+            LIB.pl_cancel_request(token)
+            self.assertEqual(attempt(token, 19), -6)
+            self.assertEqual(total(), 0)
+        finally:
+            LIB.pl_cancel_free(token)
+        token = LIB.pl_cancel_new()
+        self.assertTrue(token)
+        try:
+            self.assertEqual(attempt(token, 7), 0)
+            self.assertEqual(attempt(token, 19), -1)
+        finally:
+            LIB.pl_cancel_free(token)
         self.assertEqual(total(), 7)
         self.assertEqual(self.connect("guest.test", directory=self.guest), 0)
         self.assertEqual(add(13), -113)
@@ -248,5 +266,10 @@ if __name__ == "__main__":
                            c.POINTER(c.c_void_p), c.POINTER(c.c_size_t), c.c_int]
     LIB.pl_free.argtypes = [c.c_void_p]
     LIB.pl_tell_with_ack.argtypes = [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t, c.c_int]
+    LIB.pl_cancel_new.argtypes = []
+    LIB.pl_cancel_new.restype = c.c_void_p
+    LIB.pl_cancel_request.argtypes = LIB.pl_cancel_free.argtypes = [c.c_void_p]
+    LIB.pl_cancel_request.restype = LIB.pl_cancel_free.restype = None
+    LIB.pl_tell_with_ack_cancelable.argtypes = LIB.pl_tell_with_ack.argtypes + [c.c_void_p]
     LIB.pl_free.restype = LIB.pl_close.restype = None
     unittest.main(argv=[sys.argv[0]], verbosity=2)

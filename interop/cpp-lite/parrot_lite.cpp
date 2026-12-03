@@ -55,6 +55,11 @@ bool pl_tls_permits_role(const PlTlsBridge *, uint8_t);
 }
 #endif
 
+struct pl_cancel_token {
+  std::atomic<bool> cancelled{false};
+  uint64_t generation = 0, cid = 0; // Protected by g_mu.
+};
+
 namespace pl {
 namespace {
 
@@ -125,6 +130,8 @@ struct Conn {
 
   // 在途 ask 配对表（cid → Pending）
   std::map<uint64_t, std::shared_ptr<Pending>> pending;
+  size_t active_calls = 0;
+  size_t pending_limit = PL_MAX_PENDING_CALLS;
 };
 std::shared_ptr<Conn> g_conn;
 std::mutex g_mu;       // 状态锁
@@ -330,10 +337,11 @@ void close_connection(const std::shared_ptr<Conn> &c) {
 // Caller owns the connection's writer. Never blocks in send(2); poll uses the
 // original operation deadline. A partial frame may never be followed by another.
 int write_bytes(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &frame,
-                Deadline deadline, bool try_once = false) {
+                Deadline deadline, bool try_once = false, const pl_cancel_token *token = nullptr) {
   size_t offset = 0;
   int result = 0;
   while (offset < frame.size()) {
+    if (token && token->cancelled.load()) { result = PL_CANCELLED; break; }
     if (c->closed.load()) { result = -2; break; }
     if (!try_once && Clock::now() >= deadline) { result = -3; break; }
     const auto n = ::send(c->fd, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -343,9 +351,10 @@ int write_bytes(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &fram
       const int remain = remaining_ms(deadline);
       if (try_once || !remain) { result = -3; break; }
       pollfd poller{c->fd, POLLOUT, 0};
-      const int ready = ::poll(&poller, 1, remain);
+      // Recheck cancellation without allocating a wake descriptor per request.
+      const int ready = ::poll(&poller, 1, token ? std::min(remain, 10) : remain);
       if (ready < 0 && errno == EINTR) continue;
-      if (ready == 0) { result = -3; break; }
+      if (ready == 0) continue;
       if (ready < 0 || (poller.revents & (POLLERR | POLLHUP | POLLNVAL))) { result = -2; break; }
       continue;
     }
@@ -358,11 +367,14 @@ struct Writer {
   std::shared_ptr<Conn> c;
   bool owned = false;
   explicit Writer(std::shared_ptr<Conn> connection) : c(std::move(connection)) {}
-  int acquire(Deadline deadline, bool nonblocking) {
+  int acquire(Deadline deadline, bool nonblocking, const pl_cancel_token *token = nullptr) {
     std::unique_lock<std::mutex> lock(c->write_mu);
     if (nonblocking) {
       if (c->writing) return -3;
-    } else if (!c->write_changed.wait_until(lock, deadline, [&] { return !c->writing || c->closed.load(); })) return -3;
+    } else if (!c->write_changed.wait_until(lock, deadline, [&] {
+      return !c->writing || c->closed.load() || (token && token->cancelled.load());
+    })) return -3;
+    if (token && token->cancelled.load()) return PL_CANCELLED;
     if (c->closed.load()) return -2;
     c->writing = owned = true;
     return 0;
@@ -373,10 +385,11 @@ struct Writer {
     c->write_changed.notify_all();
   }
 };
-int send_frame(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &frame, Deadline deadline) {
+int send_frame(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &frame, Deadline deadline,
+               const pl_cancel_token *token = nullptr) {
   Writer writer(c);
-  const int admission = writer.acquire(deadline, false);
-  return admission ? admission : write_bytes(c, frame, deadline);
+  const int admission = writer.acquire(deadline, false, token);
+  return admission ? admission : write_bytes(c, frame, deadline, false, token);
 }
 // Heartbeats cannot wait behind a blocked application writer while holding the
 // pump. Keep a bounded queue and retry on subsequent pump turns.
@@ -595,10 +608,13 @@ void close_locked(int error) {
 
 // Every return/exception retires registration; no map entry borrows an ASK stack.
 struct PendingRegistration {
-  uint64_t cid = 0, generation = 0;
+  std::shared_ptr<Conn> owner;
+  uint64_t cid = 0;
   ~PendingRegistration() {
+    if (!owner) return;
     std::lock_guard<std::mutex> lk(g_mu);
-    if (g_conn && g_conn->gen == generation) g_conn->pending.erase(cid);
+    owner->pending.erase(cid);
+    --owner->active_calls;
   }
 };
 
@@ -894,24 +910,31 @@ catch (const std::exception &) { return -1; }
 
 static int paired_request(bool completion, const char *target_path, const char *type_key,
                           const uint8_t *payload, size_t len, uint8_t **out,
-                          size_t *out_len, int timeout_ms) try {
+                          size_t *out_len, int timeout_ms, pl_cancel_token *token = nullptr) try {
   if (out) *out = nullptr;
   if (out_len) *out_len = 0;
   if (!target_path || !type_key || (!completion && (!out || !out_len))) return -1;
   if ((!payload && len) || len > PL_MAX_FRAME_LEN) return -1;
   const auto deadline = pl::Clock::now() + std::chrono::milliseconds(timeout_ms <= 0 ? 3000 : timeout_ms);
-  auto p = std::make_shared<pl::Pending>(deadline);
-  p->expect_completion = completion;
   pl::PendingRegistration registration;
   std::shared_ptr<pl::Conn> c;
   { std::lock_guard<std::mutex> lock(pl::g_mu);
+    if (token && token->cancelled.load()) return PL_CANCELLED;
+    if (token && token->generation) return -1;
     if (!pl::g_conn || !pl::g_conn->handshake_ok) return -2;
-    c = pl::g_conn; }
-  const auto cid = pl::mix64(++pl::g_cid_seed);
+    c = pl::g_conn;
+    if (completion && !(c->peer_caps & pl::TELL_COMPLETION)) return -(100 + PL_ERR_NOT_REMOTABLE);
+    if (c->active_calls >= c->pending_limit) return -(100 + PL_ERR_OVERLOADED);
+    registration.owner = c;
+    registration.cid = pl::mix64(++pl::g_cid_seed);
+    ++c->active_calls;
+    if (token) { token->cid = registration.cid; token->generation = c->gen; }
+  }
+  const auto cid = registration.cid;
+  auto p = std::make_shared<pl::Pending>(deadline);
+  p->expect_completion = completion;
   std::vector<uint8_t> body;
-  if (completion) {
-    if (!(c->peer_caps & pl::TELL_COMPLETION)) return -(100 + PL_ERR_NOT_REMOTABLE);
-  } else {
+  if (!completion) {
     const auto reply_to = c->node_id + "/lite";
     const size_t budget = pl::payload_budget(target_path, type_key, c->peer_max_frame_len);
     if (reply_to.size() > budget || budget - reply_to.size() < 4 || len > budget - reply_to.size() - 4) return -1;
@@ -924,12 +947,12 @@ static int paired_request(bool completion, const char *target_path, const char *
       0, PL_DEFAULT_HOP_LIMIT, 0, c->peer_max_frame_len);
   {
     std::lock_guard<std::mutex> lock(pl::g_mu);
+    if (token && token->cancelled.load()) return PL_CANCELLED;
     if (pl::g_conn != c) return -2;
     // Register before publishing bytes: another pump may receive an immediate reply.
     c->pending[cid] = p;
-    registration.cid = cid; registration.generation = c->gen;
   }
-  const int sent = pl::send_frame(c, frame, deadline);
+  const int sent = pl::send_frame(c, frame, deadline, token);
   if (sent) return sent;
 
   std::vector<pl::Event> events;
@@ -949,12 +972,12 @@ static int paired_request(bool completion, const char *target_path, const char *
       uint64_t my_gen;
       {
         std::lock_guard<std::mutex> g2(pl::g_mu);
-        if (!pl::g_conn || pl::g_conn->gen != registration.generation) {
+        if (pl::g_conn != c) {
           std::lock_guard<std::mutex> result(p->mu);
           if (p->done) break;
           return -2;
         }
-        my_gen = registration.generation;
+        my_gen = c->gen;
       }
       if (!pl::pump_once(my_gen, std::min(remain, 10), &events)) {
         // A later frame failure cannot revoke an earlier completed request.
@@ -989,6 +1012,63 @@ int pl_ask(const char *path, const char *key, const uint8_t *data, size_t len,
 
 int pl_tell_with_ack(const char *path, const char *key, const uint8_t *data, size_t len, int timeout_ms) {
   return paired_request(true, path, key, data, len, nullptr, nullptr, timeout_ms);
+}
+
+pl_cancel_token *pl_cancel_new(void) { return new (std::nothrow) pl_cancel_token; }
+void pl_cancel_free(pl_cancel_token *token) { delete token; }
+
+int pl_set_pending_limit(size_t limit) {
+  if (!limit || limit > PL_MAX_PENDING_CALLS) return -1;
+  std::lock_guard<std::mutex> lock(pl::g_mu);
+  if (!pl::g_conn) return -2;
+  pl::g_conn->pending_limit = limit;
+  return 0;
+}
+
+int pl_pending_status(size_t *active, size_t *limit) {
+  if (!active || !limit || active == limit) return -1;
+  std::lock_guard<std::mutex> lock(pl::g_mu);
+  if (!pl::g_conn) { *active = *limit = 0; return -2; }
+  *active = pl::g_conn->active_calls;
+  *limit = pl::g_conn->pending_limit;
+  return 0;
+}
+
+void pl_cancel_request(pl_cancel_token *token) {
+  if (!token) return;
+  std::lock_guard<std::mutex> lock(pl::g_mu);
+  if (token->cancelled.exchange(true)) return;
+  auto c = pl::g_conn;
+  if (!c || c->gen != token->generation) return;
+  auto it = c->pending.find(token->cid);
+  if (it == c->pending.end()) return;
+  auto p = it->second;
+  c->pending.erase(it);
+  {
+    std::lock_guard<std::mutex> result(p->mu);
+    p->err_code = pl::Clock::now() >= p->deadline ? -3 : PL_CANCELLED;
+    p->done = true;
+  }
+  p->cv.notify_one();
+  // Synchronize with the writer's predicate check before its wait begins.
+  std::lock_guard<std::mutex> writer(c->write_mu);
+  c->write_changed.notify_all();
+}
+
+int pl_ask_cancelable(const char *path, const char *key, const uint8_t *data, size_t len,
+                      uint8_t **out, size_t *out_len, int timeout_ms, pl_cancel_token *token) {
+  if (!token) {
+    if (out) *out = nullptr;
+    if (out_len) *out_len = 0;
+    return -1;
+  }
+  return paired_request(false, path, key, data, len, out, out_len, timeout_ms, token);
+}
+
+int pl_tell_with_ack_cancelable(const char *path, const char *key, const uint8_t *data, size_t len,
+                                int timeout_ms, pl_cancel_token *token) {
+  if (!token) return -1;
+  return paired_request(true, path, key, data, len, nullptr, nullptr, timeout_ms, token);
 }
 
 int pl_tell(const char *target_path, const char *type_key,

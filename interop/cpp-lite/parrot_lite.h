@@ -103,6 +103,30 @@ int pl_tell(const char *target_path, const char *type_key,
 int pl_tell_with_ack(const char *target_path, const char *type_key,
                      const uint8_t *payload, size_t len, int timeout_ms);
 
+/* A one-shot handle for a single ASK or acknowledged TELL. Cancellation is
+ * thread-safe and may precede the call. An already paired result wins.
+ * Free the handle after both the call and all cancellations have returned.
+ * A cancelled full write can still execute remotely. A cancelled partial
+ * write retires that connection. There is no automatic retry. */
+#define PL_CANCELLED (-6)
+#define PL_MAX_PENDING_CALLS 256u
+/* Per-connection ASK and acknowledged TELL calls, including encoding,
+ * writer admission, and synchronous callbacks until the call returns.
+ * The default is PL_MAX_PENDING_CALLS. Excess calls return -110.
+ * Lowering the cap leaves existing calls live. Reconnect restores the default. */
+int pl_set_pending_limit(size_t limit);
+int pl_pending_status(size_t *active, size_t *limit);
+typedef struct pl_cancel_token pl_cancel_token;
+pl_cancel_token *pl_cancel_new(void);
+void pl_cancel_request(pl_cancel_token *token);
+void pl_cancel_free(pl_cancel_token *token);
+int pl_ask_cancelable(const char *path, const char *key, const uint8_t *payload,
+                      size_t len, uint8_t **out, size_t *out_len, int timeout_ms,
+                      pl_cancel_token *token);
+int pl_tell_with_ack_cancelable(const char *path, const char *key,
+                                const uint8_t *payload, size_t len, int timeout_ms,
+                                pl_cancel_token *token);
+
 /// 处理请求回执的 TELL。返回 0 表示业务成功，1..13 表示 Wire 错误码。
 typedef int (*pl_on_tell_t)(const char *path, const char *type_key,
                             const uint8_t *payload, size_t len, void *userdata);

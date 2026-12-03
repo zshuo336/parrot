@@ -94,7 +94,8 @@ impl Actor for AckForwarder {
             let system = self.0.upgrade().unwrap();
             let target = system
                 .remote_ref("parrot://cpp-counter/user/count")
-                .unwrap();
+                .unwrap()
+                .for_forwarding();
             target
                 .deliver_with_ack(message, Duration::from_secs(3))
                 .await?;
@@ -239,6 +240,7 @@ async fn cpp_interop_ask() {
     let (ok, output) = run_cpp(port, "test_ack_interop.cpp").await;
     println!("{output}");
     assert!(ok && output.contains("CABI-COMPLETION PASS"));
+    assert!(output.contains("CABI-CANCEL PASS total=35"), "{output}");
 
     // 内容／并发配对检查；性能值报告，发布阈值由 check-cpp-perf 显式启用。
     let (pok, pout) = run_cpp(port, "test_perf.cpp").await;

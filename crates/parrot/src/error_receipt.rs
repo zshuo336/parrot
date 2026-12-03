@@ -62,7 +62,12 @@ impl ActorReceipt {
             ActorError::ProcessMessageError(s) => ActorError::ProcessMessageError(s.clone()),
             ActorError::ReplyChannelError(s) => ActorError::ReplyChannelError(s.clone()),
             ActorError::Panic(s) => ActorError::Panic(s.clone()),
-            ActorError::Other(_) => ActorError::Other(anyhow::Error::new(ActorCause(self))),
+            ActorError::Other(error) => {
+                match error.downcast_ref::<parrot_api::errors::WireReplyError>() {
+                    Some(reply) => ActorError::Other(reply.clone().into()),
+                    None => ActorError::Other(anyhow::Error::new(ActorCause(self))),
+                }
+            }
         }
     }
 }
