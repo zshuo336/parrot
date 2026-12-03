@@ -106,6 +106,49 @@ enum Sender {
     Erlang,
 }
 
+async fn compile_erlang(dir: &Path, sources: &[&str]) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/erlang");
+    assert!(
+        Command::new("erlc")
+            .current_dir(source)
+            .args(["-Werror", "-o"])
+            .arg(dir)
+            .args(sources)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+}
+
+fn erlang_program(dir: &Path, module: &str, helper: &str) -> Command {
+    let exe = std::env::current_exe().unwrap();
+    let port = exe.parent().unwrap().parent().unwrap().join(helper);
+    let mut command = Command::new("erl");
+    command
+        .args(["-noshell", "-pa"])
+        .arg(dir)
+        .args(["-s", module, "run", "-extra"])
+        .arg(port)
+        .env("ERL_CRASH_DUMP", dir.join("crash.dump"));
+    command
+}
+
+async fn kill_port(pid_file: &Path) {
+    let pid: u32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    assert!(pid > 1);
+    assert!(
+        Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+}
+
 #[tokio::test]
 async fn cpp_outbox_replays_after_both_processes_exit() {
     outbox_recovery("cpp_outbox_replays_after_both_processes_exit", Sender::Cpp).await;
@@ -151,19 +194,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
         compile_cpp("test_durable_outbox.cpp", &binary).await;
     }
     if matches!(sender, Sender::Erlang) {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/erlang");
-        assert!(
-            Command::new("erlc")
-                .current_dir(source)
-                .args(["-Werror", "-o"])
-                .arg(dir)
-                .args(["parrot_outbox.erl", "tests/test_outbox_sender.erl"])
-                .kill_on_drop(true)
-                .status()
-                .await
-                .unwrap()
-                .success()
-        );
+        compile_erlang(dir, &["parrot_outbox.erl", "tests/test_outbox_sender.erl"]).await;
     }
 
     let creds =
@@ -184,21 +215,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
             Sender::Python => python_program("run_durable_outbox.py"),
             Sender::Cpp => cpp_program(&binary),
             Sender::Jvm => jvm_program("parrot.protocol.jvm.RustOutboxSender"),
-            Sender::Erlang => {
-                let mut cmd = Command::new("erl");
-                let port = executable
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("parrot-erl-outbox");
-                cmd.args(["-noshell", "-pa"])
-                    .arg(dir)
-                    .args(["-s", "test_outbox_sender", "run", "-extra"])
-                    .arg(port)
-                    .env("ERL_CRASH_DUMP", dir.join("crash.dump"));
-                cmd
-            }
+            Sender::Erlang => erlang_program(dir, "test_outbox_sender", "parrot-erl-outbox"),
         };
         command
             .arg(dir)
@@ -227,9 +244,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
                 wait_for_file(&mut client, &dir.join("pending")).await;
                 assert_eq!(server.wait().await.unwrap().code(), Some(86));
                 if matches!(sender, Sender::Erlang) {
-                    let pid: u32 = fs::read_to_string(dir.join("native-pid")).unwrap().parse().unwrap();
-                    assert!(pid > 1);
-                    assert!(Command::new("kill").arg("-KILL").arg(pid.to_string()).status().await.unwrap().success());
+                    kill_port(&dir.join("native-pid")).await;
                     wait_for_file(&mut client, &dir.join("port-gone")).await;
                 }
                 client.kill().await.unwrap();

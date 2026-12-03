@@ -185,12 +185,12 @@ test-app-host: build-jvm ## 应用配置、真实 JVM 组件及 CLI 业务链路
 	$(CARGO) test --locked -p parrot-app --features host --lib --test test_assemble_helper --test application_admission --test application_wiring --test application_lifecycle --test application_ref_disposal --test host_ref_disposal --test chaos_scenarios -- --include-ignored
 
 build-erl: ## 构建通用 Erlang 网关及组件宿主
-	cd $(ERL_DIR) && erlc parrot_gw.erl parrot_delivery.erl parrot_outbox.erl parrot_trace.erl parrot_component_runtime.erl parrot_tls_crl.erl parrot_tls_runtime.erl parrot_beam_snapshot.erl parrot_beam_guest.erl parrot_beam_host.erl
+	cd $(ERL_DIR) && erlc parrot_gw.erl parrot_delivery.erl parrot_outbox.erl parrot_inbox.erl parrot_trace.erl parrot_component_runtime.erl parrot_tls_crl.erl parrot_tls_runtime.erl parrot_beam_snapshot.erl parrot_beam_guest.erl parrot_beam_host.erl
 
 .PHONY: test-erl-durable
-test-erl-durable: ## Erlang transactional sender with real WAL and receiver crash recovery
-	$(CARGO) build --locked -p parrot-remote --bin parrot-erl-outbox
-	$(CARGO) test --locked -p parrot --test test_cpp_outbox erlang_outbox_replays_after_both_processes_exit -- --ignored --exact --nocapture
+test-erl-durable: ## Erlang transactional sender and receiver with real crash recovery
+	$(CARGO) build --locked -p parrot-remote --bin parrot-erl-outbox --bin parrot-erl-inbox
+	$(CARGO) test --locked -p parrot --test test_cpp_outbox erlang_ -- --ignored --nocapture
 
 .PHONY: test-erl-delivery
 test-erl-delivery: ## Erlang outbound mTLS completion, cancellation and timeout against a Rust actor

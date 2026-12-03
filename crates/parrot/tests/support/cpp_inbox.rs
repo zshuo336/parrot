@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    compile_cpp, cpp_program, jvm_program, lite_tls::tls_test_nodes, python_program, wait_for_file,
+    compile_cpp, compile_erlang, cpp_program, erlang_program, jvm_program, kill_port,
+    lite_tls::tls_test_nodes, python_program, wait_for_file,
 };
 use parrot_api::address::ActorRef;
 use parrot_remote::{
@@ -73,6 +74,7 @@ enum Receiver {
     Cpp,
     Python,
     Jvm,
+    Erlang { interrupt_transition: bool },
 }
 
 #[tokio::test]
@@ -91,12 +93,29 @@ async fn jvm_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
     inbox_recovery(Receiver::Jvm).await;
 }
 
+#[tokio::test]
+#[ignore = "requires OTP and the native inbox port; run make test-erl-durable"]
+async fn erlang_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
+    inbox_recovery(Receiver::Erlang { interrupt_transition: false }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires OTP and the native inbox port; run make test-erl-durable"]
+async fn erlang_inbox_replays_admitted_transition_during_open() {
+    inbox_recovery(Receiver::Erlang { interrupt_transition: true }).await;
+}
+
 async fn inbox_recovery(language: Receiver) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let binary = root.join("receiver");
     if matches!(language, Receiver::Cpp) {
         compile_cpp("test_durable_inbox.cpp", &binary).await;
+    }
+    let erlang = matches!(language, Receiver::Erlang { .. });
+    let interrupted = matches!(language, Receiver::Erlang { interrupt_transition: true });
+    if erlang {
+        compile_erlang(root, &["parrot_inbox.erl", "tests/test_inbox_receiver.erl"]).await;
     }
     let [receiver, trusted, guest]: [TlsConfig; 3] = tls_test_nodes(&[
         ("cpp.test", "cpp.test"),
@@ -120,6 +139,7 @@ async fn inbox_recovery(language: Receiver) {
             Receiver::Cpp => cpp_program(&binary),
             Receiver::Python => python_program("run_durable_inbox.py"),
             Receiver::Jvm => jvm_program("parrot.protocol.jvm.RustInboxReceiver"),
+            Receiver::Erlang { .. } => erlang_program(root, "test_inbox_receiver", "parrot-erl-inbox"),
         };
         command
             .arg(root)
@@ -129,7 +149,7 @@ async fn inbox_recovery(language: Receiver) {
             .unwrap()
     };
     tokio::time::timeout(Duration::from_secs(45), async {
-        let mut first = launch("commit");
+        let mut first = launch(if interrupted { "admit" } else { "commit" });
         wait_for_file(&mut first, &root.join("port")).await;
         let target = address(root);
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -148,12 +168,16 @@ async fn inbox_recovery(language: Receiver) {
         proxy_task.abort();
         assert!(proxy_task.await.unwrap_err().is_cancelled());
         fs::write(root.join("disconnected"), []).unwrap();
+        if erlang {
+            wait_for_file(&mut first, &root.join("crash-ready")).await;
+            kill_port(&root.join("crash-ready")).await;
+        }
         assert_eq!(first.wait().await.unwrap().code(), Some(86));
         assert_eq!(first_outbox.handle().status().last_acked, 0);
         first_outbox.close().await.unwrap();
         fs::remove_file(root.join("port")).unwrap();
 
-        let mut second = launch("recover");
+        let mut second = launch(if interrupted { "recover-admit" } else { "recover" });
         wait_for_file(&mut second, &root.join("port")).await;
         let target = address(root);
         let mut recovered = outbox(&wal, &trusted, target, "ledger").await;
@@ -162,7 +186,7 @@ async fn inbox_recovery(language: Receiver) {
         assert_eq!(handle.enqueue("counter:add", &[3]).await.unwrap(), 2);
         handle.wait_acked(2).await.unwrap();
         assert_eq!(handle.status().last_acked, 2);
-        if matches!(language, Receiver::Jvm) {
+        if matches!(language, Receiver::Jvm) || erlang {
             wait_for_file(&mut second, &root.join("checked-state")).await;
         }
         let guest = sender("guest.test", guest).await;
@@ -177,7 +201,7 @@ async fn inbox_recovery(language: Receiver) {
             rejected.close().await.unwrap();
         }
         recovered.close().await.unwrap();
-        if matches!(language, Receiver::Jvm) {
+        if matches!(language, Receiver::Jvm) || erlang {
             let mut closing = outbox(&root.join("closing"), &trusted, target, "closing").await;
             closing.handle().enqueue("counter:add", &[9]).await.unwrap();
             wait_for_file(&mut second, &root.join("closing-handler")).await;
@@ -191,7 +215,8 @@ async fn inbox_recovery(language: Receiver) {
         }
         trusted.shutdown().await.unwrap();
         assert!(launch("inspect").wait().await.unwrap().success());
-        let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm => "JVM" };
-        println!("{language}-INBOX PASS lost receipt at 7, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
+        let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm => "JVM", Receiver::Erlang { .. } => "ERLANG" };
+        let crash = if interrupted { "killed during callback at revision 0, recovered to 7 before reconnect" } else { "lost receipt at 7" };
+        println!("{language}-INBOX PASS {crash}, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
     }).await.expect("transactional receiver deadline");
 }
