@@ -72,6 +72,15 @@ fn cpp_program(binary: &Path) -> Command {
 
 #[tokio::test]
 async fn cpp_outbox_replays_after_both_processes_exit() {
+    outbox_recovery("cpp_outbox_replays_after_both_processes_exit", false).await;
+}
+
+#[tokio::test]
+async fn python_outbox_replays_after_both_processes_exit() {
+    outbox_recovery("python_outbox_replays_after_both_processes_exit", true).await;
+}
+
+async fn outbox_recovery(test_name: &str, python: bool) {
     const PEER: &str = "PARROT_CPP_OUTBOX_TEST_PEER";
     const CRASH: &str = "PARROT_CPP_OUTBOX_TEST_CRASH";
     if let Some(dir) = std::env::var_os(PEER) {
@@ -82,7 +91,9 @@ async fn cpp_outbox_replays_after_both_processes_exit() {
     let dir = directory.path();
     let executable = std::env::current_exe().unwrap();
     let binary = dir.join("client");
-    compile_cpp("test_durable_outbox.cpp", &binary).await;
+    if !python {
+        compile_cpp("test_durable_outbox.cpp", &binary).await;
+    }
 
     let creds =
         lite_tls::tls_test_nodes(&[("rust.test", "rust.test"), ("reader.test", "reader.test")]);
@@ -98,7 +109,22 @@ async fn cpp_outbox_replays_after_both_processes_exit() {
         fs::write(dir.join(name), data).unwrap();
     }
     let launch = |phase: &str, port: &str| {
-        cpp_program(&binary)
+        let mut command = if python {
+            let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python");
+            let library = executable.parent().unwrap().join(format!(
+                "{}parrot_cpp_tls{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ));
+            let mut cmd = Command::new("python3");
+            cmd.env("PYTHONPATH", &package)
+                .arg(package.join("tests/run_durable_outbox.py"))
+                .arg(library);
+            cmd
+        } else {
+            cpp_program(&binary)
+        };
+        command
             .arg(dir)
             .arg(port)
             .arg(phase)
@@ -109,9 +135,14 @@ async fn cpp_outbox_replays_after_both_processes_exit() {
     tokio::time::timeout(Duration::from_secs(45), async {
         for phase in ["commit", "recover"] {
             let mut command = Command::new(&executable);
-            command.args(["--exact","cpp_outbox_replays_after_both_processes_exit","--nocapture"])
-                .env(PEER,dir).env_remove(CRASH).kill_on_drop(true);
-            if phase == "commit" {command.env(CRASH,"1");}
+            command
+                .args(["--exact", test_name, "--nocapture"])
+                .env(PEER, dir)
+                .env_remove(CRASH)
+                .kill_on_drop(true);
+            if phase == "commit" {
+                command.env(CRASH, "1");
+            }
             let mut server = command.spawn().unwrap();
             wait_for_file(&mut server, &dir.join("port")).await;
             let port = fs::read_to_string(dir.join("port")).unwrap();
@@ -123,13 +154,14 @@ async fn cpp_outbox_replays_after_both_processes_exit() {
             } else {
                 assert!(client.wait().await.unwrap().success());
                 server.kill().await.unwrap();
-                assert!(launch("inspect",&port).wait().await.unwrap().success());
+                assert!(launch("inspect", &port).wait().await.unwrap().success());
             }
             fs::remove_file(dir.join("port")).unwrap();
         }
         let mut inbox = durable_counter::open(dir).await;
         assert_eq!(inbox.handle().snapshot().state.as_ref(), &[10], "duplicate or lost business effect");
         inbox.close().await.unwrap();
-        println!("CPP-OUTBOX PASS accepted 1/acked 0 at crash, automatic replay, persisted 2/2, business total 10");
-    }).await.expect("C++ durable process recovery deadline");
+        let client = if python { "PYTHON" } else { "CPP" };
+        println!("{client}-OUTBOX PASS accepted 1/acked 0 at crash, automatic replay, persisted 2/2, business total 10");
+    }).await.expect("durable outbox process recovery deadline");
 }
