@@ -9,6 +9,8 @@ use tokio::net::TcpListener;
 
 #[path = "completion.rs"]
 mod completion;
+#[path = "full_frames.rs"]
+mod full_frames;
 
 struct Pki {
     directory: tempfile::TempDir,
@@ -110,8 +112,12 @@ impl Pki {
     }
 
     fn gateway(&self) -> Command {
+        self.gateway_for(120)
+    }
+
+    fn gateway_for(&self, lifetime_seconds: u64) -> Command {
         let creds = self.issue("jvm-gw-1", "jvm-gw-1", None);
-        let mut cmd = gateway_command().unwrap();
+        let mut cmd = gateway_command(lifetime_seconds).unwrap();
         for (env, file, bytes) in [
             ("PARROT_TLS_CA", "ca.pem", creds.ca_pem),
             ("PARROT_TLS_CERT", "cert.pem", creds.cert_pem),
@@ -137,6 +143,23 @@ async fn session(
     name: &str,
     role: TopologyRole,
 ) -> R<RawClient<impl AsyncRead + AsyncWrite + Unpin>> {
+    session_with_hello(
+        port,
+        credentials,
+        HandshakeBody {
+            node_id: name.into(),
+            topology_role: role,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn session_with_hello(
+    port: u16,
+    credentials: &TlsConfig,
+    hello: HandshakeBody,
+) -> R<RawClient<impl AsyncRead + AsyncWrite + Unpin>> {
     let tcp = TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|e| e.to_string())?;
@@ -146,15 +169,7 @@ async fn session(
         .await
         .map_err(|e| e.to_string())?;
     verify_node_identity(stream.get_ref().1.peer_certificates().unwrap(), "jvm-gw-1").unwrap();
-    RawClient::handshake(
-        stream,
-        HandshakeBody {
-            node_id: name.into(),
-            topology_role: role,
-            ..Default::default()
-        },
-    )
-    .await
+    RawClient::handshake(stream, hello).await
 }
 
 fn assert_denied(frame: Frame) {

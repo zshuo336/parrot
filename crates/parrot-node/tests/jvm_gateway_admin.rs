@@ -30,7 +30,7 @@ type R<T> = Result<T, String>;
 #[path = "jvm_gateway/mtls.rs"]
 mod mtls;
 
-fn gateway_command() -> R<Command> {
+fn gateway_command(lifetime_seconds: u64) -> R<Command> {
     let cp = jvm_classpath()?;
     let mut command = Command::new("java");
     command
@@ -38,7 +38,7 @@ fn gateway_command() -> R<Command> {
         .arg(&cp)
         .arg("parrot.protocol.jvm.ParrotGatewayMain")
         .arg("0")
-        .arg("120")
+        .arg(lifetime_seconds.to_string())
         .stderr(Stdio::inherit());
     for (key, _) in
         std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("PARROT_"))
@@ -49,7 +49,7 @@ fn gateway_command() -> R<Command> {
 }
 
 async fn start_jvm() -> R<(u16, Child)> {
-    let mut command = gateway_command()?;
+    let mut command = gateway_command(120)?;
     let mut child = spawn_owned(&mut command)?;
     let port = wait_for_gateway(&mut child, Duration::from_secs(15)).await?;
     Ok((port, child))

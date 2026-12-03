@@ -3,7 +3,7 @@ package parrot.protocol.jvm
 
 import io.netty.channel.{ChannelHandlerContext, ChannelOutboundHandlerAdapter, ChannelPromise}
 import io.netty.channel.embedded.EmbeddedChannel
-import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit, TimeoutException}
 import org.scalatest.funsuite.AnyFunSuite
 
 class RegisteredDeliverySpec extends AnyFunSuite {
@@ -64,6 +64,49 @@ class RegisteredDeliverySpec extends AnyFunSuite {
       val next = client.send("/one", "bin:m", bytes, 5000)
       assert(!next.isDone && sent.payload.toVector == Vector[Byte](42))
       queuedWrite.setSuccess()
+    } finally channel.finishAndReleaseAll()
+  }
+
+  test("complete wire bytes stay reserved after flush and are reusable after each terminal outcome") {
+    val channel = new EmbeddedChannel()
+    try {
+      channel.attr(WireFrame.PeerFrameLimit).set(1024L)
+      channel.attr(WireFrame.TraceContextNegotiated).set(true)
+      // Prefix 4, fixed header 28, UTF-8 path 4, key 5, trace 25, payload 1.
+      val client = new RegisteredDelivery(channel, GatewayAskLimits(connectionRequests = 3), 67L)
+      client.activate()
+      val parent = CausalTrace.Parent("11" * 16, "22" * 8)
+      def send(size: Int = 1, timeout: Long = 5000) = CausalTrace.withParent(Some(parent)) {
+        client.send("/单", "bin:m", new Array[Byte](size), timeout)
+      }
+      def receipt(id: Long) =
+        Frame(1, FrameType.REPLY, 0, id, 0, 8, "", WireFrame.CompletionKey, Array.emptyByteArray)
+      rejected(send(2), ErrCode.Overloaded)
+      assert(channel.readOutbound[Frame]() == null)
+      val first = send()
+      val id = channel.readOutbound[Frame]().correlationId
+      rejected(send(), ErrCode.Overloaded)
+      assert(channel.readOutbound[Frame]() == null)
+      client.receive(receipt(id))
+      first.get(2, TimeUnit.SECONDS)
+      val failed = send()
+      val failedId = channel.readOutbound[Frame]().correlationId
+      client.receive(Frame(1, FrameType.REPLY_ERR, 0, failedId, 0, 8, "", "",
+        WireFrame.encodeErrPayload(ErrCode.Forbidden, "denied")))
+      rejected(failed, ErrCode.Forbidden)
+      val cancelled = send()
+      val cancelledId = channel.readOutbound[Frame]().correlationId
+      assert(cancelled.cancel(false))
+      val timed = send(timeout = 100)
+      val timedId = channel.readOutbound[Frame]().correlationId
+      assert(intercept[ExecutionException](timed.get(2, TimeUnit.SECONDS)).getCause.isInstanceOf[TimeoutException])
+      val pending = send()
+      assert(channel.readOutbound[Frame]() != null)
+      client.receive(receipt(cancelledId))
+      client.receive(receipt(timedId))
+      rejected(send(), ErrCode.Overloaded)
+      channel.close().sync()
+      rejected(pending, ErrCode.ConnectionLost)
     } finally channel.finishAndReleaseAll()
   }
 }

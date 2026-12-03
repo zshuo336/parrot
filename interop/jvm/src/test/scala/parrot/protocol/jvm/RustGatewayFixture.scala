@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 package parrot.protocol.jvm
 
 import akka.actor.typed.Behavior
@@ -27,6 +28,32 @@ final class RustTellStateFixture extends ComponentSpi {
       case _ => Behaviors.same
     }
     withValue(Array.emptyByteArray)
+  }
+}
+
+/** Loaded through admin-v2. Counters belong to the deployed actor instance. */
+final class RustFullFrameEcho extends ComponentSpi {
+  override def behavior(ctx: ComponentContext): Behavior[Any] = {
+    import java.nio.{ByteBuffer, ByteOrder}
+    val rounds = new Array[Int](8)
+    Behaviors.receiveMessage {
+      case BridgeAsk("bin:full", bytes, reply) =>
+        val round = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt
+        val lane = bytes(4).toInt
+        if (lane < 0 || lane >= rounds.length || round != rounds(lane))
+          reply ! BridgeReplyErr(WireFrame.ErrCode.CodecError, "unexpected lane or round")
+        else {
+          rounds(lane) += 1
+          reply ! BridgeReplyOk("bin:full", bytes)
+        }
+        Behaviors.same
+      case BridgeAsk("bin:counts", _, reply) =>
+        val counts = ByteBuffer.allocate(4 * rounds.length).order(ByteOrder.LITTLE_ENDIAN)
+        rounds.foreach(counts.putInt)
+        reply ! BridgeReplyOk("bin:counts", counts.array())
+        Behaviors.same
+      case _ => Behaviors.unhandled
+    }
   }
 }
 

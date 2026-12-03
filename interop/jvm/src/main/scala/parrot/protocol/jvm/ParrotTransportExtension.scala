@@ -75,7 +75,7 @@ final class ParrotTransportExtension(
     group
   }
 
-  private def pipeline(ch: SocketChannel, target: Option[(String, Int)]): Unit = {
+  private def pipeline(ch: SocketChannel, target: Option[(String, Int)], receiptByteLimit: Long = Long.MaxValue): Unit = {
     channels.add(ch)
     currentTls.foreach(_.install(ch, target))
     ch.pipeline()
@@ -84,7 +84,7 @@ final class ParrotTransportExtension(
       .addLast(new WireEncoder())
       .addLast(if (target.isDefined) {
         val handler = new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
-        val sender = new RegisteredDelivery(ch, askLimits)
+        val sender = new RegisteredDelivery(ch, askLimits, receiptByteLimit)
         handler.enableOutbound(sender)
         outbound = sender
         handler
@@ -167,7 +167,11 @@ final class ParrotTransportExtension(
 
   /** One owned reconnect chain. Only closeFuture schedules the next attempt,
     * including a failed connect; retries reset only after a valid Wire handshake. */
-  def registerTo(parrotHost: String, parrotPort: Int): Unit = synchronized {
+  def registerTo(parrotHost: String, parrotPort: Int): Unit =
+    registerTo(parrotHost, parrotPort, Long.MaxValue)
+
+  def registerTo(parrotHost: String, parrotPort: Int, maxPendingReceiptBytes: Long): Unit = synchronized {
+    require(maxPendingReceiptBytes > 0, "pending receipt byte limit must be positive")
     require(parrotHost.nonEmpty && parrotPort > 0 && parrotPort <= 65535, "invalid registration address")
     tls.foreach(_.checkLocalUsage(outbound = true))
     val owner = startGroup()
@@ -179,7 +183,7 @@ final class ParrotTransportExtension(
         .channel(classOf[io.netty.channel.socket.nio.NioSocketChannel])
         .option(io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS, Integer.valueOf(10000))
         .handler(new ChannelInitializer[SocketChannel] {
-          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, Some((parrotHost, parrotPort)))
+          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, Some((parrotHost, parrotPort)), maxPendingReceiptBytes)
         }).connect(parrotHost, parrotPort)
       channels.add(connection.channel())
       connection.channel().closeFuture().addListener { (_: io.netty.channel.ChannelFuture) =>

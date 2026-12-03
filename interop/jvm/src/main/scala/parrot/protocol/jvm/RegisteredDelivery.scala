@@ -9,10 +9,18 @@ import scala.util.control.NonFatal
 final class DeliveryException(val code: Int, detail: String) extends RuntimeException(detail)
 
 /** Callback IDs and queued writes belong to exactly one registered socket. */
-private[jvm] final class RegisteredDelivery(channel: Channel, limits: GatewayAskLimits) {
+private[jvm] final class RegisteredDelivery(channel: Channel, limits: GatewayAskLimits,
+                                             receiptByteLimit: Long = Long.MaxValue) {
   import WireFrame.{ErrCode, Frame, FrameType}
 
-  private val pending = mutable.LongMap.empty[CompletableFuture[Void]]
+  private final class Pending(val future: CompletableFuture[Void], val weight: Long)
+  private val pending = mutable.LongMap.empty[Pending]
+  private var receiptBytes = 0L
+  private def releaseReceipt(id: Long): Option[Pending] = {
+    val call = pending.remove(id)
+    call.foreach(p => receiptBytes -= p.weight)
+    call
+  }
   private var lastId = 0L
   private var writes = 0
   private var writeBytes = 0L
@@ -23,8 +31,9 @@ private[jvm] final class RegisteredDelivery(channel: Channel, limits: GatewayAsk
   channel.closeFuture().addListener { (_: ChannelFuture) =>
     val abandoned = synchronized {
       negotiated = false
-      val calls = pending.values.toVector
+      val calls = pending.valuesIterator.map(_.future).toVector
       pending.clear()
+      receiptBytes = 0
       calls
     }
     abandoned.foreach(_.completeExceptionally(new DeliveryException(ErrCode.ConnectionLost, "registered connection closed")))
@@ -44,18 +53,22 @@ private[jvm] final class RegisteredDelivery(channel: Channel, limits: GatewayAsk
       if (!ready) return CompletableFuture.failedFuture(new DeliveryException(ErrCode.ConnectionLost, "registration not ready"))
       require(body <= channel.attr(WireFrame.PeerFrameLimit).get().longValue(), "delivery exceeds negotiated limit")
       // get() may observe a terminal future just before its cleanup callback runs.
-      if (pending.size >= limits.connectionRequests) pending.filterInPlace((_, call) => !call.isDone)
+      if (pending.size >= limits.connectionRequests || weight > receiptByteLimit - receiptBytes)
+        pending.iterator.collect { case (id, p) if p.future.isDone => id }.toVector.foreach(releaseReceipt)
+      if (weight > receiptByteLimit - receiptBytes)
+        return CompletableFuture.failedFuture(new DeliveryException(ErrCode.Overloaded, "pending delivery byte limit"))
       if (pending.size >= limits.connectionRequests || writes >= limits.connectionRequests ||
           weight > limits.connectionBytes - writeBytes)
         return CompletableFuture.failedFuture(new DeliveryException(ErrCode.Overloaded, "outbound delivery capacity exhausted"))
       require(lastId < Long.MaxValue, "delivery correlation IDs exhausted")
       lastId += 1
-      pending.update(lastId, result)
+      pending.update(lastId, new Pending(result, weight))
+      receiptBytes += weight
       writes += 1
       writeBytes += weight
       lastId
     }
-    result.whenComplete { (_: Void, _: Throwable) => synchronized { pending.remove(cid); () } }
+    result.whenComplete { (_: Void, _: Throwable) => synchronized { releaseReceipt(cid); () } }
     result.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
     def writeFinished(): Unit = synchronized { writes -= 1; writeBytes -= weight }
     try {
@@ -83,8 +96,8 @@ private[jvm] final class RegisteredDelivery(channel: Channel, limits: GatewayAsk
     }
     val call = synchronized {
       require(frame.correlationId <= lastId, "unknown delivery correlation")
-      pending.remove(frame.correlationId)
+      releaseReceipt(frame.correlationId)
     }
-    call.foreach { f => error.fold(f.complete(null))(f.completeExceptionally) }
+    call.foreach { p => error.fold(p.future.complete(null))(p.future.completeExceptionally) }
   }
 }
