@@ -11,9 +11,9 @@ use parrot_remote::{
     handshake::TopologyRole,
     tls::TlsConfig,
 };
-mod gateway_mtls;
 #[path = "gateway_mtls/erlang_completion.rs"]
 mod completion;
+mod gateway_mtls;
 use std::{
     io::{BufRead, BufReader},
     path::Path,

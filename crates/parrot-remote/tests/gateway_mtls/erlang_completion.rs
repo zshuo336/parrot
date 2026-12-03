@@ -59,7 +59,10 @@ async fn rust_waits_for_deployed_erlang_handler() {
             .remote_ref("parrot://erlang.test/user/other")
             .unwrap();
         let wait = Duration::from_secs(8);
-        for (target, n, reason) in [(&forbidden, 50, "actor_access_denied"), (&actor, 0, "zero_rejected")] {
+        for (target, n, reason) in [
+            (&forbidden, 50, "actor_access_denied"),
+            (&actor, 0, "zero_rejected"),
+        ] {
             let err = target
                 .deliver_with_ack(Box::new(Add(n)), wait)
                 .await

@@ -96,13 +96,19 @@ async fn jvm_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
 #[tokio::test]
 #[ignore = "requires OTP and the native inbox port; run make test-erl-durable"]
 async fn erlang_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
-    inbox_recovery(Receiver::Erlang { interrupt_transition: false }).await;
+    inbox_recovery(Receiver::Erlang {
+        interrupt_transition: false,
+    })
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "requires OTP and the native inbox port; run make test-erl-durable"]
 async fn erlang_inbox_replays_admitted_transition_during_open() {
-    inbox_recovery(Receiver::Erlang { interrupt_transition: true }).await;
+    inbox_recovery(Receiver::Erlang {
+        interrupt_transition: true,
+    })
+    .await;
 }
 
 async fn inbox_recovery(language: Receiver) {
@@ -113,7 +119,12 @@ async fn inbox_recovery(language: Receiver) {
         compile_cpp("test_durable_inbox.cpp", &binary).await;
     }
     let erlang = matches!(language, Receiver::Erlang { .. });
-    let interrupted = matches!(language, Receiver::Erlang { interrupt_transition: true });
+    let interrupted = matches!(
+        language,
+        Receiver::Erlang {
+            interrupt_transition: true
+        }
+    );
     if erlang {
         compile_erlang(root, &["parrot_inbox.erl", "tests/test_inbox_receiver.erl"]).await;
     }
@@ -139,7 +150,9 @@ async fn inbox_recovery(language: Receiver) {
             Receiver::Cpp => cpp_program(&binary),
             Receiver::Python => python_program("run_durable_inbox.py"),
             Receiver::Jvm => jvm_program("parrot.protocol.jvm.RustInboxReceiver"),
-            Receiver::Erlang { .. } => erlang_program(root, "test_inbox_receiver", "parrot-erl-inbox"),
+            Receiver::Erlang { .. } => {
+                erlang_program(root, "test_inbox_receiver", "parrot-erl-inbox")
+            }
         };
         command
             .arg(root)
