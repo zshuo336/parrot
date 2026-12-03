@@ -10,9 +10,12 @@ use std::{collections::BTreeMap, ffi::OsString, io::Read};
 const USAGE: &str =
     "parrot-app inspect-mirror-target --directory <target-directory> --scope <json-file> [--source-directory <source-directory>]";
 
-pub(super) async fn compact(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
-    let usage =
-        "parrot-app compact-mirror-path --directory <source-directory> --node <source-node>";
+pub(super) async fn compact(
+    mut args: impl Iterator<Item = OsString>,
+    mode: Mode,
+) -> Result<(), Error> {
+    use parrot_remote::mirror_control::{path_journal, path_target, target_journal};
+    let usage = "mirror compaction requires --directory <receipt-directory> --node <owner-node>";
     let (mut directory, mut node) = (None, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -27,8 +30,11 @@ pub(super) async fn compact(mut args: impl Iterator<Item = OsString>) -> Result<
     }
     let directory = directory.ok_or(usage)?;
     let node = node.ok_or(usage)?;
-    let report = tokio::task::spawn_blocking(move || {
-        parrot_remote::mirror_control::path_journal::compact(&directory, &node)
+    let report = tokio::task::spawn_blocking(move || match mode {
+        Mode::Path => path_journal::compact(&directory, &node),
+        Mode::PathTarget => path_target::compact(&directory, &node),
+        Mode::Target => target_journal::compact_target(&directory, &node),
+        Mode::Dispatch => target_journal::compact_dispatch(&directory, &node),
     })
     .await??;
     println!("{}", serde_json::to_string(&report)?);

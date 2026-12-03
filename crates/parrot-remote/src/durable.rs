@@ -560,6 +560,9 @@ impl Wal {
         key: &str,
         payload_len: usize,
     ) -> Result<usize, String> {
+        if payload_len > self.limits.max_record_bytes {
+            return Err("receipt payload exceeds record budget".into());
+        }
         if count >= self.limits.max_pending_records {
             return Err("mirror path logical count budget exceeded".into());
         }
@@ -626,15 +629,6 @@ impl Wal {
             after += size;
         }
         Ok((replaced, before, after))
-    }
-    /// A receipt journal validates its own sequence against physical append order.
-    pub(crate) fn records_in_append_order(&self) -> Result<Vec<WalRecord>, String> {
-        Ok(self
-            .state()?
-            .pending
-            .iter()
-            .map(|r| r.record.clone())
-            .collect())
     }
 }
 fn reserve_watermark(

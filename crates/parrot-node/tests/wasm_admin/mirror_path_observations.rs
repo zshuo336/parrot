@@ -293,6 +293,19 @@ async fn exercise(colocated: bool, exit: Exit, previous: Option<(&std::path::Pat
         let joint = inspect(&target_dir, &file, true, Some(&receipt_dir))
             .await
             .unwrap();
+        super::mirror_target_journal::compact_twice(
+            "compact-mirror-path-target",
+            &target_dir,
+            TARGET,
+            "mirror-path-target-v1",
+        )
+        .await;
+        assert_eq!(
+            inspect(&target_dir, &file, true, Some(&receipt_dir))
+                .await
+                .unwrap(),
+            joint
+        );
         let id = groups.keys().next().unwrap();
         assert_eq!(joint["source"], report["groups"]);
         let target = &joint["target"][id];

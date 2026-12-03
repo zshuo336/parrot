@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Receipts for generation-bound mirror copies on the target node.
+use super::receipt_packing::{Format, Usage};
 use super::{MirrorSessionId, MirrorTarget};
 use crate::durable::{Wal, WalRecord};
 use serde::{Deserialize, Serialize};
@@ -121,7 +122,7 @@ pub(crate) struct TargetJournal {
     node: String,
     wal: Wal,
     index: Mutex<BTreeMap<Scope, TargetInspection>>,
-    writer: Arc<tokio::sync::Mutex<()>>,
+    writer: Arc<tokio::sync::Mutex<Usage>>,
 }
 
 impl TargetJournal {
@@ -135,15 +136,14 @@ impl TargetJournal {
         let (directory, record_key, path) = side.format();
         let wal = super::receipts::open_child(parent, directory, create)?;
         let mut index = BTreeMap::<Scope, TargetInspection>::new();
-        for (seq, r) in (1u64..).zip(wal.records_in_append_order()?) {
+        let usage = Format {
+            key: record_key,
+            path,
+        }
+        .replay(&wal, node, |payload| {
             let (scope, change): (Scope, Change) =
-                serde_json::from_slice(&r.payload).map_err(|e| e.to_string())?;
-            if r.type_key != record_key
-                || r.path != path
-                || r.endpoint != node
-                || r.sender != node
-                || r.seq != seq
-                || side.owner(&scope) != node
+                serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+            if side.owner(&scope) != node
                 || (side == Side::Source && !matches!(change, Change::Begin { .. }))
                 || scope.slot.sequence == 0
             {
@@ -153,14 +153,15 @@ impl TargetJournal {
             let info = index.entry(scope).or_default();
             info.check(&change)?;
             info.apply(change);
-        }
+            Ok(())
+        })?;
         wal.sync()?;
         Ok(Self {
             side,
             node: node.into(),
             wal,
             index: Mutex::new(index),
-            writer: Default::default(),
+            writer: Arc::new(tokio::sync::Mutex::new(usage)),
         })
     }
 
@@ -175,7 +176,7 @@ impl TargetJournal {
         let guard = self.writer.clone().lock_owned().await;
         let journal = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let mut usage = guard;
             if journal.side.owner(&scope) != journal.node
                 || (journal.side == Side::Source && !matches!(change, Change::Begin { .. }))
             {
@@ -192,20 +193,18 @@ impl TargetJournal {
             }
             let bytes = serde_json::to_vec(&(&scope, &change)).map_err(|e| e.to_string())?;
             let (_, record_key, path) = journal.side.format();
-            journal.wal.append(WalRecord {
+            let record = WalRecord {
                 endpoint: journal.node.clone(),
                 sender: journal.node.clone(),
                 path: path.into(),
-                // No records are ACKed in this dedicated WAL. The writer guard
-                // serializes the length read with append and sync.
-                seq: u64::try_from(journal.wal.pending_len()?)
-                    .ok()
-                    .and_then(|n| n.checked_add(1))
-                    .ok_or("target journal sequence exhausted")?,
+                seq: usage.next_sequence(),
                 type_key: record_key.into(),
                 payload: bytes.into(),
-            })?;
+            };
+            let next = usage.reserve(&journal.wal, &record, record_key, record.payload.len())?;
+            journal.wal.append(record)?;
             journal.wal.sync()?;
+            *usage = next;
             journal
                 .index
                 .lock()
@@ -247,6 +246,29 @@ impl TargetJournal {
     pub(crate) async fn retire(self: &Arc<Self>, scope: Scope) -> Result<(), String> {
         self.record(scope, Change::Retire).await
     }
+}
+
+fn compact_for(
+    parent: &Path,
+    node: &str,
+    side: Side,
+) -> Result<super::path_journal::Compaction, String> {
+    parrot_config::endpoint::validate_node_id(node).map_err(|e| e.to_string())?;
+    let journal = TargetJournal::open_for(node, parent, false, side)?;
+    let (_, key, path) = side.format();
+    Format { key, path }.compact(journal.wal)
+}
+pub fn compact_target(
+    parent: &Path,
+    node: &str,
+) -> Result<super::path_journal::Compaction, String> {
+    compact_for(parent, node, Side::Target)
+}
+pub fn compact_dispatch(
+    parent: &Path,
+    node: &str,
+) -> Result<super::path_journal::Compaction, String> {
+    compact_for(parent, node, Side::Source)
 }
 
 #[derive(Serialize)]

@@ -12,6 +12,54 @@ use parrot_remote::{
 use sha2::{Digest, Sha256};
 use std::fs;
 
+pub(super) async fn compact_twice(command: &str, dir: &std::path::Path, node: &str, subdir: &str) {
+    let size = || {
+        fs::read_dir(dir.join(subdir))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|f| f.path().extension().is_some_and(|e| e == "log"))
+            .map(|f| f.metadata().unwrap().len())
+            .sum::<u64>()
+    };
+    let before = size();
+    let mut after = before;
+    for pass in 0..2 {
+        let args: Vec<std::ffi::OsString> = vec![
+            command.into(),
+            "--directory".into(),
+            dir.into(),
+            "--node".into(),
+            node.into(),
+        ];
+        if let Some(bin) = std::env::var_os("PARROT_TEST_RECEIPT_COMPACT_CLI") {
+            let out = tokio::process::Command::new(bin)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["bytes_before"], after);
+            assert_eq!(report["bytes_after"], size());
+            assert_eq!(report["segments_replaced"], if pass == 0 { 1 } else { 0 });
+        } else {
+            parrot_app::cli::execute(args).await.unwrap();
+        }
+        let current = size();
+        if pass == 0 {
+            assert!(current < before);
+        } else {
+            assert_eq!(current, after);
+        }
+        after = current;
+    }
+    eprintln!("{command} {node} segment_bytes={before}->{after}");
+}
+
 #[tokio::test]
 async fn retired_target_restarts_with_exact_mailbox_receipt() {
     if let Some(root) = std::env::var_os("PARROT_TEST_TARGET_INSPECTION") {
@@ -160,6 +208,29 @@ async fn exercise(retire: bool) {
     assert!(!source.wait().await.unwrap().success());
     let ledger = fs::read_to_string(dir.join("ledger")).unwrap();
     assert_eq!(ledger, if retire { "7\n7\n41\n" } else { "7\n7\n" });
+    use parrot_remote::mirror_control::target_journal::{inspect_dispatch, inspect_target};
+    let observed = || {
+        serde_json::json!([
+            inspect_dispatch(&source_dir, slot, bound.clone()).unwrap(),
+            inspect_target(&dir.join("receipts"), TARGET, slot, bound.clone()).unwrap(),
+        ])
+    };
+    let original = observed();
+    compact_twice(
+        "compact-mirror-dispatch",
+        &source_dir,
+        SOURCE,
+        "mirror-dispatch-v1",
+    )
+    .await;
+    compact_twice(
+        "compact-mirror-target",
+        &dir.join("receipts"),
+        TARGET,
+        "mirror-target-v1",
+    )
+    .await;
+    assert_eq!(observed(), original);
     fs::remove_file(dir.join("ready")).unwrap();
     let (mut replacement, addr) = start_ledger_node(dir).await;
     client.connect(&addr).await.unwrap();

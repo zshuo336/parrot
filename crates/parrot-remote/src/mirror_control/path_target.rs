@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Target observations, written before delivery, after admission and after drain.
+use super::receipt_packing::{Format, Usage};
 use super::{path_journal::PathScope, MirrorSessionId};
 use crate::durable::{Wal, WalRecord};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -15,6 +16,10 @@ use uuid::Uuid;
 const DIRECTORY: &str = "mirror-path-target-v1";
 const KEY: &str = "parrot:mirror-path-target#v1";
 const PATH: &str = "/mirror-path-target";
+const FORMAT: Format = Format {
+    key: KEY,
+    path: PATH,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Identity {
@@ -138,32 +143,26 @@ fn target_node(scope: &PathScope) -> &str {
 pub(crate) struct Journal {
     node: String,
     wal: Wal,
-    index: Mutex<Option<Index>>,
+    index: Mutex<Option<(Index, Usage)>>,
 }
 impl Journal {
     pub(crate) fn open(node: &str, directory: &Path, create: bool) -> Result<Self, String> {
         let wal = super::receipts::open_child(directory, DIRECTORY, create)?;
         let mut index = Index::new();
-        for (seq, r) in (1u64..).zip(wal.records_in_append_order()?) {
+        let usage = FORMAT.replay(&wal, node, |payload| {
             let (id, cid, change): (Identity, u64, Change) =
-                serde_json::from_slice(&r.payload).map_err(|e| e.to_string())?;
+                serde_json::from_slice(payload).map_err(|e| e.to_string())?;
             id.scope.validate()?;
-            if r.seq != seq
-                || r.type_key != KEY
-                || r.path != PATH
-                || r.endpoint != node
-                || r.sender != node
-                || target_node(&id.scope) != node
-            {
+            if target_node(&id.scope) != node {
                 return Err("invalid target path journal".into());
             }
-            apply(&mut index, id, cid, change)?;
-        }
+            apply(&mut index, id, cid, change)
+        })?;
         wal.sync()?;
         Ok(Self {
             node: node.into(),
             wal,
-            index: Mutex::new(Some(index)),
+            index: Mutex::new(Some((index, usage))),
         })
     }
     async fn record(
@@ -179,32 +178,25 @@ impl Journal {
         tokio::task::spawn_blocking(move || {
             let mut state = log.index.lock().unwrap();
             let bytes = serde_json::to_vec(&(&id, cid, &change)).map_err(|e| e.to_string())?;
-            let seq = u64::try_from(log.wal.pending_len()?)
-                .ok()
-                .and_then(|n| n.checked_add(1))
-                .ok_or("target path journal exhausted")?;
-            apply(
-                state
-                    .as_mut()
-                    .ok_or("target path journal requires recovery")?,
-                id,
-                cid,
-                change,
-            )?;
-            let result = log
-                .wal
-                .append(WalRecord {
-                    endpoint: log.node.clone(),
-                    sender: log.node.clone(),
-                    path: PATH.into(),
-                    type_key: KEY.into(),
-                    seq,
-                    payload: bytes.into(),
-                })
-                .and_then(|_| log.wal.sync());
+            let (index, usage) = state
+                .as_mut()
+                .ok_or("target path journal requires recovery")?;
+            let record = WalRecord {
+                endpoint: log.node.clone(),
+                sender: log.node.clone(),
+                path: PATH.into(),
+                type_key: KEY.into(),
+                seq: usage.next_sequence(),
+                payload: bytes.into(),
+            };
+            let next = usage.reserve(&log.wal, &record, KEY, record.payload.len())?;
+            apply(index, id, cid, change)?;
+            let result = log.wal.append(record).and_then(|_| log.wal.sync());
             // After an uncertain write, only disk replay may establish the next state.
             if result.is_err() {
                 *state = None;
+            } else {
+                *usage = next;
             }
             result
         })
@@ -241,10 +233,16 @@ impl Journal {
     }
 }
 
+pub fn compact(directory: &Path, node: &str) -> Result<super::path_journal::Compaction, String> {
+    parrot_config::endpoint::validate_node_id(node).map_err(|e| e.to_string())?;
+    let journal = Journal::open(node, directory, false)?;
+    FORMAT.compact(journal.wal)
+}
+
 pub fn inspect(directory: &Path, scope: &PathScope) -> Result<BTreeMap<Uuid, Deliveries>, String> {
     scope.validate()?;
     let log = Journal::open(target_node(scope), directory, false)?;
-    let index = log
+    let (index, _) = log
         .index
         .into_inner()
         .unwrap()

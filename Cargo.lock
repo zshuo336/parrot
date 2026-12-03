@@ -2190,6 +2190,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "cu-bincode",
+ "flate2",
  "futures",
  "hex",
  "inventory",
