@@ -72,30 +72,50 @@ fn cpp_program(binary: &Path) -> Command {
 
 fn python_program(script: &str) -> Command {
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/python");
-    let library = std::env::current_exe().unwrap().with_file_name(format!(
-        "{}parrot_cpp_tls{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    ));
     let mut command = Command::new("python3");
     command
         .env("PYTHONPATH", &package)
         .arg(package.join("tests").join(script))
-        .arg(library);
+        .arg(native_library());
     command
+}
+
+fn native_library() -> std::path::PathBuf {
+    std::env::current_exe().unwrap().with_file_name(format!(
+        "{}parrot_cpp_tls{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum Sender {
+    Cpp,
+    Python,
+    Jvm,
 }
 
 #[tokio::test]
 async fn cpp_outbox_replays_after_both_processes_exit() {
-    outbox_recovery("cpp_outbox_replays_after_both_processes_exit", false).await;
+    outbox_recovery("cpp_outbox_replays_after_both_processes_exit", Sender::Cpp).await;
 }
 
 #[tokio::test]
 async fn python_outbox_replays_after_both_processes_exit() {
-    outbox_recovery("python_outbox_replays_after_both_processes_exit", true).await;
+    outbox_recovery(
+        "python_outbox_replays_after_both_processes_exit",
+        Sender::Python,
+    )
+    .await;
 }
 
-async fn outbox_recovery(test_name: &str, python: bool) {
+#[tokio::test]
+#[ignore = "requires built JVM gateway; run make test-jvm-durable"]
+async fn jvm_outbox_replays_after_both_processes_exit() {
+    outbox_recovery("jvm_outbox_replays_after_both_processes_exit", Sender::Jvm).await;
+}
+
+async fn outbox_recovery(test_name: &str, sender: Sender) {
     const PEER: &str = "PARROT_CPP_OUTBOX_TEST_PEER";
     const CRASH: &str = "PARROT_CPP_OUTBOX_TEST_CRASH";
     if let Some(dir) = std::env::var_os(PEER) {
@@ -106,7 +126,7 @@ async fn outbox_recovery(test_name: &str, python: bool) {
     let dir = directory.path();
     let executable = std::env::current_exe().unwrap();
     let binary = dir.join("client");
-    if !python {
+    if matches!(sender, Sender::Cpp) {
         compile_cpp("test_durable_outbox.cpp", &binary).await;
     }
 
@@ -124,10 +144,17 @@ async fn outbox_recovery(test_name: &str, python: bool) {
         fs::write(dir.join(name), data).unwrap();
     }
     let launch = |phase: &str, port: &str| {
-        let mut command = if python {
-            python_program("run_durable_outbox.py")
-        } else {
-            cpp_program(&binary)
+        let mut command = match sender {
+            Sender::Python => python_program("run_durable_outbox.py"),
+            Sender::Cpp => cpp_program(&binary),
+            Sender::Jvm => {
+                let mut cmd = Command::new("java");
+                cmd.arg("-cp")
+                    .arg(std::env::var_os("PARROT_JVM_CP").expect("JVM test classpath"))
+                    .arg("parrot.protocol.jvm.RustOutboxSender")
+                    .arg(native_library());
+                cmd
+            }
         };
         command
             .arg(dir)
@@ -141,7 +168,7 @@ async fn outbox_recovery(test_name: &str, python: bool) {
         for phase in ["commit", "recover"] {
             let mut command = Command::new(&executable);
             command
-                .args(["--exact", test_name, "--nocapture"])
+                .args(["--include-ignored", "--exact", test_name, "--nocapture"])
                 .env(PEER, dir)
                 .env_remove(CRASH)
                 .kill_on_drop(true);
@@ -166,7 +193,7 @@ async fn outbox_recovery(test_name: &str, python: bool) {
         let mut inbox = durable_counter::open(dir).await;
         assert_eq!(inbox.handle().snapshot().state.as_ref(), &[10], "duplicate or lost business effect");
         inbox.close().await.unwrap();
-        let client = if python { "PYTHON" } else { "CPP" };
+        let client = match sender { Sender::Python => "PYTHON", Sender::Cpp => "CPP", Sender::Jvm => "JVM" };
         println!("{client}-OUTBOX PASS accepted 1/acked 0 at crash, automatic replay, persisted 2/2, business total 10");
     }).await.expect("durable outbox process recovery deadline");
 }
