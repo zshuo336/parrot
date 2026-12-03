@@ -143,6 +143,10 @@ impl NodeSettings {
         };
         for (key, field) in [
             ("PARROT_NODE_ID", &mut cfg.remote.node.node_id),
+            (
+                "PARROT_MIRROR_RECEIPT_DIR",
+                &mut cfg.remote.node.mirror_receipt_dir,
+            ),
             ("PARROT_BIND", &mut cfg.remote.node.bind),
             ("PARROT_SCHEME", &mut cfg.remote.node.scheme),
             ("PARROT_TOPOLOGY_ROLE", &mut cfg.remote.node.topology_role),

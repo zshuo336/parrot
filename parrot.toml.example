@@ -61,6 +61,9 @@
 #scheme = "tcp"
 # 节点唯一 id（多节点拓扑必填）
 #node_id = "spoke-a"
+# 源节点镜像回执。启用时请预建节点独占的本地持久目录，重启时复用。
+# 成功回执在源端工作线程退出并同步写盘后返回；未取得完成证明的投递继续待核对。
+#mirror_receipt_dir = "/var/lib/parrot/mirror-receipts"
 # 监听地址 host:port
 #bind = "0.0.0.0:9801"
 # 拓扑角色 normal|hub|border|directory（默认 normal）

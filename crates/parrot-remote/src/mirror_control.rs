@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+mod receipts;
 pub(crate) mod target;
 pub use target::MirrorTarget;
 
@@ -299,10 +300,12 @@ struct State {
 pub(crate) struct MirrorControlStore {
     incarnation: [u8; 16],
     state: Mutex<State>,
+    receipts: Option<Arc<receipts::ReceiptLog>>,
 }
 impl MirrorControlStore {
     pub(crate) fn new() -> Self {
         Self {
+            receipts: None,
             incarnation: *uuid::Uuid::new_v4().as_bytes(),
             state: Mutex::new(State {
                 open: true,
@@ -311,6 +314,14 @@ impl MirrorControlStore {
                 retired_empty: BTreeMap::new(),
             }),
         }
+    }
+    pub(crate) fn open_receipts(
+        &mut self,
+        node: &str,
+        directory: &std::path::Path,
+    ) -> Result<(), String> {
+        self.receipts = Some(Arc::new(receipts::ReceiptLog::open(node, directory)?));
+        Ok(())
     }
     fn snapshot(&self, sequence: u64, value: &Session) -> MirrorControlReply {
         let phase = if value.closing {
@@ -368,7 +379,44 @@ impl MirrorControlStore {
         registry: &WireMirrorRegistry,
         command: MirrorControl,
     ) -> Result<MirrorControlReply, String> {
-        crate::transport::notify_safely(self.execute_inner(registry, command)).await
+        crate::transport::notify_safely(async {
+            let Some(log) = &self.receipts else {
+                return self.execute_inner(registry, command).await;
+            };
+            command.validate()?;
+            let Some(key) = receipts::Key::for_command(&command)? else {
+                return self.execute_inner(registry, command).await;
+            };
+            if let Some(reply) = log.lookup(&key) {
+                return Ok(reply);
+            }
+            let reply = self.execute_inner(registry, command).await?;
+            if let MirrorControlReply::LegacyAdmissions { session, .. } = &reply {
+                // Confirm sealed this session. Join its exact source groups
+                // before publishing evidence that can also survive a missing
+                // Close request. Keep the live slot until explicit Close.
+                let groups: Vec<_> = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get(&session.sequence)
+                    .map(|s| s.group.iter().chain(&s.retiring).cloned().collect())
+                    .unwrap_or_default();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    for group in groups {
+                        group.close().await;
+                    }
+                })
+                .await
+                .map_err(|_| "mirror source workers still retiring")?;
+            }
+            if !matches!(reply, MirrorControlReply::Session { .. }) {
+                log.record(key, &reply).await?;
+            }
+            Ok(reply)
+        })
+        .await
     }
     async fn execute_inner(
         &self,

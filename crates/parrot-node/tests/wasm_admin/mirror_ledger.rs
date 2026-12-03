@@ -91,6 +91,9 @@ parrot_api::message::inventory::submit! {
 async fn ledger_node(dir: PathBuf) {
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(dir.join("target.toml").into_os_string()),
+        "PARROT_MIRROR_RECEIPT_DIR" if dir.join("receipts").is_dir() => {
+            Some(dir.join("receipts").into_os_string())
+        }
         "PARROT_ACTORS" => Some("".into()),
         _ => None,
     })

@@ -197,6 +197,8 @@ impl RemoteSecuritySection {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RemoteNodeSection {
+    /// Dedicated local directory for durable source mirror retirement evidence.
+    pub mirror_receipt_dir: Option<String>,
     pub node_id: Option<String>,
     pub bind: Option<String>,
     pub topology_role: Option<String>,
@@ -536,6 +538,7 @@ pub struct RemoteResolved {
 
 #[derive(Debug, Clone)]
 pub struct RemoteNodeResolved {
+    pub mirror_receipt_dir: Option<String>,
     pub node_id: Option<String>,
     pub bind: Option<String>,
     pub topology_role: TopologyRoleValue,
@@ -683,7 +686,7 @@ impl ParrotConfig {
             shared_burst_backlog_threshold_ms, shared_burst_idle_timeout_ms,
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
             max_context_tasks, default_ask_timeout_ms, shutdown_timeout_ms);
-        merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme);
+        merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme, mirror_receipt_dir);
         merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, outbound_frames, outbound_bytes, decode_bytes, resolve_cache_capacity, resolve_cache_bytes, resolve_cache_stale_window_s, direct_sequence_capacity, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, relay_capacity, relay_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
         merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap, stream_capacity, frame_capacity, byte_capacity, ordered_relays, receiver_state, persist_sender_sessions);
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
@@ -883,6 +886,18 @@ impl ParrotConfig {
                 });
             }
         }
+        if self
+            .remote
+            .node
+            .mirror_receipt_dir
+            .as_ref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid {
+                key: "remote.node.mirror_receipt_dir".into(),
+                reason: "expected a non-empty directory path".into(),
+            });
+        }
         if let Some(node_id) = &self.remote.node.node_id {
             endpoint::validate_node_id(node_id).map_err(|reason| ConfigError::Invalid {
                 key: "remote.node.node_id".into(),
@@ -982,6 +997,7 @@ impl ParrotConfig {
                 receptionist,
                 security,
                 node: RemoteNodeResolved {
+                    mirror_receipt_dir: self.remote.node.mirror_receipt_dir,
                     node_id: self.remote.node.node_id,
                     bind: self.remote.node.bind,
                     topology_role: role,
@@ -1208,6 +1224,10 @@ impl ParrotConfig {
             "ask 默认超时（默认 5000ms）",
         );
         m.insert("thread.shutdown_timeout_ms", "系统关闭超时（默认 10000ms）");
+        m.insert(
+            "remote.node.mirror_receipt_dir",
+            "源节点镜像回执的独占本地持久目录，需预先创建",
+        );
         m.insert(
             "remote.node.node_id",
             "节点唯一 id（部署身份——必填于多节点拓扑）",
@@ -1804,6 +1824,7 @@ shutdown_timeout_ms = 2500
 
 [remote.node]
 node_id = "hub-1"
+mirror_receipt_dir = "/private/parrot/mirror-receipts"
 bind = "0.0.0.0:9800"
 topology_role = "hub"
 direct_addr = "10.1.1.1:9800"
@@ -1959,6 +1980,10 @@ rpc_timeout_ms = 2400
         assert_eq!(r.thread.default_ask_timeout_ms, 1500);
         assert_eq!(r.thread.shutdown_timeout_ms, 2500);
         assert_eq!(r.remote.node.node_id.as_deref(), Some("hub-1"));
+        assert_eq!(
+            r.remote.node.mirror_receipt_dir.as_deref(),
+            Some("/private/parrot/mirror-receipts")
+        );
         assert_eq!(r.remote.node.bind.as_deref(), Some("0.0.0.0:9800"));
         assert_eq!(r.remote.node.topology_role, TopologyRoleValue::Hub);
         assert_eq!(r.remote.node.direct_addr.as_deref(), Some("10.1.1.1:9800"));

@@ -65,10 +65,133 @@ async fn target_exit_after_sync_keeps_the_original_responsibility() {
 
 #[tokio::test]
 async fn development_nodes_keep_original_session_until_shadow_write() {
+    development_recovery(SourceCrash::None).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceCrash {
+    None,
+    BeforeProof,
+    AfterConfirmation,
+    AfterRetirement,
+    EmptyDirectory,
+}
+
+#[tokio::test]
+async fn source_crash_before_proof_preserves_responsibility() {
+    development_recovery(SourceCrash::BeforeProof).await;
+}
+
+#[tokio::test]
+async fn source_crash_after_retirement_recovers_lost_controller_replies() {
+    development_recovery(SourceCrash::AfterRetirement).await;
+}
+
+#[tokio::test]
+async fn source_crash_after_confirmation_before_close_recovers_joined_workers() {
+    development_recovery(SourceCrash::AfterConfirmation).await;
+}
+
+#[tokio::test]
+async fn source_crash_same_name_empty_directory_cannot_prove_retirement() {
+    development_recovery(SourceCrash::EmptyDirectory).await;
+}
+
+#[tokio::test]
+async fn source_crash_mtls_retirement_still_waits_for_bound_target() {
+    let temp = Temp::new();
+    let dir = &temp.0;
+    let issue = issue_credentials(&temp);
+    issue(SOURCE);
+    issue(TARGET);
+    let client = RemoteActorSystem::new(
+        RemoteConfig::tcp("operator.test", None).with_mtls(issue("operator.test"), []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    fs::create_dir(dir.join(format!("{SOURCE}.mirror-receipts"))).unwrap();
+    let (mut target, target_addr) = start_ledger_node(dir).await;
+    let (mut source, source_addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
+    client.start().await.unwrap();
+    client.connect(&target_addr).await.unwrap();
+    client.connect(&source_addr).await.unwrap();
+    let manifest = ledger_manifest();
+    let state = deploy_and_observe(&client, &manifest, &[SOURCE, TARGET, TARGET]).await;
+    let journal = dir.join("journal");
+    fs::create_dir(&journal).unwrap();
+    let open = || {
+        MirrorSupervisor::open(
+            &journal,
+            manifest.clone(),
+            Arc::new(SystemClock),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let mut controller = open();
+    reconcile(&mut controller, &state, &client).await;
+    let original = controller.responsibilities()[SOURCE].clone();
+    assert_eq!(original.target_slots.as_ref().unwrap().len(), 1);
+    assert_eq!(increment(&client, SOURCE, "reader", 41).await, 41);
+    wait_file(&dir.join("handling")).await;
+    let mut removed = manifest.clone();
+    removed.mirrors.clear();
+    controller.submit(removed).unwrap();
+    drop(controller);
+    let session = original.session;
+    assert_eq!(
+        client
+            .control_mirror(SOURCE, MirrorControl::Close { session })
+            .await
+            .unwrap(),
+        MirrorControlReply::Retired { session }
+    );
+    source.kill().await.unwrap();
+    assert!(!source.wait().await.unwrap().success());
+    let (mut replacement, addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
+    client.connect(&addr).await.unwrap();
+    assert_eq!(
+        client
+            .control_mirror(SOURCE, MirrorControl::Status { session })
+            .await
+            .unwrap(),
+        MirrorControlReply::Retired { session }
+    );
+    let mut controller = open();
+    let waiting = controller.reconcile_once(&state, &client);
+    assert!(tokio::time::timeout(Duration::from_millis(500), waiting)
+        .await
+        .is_err());
+    drop(controller);
+    let mut controller = open();
+    let pending = &controller.responsibilities()[SOURCE];
+    assert_eq!(pending.phase, MirrorIntentPhase::RetiringTargets);
+    assert_eq!(pending.session, session);
+    assert_eq!(pending.target_slots, original.target_slots);
+    assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "");
+    fs::write(dir.join("release"), []).unwrap();
+    reconcile(&mut controller, &state, &client).await;
+    assert!(controller.responsibilities().is_empty());
+    fs::write(dir.join("finish"), []).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(20), target.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "41\n");
+    client.shutdown().await.unwrap();
+    replacement.kill().await.unwrap();
+    replacement.wait().await.unwrap();
+}
+
+async fn development_recovery(crash: SourceCrash) {
     let temp = Temp::new();
     let start = async |node: &str, seed: Option<&NodeAddr>| {
         let dir = temp.0.join(node);
         fs::create_dir(&dir).unwrap();
+        if node == SOURCE && crash != SourceCrash::None {
+            fs::create_dir(dir.join("receipts")).unwrap();
+        }
         let seeds = seed
             .map(|a| format!("seeds = ['tcp://{}@{}']", a.node_id, a.addr))
             .unwrap_or_default();
@@ -108,7 +231,8 @@ async fn development_nodes_keep_original_session_until_shadow_write() {
     };
     let mut controller = open();
     reconcile(&mut controller, &state, &client).await;
-    let session = controller.responsibilities()[SOURCE].session;
+    let intent = controller.responsibilities()[SOURCE].clone();
+    let session = intent.session;
     assert_eq!(increment(&client, SOURCE, "reader", 41).await, 41);
     let dir = temp.0.join(TARGET);
     wait_file(&dir.join("handling")).await;
@@ -149,16 +273,114 @@ async fn development_nodes_keep_original_session_until_shadow_write() {
     let mut controller = open();
     assert_eq!(controller.responsibilities()[SOURCE].session, session);
     assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "");
+    let confirm = || MirrorControl::ConfirmLegacyAdmissions {
+        session,
+        owner: intent.owner.clone(),
+        policies: intent.policies.clone(),
+    };
+    if crash == SourceCrash::BeforeProof {
+        source.kill().await.unwrap();
+        assert!(!source.wait().await.unwrap().success());
+    }
     fs::write(dir.join("release"), []).unwrap();
-    reconcile(&mut controller, &state, &client).await;
-    assert!(controller.responsibilities().is_empty());
-    assert_eq!(
-        observer
-            .control_mirror(SOURCE, MirrorControl::Status { session })
+    if crash != SourceCrash::None {
+        if crash != SourceCrash::BeforeProof {
+            // The independent observer receives replies while the controller
+            // still has only its pre-confirmation journal.
+            assert_eq!(
+                observer.control_mirror(SOURCE, confirm()).await.unwrap(),
+                MirrorControlReply::LegacyAdmissions {
+                    session,
+                    applied: true
+                }
+            );
+            if crash != SourceCrash::AfterConfirmation {
+                assert_eq!(
+                    observer
+                        .control_mirror(SOURCE, MirrorControl::Close { session })
+                        .await
+                        .unwrap(),
+                    MirrorControlReply::Retired { session }
+                );
+            }
+            source.kill().await.unwrap();
+            assert!(!source.wait().await.unwrap().success());
+        }
+        let srcdir = temp.0.join(SOURCE);
+        if crash == SourceCrash::EmptyDirectory {
+            fs::rename(srcdir.join("receipts"), srcdir.join("old-receipts")).unwrap();
+            fs::create_dir(srcdir.join("receipts")).unwrap();
+        }
+        fs::remove_file(srcdir.join("ready")).unwrap();
+        let (restarted, address) = super::mirror_ledger::start_configured_ledger(
+            &srcdir,
+            &std::env::current_exe().unwrap(),
+            SOURCE,
+        )
+        .await;
+        source = restarted;
+        client.connect(&address).await.unwrap();
+        observer.connect(&address).await.unwrap();
+        let replacement = manifest
+            .component("reader")
+            .unwrap()
+            .deployment_with_limits(&manifest.version, &Default::default())
+            .unwrap();
+        client.deploy_component(SOURCE, replacement).await.unwrap();
+        assert_eq!(increment(&client, SOURCE, "reader", 53).await, 53);
+        assert!(observer
+            .control_mirror(
+                SOURCE,
+                MirrorControl::ConfirmLegacyAdmissions {
+                    session,
+                    owner: "another-owner".into(),
+                    policies: intent.policies.clone()
+                }
+            )
             .await
-            .unwrap(),
-        MirrorControlReply::Retired { session }
-    );
+            .is_err());
+        let mut changed = intent.policies.clone();
+        changed[0].capacity += 1;
+        assert!(observer
+            .control_mirror(
+                SOURCE,
+                MirrorControl::ConfirmLegacyAdmissions {
+                    session,
+                    owner: intent.owner.clone(),
+                    policies: changed
+                }
+            )
+            .await
+            .is_err());
+    }
+    if matches!(
+        crash,
+        SourceCrash::BeforeProof | SourceCrash::EmptyDirectory
+    ) {
+        for _ in 0..2 {
+            let error = controller
+                .reconcile_once(&state, &client)
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("unknown mirror session incarnation"),
+                "{error}"
+            );
+            drop(controller);
+            controller = open();
+            assert_eq!(controller.responsibilities()[SOURCE].session, session);
+        }
+    } else {
+        reconcile(&mut controller, &state, &client).await;
+        assert!(controller.responsibilities().is_empty());
+        assert_eq!(
+            observer
+                .control_mirror(SOURCE, MirrorControl::Status { session })
+                .await
+                .unwrap(),
+            MirrorControlReply::Retired { session }
+        );
+    }
     observer.shutdown().await.unwrap();
     client.shutdown().await.unwrap();
     for (node, child) in [(SOURCE, &mut source), (TARGET, &mut target)] {

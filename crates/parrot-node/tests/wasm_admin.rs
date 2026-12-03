@@ -302,6 +302,10 @@ async fn start_node_binary(
     {
         command.env_remove(key);
     }
+    let receipt_dir = temp.0.join(format!("{node}.mirror-receipts"));
+    if receipt_dir.is_dir() {
+        command.env("PARROT_MIRROR_RECEIPT_DIR", receipt_dir);
+    }
     if let Some(seed) = seed {
         command.env(
             "PARROT_SEEDS",

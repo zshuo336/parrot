@@ -725,6 +725,18 @@ impl Ingress {
         frame.actor_origin().map(|(node, _)| node)
     }
 
+    pub(crate) fn with_mirror_receipts(
+        mut self,
+        node: &str,
+        directory: Option<&std::path::Path>,
+    ) -> Result<Self, crate::RemoteError> {
+        if let Some(directory) = directory {
+            self.mirror_control
+                .open_receipts(node, directory)
+                .map_err(crate::RemoteError::Transport)?;
+        }
+        Ok(self)
+    }
     pub fn with_control_policy(mut self, policy: crate::security::ControlPolicy) -> Self {
         self.control_policy = policy;
         self

@@ -51,6 +51,8 @@ use crate::transport::{ConnectionHandle, FrameSender, OnDisconnect, OwnedTranspo
 /// P1 配置（静态节点表；P2 增 gossip/集群字段——接口预留位）。
 #[derive(Clone)]
 pub struct RemoteConfig {
+    /// Exclusive local WAL directory for source mirror proofs across restarts.
+    pub mirror_receipt_dir: Option<std::path::PathBuf>,
     pub node_id: String,
     /// Optional bounded frame capture; disabled by default.
     pub capture: Option<crate::capture::FrameCapture>,
@@ -147,6 +149,7 @@ impl RemoteConfig {
             seeds: Vec::new(),
             seed_endpoints: Vec::new(),
             scheme: "tcp",
+            mirror_receipt_dir: None,
             callback_capacity: 65536,
             heartbeat_enabled: true,
             extra_caps: 0,
@@ -229,6 +232,7 @@ impl RemoteConfig {
             seeds: Vec::new(),
             seed_endpoints: Vec::new(),
             scheme: "mem",
+            mirror_receipt_dir: None,
             callback_capacity: 65536,
             heartbeat_enabled: true,
             extra_caps: 0,
@@ -259,6 +263,7 @@ impl RemoteConfig {
             seeds: Vec::new(),
             seed_endpoints: Vec::new(),
             scheme: "quic",
+            mirror_receipt_dir: None,
             callback_capacity: 65536,
             heartbeat_enabled: true,
             extra_caps: 0,
@@ -452,6 +457,7 @@ impl RemoteConfig {
         cfg.extra_caps = r.remote.extra_caps;
         cfg.ordered_relays = r.remote.reorder.ordered_relays.iter().cloned().collect();
         cfg.ordered_receiver_state = r.remote.reorder.receiver_state.clone();
+        cfg.mirror_receipt_dir = r.remote.node.mirror_receipt_dir.as_ref().map(Into::into);
         cfg.persist_sender_sessions = r.remote.reorder.persist_sender_sessions;
         cfg.knobs = Some(crate::transport::RuntimeKnobs {
             connection_capacity: r.remote.transport.connection_capacity,
@@ -976,6 +982,7 @@ impl RemoteActorSystem {
             .with_resolve_cache_limits(knobs.resolve_cache_capacity, knobs.resolve_cache_bytes)
             .with_resolve_cache_stale_window(knobs.resolve_cache_stale_window)
             .with_control_policy(config.security.control_policy())
+            .with_mirror_receipts(&config.node_id, config.mirror_receipt_dir.as_deref())?
             .with_actor_acl(config.actor_acl.clone())
             .with_reorder_limits(
                 knobs.reorder_stream_capacity,
