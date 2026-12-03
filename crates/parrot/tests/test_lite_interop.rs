@@ -8,6 +8,8 @@
 
 #[path = "support/network.rs"]
 mod network_support;
+#[path = "support/ts_completion.rs"]
+mod ts_completion;
 #[path = "support/ts_durable.rs"]
 mod ts_durable;
 
@@ -215,9 +217,20 @@ async fn lite_handshake_negotiation_with_rust() {
         RemoteConfig::tcp("rust.test", Some(bind)).with_mtls(nodes.next().unwrap(), []);
     secure.extra_caps = parrot_remote::handshake::caps::PB;
     secure.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
-        [("/user/echo".into(), ["reader.test".into()].into())].into(),
+        ["/user/echo", "/user/forward"]
+            .map(|path| (path.into(), ["reader.test".into()].into()))
+            .into(),
     ));
     let server = RemoteActorSystem::new(secure, lookup).unwrap();
+    let effects = tempfile::tempdir().unwrap();
+    ts.spawn_at(
+        ts_completion::Forwarder::new(&server, effects.path()),
+        "/user/forward",
+        None,
+        ThreadActorConfig::default(),
+    )
+    .await
+    .unwrap();
     server.start().await.unwrap();
     let pem = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
     let clients: Vec<_> = nodes
@@ -244,6 +257,7 @@ async fn lite_handshake_negotiation_with_rust() {
             .arg(server.local_addr().unwrap().port().to_string())
             .arg(&build.0)
             .arg(fixture.path())
+            .arg(effects.path())
             .kill_on_drop(true)
             .output(),
     )

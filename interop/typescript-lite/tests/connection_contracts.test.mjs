@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ParrotLite, FrameDecoder, FT, buildFrame, handshakeBody, handshakeAckBody, parseTlv, withReplyToPrefix } from '../dist/index.js';
 const empty = new Uint8Array();
@@ -356,6 +357,43 @@ test('legacy peer rejects completion and durable sends before writing a frame', 
     await assert.rejects(node.tellDurable({receiver:'peer', session:'s', sequence:1n}, '/user/x', 'pb:k', empty),
       /lacks durable delivery/);
     assert.equal(sockets[0].sent.length, writes);
+  } finally { node.close(); }
+});
+
+test('abort releases each request slot and late replies cannot settle its replacement', async () => {
+  const f = fixture({maxPending: 1, maxPendingBytes: 240});
+  await until(() => f.sockets[0]?.sent.length);
+  const ws = f.sockets[0];
+  ws.deliver(ack(codecAck(0x302, 'pb')));
+  const node = await f.connecting;
+  try {
+    const durable = {receiver:'peer', session:'s', sequence:1n};
+    const payload = new Uint8Array(90);
+    for (const send of [
+      signal => node.ask('/user/x', 'pb:k', payload, 5000, signal),
+      signal => node.tellWithAck('/user/x', 'pb:k', payload, 5000, signal),
+      signal => node.tellDurable(durable, '/user/x', 'pb:k', payload, 5000, signal),
+    ]) {
+      const already = AbortSignal.abort();
+      const writes = ws.sent.length;
+      await assert.rejects(send(already), {name: 'AbortError'});
+      assert.equal(ws.sent.length, writes);
+      const control = new AbortController();
+      const waiting = send(control.signal);
+      const old = decode(ws.sent.at(-1));
+      assert.equal(ws.sent.length, writes + 1);
+      control.abort(null);
+      await waiting.then(() => assert.fail('aborted request resolved'), reason => assert.equal(reason, null));
+      assert.equal(getEventListeners(control.signal, 'abort').length, 0);
+      const active = new AbortController();
+      const next = node.ask('/user/x', 'pb:k', payload, 5000, active.signal);
+      const fresh = decode(ws.sent.at(-1));
+      assert.notEqual(old.cid, fresh.cid);
+      ws.deliver(buildFrame(FT.REPLY, old.cid, '', 'unused', Uint8Array.of(33)));
+      ws.deliver(buildFrame(FT.REPLY, fresh.cid, '', 'pb:k', Uint8Array.of(44)));
+      assert.deepEqual(await next, Uint8Array.of(44));
+      assert.equal(getEventListeners(active.signal, 'abort').length, 0);
+    }
   } finally { node.close(); }
 });
 

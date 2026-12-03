@@ -359,20 +359,22 @@ export class ParrotLite {
     this.send(c, this.registrationFrame(key, path, c.peerLimit));
     if (!exists) this.registrations.push({ key, path });
   }
-  async ask(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000): Promise<Uint8Array> {
-    return this.request(timeoutMs, "ask", (c, cid) => buildFrame(FT.ASK, cid, path, typeKey,
+  /** Aborting releases the local wait. An already sent request can still run remotely. */
+  async ask(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<Uint8Array> {
+    return this.request(timeoutMs, signal, "ask", (c, cid) => buildFrame(FT.ASK, cid, path, typeKey,
       withReplyToPrefix(`${this.opts.nodeId}/lite`, payload), 0, 0, 8, 0, c.peerLimit));
   }
-  async tellWithAck(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000): Promise<void> {
-    await this.request(timeoutMs, "tell", (c, cid) => {
+  /** Wait for handler completion. Aborting after send leaves the remote outcome unknown. */
+  async tellWithAck(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
+    await this.request(timeoutMs, signal, "tell", (c, cid) => {
       if (!(c.peerCapabilities & TELL_COMPLETION)) throw new Error("peer lacks TELL completion");
       return buildFrame(FT.TELL, cid, path, typeKey, payload, TELL_ACK, 0, 8, 0, c.peerLimit);
     }, reply => reply.typeKey === COMPLETION_KEY && reply.payload.length === 0);
   }
   /** One attempt using a caller-persisted identity. Retry the identical delivery after an ambiguous result. */
-  async tellDurable(id: DurableDelivery, path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000): Promise<void> {
+  async tellDurable(id: DurableDelivery, path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
     const sequence = id.sequence;
-    await this.request(timeoutMs, "durable tell", (c, cid) => {
+    await this.request(timeoutMs, signal, "durable tell", (c, cid) => {
       const required = TELL_COMPLETION | DURABLE_DELIVERY;
       if ((c.peerCapabilities & required) !== required) throw new Error("peer lacks durable delivery");
       const body = durableEnvelope(this.opts.nodeId, id, path, typeKey, payload, c.peerLimit);
@@ -380,9 +382,10 @@ export class ParrotLite {
     }, reply => reply.typeKey === DURABLE_RECEIPT_KEY && reply.payload.length === 8 &&
       new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true) === sequence);
   }
-  private request(timeoutMs: number, operation: string, encode: (c: Connection, cid: bigint) => Uint8Array,
+  private request(timeoutMs: number, signal: AbortSignal | undefined, operation: string, encode: (c: Connection, cid: bigint) => Uint8Array,
                   receipt?: (reply: Frame) => boolean): Promise<Uint8Array> {
     positive(timeoutMs, 5000, operation + " timeout");
+    signal?.throwIfAborted();
     const deadline = now() + timeoutMs;
     const c = this.ready();
     if (this.pending.size >= this.maxPending) throw new Error("pending limit reached");
@@ -393,18 +396,22 @@ export class ParrotLite {
     const charge = frame.length;
     if (charge > this.maxPendingBytes - this.pendingBytes) throw new Error("pending byte limit reached");
     return new Promise<Uint8Array>((resolve, reject) => {
-      const finish = (error?: Error, reply?: Uint8Array) => {
+      const finish = (error?: unknown, reply?: Uint8Array) => {
         if (this.pending.get(cid) !== p) return;
         this.pending.delete(cid); this.pendingBytes -= charge; clearTimeout(timer);
-        if (error) reject(error); else resolve(reply!);
+        signal?.removeEventListener("abort", abort);
+        if (reply === undefined) reject(error); else resolve(reply);
       };
       const p: Pending = { connection: c, resolve: reply => {
         if (now() >= deadline) finish(timeout());
         else if (receipt && !receipt(reply)) finish(new Error("invalid TELL receipt"));
         else finish(undefined, reply.payload);
       }, reject: error => finish(error) };
+      const abort = () => finish(signal?.reason);
       const timer = setTimeout(() => finish(timeout()), Math.max(1, deadline - now()));
       this.pending.set(cid, p); this.pendingBytes += charge;
+      signal?.addEventListener("abort", abort, {once: true});
+      if (signal?.aborted) { abort(); return; }
       try { this.send(c, frame); } catch (error) { finish(asError(error)); }
     });
   }
