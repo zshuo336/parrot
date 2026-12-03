@@ -346,7 +346,8 @@ class TraceExporter:
             return dict(enabled=True, running=self._thread is not None and self._thread.is_alive(),
                         error=self._error, attempts=self._attempts, exported=self._exported,
                         pending=len(snapshot['records']), active=snapshot['active'],
-                        dropped=snapshot['dropped'], closed=snapshot['closed'])
+                        dropped=snapshot['dropped'], sampled_out=snapshot['sampled_out'],
+                        closed=snapshot['closed'])
 
     def flush(self, timeout=5.0, path=None):
         end = _deadline(timeout)
