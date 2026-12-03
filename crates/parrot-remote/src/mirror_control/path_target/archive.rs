@@ -115,7 +115,7 @@ fn archive(
     let mut sequence = 0;
     // A local group drain settles every admission preceding it. Only Begin
     // and Admit can belong to a delivery that is still pending in this group.
-    FORMAT.replay_frames(&journal.wal, node, |frame, bytes| {
+    FORMAT.replay_frames(&journal.wal, node, |frame, bytes, _| {
         let (id, cid, change): (Identity, u64, Change) =
             serde_json::from_slice(bytes).map_err(error)?;
         if !matches!(change, Change::LocalGroupDrained)

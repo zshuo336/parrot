@@ -2,7 +2,7 @@
 //! Receipts for generation-bound mirror copies on the target node.
 use super::receipt_packing::{Format, Usage};
 use super::{MirrorSessionId, MirrorTarget};
-use crate::durable::{Wal, WalRecord};
+use crate::durable::{Wal, WalLimits, WalRecord};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +23,20 @@ enum Side {
 }
 
 impl Side {
+    fn wal_limits(self, normal: WalLimits) -> WalLimits {
+        if self == Side::Source {
+            return normal;
+        }
+        // Each admitted Begin can still need one Admit and one slot Retire.
+        // Their envelopes are smaller than Begin. Disk and segment limits stay fixed.
+        let completion_capacity =
+            |limit: usize| limit.saturating_mul(3).min(isize::MAX as usize - 1);
+        WalLimits {
+            max_pending_records: completion_capacity(normal.max_pending_records),
+            max_pending_bytes: completion_capacity(normal.max_pending_bytes),
+            ..normal
+        }
+    }
     fn format(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Target => (DIRECTORY, RECORD, PATH),
@@ -58,6 +72,11 @@ enum Change {
         correlation: u64,
     },
     Retire,
+}
+impl Change {
+    fn completes_existing(&self, existing: Option<&TargetInspection>) -> bool {
+        !matches!(self, Self::Begin { .. }) && existing.is_some_and(|s| !s.deliveries.is_empty())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -124,6 +143,7 @@ pub(crate) struct TargetJournal {
     node: String,
     wal: Wal,
     archived: BTreeSet<Scope>,
+    admission_limits: WalLimits,
     index: Mutex<BTreeMap<Scope, TargetInspection>>,
     writer: Arc<tokio::sync::Mutex<Usage>>,
 }
@@ -150,11 +170,11 @@ impl TargetJournal {
         let wal = Wal::open_selected(
             &root,
             64 * 1024 * 1024,
-            limits,
+            side.wal_limits(limits),
             super::receipt_archive::active,
         )?;
         let (archived, minimum) = archive::history(&root, node, side, visit)?;
-        let (index, usage) = Self::replay(node, side, &wal, &archived)?;
+        let (index, usage) = Self::replay(node, side, &wal, &archived, limits)?;
         if usage.next_sequence() - 1 < minimum {
             return Err("incomplete active slot generation".into());
         }
@@ -164,6 +184,7 @@ impl TargetJournal {
             node: node.into(),
             wal,
             archived,
+            admission_limits: limits,
             index: Mutex::new(index),
             writer: Arc::new(tokio::sync::Mutex::new(usage)),
         })
@@ -173,6 +194,7 @@ impl TargetJournal {
         side: Side,
         wal: &Wal,
         archived: &BTreeSet<Scope>,
+        limits: WalLimits,
     ) -> Result<(BTreeMap<Scope, TargetInspection>, Usage), String> {
         let (_, record_key, path) = side.format();
         let mut index = BTreeMap::<Scope, TargetInspection>::new();
@@ -180,7 +202,7 @@ impl TargetJournal {
             key: record_key,
             path,
         }
-        .replay(wal, node, |payload| {
+        .replay_frames(wal, node, |frame, payload, previous| {
             let (scope, change): (Scope, Change) =
                 serde_json::from_slice(payload).map_err(|e| e.to_string())?;
             if side.owner(&scope) != node
@@ -191,6 +213,9 @@ impl TargetJournal {
                 return Err("invalid target mirror record".into());
             }
             scope.target.validate()?;
+            if !change.completes_existing(index.get(&scope)) {
+                previous.check(limits, frame, record_key, payload.len())?;
+            }
             let info = index.entry(scope).or_default();
             info.check(&change)?;
             info.apply(change);
@@ -227,7 +252,7 @@ impl TargetJournal {
                     Err("archived mirror slot is retired".into())
                 };
             }
-            {
+            let completion = {
                 let index = journal.index.lock().unwrap();
                 let empty = TargetInspection::default();
                 let info = index.get(&scope).unwrap_or(&empty);
@@ -235,7 +260,8 @@ impl TargetJournal {
                     return Ok(());
                 }
                 info.check(&change)?;
-            }
+                change.completes_existing(index.get(&scope))
+            };
             let bytes = serde_json::to_vec(&(&scope, &change)).map_err(|e| e.to_string())?;
             let (_, record_key, path) = journal.side.format();
             let record = WalRecord {
@@ -246,6 +272,14 @@ impl TargetJournal {
                 type_key: record_key.into(),
                 payload: bytes.into(),
             };
+            if !completion {
+                usage.check(
+                    journal.admission_limits,
+                    &record,
+                    record_key,
+                    record.payload.len(),
+                )?;
+            }
             let next = usage.reserve(&journal.wal, &record, record_key, record.payload.len())?;
             journal.wal.append(record)?;
             journal.wal.sync()?;

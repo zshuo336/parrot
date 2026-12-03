@@ -75,6 +75,27 @@ impl Default for WalLimits {
     }
 }
 impl WalLimits {
+    pub(crate) fn reserve_receipt_fact(
+        self,
+        count: usize,
+        used: usize,
+        record: &WalRecord,
+        key: &str,
+        payload_len: usize,
+    ) -> Result<usize, String> {
+        if payload_len > self.max_record_bytes {
+            return Err("receipt payload exceeds record budget".into());
+        }
+        if count >= self.max_pending_records {
+            return Err("mirror path logical count budget exceeded".into());
+        }
+        let header = record_memory(record) - record.payload.len() - record.type_key.len();
+        [header, key.len(), payload_len]
+            .into_iter()
+            .try_fold(used, usize::checked_add)
+            .filter(|n| *n <= self.max_pending_bytes)
+            .ok_or_else(|| "mirror path logical byte budget exceeded".into())
+    }
     fn validate(self, segment_max: u64) -> Result<(), String> {
         if segment_max == 0
             || self.max_disk_bytes == 0
@@ -573,18 +594,8 @@ impl Wal {
         key: &str,
         payload_len: usize,
     ) -> Result<usize, String> {
-        if payload_len > self.limits.max_record_bytes {
-            return Err("receipt payload exceeds record budget".into());
-        }
-        if count >= self.limits.max_pending_records {
-            return Err("mirror path logical count budget exceeded".into());
-        }
-        let header = record_memory(record) - record.payload.len() - record.type_key.len();
-        [header, key.len(), payload_len]
-            .into_iter()
-            .try_fold(used, usize::checked_add)
-            .filter(|n| *n <= self.limits.max_pending_bytes)
-            .ok_or_else(|| "mirror path logical byte budget exceeded".into())
+        self.limits
+            .reserve_receipt_fact(count, used, record, key, payload_len)
     }
     /// The consumed handle holds the stable writer lock until every published
     /// replacement is synced. Each segment must be independently replay-equivalent.

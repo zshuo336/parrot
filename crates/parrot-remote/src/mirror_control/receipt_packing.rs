@@ -20,6 +20,17 @@ pub(super) struct Usage {
     bytes: usize,
 }
 impl Usage {
+    pub fn check(
+        self,
+        limits: crate::durable::WalLimits,
+        frame: &WalRecord,
+        key: &str,
+        len: usize,
+    ) -> Result<(), String> {
+        limits
+            .reserve_receipt_fact(self.count, self.bytes, frame, key, len)
+            .map(|_| ())
+    }
     pub fn next_sequence(self) -> u64 {
         self.count as u64 + 1
     }
@@ -45,16 +56,17 @@ impl Format {
         node: &str,
         mut apply: impl FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<Usage, String> {
-        self.replay_frames(wal, node, |_, bytes| apply(bytes))
+        self.replay_frames(wal, node, |_, bytes, _| apply(bytes))
     }
     pub fn replay_frames(
         self,
         wal: &Wal,
         node: &str,
-        mut apply: impl FnMut(&WalRecord, &[u8]) -> Result<(), String>,
+        mut apply: impl FnMut(&WalRecord, &[u8], Usage) -> Result<(), String>,
     ) -> Result<Usage, String> {
         let mut usage = Usage::default();
         wal.visit_receipt_frames(|r| {
+            let previous = usage;
             if r.path != self.path
                 || r.endpoint != node
                 || r.sender != node
@@ -64,7 +76,7 @@ impl Format {
             }
             if r.type_key == self.key {
                 usage = usage.reserve(wal, &r, self.key, r.payload.len())?;
-                return apply(&r, &r.payload);
+                return apply(&r, &r.payload, previous);
             }
             if r.type_key != PACKED {
                 return Err("invalid mirror receipt type".into());
@@ -86,7 +98,7 @@ impl Format {
             {
                 return Err("incomplete or trailing compressed mirror receipt".into());
             }
-            apply(&r, &original)
+            apply(&r, &original, previous)
         })?;
         Ok(usage)
     }

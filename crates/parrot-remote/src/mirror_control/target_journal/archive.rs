@@ -148,9 +148,9 @@ fn archive(
         .tempdir_in(&root)
         .map_err(error)?;
     let segment_max = 64 * 1024 * 1024;
-    let next = Wal::open_with_limits(staged.path(), segment_max, limits)?;
+    let next = Wal::open_with_limits(staged.path(), segment_max, side.wal_limits(limits))?;
     let mut sequence = 0;
-    Format { key, path }.replay_frames(&log.wal, node, |frame, bytes| {
+    Format { key, path }.replay_frames(&log.wal, node, |frame, bytes, _| {
         let (scope, _): (Scope, serde::de::IgnoredAny) =
             serde_json::from_slice(bytes).map_err(error)?;
         if pending.contains_key(&scope) {
@@ -163,8 +163,8 @@ fn archive(
     })?;
     next.sync()?;
     drop(next);
-    let next = Wal::open_with_limits(staged.path(), segment_max, limits)?;
-    let (restored, usage) = TargetJournal::replay(node, side, &next, &log.archived)?;
+    let next = Wal::open_with_limits(staged.path(), segment_max, side.wal_limits(limits))?;
+    let (restored, usage) = TargetJournal::replay(node, side, &next, &log.archived, limits)?;
     if restored != pending || usage.next_sequence() - 1 != sequence {
         return Err("active slot copy differs".into());
     }
@@ -196,6 +196,80 @@ mod tests {
     use super::super::tests::scope;
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn only_pending_target_work_can_complete_at_saturation() {
+        for count_limited in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = scope();
+            let mut unseen = s.clone();
+            unseen.slot.sequence += 1;
+            let limits = if count_limited {
+                WalLimits {
+                    max_pending_records: 2,
+                    ..Default::default()
+                }
+            } else {
+                WalLimits {
+                    max_pending_bytes: 1200,
+                    ..Default::default()
+                }
+            };
+            let open = || {
+                Arc::new(
+                    TargetJournal::load(
+                        "target",
+                        dir.path(),
+                        true,
+                        Side::Target,
+                        limits,
+                        |_, _| {},
+                    )
+                    .unwrap(),
+                )
+            };
+            let log = open();
+            let mut count = 0;
+            while log.begin(&s, count, "work", b"a").await.is_ok() {
+                count += 1;
+            }
+            assert!(count > 0 && count <= 2);
+            for cid in 0..count {
+                log.admit(&s, cid).await.unwrap();
+            }
+            assert!(log.admit(&s, count + 20).await.is_err());
+            assert!(log
+                .begin(&s, count, "work", b"new")
+                .await
+                .unwrap_err()
+                .contains("budget"));
+            assert!(log
+                .retire(unseen.clone())
+                .await
+                .unwrap_err()
+                .contains("budget"));
+            drop(log);
+            let log = open();
+            log.retire(s.clone()).await.unwrap();
+            drop(log);
+            let report = archive(dir.path(), "target", None, limits, || Ok(())).unwrap();
+            assert_eq!(
+                (
+                    report.archived_slots,
+                    report.active_facts,
+                    report.released_facts
+                ),
+                (1, 0, count * 2 + 1)
+            );
+            let log = open();
+            assert!(log.retired(&s));
+            log.begin(&unseen, count, "work", b"new").await.unwrap();
+            eprintln!(
+                "TARGET_COMPLETION count_limited={count_limited} settled={} fresh=1",
+                report.released_facts
+            );
+        }
+    }
 
     #[tokio::test]
     async fn dispatch_requires_exact_retired_scope_and_all_matching_admissions() {
@@ -365,8 +439,8 @@ mod tests {
                 }
             }
             if side == Side::Target {
-                append(&done, Change::Retire);
                 append(&pending, begin(0));
+                append(&pending, begin(1));
             } else {
                 for cid in 0..50_001 {
                     append(&pending, begin(cid));
@@ -381,6 +455,15 @@ mod tests {
                 .await
                 .unwrap_err()
                 .contains("budget"));
+            if side == Side::Target {
+                log.admit(&pending, 0).await.unwrap();
+                log.retire(done.clone()).await.unwrap();
+                assert!(log
+                    .begin(&pending, 100_001, "work", b"still full")
+                    .await
+                    .unwrap_err()
+                    .contains("budget"));
+            }
         }
         let old_target = inspect_target(p, "target", done.slot, done.target.clone()).unwrap();
         let old_source =
@@ -411,10 +494,14 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            let retained = if side == Side::Target { 1 } else { 50_001 };
+            let (retained, released) = if side == Side::Target {
+                (3, 99_999)
+            } else {
+                (50_001, 49_999)
+            };
             assert_eq!(
                 report,
-                serde_json::json!({"archived_slots":1,"released_facts":100_000-retained,"active_facts":retained})
+                serde_json::json!({"archived_slots":1,"released_facts":released,"active_facts":retained})
             );
             let log = Arc::new(TargetJournal::open_for(node, p, false, side).unwrap());
             assert!(log.begin(&done, 100_001, "work", b"retired").await.is_err());
@@ -428,6 +515,9 @@ mod tests {
             eprintln!("SLOT_CAPACITY {node} {report} retired_rejected=1 pending_duplicate_rejected=1 appended=1");
         }
         assert!(inspect_target(p, "target", done.slot, done.target.clone()).unwrap() == old_target);
+        let active = inspect_target(p, "target", pending.slot, pending.target).unwrap();
+        assert!(active.deliveries[&0].admitted);
+        assert!(!active.deliveries[&1].admitted);
         assert_eq!(
             serde_json::to_value(inspect_dispatch(p, done.slot, done.target).unwrap()).unwrap(),
             old_source
