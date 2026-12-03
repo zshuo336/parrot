@@ -100,6 +100,8 @@ pub struct SpanRecord {
 /// Cumulative accounting. A snapshot never silently presents loss as completeness.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecordingCounts {
+    /// Span attempts excluded by the trace-ID sampling policy, before admission.
+    pub sampled_out: u64,
     pub started: u64,
     pub in_flight: u64,
     pub completed: u64,
@@ -134,6 +136,8 @@ pub struct RecordingSnapshot {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordingError {
+    #[error("trace sampling rate must be between 0 and 1000000 parts per million")]
+    InvalidSampleRate,
     #[error("recording capacity must be between 1 and {MAX_RECORD_CAPACITY}")]
     InvalidCapacity,
     #[error("unable to allocate the bounded recording buffer: {0}")]
@@ -150,6 +154,7 @@ struct State {
     origin: SystemTime,
     clock: Instant,
     capacity: usize,
+    sample_threshold: u64,
     buffer: Mutex<Buffer>,
 }
 impl State {
@@ -193,6 +198,18 @@ fn add(value: &mut u64, by: u64, overflowed: &mut bool) {
 
 impl TraceRecorder {
     pub fn new(capacity: usize) -> Result<Self, RecordingError> {
+        Self::with_sampling(capacity, Self::FULL_SAMPLE_RATE)
+    }
+    pub const FULL_SAMPLE_RATE: u32 = 1_000_000;
+
+    /// Keep a trace when its low 56 trace-ID bits (big endian) are at or above
+    /// the threshold. The same rate gives the same decision at every receiver.
+    pub fn with_sampling(capacity: usize, sample_per_million: u32) -> Result<Self, RecordingError> {
+        if sample_per_million > Self::FULL_SAMPLE_RATE {
+            return Err(RecordingError::InvalidSampleRate);
+        }
+        let range = 1u128 << 56;
+        let kept = range * u128::from(sample_per_million) / u128::from(Self::FULL_SAMPLE_RATE);
         if !(1..=MAX_RECORD_CAPACITY).contains(&capacity) {
             return Err(RecordingError::InvalidCapacity);
         }
@@ -205,6 +222,7 @@ impl TraceRecorder {
             origin: SystemTime::now(),
             clock: Instant::now(),
             capacity,
+            sample_threshold: (range - kept) as u64,
             buffer: Mutex::new(Buffer {
                 records,
                 counts: RecordingCounts::default(),
@@ -270,12 +288,18 @@ impl TraceRecorder {
     }
 
     fn start(&self, context: &TraceContext, kind: SpanKind, target: &str) -> Option<Owner> {
-        let mut end = target.len().min(MAX_TARGET_BYTES);
-        while !target.is_char_boundary(end) {
-            end -= 1;
-        }
-        let truncated = end != target.len();
-        let target = target[..end].to_owned();
+        let selected = self.0.sample_threshold == 0 || {
+            let mut low = [0u8; 8];
+            low[1..].copy_from_slice(&context.trace_id()[9..]);
+            u64::from_be_bytes(low) >= self.0.sample_threshold
+        };
+        let label = selected.then(|| {
+            let mut end = target.len().min(MAX_TARGET_BYTES);
+            while !target.is_char_boundary(end) {
+                end -= 1;
+            }
+            (target[..end].to_owned(), end != target.len())
+        });
         let mut buffer = self.0.lock();
         if buffer.closed {
             let counts = &mut buffer.counts;
@@ -287,6 +311,10 @@ impl TraceRecorder {
             return None;
         }
         let counts = &mut buffer.counts;
+        let Some((target, truncated)) = label else {
+            add(&mut counts.sampled_out, 1, &mut counts.counters_overflowed);
+            return None;
+        };
         add(&mut counts.started, 1, &mut counts.counters_overflowed);
         add(&mut counts.in_flight, 1, &mut counts.counters_overflowed);
         if truncated {

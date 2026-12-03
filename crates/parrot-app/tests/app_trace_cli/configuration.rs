@@ -292,3 +292,75 @@ async fn invalid_effective_manifest_tracing_fails_before_actor_capture_or_readin
         assert!(stderr.contains("CLI_ERROR="), "{stderr}");
     }
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_id_sampling_agrees_across_processes_without_skipping_business() {
+    let mut observed = Vec::new();
+    for ppm in [500_000, 500_000, 0] {
+        let collector = Collector::new(200).await;
+        let case = Case::new("");
+        overlay(
+            &case,
+            &format!(
+                "otlp_endpoint = '{}'\nallow_insecure_http = true\nsample_per_million = {ppm}",
+                collector.url
+            ),
+        );
+        let mut host = case.start(&[]);
+        let client = client(&case.ready(&mut host).await).await;
+        let actor = client.remote_ref("parrot://app-host/user/counter").unwrap();
+        let mut expected = Vec::new();
+        for (i, low) in [0u64, (1 << 55) - 1, 1 << 55, (1 << 56) - 1]
+            .into_iter()
+            .enumerate()
+        {
+            let mut id = [0xf1u8; 16];
+            id[9..].copy_from_slice(&low.to_be_bytes()[1..]);
+            let parent = TraceContext::remote_parent(
+                parrot_api::trace::TraceParent::new(id, [3; 8]).unwrap(),
+            );
+            let value = parent
+                .in_scope(|| actor.send(Box::new(counter::Count(7))))
+                .await
+                .unwrap()
+                .downcast::<counter::Count>()
+                .unwrap();
+            assert_eq!(value.0, 7 * (i as i64 + 1));
+            if ppm != 0 && i >= 2 {
+                expected.push(hex(&id));
+            }
+        }
+        client.shutdown().await.unwrap();
+        case.signal(&host);
+        assert!(case.wait(&mut host).await, "{}", case.text("stderr.log"));
+        let receipt = case.receipt();
+        assert_eq!(receipt["complete"], true);
+        assert_eq!(receipt["overwritten"], 0);
+        let docs = collector.spans(&case);
+        let mut actual: Vec<_> = docs
+            .iter()
+            .filter(|s| attribute(s, "parrot.span.kind") == "dynamic_handler")
+            .map(|s| {
+                assert_eq!(s["parentSpanId"], hex(&[3; 8]));
+                s["traceId"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            receipt["accepted_spans"].as_u64().unwrap(),
+            docs.len() as u64
+        );
+        // Startup + init share their random root. Four business requests have fixed IDs.
+        assert_eq!(
+            receipt["sampled_out"].as_u64().unwrap() + docs.len() as u64,
+            6
+        );
+        assert!(case
+            .text("actor.log")
+            .ends_with("value 28\nstopped\ndisposed\n"));
+        observed.push(actual);
+    }
+    assert_eq!(observed[0], observed[1]);
+    assert_eq!(observed[0].len(), 2);
+    assert!(observed[2].is_empty());
+}

@@ -271,11 +271,11 @@ impl<'a> SpanForest<'a> {
         let c = &snapshot.counts;
         let d = &self.diagnostics;
         format!(
-            "recorder={} records={} emitted={} omitted={} closed={} terminal={} retained={}\ncounts started={} in_flight={} completed={} ok={} errors={} panicked={} cancelled={} overwritten={} drained={} rejected_after_close={} targets_truncated={} counters_overflowed={}\nforest reused_identity_records={} unobserved_parent_records={} ambiguous_parent_records={} cycle_records={}\n",
+            "recorder={} records={} emitted={} omitted={} closed={} terminal={} retained={}\ncounts started={} in_flight={} completed={} ok={} errors={} panicked={} cancelled={} overwritten={} drained={} rejected_after_close={} targets_truncated={} sampled_out={} counters_overflowed={}\nforest reused_identity_records={} unobserved_parent_records={} ambiguous_parent_records={} cycle_records={}\n",
             hex(snapshot.recorder_id), self.nodes.len(), emitted, omitted, snapshot.closed,
             snapshot.terminal, snapshot.retained, c.started, c.in_flight, c.completed, c.ok,
             c.errors, c.panicked, c.cancelled, c.overwritten, c.drained, c.rejected_after_close,
-            c.targets_truncated, c.counters_overflowed, d.reused_identity_records,
+            c.targets_truncated, c.sampled_out, c.counters_overflowed, d.reused_identity_records,
             d.unobserved_parent_records, d.ambiguous_parent_records, d.cycle_records,
         )
     }

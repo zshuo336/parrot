@@ -44,6 +44,7 @@ pub(super) fn configuration(
     let mut config = TraceExportConfig::new(endpoint, service_name);
     config.allow_insecure_http = tracing.allow_insecure_http;
     config.capacity = tracing.capacity;
+    config.sample_per_million = tracing.sample_per_million;
     config.interval = Duration::from_millis(tracing.interval_ms);
     config.request_timeout = Duration::from_millis(tracing.request_timeout_ms);
     config.max_attempts = tracing.max_attempts;
@@ -171,6 +172,7 @@ impl Session {
                 "complete": complete, "end": format!("{:?}", report.end),
                 "accepted_spans": report.status.accepted_spans,
                 "completed": counts.completed, "in_flight": counts.in_flight,
+                "sampled_out": counts.sampled_out,
                 "overwritten": counts.overwritten, "rejected_after_close": counts.rejected_after_close,
                 "targets_truncated": counts.targets_truncated,
                 "retained": snapshot.retained, "terminal": snapshot.terminal,

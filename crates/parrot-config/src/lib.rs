@@ -692,7 +692,7 @@ impl ParrotConfig {
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
         merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl, actor_relays);
         merge!(self.remote.receptionist, fallback.remote.receptionist; default_deny, roles, relays, max_subscriptions, max_subscription_bytes, max_registrations, max_registration_bytes);
-        merge!(self.tracing, fallback.tracing; enabled, otlp_endpoint, allow_insecure_http, capacity, socket, interval_ms, request_timeout_ms, max_attempts);
+        merge!(self.tracing, fallback.tracing; enabled, otlp_endpoint, allow_insecure_http, capacity, sample_per_million, socket, interval_ms, request_timeout_ms, max_attempts);
         self.topology = self.topology.with_fallback(fallback.topology);
         merge!(self.mesh, fallback.mesh; direct_min_qos);
         self.remote.directory = match (self.remote.directory, fallback.remote.directory) {
@@ -1120,6 +1120,10 @@ impl ParrotConfig {
             "Completed span/history capacity, 1..=65536 (default 4096)",
         );
         m.insert("tracing.socket", "Optional private Unix query socket path; relative to runner working directory; requires enabled tracing");
+        m.insert(
+            "tracing.sample_per_million",
+            "Deterministic trace-ID sampling rate from 0 to 1000000; defaults to 1000000",
+        );
         m.insert(
             "tracing.interval_ms",
             "Export polling interval, 1..=3600000 milliseconds (default 1000)",

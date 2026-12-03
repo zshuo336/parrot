@@ -7,6 +7,7 @@ fn config(text: &str) -> ParrotConfig {
 #[test]
 fn default_is_inert_and_endpoint_explicitly_enables_recording() {
     let defaults = ParrotConfig::default().build().unwrap().tracing;
+    assert_eq!(defaults.sample_per_million, 1_000_000);
     assert!(!defaults.enabled);
     assert!(defaults.otlp_endpoint.is_none());
     assert!(defaults.socket.is_none());
@@ -51,6 +52,7 @@ fn malformed_and_out_of_budget_values_fail_with_secret_free_errors() {
         "enabled = true",
         "capacity = 0",
         "capacity = 65537",
+        "sample_per_million = 1000001",
         "interval_ms = 0",
         "interval_ms = 3600001",
         "request_timeout_ms = 0",
