@@ -621,6 +621,10 @@ jobs:
           set -euo pipefail
           cargo build --locked -p parrot-app --features host --bin parrot-app
           export PARROT_TEST_APP_BINARY="$PWD/target/debug/parrot-app"
+          cargo test --locked -p parrot-node --features wasm --test wasm_admin -- \
+            --ignored --exact cli_recovery::entry_crash_after_business_commit \
+            | tee "$RUNNER_TEMP/cli-business-recovery.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cli-business-recovery.log"
           cargo test --locked -p parrot-node --features wasm --test directory_cluster_process -- \
             --ignored release_controller:: \
             | tee "$RUNNER_TEMP/release-takeover.log"
