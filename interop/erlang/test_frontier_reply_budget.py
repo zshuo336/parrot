@@ -1,5 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Actual child VM and negotiated Wire budgets; assertions observe delivered work."""
 from pathlib import Path
+import os
 import struct
 import subprocess
 import tempfile
@@ -9,6 +11,8 @@ from test_connection import Peer, admin_v2, gateway_peer, wire
 
 
 class GatewayBudget:
+    config = None
+
     def setUp(self):
         self.files = tempfile.TemporaryDirectory(prefix='parrot-frontier-reply-')
         self.addCleanup(self.files.cleanup)
@@ -24,7 +28,7 @@ class GatewayBudget:
         self.admin({'kind': 'deploy', 'component': {
             'name': 'q', 'version': '1', 'artifact': {
                 'kind': 'beam', 'app': 'frontier', 'uri': directory.as_uri()},
-            'instances': {'kind': 'singleton'}, 'config': None}}, 'deployed')
+            'instances': {'kind': 'singleton'}, 'config': self.config}}, 'deployed')
         # Stop while the parent VM still exists, so the disk janitor can finish.
         self.addCleanup(self.stop)
 
@@ -35,7 +39,8 @@ class GatewayBudget:
     def reconnect(self, limit=1048576):
         self.peer.sock.close()
         self.peer = Peer(self.listener)
-        fields = wire.parse_tlv(wire.handshake_ack_body('hub', wire.CAPS_BIN_PB | wire.CAPS_TELL_COMPLETION))
+        self.completion = self.peer.capabilities & getattr(wire, 'CAPS_TELL_COMPLETION', 0)
+        fields = wire.parse_tlv(wire.handshake_ack_body('hub', wire.CAPS_BIN_PB | self.completion))
         body = b''.join(struct.pack('<BH', tag, len(value)) + value
                         for tag, value in [(tag, struct.pack('<I', limit) if tag == 5 else value)
                                            for tag, value in fields])
@@ -80,11 +85,12 @@ class GatewayBudget:
             reply.payload[4:].decode('utf8')
         return reply
 
-    def push(self, entries, error=None):
+    def push(self, entries, error=None, *, added=None):
         reply = self.ask('Push', self.encode(entries), error)
         if error is None:
             self.assertEqual(reply.type_key, self.prefix + ('Ack' if self.app == 'crawler-lab' else 'PushAck'))
-            self.assertEqual(reply.payload, struct.pack('<I', 1 if self.app == 'crawler-lab' else len(entries)))
+            expected = len(entries) if added is None else added
+            self.assertEqual(reply.payload, struct.pack('<I', 1 if self.app == 'crawler-lab' else expected))
 
     def next(self, count=0xffffffff, error=None):
         reply = self.ask('Next', struct.pack('<I', count), error)
@@ -175,6 +181,7 @@ class FrontierBudget(GatewayBudget):
     def test_oversize_completion_request_cannot_execute(self):
         entry = (1, b'completion', 0)
         self.reconnect(32)
+        self.assertEqual(self.completion, wire.CAPS_TELL_COMPLETION)
         self.reject_transport('Push', self.encode([entry]), completion=True)
         self.reconnect()
         self.assertEqual(self.next(), [])
@@ -191,6 +198,45 @@ class CrawlerBudget(FrontierBudget, unittest.TestCase):
 class WebsearchBudget(FrontierBudget, unittest.TestCase):
     app = 'websearch'
     prefix = 'bin:ws/'
+
+
+class WebsearchVersionContract(GatewayBudget, unittest.TestCase):
+    app = 'websearch'
+    prefix = 'bin:ws/'
+    config = b'max_queued_items = 3'
+
+    def test_admission_and_layer_fifo_survive_reconnect(self):
+        self.reconnect()
+        # Matrix expectations come from the selected releases, independently of HELLO.
+        python = os.environ.get('PARROT_TEST_PYTHON_VERSION', 'current')
+        self.assertIn(python, ('old', 'current'))
+        self.assertEqual(hasattr(wire, 'CAPS_TELL_COMPLETION'), python == 'current')
+        self.assertTrue(self.peer.capabilities & 0x100, 'both Erlang releases advertise handler completion')
+        self.assertEqual(bool(self.completion), python == 'current')
+        deep = (1, b'deep', 2)
+        first = (2, b'zulu', 0)
+        second = (3, b'alpha', 0)
+        retry = (4, b'retry', 1)
+        self.push([deep, first, first], added=2)
+        self.push([second, deep], added=1)
+        self.push([first], added=0)
+        self.push([retry], error=10)
+        self.reconnect()
+        self.assertEqual(self.next(1), self.expected([first]))
+        self.assertEqual(self.next(), self.expected([second]))
+        self.assertEqual(self.next(), self.expected([deep]))
+        self.assertEqual(self.next(), [])
+        if self.completion:
+            self.cid += 1
+            self.peer.send(wire.build_frame(wire.FT_TELL, self.cid, '/user/q', self.prefix + 'Push',
+                                            self.encode([retry]), flags=wire.FLAG_TELL_ACK))
+            reply = self.peer.read()
+            self.assertEqual((reply.ft, reply.cid, reply.type_key, reply.payload),
+                             (wire.FT_REPLY, self.cid, 'parrot:completion#v1', b''))
+        else:
+            self.push([retry], added=1)
+        self.assertEqual(self.next(), self.expected([retry]))
+        self.assertEqual(self.next(), [])
 
 
 class ComponentBudget(GatewayBudget, unittest.TestCase):
