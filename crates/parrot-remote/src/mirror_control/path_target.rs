@@ -7,11 +7,13 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
+mod archive;
+pub use archive::{archive_drained, ArchiveReport};
 
 const DIRECTORY: &str = "mirror-path-target-v1";
 const KEY: &str = "parrot:mirror-path-target#v1";
@@ -73,7 +75,7 @@ enum Change {
     Drain,
     LocalGroupDrained,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Delivery {
     pub type_key: String,
     pub payload_sha256: String,
@@ -83,6 +85,31 @@ pub struct Delivery {
 }
 pub type Deliveries = BTreeMap<u64, Delivery>;
 type Index = BTreeMap<(String, Uuid), (PathScope, Deliveries)>;
+type Retired = BTreeMap<(String, Uuid), (PathScope, BTreeSet<u64>)>;
+
+fn apply_live(
+    index: &mut Index,
+    retired: &Retired,
+    id: Identity,
+    cid: u64,
+    change: Change,
+) -> Result<(), String> {
+    let key = (id.scope.source.clone(), id.group);
+    if let Some((scope, ids)) = retired.get(&key) {
+        if *scope != id.scope {
+            return Err("conflicting archived path mirror scope".into());
+        }
+        if matches!(change, Change::LocalGroupDrained) {
+            if !index.contains_key(&key) && cid == 0 && crate::mirror::canonical(&scope.shadow_path)
+            {
+                return Ok(());
+            }
+        } else if ids.contains(&cid) {
+            return Err("path mirror delivery already drained".into());
+        }
+    }
+    apply(index, id, cid, change)
+}
 
 fn apply(index: &mut Index, id: Identity, cid: u64, change: Change) -> Result<(), String> {
     use std::collections::btree_map::Entry;
@@ -143,27 +170,55 @@ fn target_node(scope: &PathScope) -> &str {
 pub(crate) struct Journal {
     node: String,
     wal: Wal,
+    retired: Retired,
     index: Mutex<Option<(Index, Usage)>>,
 }
 impl Journal {
     pub(crate) fn open(node: &str, directory: &Path, create: bool) -> Result<Self, String> {
-        let wal = super::receipts::open_child(directory, DIRECTORY, create)?;
+        Self::load(
+            node,
+            directory,
+            create,
+            64 * 1024 * 1024,
+            Default::default(),
+            |_, _| Ok(()),
+        )
+    }
+    fn load(
+        node: &str,
+        directory: &Path,
+        create: bool,
+        segment_max: u64,
+        limits: crate::durable::WalLimits,
+        visit: impl FnMut(&Identity, Deliveries) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let root = super::receipts::child_directory(directory, DIRECTORY, create)?;
+        let wal = Wal::open_selected(&root, segment_max, limits, super::receipt_archive::active)?;
+        let (retired, minimum) = archive::history(&root, node, visit)?;
+        let (index, usage) = Self::replay(node, &wal, &retired)?;
+        if usage.next_sequence() - 1 < minimum {
+            return Err("incomplete active target mirror generation".into());
+        }
+        wal.sync()?;
+        Ok(Self {
+            node: node.into(),
+            wal,
+            retired,
+            index: Mutex::new(Some((index, usage))),
+        })
+    }
+    fn replay(node: &str, wal: &Wal, retired: &Retired) -> Result<(Index, Usage), String> {
         let mut index = Index::new();
-        let usage = FORMAT.replay(&wal, node, |payload| {
+        let usage = FORMAT.replay(wal, node, |payload| {
             let (id, cid, change): (Identity, u64, Change) =
                 serde_json::from_slice(payload).map_err(|e| e.to_string())?;
             id.scope.validate()?;
             if target_node(&id.scope) != node {
                 return Err("invalid target path journal".into());
             }
-            apply(&mut index, id, cid, change)
+            apply_live(&mut index, retired, id, cid, change)
         })?;
-        wal.sync()?;
-        Ok(Self {
-            node: node.into(),
-            wal,
-            index: Mutex::new(Some((index, usage))),
-        })
+        Ok((index, usage))
     }
     async fn record(
         self: &Arc<Self>,
@@ -181,6 +236,24 @@ impl Journal {
             let (index, usage) = state
                 .as_mut()
                 .ok_or("target path journal requires recovery")?;
+            if matches!(change, Change::LocalGroupDrained)
+                && cid == 0
+                && crate::mirror::canonical(&id.scope.shadow_path)
+            {
+                let key = (id.scope.source.clone(), id.group);
+                let done = match index.get(&key) {
+                    Some((scope, rows)) => {
+                        scope == &id.scope && rows.values().all(|row| row.drained)
+                    }
+                    None => log
+                        .retired
+                        .get(&key)
+                        .is_some_and(|(scope, _)| scope == &id.scope),
+                };
+                if done {
+                    return Ok(());
+                }
+            }
             let record = WalRecord {
                 endpoint: log.node.clone(),
                 sender: log.node.clone(),
@@ -190,7 +263,7 @@ impl Journal {
                 payload: bytes.into(),
             };
             let next = usage.reserve(&log.wal, &record, KEY, record.payload.len())?;
-            apply(index, id, cid, change)?;
+            apply_live(index, &log.retired, id, cid, change)?;
             let result = log.wal.append(record).and_then(|_| log.wal.sync());
             // After an uncertain write, only disk replay may establish the next state.
             if result.is_err() {
@@ -241,17 +314,31 @@ pub fn compact(directory: &Path, node: &str) -> Result<super::path_journal::Comp
 
 pub fn inspect(directory: &Path, scope: &PathScope) -> Result<BTreeMap<Uuid, Deliveries>, String> {
     scope.validate()?;
-    let log = Journal::open(target_node(scope), directory, false)?;
+    let mut result = BTreeMap::<Uuid, Deliveries>::new();
+    let log = Journal::load(
+        target_node(scope),
+        directory,
+        false,
+        64 * 1024 * 1024,
+        Default::default(),
+        |id, rows| {
+            if &id.scope == scope {
+                result.entry(id.group).or_default().extend(rows);
+            }
+            Ok(())
+        },
+    )?;
     let (index, _) = log
         .index
         .into_inner()
         .unwrap()
         .ok_or("target path journal requires recovery")?;
-    Ok(index
-        .into_iter()
-        .filter(|(_, (s, _))| s == scope)
-        .map(|((_, id), (_, rows))| (id, rows))
-        .collect())
+    for ((_, group), (s, rows)) in index {
+        if &s == scope {
+            result.entry(group).or_default().extend(rows);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

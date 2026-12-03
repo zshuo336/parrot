@@ -12,6 +12,7 @@ use std::{
 };
 pub mod path_journal;
 pub mod path_target;
+mod receipt_archive;
 mod receipt_packing;
 mod receipts;
 pub(crate) mod target;

@@ -155,7 +155,12 @@ type Histories = BTreeMap<Uuid, (PathScope, PathHistory)>;
 impl PathJournal {
     fn open_wal(parent: &Path, create: bool) -> Result<Wal, String> {
         let root = super::receipts::child_directory(parent, "mirror-path-v1", create)?;
-        Wal::open_selected(&root, 64 * 1024 * 1024, Default::default(), archive::active)
+        Wal::open_selected(
+            &root,
+            64 * 1024 * 1024,
+            Default::default(),
+            super::receipt_archive::active,
+        )
     }
     fn replay(node: &str, wal: &Wal) -> Result<(Histories, Usage), String> {
         let mut histories = Histories::new();

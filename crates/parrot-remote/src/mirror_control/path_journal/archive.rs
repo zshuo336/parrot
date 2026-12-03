@@ -1,30 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use super::super::receipt_archive::*;
 use super::*;
 use crate::durable::WalLimits;
-use std::{
-    fs,
-    io::{Read, Write},
-    path::PathBuf,
-};
-
-// Older WAL readers reject a noncanonical name starting with "seg-".
-const POINTER: &str = "seg-path-archive.current";
-const REQUIRED: &str = "seg-path-archive.required";
-const SNAPSHOT: &str = "settled.json";
-const MAX_SNAPSHOT: usize = 256 * 1024 * 1024;
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Head {
-    generation: Uuid,
-    height: u64,
-    sha256: [u8; 32],
-}
-impl Head {
-    fn directory(&self, root: &Path) -> PathBuf {
-        root.join(format!("generation-{}", self.generation))
-    }
-}
+#[cfg(test)]
+use std::fs;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,71 +13,8 @@ struct Snapshot {
     retained_facts: usize,
     groups: Histories,
 }
-fn error(e: impl std::fmt::Display) -> String {
-    e.to_string()
-}
-fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).map_err(error)?;
-    let meta = file.metadata().map_err(error)?;
-    if !meta.is_file() || meta.len() > max as u64 {
-        return Err("invalid mirror archive file or size".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(max as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
-    if bytes.len() > max {
-        return Err("mirror archive file exceeds limit".into());
-    }
-    Ok(bytes)
-}
-fn head(root: &Path) -> Result<Option<Head>, String> {
-    let path = root.join(POINTER);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match fs::symlink_metadata(root.join(REQUIRED)) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                _ => Err("missing active mirror archive pointer".into()),
-            }
-        }
-        Ok(_) => serde_json::from_slice(&read(&path, 512)?)
-            .map(Some)
-            .map_err(error),
-        Err(e) => Err(error(e)),
-    }
-}
-fn directory(root: &Path, h: &Head) -> Result<PathBuf, String> {
-    let dir = h.directory(root);
-    if !fs::symlink_metadata(&dir).map_err(error)?.is_dir() {
-        return Err("invalid mirror archive directory".into());
-    }
-    Ok(dir)
-}
-pub(super) fn active(root: &Path) -> Result<PathBuf, String> {
-    let Some(h) = head(root)? else {
-        return Ok(root.into());
-    };
-    let dir = directory(root, &h)?;
-    if !fs::symlink_metadata(dir.join("seg-00000001.log"))
-        .map_err(error)?
-        .is_file()
-    {
-        return Err("missing active mirror segment".into());
-    }
-    Ok(dir)
-}
 fn snapshot(root: &Path, node: &str, h: &Head) -> Result<Snapshot, String> {
-    let bytes = read(&directory(root, h)?.join(SNAPSHOT), MAX_SNAPSHOT)?;
-    if <[u8; 32]>::from(Sha256::digest(&bytes)) != h.sha256 {
-        return Err("mirror archive digest mismatch".into());
-    }
+    let bytes = checked_bytes(root, h)?;
     let s: Snapshot = serde_json::from_slice(&bytes).map_err(error)?;
     if s.node != node
         || s.previous.as_ref().map_or(0, |p| p.height).checked_add(1) != Some(h.height)
@@ -130,21 +46,6 @@ pub(super) fn visit(
     }
     Ok(required.unwrap_or(0))
 }
-fn sync(dir: &Path) -> Result<(), String> {
-    fs::File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(error)
-}
-fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or("missing mirror archive parent")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-    file.write_all(bytes)
-        .and_then(|_| file.as_file().sync_all())
-        .map_err(error)?;
-    file.persist(path).map_err(error)?;
-    sync(parent)
-}
-
 #[derive(Serialize, Debug)]
 pub struct ArchiveReport {
     pub archived_groups: usize,
@@ -178,7 +79,6 @@ fn archive(
         });
     }
     let previous = head(&root)?;
-    let generation = Uuid::new_v4();
     let staged = tempfile::Builder::new()
         .prefix(".mirror-archive-")
         .tempdir_in(&root)
@@ -202,11 +102,6 @@ fn archive(
         return Err("active mirror copy differs".into());
     }
     drop(next);
-    let height = previous
-        .as_ref()
-        .map_or(0, |p| p.height)
-        .checked_add(1)
-        .ok_or("mirror archive height exhausted")?;
     let s = Snapshot {
         node: node.into(),
         previous,
@@ -214,26 +109,7 @@ fn archive(
         groups: settled,
     };
     let bytes = serde_json::to_vec(&s).map_err(error)?;
-    if bytes.len() > MAX_SNAPSHOT {
-        return Err("mirror archive snapshot exceeds limit".into());
-    }
-    publish(&staged.path().join(SNAPSHOT), &bytes)?;
-    let h = Head {
-        generation,
-        height,
-        sha256: Sha256::digest(&bytes).into(),
-    };
-    let dest = h.directory(&root);
-    // Publish the complete generation before atomically selecting it. If the
-    // switch is interrupted an orphan generation cannot become authoritative.
-    fs::rename(staged.path(), &dest).map_err(error)?;
-    sync(&root)?;
-    if snapshot(&root, node, &h)?.groups != s.groups {
-        return Err("settled mirror copy differs".into());
-    }
-    before_switch()?;
-    publish(&root.join(POINTER), &serde_json::to_vec(&h).map_err(error)?)?;
-    publish(&root.join(REQUIRED), b"mirror-path-archive-v1")?;
+    install(&root, staged, s.previous.as_ref(), &bytes, before_switch)?;
     Ok(ArchiveReport {
         archived_groups,
         released_facts: usage.facts - active_usage.facts,

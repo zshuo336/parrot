@@ -44,13 +44,25 @@ fn offline_args(
     let node = node.ok_or(usage)?;
     Ok((directory, node))
 }
-pub(super) async fn archive(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
+pub(super) async fn archive(
+    args: impl Iterator<Item = OsString>,
+    target: bool,
+) -> Result<(), Error> {
     let (directory, node) = offline_args(args)?;
-    let report = tokio::task::spawn_blocking(move || {
-        parrot_remote::mirror_control::path_journal::archive_settled(&directory, &node)
+    let report = tokio::task::spawn_blocking(move || -> Result<String, Error> {
+        use parrot_remote::mirror_control::{path_journal, path_target};
+        if target {
+            Ok(serde_json::to_string(&path_target::archive_drained(
+                &directory, &node,
+            )?)?)
+        } else {
+            Ok(serde_json::to_string(&path_journal::archive_settled(
+                &directory, &node,
+            )?)?)
+        }
     })
     .await??;
-    println!("{}", serde_json::to_string(&report)?);
+    println!("{report}");
     Ok(())
 }
 

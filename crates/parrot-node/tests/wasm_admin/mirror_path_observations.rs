@@ -371,6 +371,46 @@ async fn exercise(colocated: bool, exit: Exit, previous: Option<(&std::path::Pat
             target[rows[1].0.to_string()]["mailbox"],
             target[rows[2].0.to_string()]["mailbox"]
         );
+        for pass in 0..2 {
+            let archived = if let Some(exe) = std::env::var_os("PARROT_TEST_ARCHIVE_CLI") {
+                let out = tokio::process::Command::new(exe)
+                    .arg("archive-mirror-path-target")
+                    .arg("--directory")
+                    .arg(&target_dir)
+                    .args(["--node", TARGET])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+            } else {
+                let dir = target_dir.clone();
+                let r = tokio::task::spawn_blocking(move || {
+                    parrot_remote::mirror_control::path_target::archive_drained(&dir, TARGET)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                serde_json::to_value(r).unwrap()
+            };
+            let pending = u64::from(exit == Exit::KillTarget);
+            assert_eq!(
+                archived["archived_deliveries"],
+                if pass == 0 { 3 - pending } else { 0 }
+            );
+            assert_eq!(archived["active_facts"], 2 * pending);
+            assert_eq!(
+                inspect(&target_dir, &file, true, Some(&receipt_dir))
+                    .await
+                    .unwrap(),
+                joint
+            );
+            eprintln!("target archive {exit:?} colocated={colocated} pass={pass} {archived}");
+        }
     } else {
         assert!(inspect(&target_dir, &file, true, None)
             .await

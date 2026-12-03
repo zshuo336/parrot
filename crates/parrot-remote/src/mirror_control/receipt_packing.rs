@@ -45,6 +45,14 @@ impl Format {
         node: &str,
         mut apply: impl FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<Usage, String> {
+        self.replay_frames(wal, node, |_, bytes| apply(bytes))
+    }
+    pub fn replay_frames(
+        self,
+        wal: &Wal,
+        node: &str,
+        mut apply: impl FnMut(&WalRecord, &[u8]) -> Result<(), String>,
+    ) -> Result<Usage, String> {
         let mut usage = Usage::default();
         wal.visit_receipt_frames(|r| {
             if r.path != self.path
@@ -56,7 +64,7 @@ impl Format {
             }
             if r.type_key == self.key {
                 usage = usage.reserve(wal, &r, self.key, r.payload.len())?;
-                return apply(&r.payload);
+                return apply(&r, &r.payload);
             }
             if r.type_key != PACKED {
                 return Err("invalid mirror receipt type".into());
@@ -78,7 +86,7 @@ impl Format {
             {
                 return Err("incomplete or trailing compressed mirror receipt".into());
             }
-            apply(&original)
+            apply(&r, &original)
         })?;
         Ok(usage)
     }
