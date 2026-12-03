@@ -1016,6 +1016,7 @@ impl RemoteActorSystem {
         let metrics = Arc::new(crate::metrics::TransportMetrics::default());
         let mut admission = crate::transport::ConnectionAdmission::new(knobs);
         admission.system_tell_window = true;
+        admission.path_target_journal = config.mirror_receipt_dir.is_some();
         admission.development_path_receipts =
             matches!(config.security, crate::RemoteSecurity::InsecureDevelopment);
         let transport: Box<dyn OwnedTransport> = match config.scheme {

@@ -61,6 +61,7 @@ pub struct FrameSender {
     pub(crate) legacy_mirror_confirmation: bool,
     pub(crate) path_shadow_drain: bool,
     pub(crate) path_mailbox_id: bool,
+    pub(crate) path_target_journal: bool,
     pub(crate) prefix_routes: Option<Arc<crate::system::prefix_routes::PeerRoutes>>,
     /// Immutable bound negotiated by this connection, shared by sender clones.
     max_frame_len: u32,
@@ -135,6 +136,7 @@ impl FrameSender {
             legacy_mirror_confirmation: false,
             path_shadow_drain: false,
             path_mailbox_id: false,
+            path_target_journal: false,
             prefix_routes: None,
             max_frame_len: crate::frame::MAX_FRAME_LEN,
         }
@@ -427,6 +429,8 @@ impl FrameSender {
                 && !self.supports_mirror_shadow())
             || (frame.header.flags & crate::frame::flags::PATH_SHADOW_DRAIN != 0
                 && !self.path_shadow_drain)
+            || (frame.header.flags & crate::frame::flags::PATH_TARGET_JOURNAL != 0
+                && !self.path_target_journal)
         {
             return Err(crate::frame::FrameError::UnsupportedFlags {
                 flags: frame.header.flags,
@@ -907,6 +911,9 @@ where
         .map(|_| tell_window::Limits::configured(knobs));
     let handshake = async {
         let mtls = peer.authentication() == crate::PeerAuthentication::MutualTls;
+        let path_target_journal = (mtls
+            || peer.authentication() == crate::PeerAuthentication::InProcess)
+            && owner.is_some_and(|tasks| tasks.admission.path_target_journal);
         let path_receipts = owner.is_some_and(|tasks| {
             mtls || peer.authentication() == crate::PeerAuthentication::InProcess
                 || tasks.admission.development_path_receipts
@@ -946,6 +953,9 @@ where
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
                     crate::handshake::offer_path_shadow_drain(&mut body);
                     crate::handshake::offer_path_mailbox_id(&mut body);
+                    if path_target_journal {
+                        crate::handshake::offer_path_target_journal(&mut body);
+                    }
                 }
                 if local_routes {
                     crate::handshake::offer_prefix_routes(&mut body);
@@ -1060,6 +1070,9 @@ where
                     if extensions.path_mailbox_id {
                         crate::handshake::offer_path_mailbox_id(&mut body);
                     }
+                    if path_target_journal && extensions.path_target_journal {
+                        crate::handshake::offer_path_target_journal(&mut body);
+                    }
                 }
                 if local_routes
                     && extensions.prefix_routes
@@ -1104,6 +1117,7 @@ where
             extensions.legacy_mirror_confirmation && path_receipts,
             extensions.path_shadow_drain && path_receipts,
             extensions.path_shadow_drain && extensions.path_mailbox_id && path_receipts,
+            extensions.path_shadow_drain && extensions.path_target_journal && path_target_journal,
             extensions.replicas,
             prefix_routes,
         ))
@@ -1120,6 +1134,7 @@ where
         legacy_mirror_confirmation,
         path_shadow_drain,
         path_mailbox_id,
+        path_target_journal,
         peer_replicas,
         prefix_routes,
     ) = tokio::select! {
@@ -1167,6 +1182,7 @@ where
     back_sender.legacy_mirror_confirmation = legacy_mirror_confirmation;
     back_sender.path_shadow_drain = path_shadow_drain;
     back_sender.path_mailbox_id = path_mailbox_id;
+    back_sender.path_target_journal = path_target_journal;
     back_sender.prefix_routes = prefix_routes.then(Default::default);
     back_sender.peer_role = peer_role;
     if let Some(replicas) = peer_replicas {

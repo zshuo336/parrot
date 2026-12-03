@@ -18,7 +18,7 @@ pub struct PathScope {
     pub shadow_path: String,
 }
 impl PathScope {
-    fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         parrot_config::endpoint::validate_node_id(&self.source).map_err(|e| e.to_string())?;
         if self.session.sequence == 0
             || !crate::mirror::canonical(&self.source_prefix)
@@ -130,6 +130,7 @@ impl PathHistory {
 
 pub(crate) struct PathJournal {
     node: String,
+    target: Arc<super::path_target::Journal>,
     wal: Wal,
     writer: Arc<tokio::sync::Mutex<()>>,
 }
@@ -168,12 +169,17 @@ impl PathJournal {
         }
         Ok(histories)
     }
-    pub(crate) fn open(node: &str, parent: &Path) -> Result<Self, String> {
+    pub(crate) fn open(
+        node: &str,
+        parent: &Path,
+        target: Arc<super::path_target::Journal>,
+    ) -> Result<Self, String> {
         let wal = Self::open_wal(parent, true)?;
         Self::replay(node, &wal)?;
         wal.sync()?;
         Ok(Self {
             node: node.into(),
+            target,
             wal,
             writer: Default::default(),
         })
@@ -185,8 +191,8 @@ impl PathJournal {
 #[derive(Clone)]
 pub(crate) struct PathStream {
     journal: Arc<PathJournal>,
-    scope: Arc<PathScope>,
-    id: Uuid,
+    pub(crate) scope: Arc<PathScope>,
+    pub(crate) id: Uuid,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 impl PathStream {
@@ -272,7 +278,36 @@ impl PathStream {
         .await
     }
     pub(crate) async fn drained(&self) -> Result<(), String> {
+        if crate::mirror::canonical(&self.scope.shadow_path)
+            && !self.closed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.journal
+                .target
+                .local_group_drained(&self.identity())
+                .await?;
+        }
         self.record(Fact::Drained).await
+    }
+    fn identity(&self) -> super::path_target::Identity {
+        super::path_target::Identity {
+            group: self.id,
+            scope: (*self.scope).clone(),
+        }
+    }
+    pub(crate) async fn local_begin(
+        &self,
+        cid: u64,
+        key: &str,
+        data: &[u8],
+        mailbox: Option<Uuid>,
+    ) -> Result<(), String> {
+        self.journal
+            .target
+            .begin(&self.identity(), cid, key, data, mailbox)
+            .await
+    }
+    pub(crate) async fn local_admit(&self, cid: u64) -> Result<(), String> {
+        self.journal.target.admit(&self.identity(), cid).await
     }
 }
 

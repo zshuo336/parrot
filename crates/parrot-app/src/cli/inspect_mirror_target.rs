@@ -47,6 +47,7 @@ pub(super) enum Mode {
     Target,
     Dispatch,
     Path,
+    PathTarget,
 }
 
 pub(super) async fn execute(
@@ -61,6 +62,7 @@ pub(super) async fn execute(
         Mode::Path => {
             "parrot-app inspect-mirror-path --directory <source-directory> --scope <json-file>"
         }
+        Mode::PathTarget => "parrot-app inspect-mirror-path-target --directory <target-directory> --scope <json-file> [--source-directory <source-directory>]",
     };
     let (mut directory, mut scope, mut source_directory) = (None, None, None);
     while let Some(arg) = args.next() {
@@ -69,7 +71,10 @@ pub(super) async fn execute(
                 directory = Some(next_path(&mut args, "--directory")?)
             }
             Some("--scope") if scope.is_none() => scope = Some(next_path(&mut args, "--scope")?),
-            Some("--source-directory") if mode == Mode::Target && source_directory.is_none() => {
+            Some("--source-directory")
+                if matches!(mode, Mode::Target | Mode::PathTarget)
+                    && source_directory.is_none() =>
+            {
                 source_directory = Some(next_path(&mut args, "--source-directory")?)
             }
             _ => return Err(usage.into()),
@@ -84,6 +89,34 @@ pub(super) async fn execute(
             .read_to_end(&mut bytes)?;
         if bytes.len() > 65536 {
             return Err("mirror scope exceeds 64 KiB".into());
+        }
+        if mode == Mode::PathTarget {
+            use parrot_remote::mirror_control::{path_journal,path_target};
+            let scope = serde_json::from_slice(&bytes)?;
+            let target = path_target::inspect(&directory,&scope)?;
+            if let Some(directory) = source_directory {
+                let source=path_journal::inspect_path(&directory,&scope)?;
+                let mut reconciliation=BTreeMap::new();
+                for (group, history) in &source {
+                    let states=reconciliation.entry(*group).or_insert_with(BTreeMap::new);
+                    for (cid, intent) in &history.deliveries {
+                        let state=match target.get(group).and_then(|rows| rows.get(cid)) {
+                            None=>"source_only",
+                            Some(row) if row.type_key!=intent.type_key ||row.payload_sha256!=intent.payload_sha256 || matches!((row.mailbox,intent.mailbox),(Some(a),Some(b)) if a!=b) => "conflict",
+                            Some(row) if row.drained=>"target_drained",
+                            Some(row) if row.admitted=>"target_admitted",
+                            Some(_)=>"target_intent",
+                        };
+                        states.insert(*cid,state);
+                    }
+                }
+                for (group,rows) in &target {
+                    let states=reconciliation.entry(*group).or_insert_with(BTreeMap::new);
+                    for cid in rows.keys() {states.entry(*cid).or_insert("target_only");}
+                }
+                return Ok(serde_json::json!({"scope":scope,"target":target,"source":source,"reconciliation":reconciliation}));
+            }
+            return Ok(serde_json::json!({"scope":scope,"target":target}));
         }
         if mode == Mode::Path {
             let scope = serde_json::from_slice(&bytes)?;

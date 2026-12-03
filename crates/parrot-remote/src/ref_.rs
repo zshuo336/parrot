@@ -146,6 +146,7 @@ impl std::fmt::Debug for RemoteActorRef {
 
 struct ReceiptExpectation<'a> {
     dispatch_cid: Option<u64>,
+    path_stream: Option<&'a crate::mirror_control::path_journal::PathStream>,
     required: u32,
     key: &'a str,
     payload: &'a [u8],
@@ -475,6 +476,7 @@ impl RemoteActorRef {
             deadline,
             ReceiptExpectation {
                 dispatch_cid: None,
+                path_stream: None,
                 required: crate::handshake::caps::TELL_COMPLETION,
                 key: crate::frame::TELL_COMPLETION_KEY,
                 payload: &[],
@@ -495,7 +497,10 @@ impl RemoteActorRef {
         deadline: tokio::time::Instant,
         slot: Option<crate::mirror_control::MirrorSessionId>,
         request_path_drain: bool,
-        dispatch_cid: Option<u64>,
+        dispatch: Option<(
+            u64,
+            Option<&crate::mirror_control::path_journal::PathStream>,
+        )>,
     ) -> ActorResult<(bool, Option<uuid::Uuid>)> {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
@@ -533,7 +538,8 @@ impl RemoteActorRef {
             encoded.freeze(),
             deadline,
             ReceiptExpectation {
-                dispatch_cid,
+                dispatch_cid: dispatch.map(|(cid, _)| cid),
+                path_stream: dispatch.and_then(|(_, stream)| stream),
                 required: crate::handshake::caps::TELL_COMPLETION
                     | crate::handshake::caps::MIRROR_SHADOW,
                 key: if request_path_drain {
@@ -571,6 +577,7 @@ impl RemoteActorRef {
             deadline,
             ReceiptExpectation {
                 dispatch_cid: None,
+                path_stream: None,
                 required: crate::handshake::caps::TELL_COMPLETION
                     | crate::handshake::caps::DURABLE_DELIVERY,
                 key: crate::durable::DURABLE_RECEIPT_KEY,
@@ -654,6 +661,11 @@ impl RemoteActorRef {
             let negotiated_drain = request_drain && sender.path_shadow_drain;
             if negotiated_drain {
                 frame.header.flags |= crate::frame::flags::PATH_SHADOW_DRAIN;
+                if let Some(stream) = receipt.path_stream.filter(|_| sender.path_target_journal) {
+                    frame.payload =
+                        crate::mirror_control::path_target::encode(stream, &frame.payload);
+                    frame.header.flags |= crate::frame::flags::PATH_TARGET_JOURNAL;
+                }
             }
             let frame = sender
                 .trace_request(frame)

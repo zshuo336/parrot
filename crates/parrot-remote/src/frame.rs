@@ -82,6 +82,7 @@ pub mod flags {
     pub const DIRECT_SERIAL: u16 = 1 << 9;
     pub const TELL_WINDOW: u16 = 1 << 10;
     pub const PATH_SHADOW_DRAIN: u16 = 1 << 11;
+    pub const PATH_TARGET_JOURNAL: u16 = 1 << 12;
 }
 
 /// 端到端序列号哨兵：0 = 本帧不参与重排（旧实现/异构网关发的帧——
@@ -740,6 +741,7 @@ impl Frame {
             | flags::TRACE_CONTEXT
             | flags::MIRROR_SHADOW
             | flags::PATH_SHADOW_DRAIN
+            | flags::PATH_TARGET_JOURNAL
             | flags::ACTOR_ORIGIN
             | flags::DIRECT_SERIAL
             | flags::TELL_WINDOW;
@@ -811,6 +813,9 @@ impl Frame {
             && (self.header.frame_type != frame_type::TELL
                 || self.header.flags & flags::TELL_ACK == 0))
             || self.header.flags & !supported != 0
+            || (self.header.flags & flags::PATH_TARGET_JOURNAL != 0
+                && (self.header.flags & flags::PATH_SHADOW_DRAIN == 0
+                    || self.header.hop_count != 0))
             || (self.header.flags & flags::PATH_SHADOW_DRAIN != 0
                 && (self.header.flags & flags::MIRROR_SHADOW == 0
                     || matches!(

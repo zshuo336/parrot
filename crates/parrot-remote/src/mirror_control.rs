@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 pub mod path_journal;
+pub mod path_target;
 mod receipts;
 pub(crate) mod target;
 pub mod target_journal;

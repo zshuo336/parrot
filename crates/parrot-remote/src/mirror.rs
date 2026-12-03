@@ -1169,8 +1169,8 @@ async fn deliver(
                 slot,
                 entry.track_remote_mailbox,
                 dispatch
-                    .map(|(_, cid)| cid)
-                    .or_else(|| path_attempt.map(|(_, cid)| cid)),
+                    .map(|(_, cid)| (cid, None))
+                    .or_else(|| path_attempt.map(|(stream, cid)| (cid, Some(stream)))),
             )
             .await;
         return match result {
@@ -1194,6 +1194,10 @@ async fn deliver(
     }
     let result = deliver_local(local, entry, job, cleanup, None, path_attempt).await;
     if let (Outcome::Delivered, Some((stream, cid))) = (&result, path_attempt) {
+        if let Err(error) = stream.local_admit(cid).await {
+            tracing::warn!(%error,cid,"local target admission could not be persisted");
+            return Outcome::Failed;
+        }
         if let Err(error) = stream.admission(cid, false, None).await {
             tracing::warn!(%error, cid, "local path admission could not be persisted");
             return Outcome::Failed;
@@ -1261,6 +1265,15 @@ async fn deliver_local(
         if let (Some((stream, cid)), Some(mailbox)) = (path_attempt, mailbox) {
             if let Err(error) = stream.resolved(cid, mailbox).await {
                 tracing::warn!(%error, cid, "local path mailbox identity could not be persisted");
+                return Outcome::Failed;
+            }
+        }
+        if let Some((stream, cid)) = path_attempt {
+            if let Err(error) = stream
+                .local_begin(cid, &job.type_key, &job.payload, mailbox)
+                .await
+            {
+                tracing::warn!(%error,cid,"local target path intent could not be persisted");
                 return Outcome::Failed;
             }
         }

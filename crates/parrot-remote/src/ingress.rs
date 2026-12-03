@@ -428,6 +428,7 @@ pub struct Ingress {
     ask_cancel: tokio_util::sync::CancellationToken,
     pub local: Arc<dyn LocalLookup>,
     mirrors: crate::mirror::WireMirrorRegistry,
+    path_target: Option<Arc<crate::mirror_control::path_target::Journal>>,
     mirror_control: crate::mirror_control::MirrorControlStore,
     pub(crate) mirror_targets: crate::mirror_control::target::Targets,
     pub(crate) mirror_dispatch: Option<Arc<crate::mirror_control::target_journal::TargetJournal>>,
@@ -643,6 +644,7 @@ impl Ingress {
             ask_tasks: tokio_util::task::TaskTracker::new(),
             ask_cancel: tokio_util::sync::CancellationToken::new(),
             mirrors: crate::mirror::WireMirrorRegistry::new(&local),
+            path_target: None,
             mirror_control: crate::mirror_control::MirrorControlStore::new(),
             mirror_targets: Default::default(),
             mirror_dispatch: None,
@@ -733,10 +735,19 @@ impl Ingress {
         directory: Option<&std::path::Path>,
     ) -> Result<Self, crate::RemoteError> {
         if let Some(directory) = directory {
-            self.mirrors.path_journal = Some(Arc::new(
-                crate::mirror_control::path_journal::PathJournal::open(node, directory)
+            let target = Arc::new(
+                crate::mirror_control::path_target::Journal::open(node, directory, true)
                     .map_err(crate::RemoteError::Transport)?,
+            );
+            self.mirrors.path_journal = Some(Arc::new(
+                crate::mirror_control::path_journal::PathJournal::open(
+                    node,
+                    directory,
+                    target.clone(),
+                )
+                .map_err(crate::RemoteError::Transport)?,
             ));
+            self.path_target = Some(target);
             self.mirror_control
                 .open_receipts(node, directory)
                 .map_err(crate::RemoteError::Transport)?;
@@ -1047,6 +1058,8 @@ impl Ingress {
                 && (!back.supports_mirror_shadow() || !self.control_policy.allows(back)))
             || (frame.header.flags & crate::frame::flags::PATH_SHADOW_DRAIN != 0
                 && !back.path_shadow_drain)
+            || (frame.header.flags & crate::frame::flags::PATH_TARGET_JOURNAL != 0
+                && !back.path_target_journal)
         {
             back.close();
             return;
@@ -2169,6 +2182,25 @@ impl Ingress {
                 return;
             }
         };
+        let (path_identity, payload) = if frame.header.flags
+            & crate::frame::flags::PATH_TARGET_JOURNAL
+            != 0
+        {
+            let Some((identity, payload)) =
+                crate::mirror_control::path_target::decode(back.node_id(), &frame.path, &payload)
+            else {
+                back.send_reply(Frame::reply_err(
+                    cid,
+                    &frame.path,
+                    ErrCode::ProtocolViolation,
+                    "invalid mirror path identity",
+                ));
+                return;
+            };
+            (Some(identity), payload)
+        } else {
+            (None, payload)
+        };
         let (id, payload) = if tracked {
             let Some((id, _)) = payload.split_first_chunk::<16>() else {
                 back.send_reply(Frame::reply_err(
@@ -2484,11 +2516,12 @@ impl Ingress {
                 } else {
                     None
                 };
-                let mailbox_id = if mailbox.is_some() && back.path_mailbox_id {
-                    target.death_watch().map(|watch| watch.id())
-                } else {
-                    None
-                };
+                let mailbox_id =
+                    if path_identity.is_some() || (mailbox.is_some() && back.path_mailbox_id) {
+                        target.death_watch().map(|watch| watch.id())
+                    } else {
+                        None
+                    };
                 if let Err(error) = check() {
                     return Box::pin(async move { Err(error) });
                 }
@@ -2497,7 +2530,14 @@ impl Ingress {
                     .and_then(|(_, scope)| scope.as_ref())
                     .zip(self.mirror_targets.journal.as_ref());
                 let decoded = &mut decoded;
+                let path_record = path_identity.as_ref().zip(self.path_target.as_ref());
                 Box::pin(async move {
+                    if let Some((id, log)) = path_record {
+                        log.begin(id, cid, key, data, mailbox_id)
+                            .await
+                            .map_err(parrot_api::errors::ActorError::InternalError)?;
+                        check()?;
+                    }
                     if let Some((scope, journal)) = journal {
                         journal
                             .begin(scope, cid, key, data)
@@ -2511,6 +2551,12 @@ impl Ingress {
                         admission.as_mut().poll(cx)
                     })
                     .await?;
+                    if let Some((id, log)) = path_record {
+                        local_delivery.store(true, Ordering::Relaxed);
+                        log.admit(id, cid)
+                            .await
+                            .map_err(parrot_api::errors::ActorError::InternalError)?;
+                    }
                     if let Some((scope, journal)) = journal {
                         journal
                             .admit(scope, cid)
@@ -2522,8 +2568,16 @@ impl Ingress {
                         mailbox
                             .await
                             .map_err(parrot_api::errors::ActorError::InternalError)?;
+                        if let Some((id, log)) = path_record {
+                            log.drain(id, cid)
+                                .await
+                                .map_err(parrot_api::errors::ActorError::InternalError)?;
+                        }
                     }
-                    Ok(Box::new((drained, mailbox_id)) as parrot_api::types::BoxedMessage)
+                    Ok(Box::new((
+                        drained,
+                        mailbox_id.filter(|_| drained && back.path_mailbox_id),
+                    )) as parrot_api::types::BoxedMessage)
                 })
                     as parrot_api::types::BoxedFuture<
                         '_,
