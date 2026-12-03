@@ -566,6 +566,18 @@ async fn unsupported_peer_is_rejected_before_publishing_business_work() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("does not support"));
+    let err = actor
+        .for_forwarding()
+        .deliver_with_ack(Box::new(Work(2)), Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        parrot_remote::ErrCode::from_actor_error(&err),
+        (
+            parrot_remote::ErrCode::ProtocolViolation,
+            "peer does not support completion TELL".into()
+        )
+    );
     assert!(rx.try_recv().is_err());
     assert_eq!(source.callbacks.len(), 0);
     source.shutdown().await.unwrap();

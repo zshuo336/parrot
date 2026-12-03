@@ -178,7 +178,8 @@ impl RemoteActorRef {
     /// Retain the wire code and detail from ASK and completion TELL replies.
     /// Use this handle when a handler propagates a downstream receipt with `?`.
     /// Peer rejections are carried in `ActorError::Other` as
-    /// [`crate::error::WireReplyError`]. Local admission errors retain their usual types.
+    /// [`crate::error::WireReplyError`], as are refusals based on the peer's
+    /// negotiated receipt capabilities. Local admission errors retain their usual types.
     #[must_use]
     pub fn for_forwarding(mut self) -> Self {
         self.preserve_reply_errors = true;
@@ -601,8 +602,10 @@ impl RemoteActorRef {
                 ErrCode::ConnectionLost.to_actor_error("completion link unavailable".into())
             })?;
             if sender.peer_capabilities() & receipt.required != receipt.required {
-                return Err(ErrCode::ProtocolViolation
-                    .to_actor_error("peer does not support completion TELL".into()));
+                return Err(self.reply_error(
+                    ErrCode::ProtocolViolation,
+                    "peer does not support completion TELL".into(),
+                ));
             }
             let cid = self.inner.callbacks.next_cid();
             span.record("cid", cid);

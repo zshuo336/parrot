@@ -245,6 +245,11 @@ test-crawler-app: build-crawler-components build-ts ## 实际应用 CLI：正常
 test-ts-jvm: build-jvm build-ts ## TS bin 编码栈与真实 JVM 网关互通（缺依赖即失败）
 	cd $(TS_DIR) && npm run test:jvm
 
+.PHONY: test-jvm-ts-delivery
+test-jvm-ts-delivery: build-jvm build-ts ## JVM delivery through a Rust relay to an asynchronous TypeScript handler
+	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
+	$(CARGO) test --locked -p parrot --test test_lite_interop jvm_to_typescript_callback -- --exact --ignored --nocapture
+
 test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖缺失即失败）
 	$(CARGO) test --locked -p parrot-node --test jvm_gateway_admin -- --include-ignored --nocapture
 

@@ -6,8 +6,34 @@
 //! 前置：cd interop/typescript-lite && npm ci
 //! 跑法：cargo test --locked -p parrot --test test_lite_interop -- --nocapture
 
-#[path = "support/erlang_cpp_delivery.rs"]
-mod erlang_cpp_delivery;
+#[path = "support/delivery_relay.rs"]
+mod delivery_relay;
+
+mod erlang_cpp_delivery {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Erlang sender BEAMs and a compiled C++ mTLS ledger receiver"]
+    async fn sender_to_callback() {
+        super::delivery_relay::run(
+            "erlang",
+            "cpp",
+            "python3",
+            "erlang/tests/run_cpp_delivery.py",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the JVM sender and a built TypeScript lite package"]
+async fn jvm_to_typescript_callback() {
+    delivery_relay::run(
+        "jvm",
+        "ts",
+        "node",
+        "typescript-lite/tests/integration/jvm_delivery_ledger.mjs",
+    )
+    .await;
+}
 #[path = "support/network.rs"]
 mod network_support;
 #[path = "support/python_delivery.rs"]

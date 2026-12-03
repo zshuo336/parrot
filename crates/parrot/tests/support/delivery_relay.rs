@@ -2,7 +2,10 @@
 use super::*;
 use std::path::Path;
 
-struct Forward(std::sync::Weak<RemoteActorSystem>);
+struct Forward {
+    server: std::sync::Weak<RemoteActorSystem>,
+    destination: String,
+}
 
 impl Actor for Forward {
     type Config = EmptyConfig;
@@ -13,9 +16,9 @@ impl Actor for Forward {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
-            let system = self.0.upgrade().unwrap();
+            let system = self.server.upgrade().unwrap();
             system
-                .remote_ref("parrot://cpp.test/user/ledger")
+                .remote_ref(&self.destination)
                 .unwrap()
                 .for_forwarding()
                 .deliver_with_ack(message, Duration::from_secs(5))
@@ -28,9 +31,7 @@ impl Actor for Forward {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Erlang sender BEAMs and a compiled C++ mTLS ledger receiver"]
-async fn sender_to_callback() {
+pub(super) async fn run(sender: &str, receiver: &str, program: &str, script: &str) {
     let root = tempfile::tempdir().unwrap();
     let facade = Arc::new(
         ParrotActorSystem::new(ActorSystemConfig::default())
@@ -42,30 +43,39 @@ async fn sender_to_callback() {
         .register_thread_system("eng".into(), engine.clone(), true)
         .await
         .unwrap();
+    let sender_node = format!("{sender}.test");
+    let receiver_node = format!("{receiver}.test");
     let mut certs = tls_test_nodes(&[
         ("rust.test", "rust.test"),
-        ("erlang.test", "erlang.test"),
-        ("cpp.test", "cpp.test"),
+        (&sender_node, &sender_node),
+        (&receiver_node, &receiver_node),
     ])
     .into_iter();
     let mut config = RemoteConfig::tcp("rust.test", Some(([127, 0, 0, 1], 0).into()))
         .with_mtls(certs.next().unwrap(), []);
     config.extra_caps |= parrot_remote::handshake::caps::PB;
     config.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
-        [("/user/forward".into(), ["erlang.test".into()].into())].into(),
+        [("/user/forward".into(), [sender_node].into())].into(),
     ));
     let server = RemoteActorSystem::new(config, Arc::new(Lookup { facade })).unwrap();
     engine
         .spawn_at(
-            Forward(Arc::downgrade(&server)),
+            Forward {
+                server: Arc::downgrade(&server),
+                destination: format!("parrot://{receiver_node}/user/ledger"),
+            },
             "/user/forward",
             None,
-            ThreadActorConfig::default(),
+            ThreadActorConfig {
+                // A downstream rejection completes that call without retiring the relay.
+                supervisor_strategy: Some(parrot::thread::config::SupervisorStrategy::Resume),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
     server.start().await.unwrap();
-    for (name, cert) in ["erlang", "cpp"].into_iter().zip(certs) {
+    for (name, cert) in [sender, receiver].into_iter().zip(certs) {
         let dir = root.path().join(name);
         std::fs::create_dir(&dir).unwrap();
         for (file, data) in [
@@ -77,8 +87,9 @@ async fn sender_to_callback() {
         }
     }
     let driver = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../interop/erlang/tests/run_cpp_delivery.py");
-    let output = tokio::process::Command::new("python3")
+        .join("../../interop")
+        .join(script);
+    let output = tokio::process::Command::new(program)
         .arg(driver)
         .arg(server.local_addr().unwrap().port().to_string())
         .arg(root.path())
