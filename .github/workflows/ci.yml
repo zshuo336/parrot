@@ -100,7 +100,7 @@ jobs:
       - name: Fixed SDK, actual TCP, serial handlers and guest retirement
         env:
           PARROT_ERLANG_CAUSAL_OUTPUT: ${{ runner.temp }}/erlang-causal
-        run: make test-erl-causal-rust test-erl-mtls test-erl-delivery
+        run: make test-erl-causal-rust test-erl-mtls test-erl-delivery test-erl-durable
       - name: Retain sources, SDK hashes, bytecode, commands and receipts
         if: always()
         uses: actions/upload-artifact@v4

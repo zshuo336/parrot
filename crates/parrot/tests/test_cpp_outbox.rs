@@ -103,6 +103,7 @@ enum Sender {
     Cpp,
     Python,
     Jvm,
+    Erlang,
 }
 
 #[tokio::test]
@@ -125,6 +126,16 @@ async fn jvm_outbox_replays_after_both_processes_exit() {
     outbox_recovery("jvm_outbox_replays_after_both_processes_exit", Sender::Jvm).await;
 }
 
+#[tokio::test]
+#[ignore = "requires OTP and built port executable; run make test-erl-durable"]
+async fn erlang_outbox_replays_after_both_processes_exit() {
+    outbox_recovery(
+        "erlang_outbox_replays_after_both_processes_exit",
+        Sender::Erlang,
+    )
+    .await;
+}
+
 async fn outbox_recovery(test_name: &str, sender: Sender) {
     const PEER: &str = "PARROT_CPP_OUTBOX_TEST_PEER";
     const CRASH: &str = "PARROT_CPP_OUTBOX_TEST_CRASH";
@@ -138,6 +149,21 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
     let binary = dir.join("client");
     if matches!(sender, Sender::Cpp) {
         compile_cpp("test_durable_outbox.cpp", &binary).await;
+    }
+    if matches!(sender, Sender::Erlang) {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/erlang");
+        assert!(
+            Command::new("erlc")
+                .current_dir(source)
+                .args(["-Werror", "-o"])
+                .arg(dir)
+                .args(["parrot_outbox.erl", "tests/test_outbox_sender.erl"])
+                .kill_on_drop(true)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
     }
 
     let creds =
@@ -158,6 +184,21 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
             Sender::Python => python_program("run_durable_outbox.py"),
             Sender::Cpp => cpp_program(&binary),
             Sender::Jvm => jvm_program("parrot.protocol.jvm.RustOutboxSender"),
+            Sender::Erlang => {
+                let mut cmd = Command::new("erl");
+                let port = executable
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("parrot-erl-outbox");
+                cmd.args(["-noshell", "-pa"])
+                    .arg(dir)
+                    .args(["-s", "test_outbox_sender", "run", "-extra"])
+                    .arg(port)
+                    .env("ERL_CRASH_DUMP", dir.join("crash.dump"));
+                cmd
+            }
         };
         command
             .arg(dir)
@@ -185,10 +226,21 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
             if phase == "commit" {
                 wait_for_file(&mut client, &dir.join("pending")).await;
                 assert_eq!(server.wait().await.unwrap().code(), Some(86));
+                if matches!(sender, Sender::Erlang) {
+                    let pid: u32 = fs::read_to_string(dir.join("native-pid")).unwrap().parse().unwrap();
+                    assert!(pid > 1);
+                    assert!(Command::new("kill").arg("-KILL").arg(pid.to_string()).status().await.unwrap().success());
+                    wait_for_file(&mut client, &dir.join("port-gone")).await;
+                }
                 client.kill().await.unwrap();
             } else {
                 assert!(client.wait().await.unwrap().success());
                 server.kill().await.unwrap();
+                if matches!(sender, Sender::Erlang) {
+                    let mut vm = launch("abandon", &port);
+                    wait_for_file(&mut vm, &dir.join("vm-ready")).await;
+                    vm.kill().await.unwrap();
+                }
                 assert!(launch("inspect", &port).wait().await.unwrap().success());
             }
             fs::remove_file(dir.join("port")).unwrap();
@@ -196,7 +248,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
         let mut inbox = durable_counter::open(dir).await;
         assert_eq!(inbox.handle().snapshot().state.as_ref(), &[10], "duplicate or lost business effect");
         inbox.close().await.unwrap();
-        let client = match sender { Sender::Python => "PYTHON", Sender::Cpp => "CPP", Sender::Jvm => "JVM" };
+        let client = match sender { Sender::Python => "PYTHON", Sender::Cpp => "CPP", Sender::Jvm => "JVM", Sender::Erlang => "ERLANG" };
         println!("{client}-OUTBOX PASS accepted 1/acked 0 at crash, automatic replay, persisted 2/2, business total 10");
     }).await.expect("durable outbox process recovery deadline");
 }
