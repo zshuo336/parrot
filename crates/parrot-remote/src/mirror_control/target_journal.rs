@@ -13,6 +13,31 @@ const DIRECTORY: &str = "mirror-target-v1";
 const RECORD: &str = "parrot:mirror-target-receipt#v1";
 const PATH: &str = "/mirror-target";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Target,
+    Source,
+}
+
+impl Side {
+    fn format(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Target => (DIRECTORY, RECORD, PATH),
+            Self::Source => (
+                "mirror-dispatch-v1",
+                "parrot:mirror-dispatch#v1",
+                "/mirror-dispatch",
+            ),
+        }
+    }
+    fn owner(self, scope: &Scope) -> &str {
+        match self {
+            Self::Target => &scope.target.address.node,
+            Self::Source => &scope.target.source,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Scope {
     pub slot: MirrorSessionId,
@@ -92,6 +117,7 @@ impl TargetInspection {
 }
 
 pub(crate) struct TargetJournal {
+    side: Side,
     node: String,
     wal: Wal,
     index: Mutex<BTreeMap<Scope, TargetInspection>>,
@@ -100,7 +126,14 @@ pub(crate) struct TargetJournal {
 
 impl TargetJournal {
     pub(crate) fn open(node: &str, parent: &Path, create: bool) -> Result<Self, String> {
-        let dir = parent.join(DIRECTORY);
+        Self::open_for(node, parent, create, Side::Target)
+    }
+    pub(crate) fn open_dispatch(node: &str, parent: &Path, create: bool) -> Result<Self, String> {
+        Self::open_for(node, parent, create, Side::Source)
+    }
+    fn open_for(node: &str, parent: &Path, create: bool, side: Side) -> Result<Self, String> {
+        let (directory, record_key, path) = side.format();
+        let dir = parent.join(directory);
         if create {
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -120,19 +153,20 @@ impl TargetJournal {
         if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
             || (!create && !dir.join(".parrot-wal.lock").is_file())
         {
-            return Err("expected an existing target mirror journal".into());
+            return Err(format!("expected an existing {directory} journal"));
         }
         let wal = Wal::open(&dir)?;
         let mut index = BTreeMap::<Scope, TargetInspection>::new();
         for (seq, r) in (1u64..).zip(wal.records_in_append_order()?) {
             let (scope, change): (Scope, Change) =
                 serde_json::from_slice(&r.payload).map_err(|e| e.to_string())?;
-            if r.type_key != RECORD
-                || r.path != PATH
+            if r.type_key != record_key
+                || r.path != path
                 || r.endpoint != node
                 || r.sender != node
                 || r.seq != seq
-                || scope.target.address.node != node
+                || side.owner(&scope) != node
+                || (side == Side::Source && !matches!(change, Change::Begin { .. }))
                 || scope.slot.sequence == 0
             {
                 return Err("invalid target mirror record".into());
@@ -144,6 +178,7 @@ impl TargetJournal {
         }
         wal.sync()?;
         Ok(Self {
+            side,
             node: node.into(),
             wal,
             index: Mutex::new(index),
@@ -163,7 +198,9 @@ impl TargetJournal {
         let journal = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            if scope.target.address.node != journal.node {
+            if journal.side.owner(&scope) != journal.node
+                || (journal.side == Side::Source && !matches!(change, Change::Begin { .. }))
+            {
                 return Err("foreign target mirror scope".into());
             }
             {
@@ -176,17 +213,18 @@ impl TargetJournal {
                 info.check(&change)?;
             }
             let bytes = serde_json::to_vec(&(&scope, &change)).map_err(|e| e.to_string())?;
+            let (_, record_key, path) = journal.side.format();
             journal.wal.append(WalRecord {
                 endpoint: journal.node.clone(),
                 sender: journal.node.clone(),
-                path: PATH.into(),
+                path: path.into(),
                 // No records are ACKed in this dedicated WAL. The writer guard
                 // serializes the length read with append and sync.
                 seq: u64::try_from(journal.wal.pending_len()?)
                     .ok()
                     .and_then(|n| n.checked_add(1))
                     .ok_or("target journal sequence exhausted")?,
-                type_key: RECORD.into(),
+                type_key: record_key.into(),
                 payload: bytes.into(),
             })?;
             journal.wal.sync()?;
@@ -231,6 +269,46 @@ impl TargetJournal {
     pub(crate) async fn retire(self: &Arc<Self>, scope: Scope) -> Result<(), String> {
         self.record(scope, Change::Retire).await
     }
+}
+
+#[derive(Serialize)]
+pub struct DispatchIntent {
+    pub correlation: u64,
+    pub type_key: String,
+    pub payload_sha256: String,
+}
+
+/// Original source records are intentions persisted before submitting the frame.
+pub fn inspect_dispatch(
+    directory: &Path,
+    slot: MirrorSessionId,
+    target: MirrorTarget,
+) -> Result<BTreeMap<u64, DispatchIntent>, String> {
+    target.validate()?;
+    if slot.sequence == 0 {
+        return Err("invalid source mirror scope".into());
+    }
+    let journal = TargetJournal::open_dispatch(&target.source, directory, false)?;
+    let info = journal
+        .index
+        .lock()
+        .unwrap()
+        .remove(&Scope { slot, target })
+        .unwrap_or_default();
+    Ok(info
+        .deliveries
+        .into_iter()
+        .map(|(cid, delivery)| {
+            (
+                cid,
+                DispatchIntent {
+                    correlation: cid,
+                    type_key: delivery.type_key,
+                    payload_sha256: delivery.payload_sha256,
+                },
+            )
+        })
+        .collect())
 }
 
 /// Inspect all matching copies after the target node has released its WAL.

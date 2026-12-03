@@ -197,7 +197,7 @@ impl RemoteSecuritySection {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RemoteNodeSection {
-    /// Dedicated local directory for source retirement and bound target mirror receipts.
+    /// Dedicated directory for source retirement, dispatch intents and bound target receipts.
     pub mirror_receipt_dir: Option<String>,
     pub node_id: Option<String>,
     pub bind: Option<String>,
@@ -1226,7 +1226,7 @@ impl ParrotConfig {
         m.insert("thread.shutdown_timeout_ms", "系统关闭超时（默认 10000ms）");
         m.insert(
             "remote.node.mirror_receipt_dir",
-            "源节点退休回执和目标实例镜像逐笔回执的独占本地持久目录，需预先创建",
+            "源节点退休、镜像派发意图及目标实例逐笔回执的独占本地持久目录，需预先创建",
         );
         m.insert(
             "remote.node.node_id",

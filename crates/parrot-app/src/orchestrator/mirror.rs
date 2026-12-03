@@ -739,17 +739,21 @@ fn matches_active(entry: &MirrorIntent, reply: &MirrorControlReply) -> bool {
 mod tests {
     use super::super::{DesiredStateRecord, DesiredStateStore, MemStateStore, SystemClock};
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     struct FaultStore {
         memory: MemStateStore,
-        fail: AtomicBool,
+        fail_on_commit: AtomicUsize,
     }
     impl DesiredStateStore for FaultStore {
         fn latest(&self) -> Result<Option<DesiredStateRecord>, String> {
             self.memory.latest()
         }
         fn commit(&self, expected: Option<u64>, state: &DesiredStateRecord) -> Result<(), String> {
-            if self.fail.swap(false, Ordering::SeqCst) {
+            if self
+                .fail_on_commit
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                == Ok(1)
+            {
                 return Err("injected receipt persistence failure".into());
             }
             self.memory.commit(expected, state)
@@ -826,7 +830,7 @@ mod tests {
             .unwrap();
         let store = Arc::new(FaultStore {
             memory: MemStateStore::default(),
-            fail: AtomicBool::new(false),
+            fail_on_commit: AtomicUsize::new(0),
         });
         let mut c = controller(store.clone());
         let key = desired_key(c.desired(), &c.inner.limits).unwrap();
@@ -851,7 +855,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        if phase == MirrorIntentPhase::Closing {
+        if phase.retiring() {
             c.progress(&node.config.node_id, Some(&policies), &key, &client)
                 .await
                 .unwrap();
@@ -859,11 +863,21 @@ mod tests {
             entry.phase = MirrorIntentPhase::Closing;
             c.save(&node.config.node_id, Some(entry)).unwrap();
         }
-        store.fail.store(true, Ordering::SeqCst);
-        assert!(c
+        // Closing confirms path admissions, then removes the retired session.
+        let fail_on = if phase == MirrorIntentPhase::ClosingConfirmed {
+            2
+        } else {
+            1
+        };
+        store.fail_on_commit.store(fail_on, Ordering::SeqCst);
+        let failure = c
             .progress(&node.config.node_id, Some(&policies), &key, &client)
             .await
-            .is_err());
+            .unwrap_err();
+        assert!(
+            failure.contains("injected receipt persistence failure"),
+            "{failure}"
+        );
         let reply = client
             .control_mirror(&node.config.node_id, MirrorControl::Status { session })
             .await
@@ -883,7 +897,10 @@ mod tests {
                     ..
                 }
             )),
-            MirrorIntentPhase::Closing => {
+            MirrorIntentPhase::Closing => assert!(matches!(reply, MirrorControlReply::Session {
+                phase: MirrorSessionPhase::Closing, session: actual, ..
+            } if actual == session)),
+            MirrorIntentPhase::ClosingConfirmed => {
                 assert_eq!(reply, MirrorControlReply::Retired { session })
             }
             _ => unreachable!(),
@@ -899,7 +916,7 @@ mod tests {
         c.progress(&node.config.node_id, Some(&policies), &key, &client)
             .await
             .unwrap();
-        if phase == MirrorIntentPhase::Closing {
+        if phase.retiring() {
             assert!(c.responsibilities().is_empty());
         } else {
             assert_ne!(c.responsibilities()[&node.config.node_id].phase, phase);
@@ -916,8 +933,12 @@ mod tests {
         receipt_failure(MirrorIntentPhase::Applying).await;
     }
     #[tokio::test]
-    async fn retirement_receipt_storage_failure_keeps_cleanup_responsibility() {
+    async fn admission_confirmation_storage_failure_keeps_closing_session() {
         receipt_failure(MirrorIntentPhase::Closing).await;
+    }
+    #[tokio::test]
+    async fn retirement_receipt_storage_failure_keeps_cleanup_responsibility() {
+        receipt_failure(MirrorIntentPhase::ClosingConfirmed).await;
     }
     #[test]
     fn journal_resource_and_identity_validation_precedes_persistence() {

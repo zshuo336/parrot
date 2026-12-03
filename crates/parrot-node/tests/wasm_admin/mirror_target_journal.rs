@@ -17,11 +17,24 @@ async fn retired_target_restarts_with_exact_mailbox_receipt() {
     if let Some(root) = std::env::var_os("PARROT_TEST_TARGET_INSPECTION") {
         let root = PathBuf::from(root);
         parrot_app::cli::execute([
+            "inspect-mirror-dispatch".into(),
+            "--directory".into(),
+            root.join(format!("{SOURCE}.mirror-receipts"))
+                .into_os_string(),
+            "--scope".into(),
+            root.join("scope.json").into_os_string(),
+        ])
+        .await
+        .unwrap();
+        parrot_app::cli::execute([
             "inspect-mirror-target".into(),
             "--directory".into(),
             root.join("receipts").into_os_string(),
             "--scope".into(),
             root.join("scope.json").into_os_string(),
+            "--source-directory".into(),
+            root.join(format!("{SOURCE}.mirror-receipts"))
+                .into_os_string(),
         ])
         .await
         .unwrap();
@@ -47,6 +60,8 @@ async fn exercise(retire: bool) {
     )
     .unwrap();
     fs::create_dir(dir.join("receipts")).unwrap();
+    let source_dir = dir.join(format!("{SOURCE}.mirror-receipts"));
+    fs::create_dir(&source_dir).unwrap();
     let (mut target, target_addr) = start_ledger_node(dir).await;
     let (mut source, source_addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
     client.start().await.unwrap();
@@ -84,6 +99,27 @@ async fn exercise(retire: bool) {
     }
     wait_file(&dir.join("handling")).await;
     assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "7\n7\n");
+    if !retire {
+        target.kill().await.unwrap();
+        assert!(!target.wait().await.unwrap().success());
+        // Observe the next append before closing the source worker. Inspection
+        // below independently checks its identity, payload, and absence at the target.
+        let dispatch = source_dir.join("mirror-dispatch-v1");
+        let segment = fs::read_dir(dispatch)
+            .expect("missing source dispatch journal")
+            .map(|file| file.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "log"))
+            .unwrap();
+        let size = fs::metadata(&segment).unwrap().len();
+        assert_eq!(increment(&client, SOURCE, "reader", 53).await, 108);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while fs::metadata(&segment).unwrap().len() == size {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("missing dispatch attempt after target exit");
+    }
     let mut removed = manifest.clone();
     removed.mirrors.clear();
     controller.submit(removed).unwrap();
@@ -117,13 +153,17 @@ async fn exercise(retire: bool) {
                 .unwrap(),
             R::Retired { session: slot }
         );
+        target.kill().await.unwrap();
+        assert!(!target.wait().await.unwrap().success());
     }
-    target.kill().await.unwrap();
-    assert!(!target.wait().await.unwrap().success());
+    source.kill().await.unwrap();
+    assert!(!source.wait().await.unwrap().success());
     let ledger = fs::read_to_string(dir.join("ledger")).unwrap();
     assert_eq!(ledger, if retire { "7\n7\n41\n" } else { "7\n7\n" });
     fs::remove_file(dir.join("ready")).unwrap();
     let (mut replacement, addr) = start_ledger_node(dir).await;
+    client.connect(&addr).await.unwrap();
+    let (mut source, addr) = start_node(&temp, SOURCE, "tcp", Some(&addr)).await;
     client.connect(&addr).await.unwrap();
     let mut wrong = bound.clone();
     wrong.address.generation[0] ^= 1;
@@ -164,6 +204,8 @@ async fn exercise(retire: bool) {
             .success()
     );
     assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), ledger);
+    source.kill().await.unwrap();
+    assert!(!source.wait().await.unwrap().success());
     fs::write(
         dir.join("scope.json"),
         serde_json::to_vec(&serde_json::json!({"slot":slot,"target":bound})).unwrap(),
@@ -185,14 +227,40 @@ async fn exercise(retire: bool) {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let json: serde_json::Value =
-        serde_json::from_str(stdout.lines().find(|l| l.starts_with('{')).unwrap()).unwrap();
+    let mut reports = stdout
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    let source_report = reports.next().unwrap();
+    let json = reports.next().unwrap();
+    assert!(reports.next().is_none());
+    assert_eq!(source_report["dispatches"], json["dispatches"]);
     let facts = &json["inspection"];
     assert_eq!(facts["retired"], retire);
     let deliveries = facts["deliveries"].as_object().unwrap();
     assert_eq!(deliveries.len(), 3);
+    let dispatches = json["dispatches"].as_object().unwrap();
+    let states = json["reconciliation"].as_object().unwrap();
+    assert_eq!(dispatches.len(), if retire { 3 } else { 4 });
+    assert_eq!(states.len(), dispatches.len());
+    if !retire {
+        let only = states
+            .iter()
+            .filter(|(_, v)| *v == "source_only")
+            .collect::<Vec<_>>();
+        assert_eq!(only.len(), 1);
+        let wire = parrot_api::message::serde_remote_serialize(&parrot_node::NInc(53)).unwrap();
+        assert_eq!(
+            dispatches[only[0].0]["payload_sha256"],
+            hex::encode(Sha256::digest(wire))
+        );
+    }
     let mut actual_hashes = Vec::new();
     for (cid, entry) in deliveries {
+        assert_eq!(states[cid], "target_admitted");
+        assert_eq!(dispatches[cid]["correlation"], entry["correlation"]);
+        assert_eq!(dispatches[cid]["type_key"], entry["type_key"]);
+        assert_eq!(dispatches[cid]["payload_sha256"], entry["payload_sha256"]);
         assert_eq!(
             entry["correlation"].as_u64().unwrap(),
             cid.parse::<u64>().unwrap()
@@ -208,8 +276,6 @@ async fn exercise(retire: bool) {
     expected_hashes.sort();
     actual_hashes.sort();
     assert_eq!(actual_hashes, expected_hashes);
-    eprintln!("slot={slot:?} retired={retire} distinct_deliveries=3 ledger={ledger:?}");
+    eprintln!("slot={slot:?} retired={retire} dispatches={} target_admitted=3 source_only={} ledger={ledger:?}", dispatches.len(), usize::from(!retire));
     client.shutdown().await.unwrap();
-    source.kill().await.unwrap();
-    source.wait().await.unwrap();
 }

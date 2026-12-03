@@ -430,6 +430,7 @@ pub struct Ingress {
     mirrors: crate::mirror::WireMirrorRegistry,
     mirror_control: crate::mirror_control::MirrorControlStore,
     pub(crate) mirror_targets: crate::mirror_control::target::Targets,
+    pub(crate) mirror_dispatch: Option<Arc<crate::mirror_control::target_journal::TargetJournal>>,
     pub callbacks: Arc<CallbackRegistry>,
     trace_recorder: crate::trace_attachment::TraceRecorderSlot,
     /// Remote cache keys include authenticated authority identity.
@@ -644,6 +645,7 @@ impl Ingress {
             mirrors: crate::mirror::WireMirrorRegistry::new(&local),
             mirror_control: crate::mirror_control::MirrorControlStore::new(),
             mirror_targets: Default::default(),
+            mirror_dispatch: None,
             local,
             callbacks,
             trace_recorder: crate::trace_attachment::TraceRecorderSlot::default(),
@@ -737,6 +739,12 @@ impl Ingress {
             self.mirror_targets.journal = Some(Arc::new(
                 crate::mirror_control::target_journal::TargetJournal::open(node, directory, true)
                     .map_err(crate::RemoteError::Transport)?,
+            ));
+            self.mirror_dispatch = Some(Arc::new(
+                crate::mirror_control::target_journal::TargetJournal::open_dispatch(
+                    node, directory, true,
+                )
+                .map_err(crate::RemoteError::Transport)?,
             ));
         }
         Ok(self)

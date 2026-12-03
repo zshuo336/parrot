@@ -624,7 +624,7 @@ impl MirrorControlStore {
                             value.group.as_deref(),
                             expanded,
                             &mut retiring,
-                            true,
+                            Some(session),
                         )
                         .map_err(|e| e.to_string())?;
                     if let Some(old) = value.group.replace(Arc::new(group)) {

@@ -44,7 +44,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("retire") => return remote_deploy::execute(args, remote_deploy::Command::Retire).await,
             Some("migrate-inbox") => return migrate_inbox::execute(args).await,
             Some("inspect-inbox") => return inspect_inbox::execute(args).await,
-            Some("inspect-mirror-target") => return inspect_mirror_target::execute(args).await,
+            Some("inspect-mirror-target") => return inspect_mirror_target::execute(args, false).await,
+            Some("inspect-mirror-dispatch") => return inspect_mirror_target::execute(args, true).await,
             #[cfg(unix)]
             Some("migrate-inbox-set") => return migrate_inbox_set::execute(args).await,
             #[cfg(unix)]

@@ -62,9 +62,11 @@
 # 节点唯一 id（多节点拓扑必填）
 #node_id = "spoke-a"
 # 镜像回执。启用时预建每个节点独占的本地持久目录，重启时复用。
-# 源节点保存关停确认。目标节点对跨节点、绑定实例槽位的镜像保存逐笔投递意图、
+# 源节点保存关停确认，并为跨节点、绑定实例槽位的镜像在派发前保存逐笔意图。
+# 目标节点为该类镜像保存逐笔投递意图、
 # 邮箱接纳及原邮箱排空证明。业务提交结果需另查业务账本。
 # 节点停止后可用 parrot-app inspect-mirror-target --directory <目录> --scope <文件.json> 核对。
+# 加 --source-directory <原源端目录> 可查询两端同一笔投递的记录。
 #mirror_receipt_dir = "/var/lib/parrot/mirror-receipts"
 # 监听地址 host:port
 #bind = "0.0.0.0:9801"

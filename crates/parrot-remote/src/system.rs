@@ -51,7 +51,7 @@ use crate::transport::{ConnectionHandle, FrameSender, OnDisconnect, OwnedTranspo
 /// P1 配置（静态节点表；P2 增 gossip/集群字段——接口预留位）。
 #[derive(Clone)]
 pub struct RemoteConfig {
-    /// Exclusive local WAL directory for source retirement and bound target mirror receipts.
+    /// Exclusive local WAL directory for retirement, dispatch intents and bound target receipts.
     pub mirror_receipt_dir: Option<std::path::PathBuf>,
     pub node_id: String,
     /// Optional bounded frame capture; disabled by default.

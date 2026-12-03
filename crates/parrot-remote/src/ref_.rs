@@ -145,6 +145,7 @@ impl std::fmt::Debug for RemoteActorRef {
 }
 
 struct ReceiptExpectation<'a> {
+    dispatch_cid: Option<u64>,
     required: u32,
     key: &'a str,
     payload: &'a [u8],
@@ -473,6 +474,7 @@ impl RemoteActorRef {
             payload,
             deadline,
             ReceiptExpectation {
+                dispatch_cid: None,
                 required: crate::handshake::caps::TELL_COMPLETION,
                 key: crate::frame::TELL_COMPLETION_KEY,
                 payload: &[],
@@ -493,6 +495,7 @@ impl RemoteActorRef {
         deadline: tokio::time::Instant,
         slot: Option<crate::mirror_control::MirrorSessionId>,
         request_path_drain: bool,
+        dispatch_cid: Option<u64>,
     ) -> ActorResult<bool> {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
@@ -530,6 +533,7 @@ impl RemoteActorRef {
             encoded.freeze(),
             deadline,
             ReceiptExpectation {
+                dispatch_cid,
                 required: crate::handshake::caps::TELL_COMPLETION
                     | crate::handshake::caps::MIRROR_SHADOW,
                 key: if request_path_drain {
@@ -561,6 +565,7 @@ impl RemoteActorRef {
             payload,
             deadline,
             ReceiptExpectation {
+                dispatch_cid: None,
                 required: crate::handshake::caps::TELL_COMPLETION
                     | crate::handshake::caps::DURABLE_DELIVERY,
                 key: crate::durable::DURABLE_RECEIPT_KEY,
@@ -616,7 +621,9 @@ impl RemoteActorRef {
                     "peer does not support completion TELL".into(),
                 ));
             }
-            let cid = self.inner.callbacks.next_cid();
+            let cid = receipt
+                .dispatch_cid
+                .unwrap_or_else(|| self.inner.callbacks.next_cid());
             span.record("cid", cid);
             let (rx, pending) = self
                 .inner

@@ -272,6 +272,7 @@ struct Job {
 }
 struct Entry {
     policy: WireMirrorPolicy,
+    source_session: Option<crate::mirror_control::MirrorSessionId>,
     instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
     path_mailboxes: path_mailboxes::PathMailboxes,
@@ -673,7 +674,7 @@ impl WireMirrorRegistry {
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireMirrorError::RegistryFull)?;
-        let entry = self.spawn(policy, options, permit, &runtime, false);
+        let entry = self.spawn(policy, options, permit, &runtime, None);
         if let Some(old) = state
             .entries
             .insert(entry.policy.source_prefix.clone(), entry.clone())
@@ -689,15 +690,17 @@ impl WireMirrorRegistry {
         options: WireMirrorOptions,
         permit: OwnedSemaphorePermit,
         runtime: &tokio::runtime::Handle,
-        managed: bool,
+        source_session: Option<crate::mirror_control::MirrorSessionId>,
     ) -> Arc<Entry> {
         let (sender, receiver) = mpsc::channel(options.capacity);
         let (done, closed) = watch::channel(false);
         let instance = bound_instance(&policy.shadow_path);
-        let track_remote_mailbox =
-            managed && instance.is_none() && remote_shadow(&policy.shadow_path).is_some();
+        let track_remote_mailbox = source_session.is_some()
+            && instance.is_none()
+            && remote_shadow(&policy.shadow_path).is_some();
         let entry = Arc::new(Entry {
             instance,
+            source_session,
             track_remote_mailbox,
             path_mailboxes: Default::default(),
             policy,
@@ -742,14 +745,14 @@ impl WireMirrorRegistry {
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         let mut retiring = RetireMirrors::default();
-        self.replace_group_deferred(previous, policies, &mut retiring, false)
+        self.replace_group_deferred(previous, policies, &mut retiring, None)
     }
     pub(crate) fn replace_group_deferred(
         &self,
         previous: Option<&WireMirrorGroup>,
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
         retiring: &mut RetireMirrors,
-        managed: bool,
+        source_session: Option<crate::mirror_control::MirrorSessionId>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         if policies.len() > 64 {
             return Err(WireMirrorError::RegistryFull);
@@ -819,7 +822,7 @@ impl WireMirrorRegistry {
                 options,
                 permits.split(1).expect("reserved worker"),
                 &runtime,
-                managed,
+                source_session,
             );
             state
                 .entries
@@ -1065,6 +1068,32 @@ async fn deliver(
             drop(permit);
             return result;
         }
+        let slot = split_session(path).map(|(slot, _)| slot);
+        let mut dispatch_cid = None;
+        if let (Some(journal), Some(source_session), Some(slot), Some(address)) = (
+            &system.ingress.mirror_dispatch,
+            entry.source_session,
+            slot,
+            &entry.instance,
+        ) {
+            let scope = crate::mirror_control::target_journal::Scope {
+                slot,
+                target: crate::mirror_control::MirrorTarget {
+                    source: system.config.node_id.clone(),
+                    source_session,
+                    address: address.clone(),
+                },
+            };
+            let cid = system.callbacks.next_cid();
+            if let Err(error) = journal
+                .begin(&scope, cid, &job.type_key, &job.payload)
+                .await
+            {
+                tracing::warn!(%error, cid, "mirror dispatch intent could not be persisted");
+                return Outcome::Failed;
+            }
+            dispatch_cid = Some(cid);
+        }
         let target = match &entry.instance {
             Some(address) => system
                 .component_peer(&address.node)
@@ -1082,8 +1111,9 @@ async fn deliver(
                 &job.type_key,
                 &job.payload,
                 job.deadline,
-                split_session(path).map(|(slot, _)| slot),
+                slot,
                 entry.track_remote_mailbox,
+                dispatch_cid,
             )
             .await;
         return match result {
