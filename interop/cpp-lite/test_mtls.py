@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from test_interop_cli import frame, receive
+from test_transport import frame as wire_frame, receive as read_body, tlv
 
 
 def openssl(directory, *args):
@@ -50,10 +51,10 @@ class MutualTls(unittest.TestCase):
             '[remote.codec]\nextra_caps=2\n[remote.security]\nmode="mtls"\n' +
             ''.join(k + '=' + json.dumps(str(server / f)) + '\n' for k, f in [
                 ('ca_path', 'ca.pem'), ('cert_path', 'cert.pem'), ('key_path', 'key.pem')]) +
-            '[remote.security.actor_acl]\n"/user/echo"=["reader.test"]\n')
+            '[remote.security.actor_acl]\n"/user/echo"=["reader.test"]\n"/user/counter"=["reader.test"]\n')
         ready = self.root / "ready"
         env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
-        env.update(PARROT_CONFIG=str(config), PARROT_READY_FILE=str(ready), PARROT_ACTORS="echo")
+        env.update(PARROT_CONFIG=str(config), PARROT_READY_FILE=str(ready), PARROT_ACTORS="echo,counter")
         self.node = subprocess.Popen([NODE], cwd=self.root, env=env)
         self.addCleanup(self.stop_node)
         self.addCleanup(LIB.pl_close)
@@ -124,6 +125,71 @@ class MutualTls(unittest.TestCase):
         self.assertEqual(self.connect(), 0)
         self.ask(42)
 
+    def test_completed_counter_effect_and_permission(self):
+        def add(n):
+            return LIB.pl_tell_with_ack(b"/user/counter", b"bin:deploy::NInc#v1", bytes([n]), 1, 3000)
+
+        def total():
+            out, size = c.c_void_p(), c.c_size_t()
+            try:
+                self.assertEqual(LIB.pl_ask(b"/user/counter", b"bin:deploy::NGetTotal#v1", None, 0,
+                                            c.byref(out), c.byref(size), 3000), 0)
+                self.assertEqual(size.value, 1)
+                return c.string_at(out, size.value)[0]
+            finally:
+                LIB.pl_free(out)
+
+        self.assertEqual(self.connect(), 0)
+        self.assertEqual(add(7), 0)
+        self.assertEqual(total(), 7)
+        self.assertEqual(self.connect("guest.test", directory=self.guest), 0)
+        self.assertEqual(add(13), -113)
+        self.assertEqual(self.connect(), 0)
+        self.assertEqual(add(3), 0)
+        self.assertEqual(total(), 10)
+
+    def test_completion_capabilities_and_exact_receipts(self):
+        key = b"parrot:completion#v1"
+        replies = [(b"other", b"", -112), (key, b"x", -112), (key, b"", 0)]
+
+        def peer(listener, supports):
+            sock, _ = listener.accept()
+            with sock:
+                sock.settimeout(4)
+                self.assertEqual(read_body(sock)[1], 1)
+                caps = 2 | (256 if supports else 0)
+                body = tlv(1,b"peer") + tlv(4,struct.pack("<I",caps)) + tlv(5,struct.pack("<I",65536)) + tlv(6,b"\0") + tlv(9,b"pb")
+                sock.sendall(wire_frame(2, body))
+                if not supports:
+                    self.assertEqual(sock.recv(1), b"")
+                    return
+                for reply_key, payload, _ in replies:
+                    request = read_body(sock)
+                    self.assertEqual(request[1:4], b"\x13\x10\x00")
+                    cid, = struct.unpack_from("<Q",request,4)
+                    sock.sendall(wire_frame(0x11,payload,key=reply_key,cid=cid))
+                # No local completion handler is installed on this new connection.
+                sock.sendall(wire_frame(0x13, b"x", path=b"/worker", key=b"k", flags=16, cid=91))
+                reply = read_body(sock)
+                self.assertEqual((reply[1],struct.unpack_from("<Q",reply,4)[0],reply[-4:]), (0x12,91,b"\x04\0\0\0"))
+
+        for supports in (False, True):
+            with self.subTest(supports=supports), socket.socket() as listener, concurrent.futures.ThreadPoolExecutor(1) as pool:
+                listener.bind(("127.0.0.1",0))
+                listener.listen()
+                listener.settimeout(4)
+                job = pool.submit(peer, listener, supports)
+                try:
+                    url = f"tcp://127.0.0.1:{listener.getsockname()[1]}".encode()
+                    self.assertEqual(LIB.pl_connect(url,b"client",None),0)
+                    for expected in ([rc for _,_,rc in replies] if supports else [-104]):
+                        self.assertEqual(LIB.pl_tell_with_ack(b"/x",b"k",b"x",1,3000), expected)
+                    if supports:
+                        LIB.pl_poll(1000)
+                finally:
+                    LIB.pl_close()
+                job.result(timeout=4)
+
     def test_certificate_and_wire_identity(self):
         def tlv(tag, value):
             return bytes([tag]) + struct.pack("<H", len(value)) + value
@@ -181,5 +247,6 @@ if __name__ == "__main__":
     LIB.pl_ask.argtypes = [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t,
                            c.POINTER(c.c_void_p), c.POINTER(c.c_size_t), c.c_int]
     LIB.pl_free.argtypes = [c.c_void_p]
+    LIB.pl_tell_with_ack.argtypes = [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t, c.c_int]
     LIB.pl_free.restype = LIB.pl_close.restype = None
     unittest.main(argv=[sys.argv[0]], verbosity=2)

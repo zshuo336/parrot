@@ -67,7 +67,7 @@ extern "C" {
 // 返回 0 成功；负数为错误码（-1 参数错 / -2 未连接 / -3 超时 /
 // -4 协议错 / -5 内存）。
 
-/// 连接 parrot 节点（url 如 "parrot://node:7000"）。当前实现只支持明文；
+/// 连接 parrot 节点（url 如 "parrot://node:7000"）。
 /// parrot:// 和 tcp:// 均支持 host:port 或 [IPv6]:port，端口范围 1..65535。
 /// 不接受用户信息、路径、查询、片段、空白或 IPv6 zone；无效 URL 返回 -1，
 /// 不解析域名、不替换已有连接。合法的新连接尝试仍会取消旧连接。
@@ -97,6 +97,16 @@ int pl_ask(const char *target_path, const char *type_key,
 /// 成功仅表示帧已写入本地 socket；超时/断连不代表远端没有执行。
 int pl_tell(const char *target_path, const char *type_key,
             const uint8_t *payload, size_t len);
+
+/// 等待远端处理完成。超时/断线后业务可能已执行；不自动重发。
+/// 对端没有协商完成回执时返回 -104，不发送该消息。
+int pl_tell_with_ack(const char *target_path, const char *type_key,
+                     const uint8_t *payload, size_t len, int timeout_ms);
+
+/// 处理请求回执的 TELL。返回 0 表示业务成功，1..13 表示 Wire 错误码。
+typedef int (*pl_on_tell_t)(const char *path, const char *type_key,
+                            const uint8_t *payload, size_t len, void *userdata);
+void pl_set_on_tell(pl_on_tell_t cb, void *userdata);
 
 /// 事件泵：收 TELL/ASK 派发给 on_ask 回调（阻塞至 timeout_ms 或事件到）。
 typedef void (*pl_on_ask_t)(const char *from_path, const char *type_key,

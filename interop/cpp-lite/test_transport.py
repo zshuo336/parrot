@@ -43,13 +43,13 @@ class ReceiptRunner(unittest.TextTestRunner):
 def tlv(tag, value):
     return bytes([tag]) + struct.pack('<H', len(value)) + value
 
-def ack_payload():
-    return (tlv(1, b'peer') + tlv(4, struct.pack('<I', 2)) +
+def ack_payload(caps=2):
+    return (tlv(1, b'peer') + tlv(4, struct.pack('<I', caps)) +
             tlv(5, struct.pack('<I', 1 << 20)) + tlv(6, b'\0') +
             tlv(7, b'\x08') + tlv(9, b'pb'))
 
-def frame(ft, payload=b'', path=b'', key=b'', flags=0, cid=42):
-    body = (struct.pack('<BBHQBB', 1, ft, flags, cid, 0, 8) + bytes(6) +
+def frame(ft, payload=b'', path=b'', key=b'', flags=0, cid=42, sequence=0):
+    body = (struct.pack('<BBHQBBI2x', 1, ft, flags, cid, 0, 8, sequence) +
             struct.pack('<I', len(path)) + path + struct.pack('<I', len(key)) + key + payload)
     return struct.pack('<I', len(body)) + body
 
@@ -860,6 +860,13 @@ class TransportContracts(unittest.TestCase):
         for flag in [1,4,16,32,0x8000]:
             with self.subTest(flag=flag):
                 self.peer('invalid-message',payload=frame(0x13,b'\x07\x08\x09',b'/target',b'pb:k',flag))
+
+    def test_negotiated_completion_requires_correlation_and_no_sequence(self):
+        for cid, sequence in [(0, 0), (42, 1)]:
+            with self.subTest(cid=cid, sequence=sequence):
+                self.peer('invalid-message', handshake=ack_payload(caps=2 | 256),
+                          payload=frame(0x13, b'x', b'/target', b'pb:k',
+                                        flags=16, cid=cid, sequence=sequence))
 
     def test_c_string_identities_cannot_be_truncated(self):
         for path,key in [(b'/target\0other',b'pb:k'),(b'/target',b'pb:k\0other')]:

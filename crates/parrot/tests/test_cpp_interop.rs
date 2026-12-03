@@ -80,6 +80,32 @@ struct Lookup {
     facade: Arc<ParrotActorSystem>,
 }
 
+struct AckForwarder(std::sync::Weak<RemoteActorSystem>);
+
+impl Actor for AckForwarder {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let system = self.0.upgrade().unwrap();
+            let target = system
+                .remote_ref("parrot://cpp-counter/user/count")
+                .unwrap();
+            target
+                .deliver_with_ack(message, Duration::from_secs(3))
+                .await?;
+            Ok(Box::new(()) as BoxedMessage)
+        })
+    }
+    fn state(&self) -> parrot_api::actor::ActorState {
+        parrot_api::actor::ActorState::Running
+    }
+}
+
 #[async_trait::async_trait]
 impl LocalLookup for Lookup {
     async fn lookup(&self, path: &str) -> Option<Box<dyn ActorRef>> {
@@ -194,7 +220,15 @@ async fn cpp_interop_ask() {
     let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut cfg = RemoteConfig::tcp("interop-cpp-rust", Some(bind));
     cfg.extra_caps = parrot_remote::handshake::caps::PB; // lite pb-only
-    let server = Arc::new(RemoteActorSystem::new(cfg, Arc::new(Lookup { facade })).unwrap());
+    let server = RemoteActorSystem::new(cfg, Arc::new(Lookup { facade })).unwrap();
+    ts.spawn_at(
+        AckForwarder(Arc::downgrade(&server)),
+        "/user/forward",
+        None,
+        ThreadActorConfig::default(),
+    )
+    .await
+    .unwrap();
     server.start().await.unwrap();
     let port = server.local_addr().expect("bound").port();
 
@@ -202,6 +236,9 @@ async fn cpp_interop_ask() {
     print!("{stdout}");
     assert!(ok, "cpp interop binary failed");
     assert!(stdout.contains("CABI-INTEROP PASS"), "gate marker missing");
+    let (ok, output) = run_cpp(port, "test_ack_interop.cpp").await;
+    println!("{output}");
+    assert!(ok && output.contains("CABI-COMPLETION PASS"));
 
     // 内容／并发配对检查；性能值报告，发布阈值由 check-cpp-perf 显式启用。
     let (pok, pout) = run_cpp(port, "test_perf.cpp").await;
