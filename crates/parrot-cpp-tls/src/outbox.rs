@@ -1,25 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Blocking C ABI for the authenticated, transactional outbox.
+use crate::durable_ffi::{credentials, path, runtime, status, text, CLOSED, INVALID, RUNTIME};
 use parrot_api::address::ActorRef;
 use parrot_remote::{
     durable::{DurableOutbox, OutboxConfig, OutboxError},
-    tls::TlsConfig,
     LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig,
 };
-use std::{
-    ffi::{c_char, CStr, OsStr},
-    os::unix::ffi::OsStrExt,
-    panic::{catch_unwind, AssertUnwindSafe},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{ffi::c_char, sync::Arc, time::Duration};
 use tokio::runtime::Runtime;
 
-const INVALID: i32 = -1;
-const CLOSED: i32 = -2;
 const TIMEOUT: i32 = -3;
-const RUNTIME: i32 = -7;
 
 pub struct Sender {
     outbox: DurableOutbox,
@@ -35,14 +25,6 @@ impl LocalLookup for NoActors {
     }
 }
 
-fn status(f: impl FnOnce() -> Result<(), i32>) -> i32 {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
-        Ok(Err(rc)) => rc,
-        Err(_) => RUNTIME,
-    }
-}
-
 fn code(error: OutboxError) -> i32 {
     match error {
         OutboxError::Invalid(_) => INVALID,
@@ -52,25 +34,6 @@ fn code(error: OutboxError) -> i32 {
         OutboxError::Storage(_) => -6,
         OutboxError::Worker(_) => RUNTIME,
     }
-}
-
-// All string pointers are borrowed from the C caller for this call only.
-unsafe fn cstr<'a>(value: *const c_char) -> Result<&'a CStr, i32> {
-    if value.is_null() {
-        Err(INVALID)
-    } else {
-        Ok(CStr::from_ptr(value))
-    }
-}
-unsafe fn text<'a>(value: *const c_char) -> Result<&'a str, i32> {
-    cstr(value)?.to_str().map_err(|_| INVALID)
-}
-unsafe fn path<'a>(value: *const c_char) -> Result<&'a Path, i32> {
-    let bytes = cstr(value)?.to_bytes();
-    if bytes.is_empty() {
-        return Err(INVALID);
-    }
-    Ok(Path::new(OsStr::from_bytes(bytes)))
 }
 
 /// # Safety
@@ -89,25 +52,15 @@ pub unsafe extern "C" fn pl_outbox_open(
         let out = out.as_mut().ok_or(INVALID)?;
         *out = std::ptr::null_mut();
         let directory = path(directory)?;
-        let credentials = path(tls_dir)?;
         let peer: NodeAddr = text(peer)?.parse().map_err(|_| INVALID)?;
         if peer.scheme != "tcp" || !peer.identity_is_explicit {
             return Err(INVALID);
         }
-        let tls = TlsConfig::from_file_paths(
-            &credentials.join("cert.pem"),
-            &credentials.join("key.pem"),
-            &credentials.join("ca.pem"),
-        )
-        .map_err(|_| INVALID)?;
+        let tls = credentials(tls_dir)?;
         let config = RemoteConfig::tcp(text(source)?, None).with_mtls(tls, []);
         let actor_path = text(actor_path)?;
         let session = text(session)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|_| RUNTIME)?;
+        let runtime = runtime()?;
         let (system, outbox) = runtime.block_on(async {
             let system = RemoteActorSystem::new(config, Arc::new(NoActors)).map_err(|_| INVALID)?;
             system.start().await.map_err(|_| RUNTIME)?;

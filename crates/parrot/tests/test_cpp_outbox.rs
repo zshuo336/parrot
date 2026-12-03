@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(unix)]
 
+#[path = "support/cpp_inbox.rs"]
+mod cpp_inbox;
 #[path = "support/durable_counter.rs"]
 mod durable_counter;
 #[path = "support/lite_tls.rs"]
@@ -20,6 +22,54 @@ async fn wait_for_file(child: &mut Child, file: &Path) {
     }
 }
 
+async fn compile_cpp(source: &str, binary: &Path) {
+    let executable = std::env::current_exe().unwrap();
+    let libraries = executable.parent().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../interop/cpp-lite")
+        .join(source);
+    let mut compiler = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
+    compiler
+        .arg("-std=c++17")
+        .arg(source)
+        .arg("-L")
+        .arg(libraries)
+        .arg(format!("-Wl,-rpath,{}", libraries.display()))
+        .arg("-lparrot_cpp_tls")
+        .arg("-o")
+        .arg(binary)
+        .kill_on_drop(true);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), compiler.status())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+fn cpp_program(binary: &Path) -> Command {
+    // Cargo adds several target directories to the loader path. Prefer the
+    // directory passed to the linker over a stale top-level cdylib.
+    let loader = if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let linked = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let mut paths = vec![linked];
+    if let Some(existing) = std::env::var_os(loader) {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let mut command = Command::new(binary);
+    command.env(loader, std::env::join_paths(paths).unwrap());
+    command
+}
+
 #[tokio::test]
 async fn cpp_outbox_replays_after_both_processes_exit() {
     const PEER: &str = "PARROT_CPP_OUTBOX_TEST_PEER";
@@ -31,28 +81,8 @@ async fn cpp_outbox_replays_after_both_processes_exit() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     let executable = std::env::current_exe().unwrap();
-    let libraries = executable.parent().unwrap();
     let binary = dir.join("client");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../interop/cpp-lite/test_durable_outbox.cpp");
-    let mut compiler = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
-    compiler
-        .arg("-std=c++17")
-        .arg(source)
-        .arg("-L")
-        .arg(libraries)
-        .arg(format!("-Wl,-rpath,{}", libraries.display()))
-        .arg("-lparrot_cpp_tls")
-        .arg("-o")
-        .arg(&binary)
-        .kill_on_drop(true);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(60), compiler.status())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
+    compile_cpp("test_durable_outbox.cpp", &binary).await;
 
     let creds =
         lite_tls::tls_test_nodes(&[("rust.test", "rust.test"), ("reader.test", "reader.test")]);
@@ -68,7 +98,7 @@ async fn cpp_outbox_replays_after_both_processes_exit() {
         fs::write(dir.join(name), data).unwrap();
     }
     let launch = |phase: &str, port: &str| {
-        Command::new(&binary)
+        cpp_program(&binary)
             .arg(dir)
             .arg(port)
             .arg(phase)

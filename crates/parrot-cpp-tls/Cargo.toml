@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(unix)'.dependencies]
 async-trait.workspace = true
 parrot-api = { path = "../parrot-api" }
+parrot-config = { path = "../parrot-config" }
 parrot-remote = { path = "../parrot-remote" }
 tokio.workspace = true
 rustls-pki-types = "1"
