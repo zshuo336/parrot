@@ -11,6 +11,8 @@ const KEY: &str = "parrot:mirror-path-observation#v1";
 const PAGE: &str = "parrot:mirror-path-history#v1";
 const PAGE_FACTS: usize = 256;
 const PAGE_BYTES: usize = 512 * 1024;
+mod archive;
+pub use archive::{archive_settled, ArchiveReport};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +56,7 @@ enum Fact {
     Drained,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 pub struct PathDelivery {
     pub type_key: String,
     pub payload_sha256: String,
@@ -63,7 +65,7 @@ pub struct PathDelivery {
     pub drained: bool,
 }
 
-#[derive(Serialize, Default)]
+#[derive(Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct PathHistory {
     pub group_drained: bool,
     pub deliveries: BTreeMap<u64, PathDelivery>,
@@ -152,7 +154,8 @@ impl Usage {
 type Histories = BTreeMap<Uuid, (PathScope, PathHistory)>;
 impl PathJournal {
     fn open_wal(parent: &Path, create: bool) -> Result<Wal, String> {
-        super::receipts::open_child(parent, "mirror-path-v1", create)
+        let root = super::receipts::child_directory(parent, "mirror-path-v1", create)?;
+        Wal::open_selected(&root, 64 * 1024 * 1024, Default::default(), archive::active)
     }
     fn replay(node: &str, wal: &Wal) -> Result<(Histories, Usage), String> {
         let mut histories = Histories::new();
@@ -205,7 +208,7 @@ impl PathJournal {
         target: Arc<super::path_target::Journal>,
     ) -> Result<Self, String> {
         let wal = Self::open_wal(parent, true)?;
-        let (_, usage) = Self::replay(node, &wal)?;
+        let (_, usage) = Self::checked(parent, node, &wal, |_| Ok(()))?;
         wal.sync()?;
         Ok(Self {
             node: node.into(),
@@ -213,6 +216,24 @@ impl PathJournal {
             wal,
             writer: Arc::new(tokio::sync::Mutex::new(usage)),
         })
+    }
+    fn checked(
+        parent: &Path,
+        node: &str,
+        wal: &Wal,
+        mut inspect: impl FnMut(Histories) -> Result<(), String>,
+    ) -> Result<(Histories, Usage), String> {
+        let (live, usage) = Self::replay(node, wal)?;
+        let minimum = archive::visit(parent, node, |old| {
+            if old.keys().any(|id| live.contains_key(id)) {
+                return Err("settled group present in active WAL".into());
+            }
+            inspect(old)
+        })?;
+        if usage.facts < minimum {
+            return Err("incomplete active mirror generation".into());
+        }
+        Ok((live, usage))
     }
 }
 
@@ -443,7 +464,7 @@ pub fn compact(parent: &Path, node: &str) -> Result<Compaction, String> {
     parrot_config::endpoint::validate_node_id(node).map_err(|e| e.to_string())?;
     let wal = PathJournal::open_wal(parent, false)?;
     // Validate group identities and all state transitions before touching any segment.
-    PathJournal::replay(node, &wal)?;
+    PathJournal::checked(parent, node, &wal, |_| Ok(()))?;
     let (segments_replaced, bytes_before, bytes_after) =
         wal.repack_receipt_segments(pack_segment)?;
     Ok(Compaction {
@@ -459,12 +480,22 @@ pub fn inspect_path(
 ) -> Result<BTreeMap<Uuid, PathHistory>, String> {
     scope.validate()?;
     let wal = PathJournal::open_wal(parent, false)?;
-    let (histories, _) = PathJournal::replay(&scope.source, &wal)?;
-    Ok(histories
-        .into_iter()
-        .filter(|(_, (key, _))| key == scope)
-        .map(|(id, (_, history))| (id, history))
-        .collect())
+    let mut result = BTreeMap::new();
+    let (histories, _) = PathJournal::checked(parent, &scope.source, &wal, |archived| {
+        for (id, (key, history)) in archived {
+            if key == *scope && result.insert(id, history).is_some() {
+                return Err("duplicate archived mirror group".into());
+            }
+        }
+        Ok(())
+    })?;
+    result.extend(
+        histories
+            .into_iter()
+            .filter(|(_, (key, _))| key == scope)
+            .map(|(id, (_, h))| (id, h)),
+    );
+    Ok(result)
 }
 
 #[cfg(test)]

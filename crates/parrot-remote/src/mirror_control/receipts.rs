@@ -206,6 +206,13 @@ pub(super) fn open_child(
     directory: &str,
     create: bool,
 ) -> Result<crate::durable::Wal, String> {
+    crate::durable::Wal::open(child_directory(parent, directory, create)?)
+}
+pub(super) fn child_directory(
+    parent: &std::path::Path,
+    directory: &str,
+    create: bool,
+) -> Result<std::path::PathBuf, String> {
     let dir = parent.join(directory);
     if create {
         let mut builder = std::fs::DirBuilder::new();
@@ -228,5 +235,5 @@ pub(super) fn open_child(
     {
         return Err(format!("expected an existing {directory} journal"));
     }
-    crate::durable::Wal::open(&dir)
+    Ok(dir)
 }

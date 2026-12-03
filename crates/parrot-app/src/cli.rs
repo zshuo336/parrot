@@ -48,6 +48,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inspect-mirror-dispatch") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Dispatch).await,
             Some("inspect-mirror-path") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Path).await,
             Some("compact-mirror-path") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::Path).await,
+            Some("archive-mirror-path") => return inspect_mirror_target::archive(args).await,
             Some("compact-mirror-path-target") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::PathTarget).await,
             Some("compact-mirror-target") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::Target).await,
             Some("compact-mirror-dispatch") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::Dispatch).await,

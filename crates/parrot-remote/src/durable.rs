@@ -165,8 +165,22 @@ impl Wal {
         segment_max: u64,
         limits: WalLimits,
     ) -> Result<Self, String> {
+        Self::open_selected(
+            dir.as_ref(),
+            segment_max,
+            limits,
+            |root| Ok(root.to_owned()),
+        )
+    }
+
+    /// Select the active segment directory after acquiring the stable root lock.
+    pub(crate) fn open_selected(
+        dir: &Path,
+        segment_max: u64,
+        limits: WalLimits,
+        select: impl FnOnce(&Path) -> Result<PathBuf, String>,
+    ) -> Result<Self, String> {
         limits.validate(segment_max)?;
-        let dir = dir.as_ref().to_path_buf();
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -174,9 +188,7 @@ impl Wal {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder
-            .create(&dir)
-            .map_err(|e| format!("wal mkdir: {e}"))?;
+        builder.create(dir).map_err(|e| format!("wal mkdir: {e}"))?;
         let lock_path = dir.join(".parrot-wal.lock");
         let file = open_regular(&lock_path, OpenKind::Lock)?;
         file.try_lock()
@@ -185,6 +197,7 @@ impl Wal {
             file,
             pid: std::process::id(),
         };
+        let dir = select(dir)?;
         let segments = list_segments(&dir, limits.max_segments)?;
         let mut disk_bytes = 0u64;
         for &sid in &segments {

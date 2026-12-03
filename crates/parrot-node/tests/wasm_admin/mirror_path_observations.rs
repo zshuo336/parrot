@@ -257,6 +257,45 @@ async fn exercise(colocated: bool, exit: Exit, previous: Option<(&std::path::Pat
         eprintln!("compact exit={exit:?} colocated={colocated} pass={pass} {sizes}");
     }
     assert_eq!(report["scope"], scope);
+    for pass in 0..2 {
+        let archived = if let Some(exe) = std::env::var_os("PARROT_TEST_ARCHIVE_CLI") {
+            let out = tokio::process::Command::new(exe)
+                .arg("archive-mirror-path")
+                .arg("--directory")
+                .arg(&receipt_dir)
+                .args(["--node", node])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        } else {
+            let dir = receipt_dir.clone();
+            serde_json::to_value(
+                tokio::task::spawn_blocking(move || {
+                    parrot_remote::mirror_control::path_journal::archive_settled(&dir, node)
+                })
+                .await
+                .unwrap()
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            archived["archived_groups"],
+            usize::from(!crash && pass == 0)
+        );
+        assert_eq!(archived["active_facts"].as_u64().unwrap() > 0, crash);
+        assert_eq!(
+            inspect(&receipt_dir, &file, false, None).await.unwrap(),
+            report
+        );
+        eprintln!("archive {exit:?} colocated={colocated} pass={pass} {archived}");
+    }
     let groups = report["groups"].as_object().unwrap();
     assert_eq!(groups.len(), 1);
     let group = groups.values().next().unwrap();
