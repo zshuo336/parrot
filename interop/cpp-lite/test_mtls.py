@@ -5,12 +5,14 @@ import ctypes as c
 import json
 import os
 from pathlib import Path
+import resource
 import socket
 import ssl
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -36,21 +38,24 @@ def issue(directory, name, san=None, role=None):
     return target
 
 
-def large_kv(lib, url, credentials):
-    """Exercise exact-boundary writes and reconnect/readback on the same Rust KV actor."""
+def large_kv(lib, url, credentials, lanes=8, rounds=1, min_active=0, report=False):
+    """Overwrite a fixed working set, reconnect and check every exact-boundary value."""
     path = b"/user/kv"
     put = b"bin:deploy::NPut#v1"
     get = b"bin:deploy::NGet#v1"
     name = b"reader.test"
-    lanes = 8
+    alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    if not 1 <= lanes <= len(alphabet) or rounds < 1 or not 0 <= min_active <= lanes:
+        raise ValueError("expected 1..64 lanes, positive rounds and 0..lanes minimum active calls")
     prefix = uuid.uuid4().hex.encode()
     # The small bincode string length fits in one byte. The large string uses
     # marker 252 and a little-endian u32. Both are included in the frame body.
-    def record(lane):
-        key = prefix + bytes([65 + lane])
+    def record(lane, epoch):
+        key = prefix + alphabet[lane:lane+1]
         field = bytes([len(key)]) + key
         n = (1 << 20) - 28 - len(path + put) - 4 - len(name + b"/lite") - len(field) - 5
-        value = bytes([65 + lane]) * n
+        pattern = f"{lane}:{epoch}|".encode()
+        value = (pattern * (n // len(pattern) + 1))[:n]
         return field, value
 
     def string(value):
@@ -70,31 +75,77 @@ def large_kv(lib, url, credentials):
         finally:
             lib.pl_free(out)
 
-    def write(lane):
-        key, value = record(lane)
-        ask(get, key, b"\x00")
-        ask(put, key + string(value), b"\x01" + string(value))
+    def pending():
+        active, limit = c.c_size_t(), c.c_size_t()
+        if lib.pl_pending_status(c.byref(active), c.byref(limit)) or limit.value != lanes:
+            raise AssertionError("pending status or limit mismatch")
+        return active.value
+
+    def connect():
+        rc = lib.pl_connect_mtls(url, name, b"server.test", os.fsencode(credentials))
+        if rc or lib.pl_set_pending_limit(lanes):
+            raise AssertionError(f"mTLS connection or pending limit failed, connect rc={rc}")
+
+    def memory():
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports ru_maxrss in bytes. ps reports resident KiB on both platforms.
+        rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(os.getpid())]))
+        return dict(rss_kib=rss, peak_kib=peak // 1024 if sys.platform == "darwin" else peak)
+
+    def write(lane, epoch, barrier):
+        key, value = record(lane, epoch)
+        payload = key + string(value)
+        expected = b"\x01" + string(value)
+        barrier.wait(timeout=20)
+        ask(put, payload, expected)
+
+    def reject(lane, epoch):
+        key, value = record(lane, epoch)
         ask(put, key + string(b"!" + value), None, expected_rc=-1)
 
-    def read(lane):
-        key, value = record(lane)
+    def read(lane, epoch):
+        key, value = record(lane, epoch)
         ask(get, key, b"\x01" + string(value))
 
+    start = time.monotonic()
+    if report:
+        print("KV-CLIENT", json.dumps(dict(stage="start", **memory())), flush=True)
     try:
-        for operation in (write, read):
-            rc = lib.pl_connect_mtls(url, name, b"server.test", os.fsencode(credentials))
-            if rc or lib.pl_set_pending_limit(lanes):
-                raise AssertionError(f"mTLS connection or pending limit failed, connect rc={rc}")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as pool:
-                list(pool.map(operation, range(lanes)))
-            active, limit = c.c_size_t(), c.c_size_t()
-            if lib.pl_pending_status(c.byref(active), c.byref(limit)) or active.value or limit.value != lanes:
-                raise AssertionError(f"in-flight after {operation.__name__}: {active.value}/{limit.value}")
-            lib.pl_close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as pool:
+            for epoch in range(rounds):
+                connect()
+                if epoch == 0:
+                    for lane in range(lanes):
+                        key, _ = record(lane, epoch)
+                        ask(get, key, b"\x00")
+                barrier = threading.Barrier(lanes)
+                writes = [pool.submit(write, lane, epoch, barrier) for lane in range(lanes)]
+                high = 0
+                remaining = set(writes)
+                while remaining:
+                    high = max(high, pending())
+                    _, remaining = concurrent.futures.wait(remaining, timeout=.002)
+                for future in writes:
+                    future.result()
+                if high < min_active or pending():
+                    raise AssertionError(f"write concurrency peak={high}, required={min_active}, active={pending()}")
+                list(pool.map(reject, range(lanes), [epoch] * lanes))
+                if pending():
+                    raise AssertionError("pending call after rejected writes")
+                lib.pl_close()
+                connect()
+                list(pool.map(read, range(lanes), [epoch] * lanes))
+                if pending():
+                    raise AssertionError("pending call after reconnect reads")
+                lib.pl_close()
+                if report:
+                    print("KV-CLIENT", json.dumps(dict(round=epoch+1, write_peak_active=high,
+                          elapsed_s=round(time.monotonic()-start,3), **memory())), flush=True)
     finally:
         lib.pl_close()
-    print(f"CABI-MTLS-KV PASS lanes={lanes} body_bytes={1 << 20} value_bytes={len(record(0)[1])} "
-          f"writes={lanes} oversize_rejected={lanes} reconnect_reads={lanes}", flush=True)
+    print(f"CABI-MTLS-KV PASS lanes={lanes} rounds={rounds} body_bytes={1 << 20} "
+          f"value_bytes={len(record(0,0)[1])} writes={lanes*rounds} "
+          f"oversize_rejected={lanes*rounds} reconnect_reads={lanes*rounds}", flush=True)
 
 
 class MutualTls(unittest.TestCase):
@@ -330,6 +381,10 @@ if __name__ == "__main__":
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("node", nargs="?", type=Path)
     target.add_argument("--remote-kv", nargs=2, metavar=("URL", "READER_CERT_DIR"))
+    parser.add_argument("--kv-lanes", type=int, default=8)
+    parser.add_argument("--kv-rounds", type=int, default=1)
+    parser.add_argument("--kv-min-active", type=int, default=0,
+                        help="minimum sampled simultaneous full writes in every remote round")
     args = parser.parse_args()
     LIB = c.CDLL(str(args.library.resolve(strict=True)))
     LIB.pl_connect.argtypes = [c.c_char_p] * 3
@@ -348,7 +403,7 @@ if __name__ == "__main__":
     LIB.pl_pending_status.argtypes = [c.POINTER(c.c_size_t)] * 2
     if args.remote_kv:
         url, credentials = args.remote_kv
-        large_kv(LIB, url.encode(), credentials)
+        large_kv(LIB, url.encode(), credentials, args.kv_lanes, args.kv_rounds, args.kv_min_active, report=True)
     else:
         NODE = args.node.resolve(strict=True)
         unittest.main(argv=[sys.argv[0]], verbosity=2)
