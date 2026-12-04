@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Opt-in endpoint-protected ASK over an ordinary native actor route.
+//! Opt-in endpoint-protected ASK and completion TELL over an ordinary native actor route.
 //! Each call uses a fresh, authenticated challenge. Routers only see the carrier.
 use crate::{
     codec_registry::CodecRegistry,
     error::{decode_err_payload, ErrCode},
-    frame::{frame_type, Frame},
-    handshake::{HandshakeAckBody, HandshakeBody},
+    frame::{flags, frame_type, Frame, TELL_COMPLETION_KEY},
+    handshake::{caps, HandshakeAckBody, HandshakeBody},
     wire_protection::{KeyGeneration, TrafficKey, WirePair},
     RemoteActorRef, RemoteActorSystem,
 };
@@ -99,12 +99,34 @@ impl RemoteActorSystem {
 impl RoutedWireRef {
     /// The deadline covers both trips. Cancellation after dispatch can leave a processed request.
     pub async fn ask(&self, message: BoxedMessage, timeout: Duration) -> ActorResult<BoxedMessage> {
+        let reply = self.call(message, timeout, false).await?;
+        CodecRegistry::global()
+            .decode_incoming(&reply.type_key, &reply.payload)
+            .map_err(|e| invalid(e.name()))
+    }
+
+    /// Wait for successful destination handling without encoding the handler's return value.
+    pub async fn deliver_with_ack(
+        &self,
+        message: BoxedMessage,
+        timeout: Duration,
+    ) -> ActorResult<()> {
+        self.call(message, timeout, true).await?;
+        Ok(())
+    }
+
+    async fn call(
+        &self,
+        message: BoxedMessage,
+        timeout: Duration,
+        completion: bool,
+    ) -> ActorResult<Frame> {
         let path = self.route.path();
         let generation = self.pair.current().for_actor(&path);
         tokio::select! {
             biased;
             _ = generation.retired.cancelled() => Err(invalid("Wire key retired")),
-            result = tokio::time::timeout(timeout, self.exchange(&path, &generation, message)) =>
+            result = tokio::time::timeout(timeout, self.exchange(&path, &generation, message, completion)) =>
                 result.map_err(|_| ActorError::Timeout)?,
         }
     }
@@ -114,7 +136,8 @@ impl RoutedWireRef {
         path: &str,
         generation: &KeyGeneration,
         message: BoxedMessage,
-    ) -> ActorResult<BoxedMessage> {
+        completion: bool,
+    ) -> ActorResult<Frame> {
         let registry = CodecRegistry::global();
         let (kind, payload) = registry
             .encode_outgoing(&message)
@@ -122,6 +145,7 @@ impl RoutedWireRef {
         let mut hello = BytesMut::new();
         HandshakeBody {
             node_id: self.local.clone(),
+            capabilities: caps::BIN | caps::TELL_COMPLETION,
             ..Default::default()
         }
         .encode_tlv(&mut hello)
@@ -132,23 +156,38 @@ impl RoutedWireRef {
         let (mut tx, mut rx) = generation
             .traffic(&hello, &ack, &self.local, true)
             .map_err(invalid)?;
-        let data = sealed(
-            Frame::ask(1, path, &kind, Bytes::from(payload), None),
-            &mut tx,
-        )?;
+        let request = if completion {
+            if tx.capabilities & caps::TELL_COMPLETION == 0 {
+                return Err(invalid(
+                    "protected destination does not support TELL completion",
+                ));
+            }
+            Frame::tell_with_ack(1, path, &kind, Bytes::from(payload))
+        } else {
+            Frame::ask(1, path, &kind, Bytes::from(payload), None)
+        };
+        let data = sealed(request, &mut tx)?;
         let request = [&[RECORD][..], &Sha256::digest(&hello)[..], &data].concat();
         let reply = opened(
             &packet(self.route.send(Box::new(Packet(request))).await?)?,
             &mut rx,
         )?;
-        if reply.path != path || reply.header.correlation_id != 1 || reply.header.flags != 0 {
+        if reply.header.correlation_id != 1 || reply.header.flags != 0 {
             return Err(invalid("protected reply identity mismatch"));
         }
         match reply.header.frame_type {
-            frame_type::REPLY => registry
-                .decode_incoming(&reply.type_key, &reply.payload)
-                .map_err(|e| invalid(e.name())),
-            frame_type::REPLY_ERR => {
+            frame_type::REPLY
+                if completion
+                    && reply.path.is_empty()
+                    && reply.type_key == TELL_COMPLETION_KEY
+                    && reply.payload.is_empty()
+                    && reply.header.seq == 0
+                    && reply.header.hop_count == 0 =>
+            {
+                Ok(reply)
+            }
+            frame_type::REPLY if !completion && reply.path == path => Ok(reply),
+            frame_type::REPLY_ERR if reply.path == path => {
                 let (code, reason) = decode_err_payload(&reply.payload).map_err(invalid)?;
                 Err(code.to_actor_error(reason))
             }
@@ -223,7 +262,7 @@ impl RoutedWireEndpoint {
             cluster: None,
             direct_addr: None,
             topology_role: offer.topology_role,
-            capabilities: offer.capabilities,
+            capabilities: caps::BIN | caps::TELL_COMPLETION,
             hop_limit: offer.hop_limit,
             max_frame_len: offer.max_frame_len,
             chosen_codec: "bin".into(),
@@ -263,27 +302,37 @@ impl RoutedWireEndpoint {
                     let frame = opened(&body[32..], &mut entry.rx)?;
                     (pending.remove(id).unwrap(), frame)
                 };
-                if frame.header.frame_type != frame_type::ASK
-                    || frame.header.flags != 0
-                    || frame.header.correlation_id != 1
-                    || frame.path != self.address.as_ref()
-                {
+                if frame.header.correlation_id != 1 || frame.path != self.address.as_ref() {
                     return Err(invalid("protected request identity mismatch"));
                 }
                 let registry = CodecRegistry::global();
-                let payload = frame.borrowed_ask_payload().map_err(invalid)?;
+                let completion = frame.header.frame_type == frame_type::TELL;
+                let payload = match (frame.header.frame_type, frame.header.flags) {
+                    (frame_type::ASK, 0) => frame.borrowed_ask_payload().map_err(invalid)?,
+                    (frame_type::TELL, flags::TELL_ACK)
+                        if frame.header.seq == 0
+                            && challenge.rx.capabilities & caps::TELL_COMPLETION != 0 =>
+                    {
+                        &frame.payload
+                    }
+                    _ => return Err(invalid("unsupported protected request")),
+                };
                 let result = async {
                     let message = registry
                         .decode_incoming(&frame.type_key, payload)
                         .map_err(|e| invalid(e.name()))?;
                     let value = self.target.send(message).await?;
-                    registry
+                    if completion {
+                        return Ok(Frame::tell_completed(1));
+                    }
+                    let (key, data) = registry
                         .encode_outgoing(&value)
-                        .map_err(|e| invalid(e.name()))
+                        .map_err(|e| invalid(e.name()))?;
+                    Ok(Frame::reply(1, &self.address, &key, data.into()))
                 }
                 .await;
                 let reply = match result {
-                    Ok((key, data)) => Frame::reply(1, &self.address, &key, data.into()),
+                    Ok(reply) => reply,
                     Err(e) => {
                         let (code, detail) = ErrCode::from_actor_error(&e);
                         Frame::reply_err(1, &self.address, code, &detail)

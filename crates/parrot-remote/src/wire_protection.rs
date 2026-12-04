@@ -187,6 +187,7 @@ pub(crate) struct TrafficKey {
     records: u64,
     bytes: u64,
     frame_limit: u32,
+    pub(crate) capabilities: u32,
 }
 
 fn verify(secret: &[u8; 32], role: &[u8], hello: &[u8], body: &[u8]) -> Result<(), &'static str> {
@@ -251,6 +252,7 @@ impl ProtectedStream {
             let key = aead::UnboundKey::new(&aead::AES_256_GCM, key)
                 .map_err(|_| "invalid Wire traffic key")?;
             Ok(TrafficKey {
+                capabilities: offer.capabilities & accepted.capabilities,
                 key: aead::LessSafeKey::new(key),
                 records: 0,
                 bytes: 0,

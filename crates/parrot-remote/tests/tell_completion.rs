@@ -19,6 +19,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "tell_completion/routed_process.rs"]
+mod routed_process;
+
 #[derive(serde::Serialize, serde::Deserialize, parrot_api_derive::RemoteMessage)]
 struct Work(u64);
 impl parrot_api::Message for Work {
