@@ -174,12 +174,17 @@ def main():
     parser.add_argument("--stock",type=Path,required=True)
     parser.add_argument("--app",type=Path,required=True)
     parser.add_argument("--worker",action="store_true")
+    parser.add_argument("--rotate", action="store_true", help="exercise independent three-generation key rotation")
     parser.add_argument("--listen")
     parser.add_argument("--out",type=Path)
     parser.add_argument("--peer-command",nargs=argparse.REMAINDER)
     args=parser.parse_args()
+    if args.rotate:
+        from routed_two_host_rotation import scenario as run_scenario, worker as run_worker
+    else:
+        run_scenario, run_worker = scenario, worker
     if args.worker:
-        worker(args.stock,args.app)
+        run_worker(args.stock,args.app)
         return
     if not args.listen or not args.out or not args.peer_command:
         parser.error("controller requires --listen, --out and --peer-command")
@@ -190,7 +195,7 @@ def main():
     for scheme in ("tcp","quic"):
         for node in ("target.test","source.test"):
             with tempfile.TemporaryDirectory() as temp:
-                scenario(args,Path(temp),args.out/(scheme+"-"+node),scheme,node)
+                run_scenario(args,Path(temp),args.out/(scheme+"-"+node),scheme,node)
 
 
 if __name__ == "__main__":
