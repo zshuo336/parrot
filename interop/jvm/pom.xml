@@ -61,7 +61,7 @@
             <artifactId>opentelemetry-api</artifactId>
             <version>${opentelemetry.version}</version>
         </dependency>
-        <!-- Hosts supply their SDK when opting into ParrotTraceSampler. -->
+        <!-- Hosts supply their SDK when opting into Parrot sampling or batch receipts. -->
         <dependency>
             <groupId>io.opentelemetry</groupId>
             <artifactId>opentelemetry-sdk-trace</artifactId>

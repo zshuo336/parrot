@@ -4,7 +4,7 @@ import akka.actor.typed.{ActorSystem, Behavior, PostStop, SupervisorStrategy}
 import akka.actor.typed.scaladsl.Behaviors
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.{Span, StatusCode}
-import io.opentelemetry.sdk.trace.SdkTracerProvider
+import io.opentelemetry.sdk.trace.{SdkTracerProvider, SpanProcessor}
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import io.opentelemetry.sdk.trace.samplers.Sampler
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
@@ -78,10 +78,10 @@ class CausalTraceSpec extends AnyFunSuite {
   class Runtime(traceEnabled: Boolean = true, record: Boolean = true,
                 resolver: Option[Promise[Option[akka.actor.typed.ActorRef[Any]]]] = None,
                 limits: GatewayAskLimits = GatewayAskLimits(), targetName: String = "/user/actor",
-                sampler: Sampler = Sampler.alwaysOn()) extends AutoCloseable {
+                sampler: Sampler = Sampler.alwaysOn(), processor: Option[SpanProcessor] = None) extends AutoCloseable {
     val exporter = InMemorySpanExporter.create()
     val provider = SdkTracerProvider.builder().setSampler(sampler)
-      .addSpanProcessor(SimpleSpanProcessor.create(exporter)).build()
+      .addSpanProcessor(processor.getOrElse(SimpleSpanProcessor.create(exporter))).build()
     val system = ActorSystem[Any](Behaviors.empty, "causal-" + java.util.UUID.randomUUID())
     if (record) CausalTrace(system).setTracer(provider.get("parrot-test"))
     val observed = new LinkedBlockingQueue[Observed]()
@@ -117,8 +117,8 @@ class CausalTraceSpec extends AnyFunSuite {
       system.terminate()
       Await.result(system.whenTerminated, 15.seconds)
       assert(Await.result(stopped.future, 5.seconds).isEmpty, "PostStop inherited a business parent")
-      provider.forceFlush().join(5, TimeUnit.SECONDS)
-      provider.close()
+      try assert(provider.forceFlush().join(5, TimeUnit.SECONDS).isSuccess, "provider flush did not finish")
+      finally assert(provider.shutdown().join(5, TimeUnit.SECONDS).isSuccess, "provider shutdown did not finish")
     }
   }
 
@@ -128,6 +128,63 @@ class CausalTraceSpec extends AnyFunSuite {
               sampler: Sampler = Sampler.alwaysOn()): Unit = {
     val owner = new Runtime(tracing, record, resolver, limits, targetName, sampler)
     try { owner.transport.listen(0); action(owner) } finally owner.close()
+  }
+
+  test("bounded batch receipts reconcile TCP replies, late HTTP acknowledgements and retirement") {
+    import ParrotBatchSpanProcessor.Receipt
+    val collector = new BatchReceiptCollector
+    val processor = new ParrotBatchSpanProcessor(collector, 3, 1,
+      java.time.Duration.ofMillis(10), java.time.Duration.ofMillis(150))
+    val owner = new Runtime(processor = Some(processor))
+    def waitFor(condition: => Boolean): Unit = {
+      val limit = 5.seconds.fromNow
+      while (!condition && limit.hasTimeLeft()) Thread.sleep(5)
+      assert(condition)
+    }
+    try {
+      owner.transport.listen(0)
+      val port = owner.transport.port
+      val peer = owner.connect()
+      try {
+        assert((peer.handshake().capabilities & WireFrame.CAPS_TRACE_CONTEXT) != 0)
+        def ask(n: Int): String = {
+          val parent = CausalTrace.Parent(f"$n%032x", "03" * 8)
+          assert(peer.ask(Array(n.toByte), Some(parent)).payload.sameElements(Array(n.toByte)))
+          val observed = owner.next()
+          assert(observed.recording && observed.parent.contains(parent))
+          val child = observed.current.get
+          assert(child.traceId == parent.traceId && child.spanId != parent.spanId)
+          waitFor(processor.receipt.offered == n)
+          s"${child.traceId} ${child.spanId} ${parent.spanId}"
+        }
+        val batches = (1 to 3).map(n => collector.receive(ask(n)))
+        (4 to 6).foreach(ask)
+        assert(processor.receipt == Receipt(6, 3, 3, 0, 0))
+        collector.reply(batches(1), 503)
+        waitFor(processor.receipt.failed == 1)
+        val recovered = collector.receive(ask(7))
+        collector.reply(recovered, 200)
+        collector.reply(batches.head, 200)
+        waitFor(processor.receipt.exported == 2)
+        val retirement = processor.shutdown()
+        assert(collector.stopping.await(5, TimeUnit.SECONDS))
+        assert((processor.shutdown() eq retirement) && !retirement.isDone)
+        ask(8)
+        collector.retire.succeed()
+        assert(retirement.join(5, TimeUnit.SECONDS).isSuccess)
+        assert(processor.receipt == Receipt(8, 4, 4, 2, 1))
+        assert(processor.receipt.awaitingConfirmation == 1)
+        collector.reply(batches(2), 200)
+        waitFor(processor.receipt == Receipt(8, 4, 4, 3, 1))
+        assert(processor.receipt.pending == 0)
+      } finally peer.close()
+      owner.close()
+      intercept[java.net.ConnectException] { new Socket("127.0.0.1", port).close() }
+      waitFor(!collector.worker.get().isAlive)
+    } finally {
+      collector.closeResources()
+      if (!owner.system.whenTerminated.isCompleted) owner.close()
+    }
   }
 
   test("wire parent is fixed-size validated immutable identity") {
