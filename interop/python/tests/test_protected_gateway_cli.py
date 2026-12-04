@@ -9,10 +9,82 @@ import struct
 import subprocess
 import sys
 
-from parrot_protocol import wire
-from parrot_protocol.loopback_client import exchange
+import pytest
+from parrot_protocol import admin_v2, wire
+from parrot_protocol.loopback_client import _session, exchange
 from parrot_protocol.wire_protection import WireProtection
 from test_trace_export import wait_for
+
+
+async def check_gateway_rotation(port, gateway, log, key, root):
+    # A fresh runtime resets the counter, even when it reuses the same PID.
+    artifact = root / 'artifact'
+    artifact.mkdir()
+    (artifact / 'rotation_counter.py').write_text(
+        'from parrot_protocol.ray_gw import ParrotDispatcher\n'
+        'import os, struct\n'
+        'def parrot_entry(ctx):\n'
+        '    dispatcher = ParrotDispatcher()\n'
+        '    count = 0\n'
+        '    @dispatcher.handler("bin:increment")\n'
+        '    def increment(key, data):\n'
+        '        nonlocal count\n'
+        '        count += 1\n'
+        '        return key, struct.pack("<QQ", os.getpid(), count)\n'
+        '    return dispatcher\n')
+    old_bytes = key.read_bytes()
+    old = WireProtection('receiver', key)
+
+    async def reload(value, outcome):
+        staged = root / 'next.key'
+        with staged.open('xb') as f:
+            os.chmod(staged, 0o600)
+            f.write(value)
+        staged.replace(key)
+        gateway.send_signal(signal.SIGHUP)
+        while outcome not in log.read_text():
+            assert gateway.poll() is None
+            await asyncio.sleep(.02)
+
+    async def invoke(session, frame):
+        writer, receive, _, limit, channel = session
+        writer.write(channel.seal(frame, limit))
+        await writer.drain()
+        reply = await receive()
+        assert reply.cid == frame.cid
+        return reply
+
+    def increment(cid):
+        return wire.Frame(wire.FT_ASK, cid, '/user/rotation', 'bin:increment',
+                          wire.with_reply_to_prefix('/client', b''))
+
+    async def count(session, cid):
+        reply = await invoke(session, increment(cid))
+        assert (reply.ft, reply.type_key) == (wire.FT_REPLY, 'bin:increment')
+        return struct.unpack('<QQ', reply.payload)
+
+    async with _session(port, 'sender', wire.CAPS_BIN_PB, old) as session:
+        component = dict(name='rotation', version='1', instances=dict(kind='singleton'),
+                         artifact=dict(kind='pymodule', module='rotation_counter', uri=artifact.as_uri()))
+        deploy = admin_v2.encode_admin_cmd_v2(dict(kind='deploy', req_id=1, component=component))
+        reply = await invoke(session, wire.Frame(wire.FT_SYSTEM_EVENT, 1, '', '', deploy))
+        result = admin_v2.decode_admin_reply_v2(reply.payload)
+        assert reply.ft == wire.FT_SYSTEM_EVENT and result['kind'] == 'deployed', result
+        pid, first = await count(session, 2)
+        assert first == 1
+        await reload(b'incomplete', 'Wire key reload rejected')
+        assert await count(session, 3) == (pid, 2)
+        await reload(old_bytes, 'Wire key unchanged')
+        assert await count(session, 4) == (pid, 3)
+        await reload(os.urandom(32), 'Wire key reloaded')
+        with pytest.raises((ConnectionError, RuntimeError), match='closed before reply|reset|Broken pipe'):
+            await session[1]()
+
+    with pytest.raises((ConnectionError, RuntimeError), match='closed before reply|reset|Broken pipe'):
+        await exchange(port, increment(5), node_id='sender', protection=old)
+    async with _session(port, 'sender', wire.CAPS_BIN_PB, WireProtection('receiver', key)) as session:
+        assert await count(session, 6) == (pid, 4)
+    return dict(component_pid=pid, counts=[1, 2, 3, 4], rejected_old_connection=True)
 
 
 def test_protected_ray_gateway_business_through_opaque_tcp_proxy(tmp_path):
@@ -74,6 +146,10 @@ def test_protected_ray_gateway_business_through_opaque_tcp_proxy(tmp_path):
             (out / 'wire.json').write_text(json.dumps(wire_hex))
             (out / 'business.json').write_text(json.dumps(dict(inputs=values, reply=sum(values) + 1000,
                         cid=reply.cid, type_key=reply.type_key, flags=[f.flags for f in frames])))
+            if hasattr(signal, 'SIGHUP'):
+                rotation = asyncio.run(asyncio.wait_for(check_gateway_rotation(
+                    int(ready()[1]), gateway, log, key, tmp_path), 45))
+                (out / 'rotation.json').write_text(json.dumps(rotation) + '\n')
         finally:
             if gateway.poll() is None:
                 gateway.send_signal(signal.SIGTERM)

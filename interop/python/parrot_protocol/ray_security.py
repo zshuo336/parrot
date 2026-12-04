@@ -145,8 +145,9 @@ class GatewaySecurity:
 
 
 @contextmanager
-def reload_on_hup(security):
-    if security is None or not hasattr(signal, 'SIGHUP') or threading.current_thread() is not threading.main_thread():
+def reload_on_hup(security, wire_keys=None):
+    if ((security is None and wire_keys is None) or not hasattr(signal, 'SIGHUP')
+            or threading.current_thread() is not threading.main_thread()):
         yield
         return
     # The Python signal handler can interrupt a driver while it holds a lock.
@@ -163,12 +164,21 @@ def reload_on_hup(security):
 
         def run():
             while read.recv(4096):
-                try:
-                    security.reload()
-                except Exception as error:
-                    print(f'[ray-gw] mTLS reload rejected: {error}', file=sys.stderr, flush=True)
-                else:
-                    print('[ray-gw] mTLS credentials reloaded', file=sys.stderr, flush=True)
+                if security is not None:
+                    try:
+                        security.reload()
+                    except Exception as error:
+                        print(f'[ray-gw] mTLS reload rejected: {error}', file=sys.stderr, flush=True)
+                    else:
+                        print('[ray-gw] mTLS credentials reloaded', file=sys.stderr, flush=True)
+                if wire_keys is not None:
+                    try:
+                        changed = wire_keys.reload()
+                    except Exception as error:
+                        print(f'[ray-gw] Wire key reload rejected: {error}', file=sys.stderr, flush=True)
+                    else:
+                        status = 'reloaded' if changed else 'unchanged'
+                        print(f'[ray-gw] Wire key {status}', file=sys.stderr, flush=True)
 
         thread = threading.Thread(target=run, name='parrot-ray-tls-reload')
         thread.start()

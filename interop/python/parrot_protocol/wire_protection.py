@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Paired endpoint protection for a direct Parrot Wire stream."""
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import hmac
 import os
+import socket
+import stat
 import struct
+import threading
 
 from . import wire
 
@@ -19,7 +23,12 @@ class WireProtection:
     def __init__(self, peer_node, key_file):
         if not isinstance(peer_node, str) or not peer_node or '\0' in peer_node:
             raise ValueError('invalid protected Wire peer name')
-        with open(key_file, 'rb') as source:
+        self._key_file = os.path.abspath(key_file)
+        def open_key(path, flags):
+            return os.open(path, flags | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOCTTY', 0))
+        with open(self._key_file, 'rb', opener=open_key) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError('protected Wire key requires a regular file')
             self._key = source.read(33)
         if len(self._key) != 32:
             raise ValueError('protected Wire key must contain exactly 32 binary bytes')
@@ -60,6 +69,47 @@ class WireProtection:
         if not dialer:
             outbound, inbound = inbound, outbound
         return _Channel(self._aead(outbound), self._aead(inbound))
+
+
+class GatewayWireKeys:
+    """Track sockets by key generation, including sockets still in the handshake."""
+
+    def __init__(self, protection):
+        self._current = protection
+        self._lock = threading.Lock()
+        self._reload_lock = threading.Lock()
+        self._sockets = set()
+        self._retired = threading.Event()
+
+    @contextmanager
+    def connection(self, raw):
+        with self._lock:
+            sockets = self._sockets
+            sockets.add(raw)
+            session = self._current, self._retired
+        try:
+            yield session
+        finally:
+            with self._lock:
+                sockets.discard(raw)
+
+    def reload(self):
+        with self._reload_lock:
+            current = self._current
+            successor = WireProtection(current.peer_node, current._key_file)
+            if hmac.compare_digest(current._key, successor._key):
+                return False
+            with self._lock:
+                self._retired.set()
+                self._current = successor
+                self._retired = threading.Event()
+                for raw in self._sockets:
+                    try:
+                        raw.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                self._sockets = set()
+            return True
 
 
 class _Channel:

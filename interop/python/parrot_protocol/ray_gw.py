@@ -348,8 +348,9 @@ class RayAdminState:
     """
 
     def __init__(self, security=None, wire_protection=None) -> None:
+        from .wire_protection import GatewayWireKeys
         self.security = security
-        self.wire_protection = wire_protection
+        self.wire_keys = GatewayWireKeys(wire_protection) if wire_protection is not None else None
         self.components: dict[str, dict] = {}
         self.lock = threading.RLock()
         self.ask_admission = _AskAdmission()
@@ -1276,7 +1277,7 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
         factory = ray.remote(IsolatedRuntime).options(num_cpus=0)
         worker = factory.remote(dispatch) if trace_config is None else factory.remote(dispatch, trace_config=trace_config)
         owner.worker = worker
-        with reload_on_hup(security) if reload_credentials_on_hup else nullcontext():
+        with reload_on_hup(security, admin_state.wire_keys) if reload_credentials_on_hup else nullcontext():
             _serve_network(port, dispatch, worker, ray, admin_state, parrot_addr)
     finally:
         owner.close(shutdown_timeout)
@@ -1604,7 +1605,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         if admin_state is None:
             admin_state = RayAdminState()
         security = admin_state.security
-        protection = admin_state.wire_protection
+        protection, retired = (connection.enter_context(admin_state.wire_keys.connection(sock))
+                               if admin_state.wire_keys is not None else (None, None))
         channel = None
         node = security.node if security else os.environ.get("PARROT_NODE_ID", "ray-gw-1")
         out = _ConnectionOutbox(sock)
@@ -1684,6 +1686,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
             last_inbound = time.monotonic()
             decoder.feed(chunk)
             while (frame := decoder.next_frame()) is not None:
+                if retired is not None and retired.is_set():
+                    raise ValueError("Wire key retired")
                 if security is not None and sock.generation.is_set():
                     raise ValueError("TLS credentials retired")
                 METRICS.received(frame)
