@@ -2,6 +2,8 @@
 use super::*;
 use parrot_remote::mirror_control::MirrorPlaybackScope;
 use serde_json::{json, Value};
+#[path = "response_loss.rs"]
+mod response_loss;
 
 async fn control(dir: &Path, identity: &str, command: &[&str]) -> Result<Value, String> {
     let config = dir.join(format!("{identity}.toml"));
@@ -77,32 +79,49 @@ async fn controls_only_the_selected_source_revision() {
         }
         return;
     }
-    Box::pin(scenario()).await;
+    Box::pin(scenario(None)).await;
 }
 
-async fn scenario() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pre-playback source node binary in PARROT_TEST_PRE_PLAYBACK_NODE"]
+async fn pre_playback_source_keeps_serving_primary_and_shadow() {
+    let binary = std::env::var_os("PARROT_TEST_PRE_PLAYBACK_NODE").expect("old source executable");
+    Box::pin(scenario(Some(Path::new(&binary)))).await;
+}
+
+async fn scenario(old_binary: Option<&Path>) {
     let temp = Temp::new();
     let dir = &temp.0;
     let issue = issue_credentials(&temp);
-    for name in [TARGET, SOURCE, "deploy.test", "ordinary.test"] {
+    for name in [TARGET, SOURCE, "ordinary.test"] {
         issue(name);
     }
+    let deploy_tls = issue("deploy.test");
     let client = RemoteActorSystem::new(
         RemoteConfig::tcp("operator.test", None).with_mtls(issue("operator.test"), []),
         Arc::new(Empty),
     )
     .unwrap();
-    let external = if std::env::var_os("PARROT_NATIVE_PEER_EXCHANGE").is_some() {
-        Some(external_peer(&temp, SOURCE).await)
-    } else {
-        None
-    };
-    let (mut target, target_addr) =
+    let external =
+        if old_binary.is_none() && std::env::var_os("PARROT_NATIVE_PEER_EXCHANGE").is_some() {
+            Some(external_peer(&temp, SOURCE).await)
+        } else {
+            None
+        };
+    let (target, target_addr) =
         start_ledger_with_seed(dir, &std::env::current_exe().unwrap(), external.as_ref()).await;
-    let (mut source, source_addr) = match external {
+    let (source, source_addr) = match external {
         Some(addr) => (None, addr),
         None => {
-            let (child, addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
+            let (child, addr) = start_node_binary(
+                &temp,
+                SOURCE,
+                "tcp",
+                Some(&target_addr),
+                "operator.test,deploy.test",
+                old_binary.unwrap_or(Path::new(env!("CARGO_BIN_EXE_parrot-node"))),
+            )
+            .await;
             (Some(child), addr)
         }
     };
@@ -165,6 +184,46 @@ ca_path="{d}/ca.pem"
         .unwrap()
     };
     write_scope(&scope);
+    if old_binary.is_some() {
+        for command in [
+            &["inspect"][..],
+            &["pause"],
+            &["step", "0"],
+            &["slow", "500"],
+            &["resume"],
+        ] {
+            let err = control(dir, "deploy.test", command).await.unwrap_err();
+            assert!(
+                err.contains("peer lacks negotiated source mirror playback"),
+                "{command:?}: {err}"
+            );
+        }
+        assert_eq!(increment(&client, SOURCE, "reader", 2).await, 2);
+        wait_ledger(dir, "2\n").await;
+        let mut removed = manifest;
+        removed.mirrors.clear();
+        owner.submit(removed).unwrap();
+        reconcile(&mut owner, &observed, &client).await;
+        assert!(owner.responsibilities().is_empty());
+        assert_eq!(
+            client
+                .control_mirror(
+                    TARGET,
+                    MirrorControl::InspectTarget {
+                        session: slot,
+                        target: target_scope
+                    }
+                )
+                .await
+                .unwrap(),
+            MirrorControlReply::Retired { session: slot }
+        );
+        assert_eq!(increment(&client, SOURCE, "reader", 3).await, 5);
+        assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "2\n");
+        eprintln!("old source refused five playback commands; primary total 5, shadow commits 2, target retired");
+        finish(dir, &client, source, target).await;
+        return;
+    }
     let unauthorized = control(dir, "ordinary.test", &["pause"]).await.unwrap_err();
     assert!(
         unauthorized.contains("authorized") || unauthorized.contains("Forbidden"),
@@ -195,13 +254,15 @@ ca_path="{d}/ca.pem"
     assert_eq!(increment(&client, SOURCE, "reader", 3).await, 5);
     wait_copy(dir, 0).await;
     assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "");
-    ctl(&["step", "0"]).await.unwrap();
+    response_loss::lose_step_reply(dir, &source_addr, &scope, deploy_tls).await;
     wait_ledger(dir, "2\n").await;
     wait_copy(dir, 1).await;
     assert!(ctl(&["step", "0"])
         .await
         .unwrap_err()
         .contains("release count has changed"));
+    wait_copy(dir, 1).await;
+    assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "2\n");
     let start = tokio::time::Instant::now();
     let slow = ctl(&["slow", "500"]).await.unwrap();
     assert_eq!(slow["playback"]["delay_ms"], 500);
@@ -243,6 +304,15 @@ ca_path="{d}/ca.pem"
     assert_eq!(increment(&client, SOURCE, "reader", 13).await, 41);
     wait_ledger(dir, "2\n3\n5\n13\n").await;
     eprintln!("source totals 2,5,10,17,28,41; shadow commits 2,3,5,13; retired target slot {}; stale step and replaced session refused",slot.sequence);
+    finish(dir, &client, source, target).await;
+}
+
+async fn finish(
+    dir: &Path,
+    client: &Arc<RemoteActorSystem>,
+    mut source: Option<tokio::process::Child>,
+    mut target: tokio::process::Child,
+) {
     client.shutdown().await.unwrap();
     if let Some(child) = &mut source {
         stop_node(child, "playback source").await;

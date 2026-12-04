@@ -582,6 +582,37 @@ jobs:
           path: ${{ runner.temp }}/native-consumer-contracts
           if-no-files-found: error
 
+  mirror-playback-compatibility:
+    name: Mirror playback retry and previous source (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@v4
+        with:
+          ref: 80fc9de179ed53f84b592b9dd70a8b054e0ed384
+          path: .compat/pre-playback
+          persist-credentials: false
+      - name: Build the pre-playback source and current operator
+        run: |
+          cargo build --locked --manifest-path .compat/pre-playback/Cargo.toml --target-dir "$RUNNER_TEMP/old-build" -p parrot-node --features wasm --bin parrot-node
+          cargo build --locked -p parrot-app --features host --bin parrot-app
+      - name: Verify response loss and mixed-version operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PARROT_TEST_PRE_PLAYBACK_NODE="$RUNNER_TEMP/old-build/debug/parrot-node"
+          export PARROT_TEST_APP_BINARY="$PWD/target/debug/parrot-app"
+          cargo test --locked -p parrot-node --features wasm --test wasm_admin mirror_ledger::playback:: -- --include-ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/playback.log"
+          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/playback.log"
+
   wasm-linux:
     name: Wasm sandbox and actor contracts (Linux)
     runs-on: ubuntu-24.04

@@ -1009,7 +1009,7 @@ where
                     &metrics,
                 )
                 .await?;
-                if let Some(pair) = protection {
+                let ack_fields = if let Some(pair) = protection {
                     validate_protected_handshake(&ack)?;
                     if ack.header.correlation_id != 1 {
                         return Err(wire_error("protected ACK correlation mismatch"));
@@ -1018,8 +1018,11 @@ where
                         pair.traffic(&hello, &ack.payload, &local_handshake.node_id, true)
                             .map_err(wire_error)?,
                     );
-                }
-                let (ack_body, extensions) = HandshakeAckBody::decode_extensions(&ack.payload)
+                    crate::wire_protection::handshake_fields(&ack.payload).map_err(wire_error)?
+                } else {
+                    &ack.payload
+                };
+                let (ack_body, extensions) = HandshakeAckBody::decode_extensions(ack_fields)
                     .map_err(|e| RemoteError::Handshake(format!("ack decode: {e}")))?;
                 let common = negotiate_caps(local_handshake.capabilities, ack_body.capabilities)
                     .map_err(|_| RemoteError::Handshake("no common codec".into()))?;
@@ -1056,11 +1059,13 @@ where
                     &metrics,
                 )
                 .await?;
-                if let Some(pair) = protection {
+                let hello_fields = if let Some(pair) = protection {
                     validate_protected_handshake(&hs)?;
-                    pair.verify_hello(&hs.payload).map_err(wire_error)?;
-                }
-                let (theirs, extensions) = HandshakeBody::decode_extensions(&hs.payload)
+                    pair.verify_hello(&hs.payload).map_err(wire_error)?
+                } else {
+                    &hs.payload
+                };
+                let (theirs, extensions) = HandshakeBody::decode_extensions(hello_fields)
                     .map_err(|e| RemoteError::Handshake(format!("decode: {e}")))?;
                 peer.verify(&theirs.node_id, theirs.topology_role)?;
                 let receive_origin = requests_origin(&theirs.node_id);

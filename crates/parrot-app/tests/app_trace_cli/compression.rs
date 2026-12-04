@@ -102,7 +102,12 @@ async fn check_capture(enabled: bool, key: Option<&Path>) {
     sender
         .connect(&NodeAddr::tcp("app-host", addr.trim().parse().unwrap()))
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            panic!(
+                "capture handshake (zstd={enabled}): {error}; host: {}",
+                original.text("stderr.log")
+            )
+        });
     let actor = sender.remote_ref("parrot://app-host/user/counter").unwrap();
     let first = vec![1; 8192];
     let second: Vec<u8> = (0..8192).map(|i| (i % 61) as u8).collect();

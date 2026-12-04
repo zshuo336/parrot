@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 const DOMAIN: &[u8] = b"Parrot Wire direct AEAD v1\0";
 const EXTENSION: [u8; 4] = [21, 65, 0, 1];
+const TRAILER_LEN: usize = EXTENSION.len() + 32 + 32;
 pub(crate) const TAG_BYTES: u32 = 16;
 
 /// One operator-provisioned peer. This adds no mTLS or administrative grants.
@@ -178,7 +179,7 @@ impl KeyGeneration {
         Ok(())
     }
 
-    pub(crate) fn verify_hello(&self, body: &[u8]) -> Result<(), &'static str> {
+    pub(crate) fn verify_hello<'a>(&self, body: &'a [u8]) -> Result<&'a [u8], &'static str> {
         verify(&self.secret, b"hello", &[], body)
     }
 
@@ -226,14 +227,31 @@ pub(crate) struct TrafficKey {
     pub(crate) capabilities: u32,
 }
 
-fn verify(secret: &[u8; 32], role: &[u8], hello: &[u8], body: &[u8]) -> Result<(), &'static str> {
-    if body.len() < 68 || body[body.len() - 68..body.len() - 64] != EXTENSION {
+// The historical signature trailer uses the same tag as MIRROR_STATE. Only
+// the fields preceding that trailer belong to the capability decoder.
+pub(crate) fn handshake_fields(body: &[u8]) -> Result<&[u8], &'static str> {
+    let end = body
+        .len()
+        .checked_sub(TRAILER_LEN)
+        .ok_or("missing Wire protection extension")?;
+    if !body[end..].starts_with(&EXTENSION) {
         return Err("missing Wire protection extension");
     }
+    Ok(&body[..end])
+}
+
+fn verify<'a>(
+    secret: &[u8; 32],
+    role: &[u8],
+    hello: &[u8],
+    body: &'a [u8],
+) -> Result<&'a [u8], &'static str> {
+    let fields = handshake_fields(body)?;
     let (prefix, mac) = body.split_at(body.len() - 32);
     let signed = [DOMAIN, role, Sha256::digest(hello).as_slice(), prefix].concat();
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    hmac::verify(&key, &signed, mac).map_err(|_| "Wire handshake authentication failed")
+    hmac::verify(&key, &signed, mac).map_err(|_| "Wire handshake authentication failed")?;
+    Ok(fields)
 }
 
 impl ProtectedStream {
@@ -256,21 +274,21 @@ impl ProtectedStream {
         acceptor: &str,
     ) -> Result<Self, &'static str> {
         let mut reason = "no authorized Wire key";
-        let secret = keys
+        let (secret, hello_fields) = keys
             .into_iter()
-            .find(|secret| match verify(secret, b"hello", &[], hello) {
-                Ok(()) => true,
+            .find_map(|secret| match verify(secret, b"hello", &[], hello) {
+                Ok(fields) => Some((secret, fields)),
                 Err(error) => {
                     reason = error;
-                    false
+                    None
                 }
             })
             .ok_or(reason)?;
-        verify(secret, b"ack", hello, ack)?;
-        let offer = HandshakeBody::decode_tlv(&hello[..hello.len() - 68])
-            .map_err(|_| "invalid protected HELLO")?;
-        let accepted = HandshakeAckBody::decode_tlv(&ack[..ack.len() - 68])
-            .map_err(|_| "invalid protected ACK")?;
+        let ack_fields = verify(secret, b"ack", hello, ack)?;
+        let offer =
+            HandshakeBody::decode_tlv(hello_fields).map_err(|_| "invalid protected HELLO")?;
+        let accepted =
+            HandshakeAckBody::decode_tlv(ack_fields).map_err(|_| "invalid protected ACK")?;
         if offer.node_id != dialer || accepted.node_id != acceptor || dialer == acceptor {
             return Err("protected Wire endpoint identity mismatch");
         }
