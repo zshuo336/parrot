@@ -271,6 +271,8 @@ mod configuration;
 mod python_cancellation;
 #[path = "app_trace_cli/python_sampling.rs"]
 mod python_sampling;
+#[path = "app_trace_cli/receiver_exit.rs"]
+mod receiver_exit;
 #[path = "app_trace_cli/remote_replay.rs"]
 mod remote_replay;
 

@@ -124,6 +124,11 @@ impl RemoteInner {
     }
 }
 
+/// An actor reference addressed through a remote node.
+///
+/// If an ASK loses its connection while awaiting a reply, the receiver may
+/// already have committed the operation. Retrying a non-idempotent request
+/// requires application-level deduplication or reconciliation.
 #[derive(Clone)]
 pub struct RemoteActorRef {
     path: String,
