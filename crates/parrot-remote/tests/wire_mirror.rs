@@ -1129,25 +1129,30 @@ async fn encoder_can_replace_its_policy_without_rebinding_old_copy() {
 }
 #[tokio::test]
 async fn local_encoding_time_counts_toward_shadow_deadline() {
-    let h = Harness::new();
-    let p = h.register(
-        "/app",
-        "/shadow",
-        WireMirrorOptions {
-            delivery_timeout: Duration::from_millis(1),
-            ..Default::default()
-        },
-    );
-    p.offer_local(
-        "/app",
-        &encoded(|| {
-            std::thread::sleep(Duration::from_millis(10));
-            work_bytes()
-        }),
-    );
-    until(|| p.stats().timed_out == 1).await;
-    assert!(h.shadows().is_empty());
-    h.close().await;
+    for debug in [false, true] {
+        let h = Harness::new();
+        let p = h.register(
+            "/app",
+            "/shadow",
+            WireMirrorOptions {
+                delivery_timeout: Duration::from_millis(1),
+                ..Default::default()
+            },
+        );
+        if debug {
+            p.enable_playback();
+        }
+        p.offer_local(
+            "/app",
+            &encoded(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                work_bytes()
+            }),
+        );
+        until(|| p.stats().timed_out == 1).await;
+        assert!(h.shadows().is_empty());
+        h.close().await;
+    }
 }
 #[test]
 fn closed_receipt_waits_for_encoder_after_runtime_destroyed() {

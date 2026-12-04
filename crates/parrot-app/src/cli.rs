@@ -57,6 +57,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("routed-call") => return routed_call::execute(args).await,
             #[cfg(unix)]
             Some("trace") => return trace_query::execute(args).await,
+            #[cfg(unix)]
+            Some("mirror-debug") => return mirror_debug::execute(args).await,
             Some("deploy") => return remote_deploy::execute(args, remote_deploy::Command::Deploy).await,
             Some("stage") => return remote_deploy::execute(args, remote_deploy::Command::Stage).await,
             #[cfg(unix)]
@@ -90,7 +92,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--publish-route-prefix <qualified-actor-prefix>]... [--routed-component <manifest-component> <source-node> <binary-key-file>]... [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app routed-call <manifest> <hub-node> <actor-address> <binary-key-file> ask|tell <type-key> <payload-hex> [timeout-ms]; or parrot-app trace <app> --socket <path> [--cid <nonzero-u64>] [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--trace-otlp <https-url> [--trace-allow-http] [--trace-capacity <1..=65536>]] [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | (--routed-wire|--select-routed-wire) <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--next-routed-hub <next-hub-node> <complete-capture>]... [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--mirror-debug-socket <private-dir/socket>] [--publish-route-prefix <qualified-actor-prefix>]... [--routed-component <manifest-component> <source-node> <binary-key-file>]... [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app mirror-debug --socket <path> <source-path> inspect|pause|step|resume|slow <milliseconds> (Unix only); or parrot-app routed-call <manifest> <hub-node> <actor-address> <binary-key-file> ask|tell <type-key> <payload-hex> [timeout-ms]; or parrot-app trace <app> --socket <path> [--cid <nonzero-u64>] [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--trace-otlp <https-url> [--trace-allow-http] [--trace-capacity <1..=65536>]] [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | (--routed-wire|--select-routed-wire) <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--next-routed-hub <next-hub-node> <complete-capture>]... [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
@@ -120,8 +122,14 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     let mut trace_allow_http = false;
     let mut trace_capacity = None;
     let mut trace_socket = None;
+    #[cfg(unix)]
+    let mut mirror_debug_socket = None;
     while let Some(argument) = args.next() {
         match argument.to_str() {
+            #[cfg(unix)]
+            Some("--mirror-debug-socket") if !replay_mode && mirror_debug_socket.is_none() => {
+                mirror_debug_socket = Some(next_path(&mut args, "--mirror-debug-socket")?);
+            }
             Some("--native-service-policy") if native_service_policy_path.is_none() => {
                 if !cfg!(feature = "dylib") {
                     return Err("--native-service-policy requires the dylib feature".into());
@@ -375,10 +383,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     } else if !next_hubs.is_empty() {
         return Err("--next-routed-hub requires a routed Wire capture".into());
     }
-    if replay_mode
-        && (trace_allow_http || trace_capacity.is_some())
-        && trace_endpoint.is_none()
-    {
+    if replay_mode && (trace_allow_http || trace_capacity.is_some()) && trace_endpoint.is_none() {
         return Err("replay tracing options require --trace-otlp".into());
     }
     // Reject incomplete commands and invalid budgets before policy/capture I/O
@@ -454,6 +459,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             socket: trace_socket.as_deref(),
         },
         RunHost {
+            #[cfg(unix)]
+            mirror_debug_socket,
             wire_pair,
             routed_components,
             publish_prefixes,
@@ -488,6 +495,8 @@ mod migrate_inbox;
 #[cfg(unix)]
 mod migrate_inbox_set;
 #[cfg(unix)]
+mod mirror_debug;
+#[cfg(unix)]
 mod mirror_upgrade;
 mod remote_deploy;
 mod replay_command;
@@ -505,6 +514,8 @@ struct RunTracing<'a> {
 }
 
 struct RunHost<'a> {
+    #[cfg(unix)]
+    mirror_debug_socket: Option<PathBuf>,
     wire_pair: Option<(String, PathBuf)>,
     routed_components: Vec<(String, String, PathBuf)>,
     publish_prefixes: Vec<String>,
@@ -529,6 +540,8 @@ async fn cmd_run(
     replay: replay_command::Execution<'_>,
 ) -> Result<(), Error> {
     let RunHost {
+        #[cfg(unix)]
+        mirror_debug_socket,
         wire_pair,
         routed_components,
         publish_prefixes,
@@ -731,6 +744,8 @@ async fn cmd_run(
     let mut context = AssemblingContext::new().with_mirror_host(&remote);
     let mut trace_session = None;
     let mut published_routed = None;
+    #[cfg(unix)]
+    let mut debug_service = None;
     // Observe shutdown while startup owns partially deployed components, too.
     // Dropping assembly first cancels its pending operation; the same teardown
     // below then retires published components and unpublished gateway owners.
@@ -767,6 +782,10 @@ async fn cmd_run(
                     published_routed = Some(routes.routed.publish(&remote.config.node_id,&context)?);
                 }
                 if replay.is_none() {
+                    #[cfg(unix)]
+                    if let Some(path) = &mirror_debug_socket {
+                        debug_service = Some(mirror_debug::Server::bind(path, context.debug_mirrors(&manifest))?);
+                    }
                     let endpoint = if resolved.remote.node.scheme == "mem" {
                         format!("mem://{}", remote.config.node_id)
                     } else {
@@ -796,6 +815,7 @@ async fn cmd_run(
                 return match error { Some(error) => Err(error.into()), None => Ok(()) };
             }
             // Readiness was published; serve until the outer signal branch wins.
+            let serve = async {
             #[cfg(unix)]
             if let Some(hup) = &mut wire_reload {
                 while hup.recv().await.is_some() {
@@ -808,6 +828,12 @@ async fn cmd_run(
                 return Err("Wire key reload signal stream closed".into());
             }
             std::future::pending::<Result<(), Error>>().await
+            };
+            #[cfg(unix)]
+            if let Some(server) = debug_service.take() {
+                return tokio::select! { result = server.run() => result, result = serve => result };
+            }
+            serve.await
                 } => result,
             }
         } => result,

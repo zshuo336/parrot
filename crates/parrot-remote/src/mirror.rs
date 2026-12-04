@@ -25,6 +25,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 #[cfg(test)]
 pub(crate) mod notification_contracts;
 mod path_mailboxes;
+mod playback;
+pub use playback::{MirrorPlaybackCommand, MirrorPlaybackSnapshot};
 
 /// Local source prefix matching; the longest policy wins. A shadow may be a
 /// canonical local path or a negotiated direct parrot://node/path destination.
@@ -267,6 +269,7 @@ struct Job {
     payload: Vec<u8>,
     context: Option<TraceContext>,
     deadline: tokio::time::Instant,
+    held_at_offer: Duration,
     _slot: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
 }
@@ -287,6 +290,7 @@ struct Entry {
     closed: watch::Receiver<bool>,
     done: watch::Sender<bool>,
     counters: Arc<Counters>,
+    playback: std::sync::OnceLock<playback::Gate>,
 }
 
 type LocalActor = Arc<dyn parrot_api::address::ActorRef>;
@@ -312,6 +316,11 @@ struct Admission {
     permit: Option<OwnedSemaphorePermit>,
 }
 impl Entry {
+    fn held_time(&self) -> Duration {
+        self.playback
+            .get()
+            .map_or(Duration::ZERO, playback::Gate::held_time)
+    }
     fn interruption(&self, deadline: tokio::time::Instant) -> Option<Outcome> {
         if self.admission.lock().unwrap().closed {
             Some(Outcome::Cancelled)
@@ -353,6 +362,24 @@ impl Drop for Encoding<'_> {
 #[derive(Clone)]
 pub struct WireMirrorHandle(Arc<Entry>);
 impl WireMirrorHandle {
+    /// Enable operator-paced dispatch for this exact shadow generation. Its bounded
+    /// queue retains copies at a breakpoint. Only intentional worker holds are
+    /// excluded from the deadline of each pending copy.
+    pub fn enable_playback(&self) {
+        self.0.playback.get_or_init(Default::default);
+    }
+
+    pub fn playback(
+        &self,
+        command: MirrorPlaybackCommand,
+    ) -> Result<MirrorPlaybackSnapshot, &'static str> {
+        if self.0.cancel.is_cancelled() {
+            return Err("mirror generation is retiring");
+        }
+        let gate = self.0.playback.get().ok_or("mirror playback is disabled")?;
+        gate.control(command)
+    }
+
     pub fn close(&self) {
         let mut retiring = RetireMirrors::default();
         retiring.fence(self);
@@ -396,6 +423,7 @@ impl WireMirrorHandle {
             (Encoding(entry), slot, bytes)
         };
         let deadline = tokio::time::Instant::now() + entry.options.delivery_timeout;
+        let held_at_offer = entry.held_time();
         let cleanup = Cleanup::default();
         let _panic_receipt = PanicReceipt {
             cleanup: &cleanup,
@@ -427,6 +455,7 @@ impl WireMirrorHandle {
             payload,
             context: TraceContext::current(),
             deadline,
+            held_at_offer,
             _slot: slot,
             _bytes: bytes,
         };
@@ -758,6 +787,7 @@ impl WireMirrorRegistry {
             closed,
             done,
             counters: Arc::new(Counters::default()),
+            playback: Default::default(),
         });
         // Construct the owner outside the async body: an unpolled task still
         // drains its receiver and publishes its retirement receipt on drop.
@@ -973,6 +1003,7 @@ impl WireMirrorHandle {
             return;
         };
         let deadline = tokio::time::Instant::now() + entry.options.delivery_timeout;
+        let held_at_offer = entry.held_time();
         // Own only the bounded slice, not a clone retaining a whole batch or
         // a user-defined Bytes owner with a destructor on the primary path.
         let job = Job {
@@ -980,6 +1011,7 @@ impl WireMirrorHandle {
             payload: payload.to_vec(),
             context: TraceContext::current(),
             deadline,
+            held_at_offer,
             _slot: slot,
             _bytes: bytes,
         };
@@ -1045,9 +1077,17 @@ impl Worker {
                 _ = self.entry.cancel.cancelled() => break,
                 job = self.receiver.recv() => job,
             };
-            let Some(job) = self.active.as_ref() else {
+            let Some(job) = self.active.as_mut() else {
                 break;
             };
+            if let Some(gate) = self.entry.playback.get() {
+                let held = tokio::select! {
+                    biased;
+                    _ = self.entry.cancel.cancelled() => break,
+                    held = gate.before_dispatch(&job.type_key, job.payload.len()) => held,
+                };
+                job.deadline += held.saturating_sub(job.held_at_offer);
+            }
             let cleanup = Cleanup::default();
             let _panic_receipt = PanicReceipt {
                 cleanup: &cleanup,

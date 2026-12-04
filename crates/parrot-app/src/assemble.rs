@@ -1204,6 +1204,24 @@ impl AssemblingContext {
             .map(|handle| handle.stats())
     }
 
+    #[cfg(unix)]
+    pub(crate) fn debug_mirrors(
+        &self,
+        manifest: &AppManifest,
+    ) -> std::collections::BTreeMap<String, parrot_remote::mirror::WireMirrorHandle> {
+        let mut handles = std::collections::BTreeMap::new();
+        if let Some(group) = &self.mirror_group {
+            for spec in &manifest.mirrors {
+                for path in self.component_paths(&spec.source).unwrap_or_default() {
+                    if let Some(handle) = group.handle_for(path) {
+                        handles.insert(path.clone(), handle);
+                    }
+                }
+            }
+        }
+        handles
+    }
+
     /// Resolve a declared source endpoint, e.g. `crawler:/user/frontier`, to
     /// the exact target reference captured by this successful assembly.
     /// Clones reject new sends after drain, teardown or context drop and never

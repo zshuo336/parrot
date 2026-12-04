@@ -101,7 +101,7 @@ pub(super) fn validate_path(path: &Path) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
-struct SocketPath {
+pub(super) struct SocketPath {
     path: PathBuf,
     device: u64,
     inode: u64,
@@ -119,6 +119,21 @@ impl Drop for SocketPath {
     }
 }
 
+pub(super) fn bind_private(path: &Path) -> Result<(UnixListener, SocketPath), Error> {
+    let path = validate_path(path)?;
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
+    let metadata = std::fs::symlink_metadata(&path)?;
+    let owned_path = SocketPath {
+        path,
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    std::fs::set_permissions(&owned_path.path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(listener)?;
+    Ok((listener, owned_path))
+}
+
 pub(super) struct Server {
     stop: watch::Sender<bool>,
     ended: watch::Receiver<bool>,
@@ -129,17 +144,7 @@ impl Server {
         if !valid_app(&app) {
             return Err("trace query application name is invalid".into());
         }
-        let path = validate_path(path)?;
-        let listener = std::os::unix::net::UnixListener::bind(&path)?;
-        let metadata = std::fs::symlink_metadata(&path)?;
-        let owned_path = SocketPath {
-            path,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        };
-        std::fs::set_permissions(&owned_path.path, std::fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        let listener = UnixListener::from_std(listener)?;
+        let (listener, owned_path) = bind_private(path)?;
         let (stop, mut stopping) = watch::channel(false);
         let (end, ended) = watch::channel(false);
         let task = tokio::spawn(async move {
@@ -209,7 +214,7 @@ impl Server {
     }
 }
 
-async fn read_frame(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, Error> {
+pub(super) async fn read_frame(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, Error> {
     let length = stream.read_u32().await? as usize;
     if length == 0 || length > limit {
         return Err("trace query frame exceeds byte budget".into());
@@ -218,7 +223,7 @@ async fn read_frame(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, Er
     stream.read_exact(&mut bytes).await?;
     Ok(bytes)
 }
-async fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<(), Error> {
+pub(super) async fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<(), Error> {
     stream.write_u32(bytes.len().try_into()?).await?;
     stream.write_all(bytes).await?;
     Ok(())

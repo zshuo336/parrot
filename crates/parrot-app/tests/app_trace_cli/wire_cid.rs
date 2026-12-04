@@ -199,7 +199,26 @@ async fn replay_recorded_replies(original: &Case, capture: &Path) {
         assert_eq!(fresh.receipt()["complete"], true);
         let mut spans =
             collector.service_spans(original, &format!("replay-{pass}-otlp.json"), "trace-case");
-        spans.sort_by_key(|s| attribute(s, "parrot.span.sequence").parse::<u64>().unwrap());
+        // Publication schedules initialization. Replay can start while init is still running.
+        // Normalize across phases by causal role, retaining actual sequence within each role.
+        spans.sort_by_key(|s| {
+            let phase = match (
+                attribute(s, "parrot.span.kind"),
+                s["name"].as_str().unwrap(),
+            ) {
+                ("application", "/application/startup") => 0,
+                ("actor_init", "/user/counter") => 1,
+                ("application", "/application/replay") => 2,
+                ("dynamic_handler", "/user/counter") => 3,
+                ("application", "/application/teardown") => 4,
+                ("actor_before_stop", "/user/counter") => 5,
+                unexpected => panic!("unexpected replay event {unexpected:?}"),
+            };
+            (
+                phase,
+                attribute(s, "parrot.span.sequence").parse::<u64>().unwrap(),
+            )
+        });
         let trace = replay_trace(&spans, &expected);
         let bytes = serde_json::to_vec(&trace).unwrap();
         std::fs::write(original.path(&format!("replay-{pass}-trace.json")), &bytes).unwrap();
@@ -220,6 +239,33 @@ async fn replay_recorded_replies(original: &Case, capture: &Path) {
 }
 
 fn replay_trace(spans: &[Value], replies: &[Value]) -> Vec<Value> {
+    let nanos = |s: &Value, key: &str| s[key].as_str().unwrap().parse::<u64>().unwrap();
+    let first_handler = spans
+        .iter()
+        .find(|s| attribute(s, "parrot.span.kind") == "dynamic_handler")
+        .unwrap();
+    for role in ["actor_init", "actor_before_stop"] {
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|s| attribute(s, "parrot.span.kind") == role)
+                .count(),
+            1
+        );
+    }
+    for root in [
+        "/application/startup",
+        "/application/replay",
+        "/application/teardown",
+    ] {
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|s| s["name"] == root && s.get("parentSpanId").is_none())
+                .count(),
+            1
+        );
+    }
     let mut handlers = 0;
     let mut events = Vec::new();
     for (index, span) in spans.iter().enumerate() {
@@ -246,10 +292,21 @@ fn replay_trace(spans: &[Value], replies: &[Value]) -> Vec<Value> {
             handlers += 1;
         }
         if let Some(parent) = parent {
-            let nanos = |s: &Value, key: &str| s[key].as_str().unwrap().parse::<u64>().unwrap();
             assert_ne!(index, parent);
             assert!(nanos(&spans[parent], "startTimeUnixNano") <= nanos(span, "startTimeUnixNano"));
-            assert!(nanos(span, "endTimeUnixNano") <= nanos(&spans[parent], "endTimeUnixNano"));
+            if kind == "actor_init" {
+                assert_eq!(spans[parent]["name"], "/application/startup");
+                assert!(
+                    nanos(span, "endTimeUnixNano") <= nanos(first_handler, "startTimeUnixNano")
+                );
+            } else {
+                if kind == "actor_before_stop" {
+                    assert_eq!(spans[parent]["name"], "/application/teardown");
+                }
+                assert!(nanos(span, "endTimeUnixNano") <= nanos(&spans[parent], "endTimeUnixNano"));
+            }
+        } else {
+            assert_eq!(kind, "application");
         }
         events.push(event);
     }

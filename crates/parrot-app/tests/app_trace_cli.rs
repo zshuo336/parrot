@@ -272,6 +272,8 @@ mod compression;
 mod configuration;
 #[path = "app_trace_cli/mirror_business.rs"]
 mod mirror_business;
+#[path = "app_trace_cli/mirror_debug.rs"]
+mod mirror_debug;
 #[cfg(feature = "dylib")]
 #[path = "support/native_fixture.rs"]
 mod native_fixture;
