@@ -799,11 +799,11 @@ async fn cmd_run(
             #[cfg(unix)]
             if let Some(hup) = &mut wire_reload {
                 while hup.recv().await.is_some() {
-                    for pair in &reloadable {match pair.reload().await {
-                        Ok(true) => eprintln!("[parrot-app] Wire key reloaded"),
-                        Ok(false) => eprintln!("[parrot-app] Wire key unchanged"),
+                    match parrot_remote::wire_protection::WirePair::reload_all(&reloadable).await {
+                        Ok(0) => eprintln!("[parrot-app] Wire key unchanged"),
+                        Ok(count) => eprintln!("[parrot-app] Wire key reloaded ({count} pairs)"),
                         Err(error) => eprintln!("[parrot-app] Wire key reload rejected: {error}"),
-                    }}
+                    }
                 }
                 return Err("Wire key reload signal stream closed".into());
             }

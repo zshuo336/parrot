@@ -180,7 +180,8 @@ test-app-routed-replay: ## 运行真实单 Hub 与双 Hub 的录制、回放及�
 	stock="$$CARGO_TARGET_DIR/debug/parrot-app"; app="$$CARGO_TARGET_DIR/debug/examples/replay_cli"; \
 	python3 -B crates/parrot-app/tests/routed_replay_cli.py "$$app"; \
 	python3 -B crates/parrot-app/tests/routed_selection.py "$$stock" "$$app"; \
-	python3 -B crates/parrot-app/tests/multihub_capture.py "$$stock" "$$app"
+	python3 -B crates/parrot-app/tests/multihub_capture.py "$$stock" "$$app"; \
+	python3 -B crates/parrot-app/tests/routed_key_rotation.py "$$stock" "$$app"
 
 test-app-examples-linux-release: ## Linux Release 的八个应用示例业务回归
 	@set -eu; \

@@ -9,6 +9,7 @@ use ring::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -64,23 +65,54 @@ impl WirePair {
     /// Reload the provisioned file and retire sessions using the replaced key.
     /// A failed read or identical key keeps existing sessions live.
     pub async fn reload(&self) -> std::io::Result<bool> {
-        let _reload = self.inner.reload.lock().await;
-        let path = self.inner.file.clone();
-        let next = tokio::task::spawn_blocking(move || Self::read_secret(&path)).await??;
-        let old = {
-            let mut active = self.inner.active.write().unwrap();
-            if Sha256::digest(&active.secret[..]) == Sha256::digest(&next[..]) {
-                return Ok(false);
+        Ok(Self::reload_all(std::slice::from_ref(self)).await? != 0)
+    }
+
+    /// Reload a group together. A read error preserves every current generation.
+    /// Return the number of distinct pairs changed. Unchanged sessions stay live.
+    pub async fn reload_all(pairs: &[Self]) -> std::io::Result<usize> {
+        let mut states: Vec<_> = pairs.iter().map(|pair| &*pair.inner).collect();
+        states.sort_unstable_by_key(|s| std::ptr::from_ref(*s));
+        states.dedup_by(|a, b| std::ptr::eq(*a, *b));
+        let mut reloads = Vec::with_capacity(states.len());
+        for state in &states {
+            reloads.push(state.reload.lock().await);
+        }
+        // Multiple actors may share a key file. Read each path once per reload.
+        let paths: Vec<_> = states.iter().map(|s| s.file.clone()).collect();
+        let staged = tokio::task::spawn_blocking(move || {
+            let mut keys = HashMap::new();
+            for path in paths {
+                if let std::collections::hash_map::Entry::Vacant(slot) = keys.entry(path) {
+                    let secret = Self::read_secret(slot.key())?;
+                    slot.insert(secret);
+                }
             }
-            let replacement = KeyGeneration {
-                peer: active.peer.clone(),
-                secret: next,
-                retired: CancellationToken::new(),
-            };
-            std::mem::replace(&mut *active, Arc::new(replacement))
-        };
-        old.retired.cancel();
-        Ok(true)
+            Ok::<_, std::io::Error>(keys)
+        })
+        .await??;
+
+        let mut retired = Vec::new();
+        {
+            // Hold every write lock through publication. Readers of any pair
+            // can only acquire a new generation after all replacements exist.
+            let mut active: Vec<_> = states.iter().map(|s| s.active.write().unwrap()).collect();
+            for (state, generation) in states.iter().zip(&mut active) {
+                let next = &staged[&state.file];
+                if Sha256::digest(&generation.secret[..]) != Sha256::digest(&next[..]) {
+                    let replacement = KeyGeneration {
+                        peer: generation.peer.clone(),
+                        secret: next.clone(),
+                        retired: CancellationToken::new(),
+                    };
+                    retired.push(std::mem::replace(&mut **generation, Arc::new(replacement)));
+                }
+            }
+        }
+        for old in &retired {
+            old.retired.cancel();
+        }
+        Ok(retired.len())
     }
 
     fn read_secret(path: &Path) -> std::io::Result<Zeroizing<[u8; 32]>> {
@@ -341,5 +373,51 @@ impl TrafficKey {
             return Err("frame already protected");
         }
         self.apply(frame, true)
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overlapping_batches_retire_only_replaced_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let separate = dir.path().join("separate");
+        std::fs::write(&shared, [1; 32]).unwrap();
+        std::fs::write(&separate, [2; 32]).unwrap();
+        let a = WirePair::from_file("a".into(), &shared).unwrap();
+        let b = WirePair::from_file("b".into(), &shared).unwrap();
+        let c = WirePair::from_file("c".into(), &separate).unwrap();
+        let old = [a.current(), b.current(), c.current()];
+        let batch = [a.clone(), c.clone(), b.clone(), a.clone()];
+        std::fs::write(&shared, [3; 32]).unwrap();
+        std::fs::write(&separate, []).unwrap();
+        assert!(WirePair::reload_all(&batch).await.is_err());
+        for (pair, prior) in [&a, &b, &c].into_iter().zip(&old) {
+            assert!(Arc::ptr_eq(&pair.current(), prior));
+            assert!(!prior.retired.is_cancelled());
+        }
+
+        std::fs::write(&separate, [2; 32]).unwrap();
+        let reversed = [c.clone(), b.clone(), a.clone()];
+        let (left, right) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                WirePair::reload_all(&batch),
+                WirePair::reload_all(&reversed)
+            )
+        })
+        .await
+        .unwrap();
+        let mut counts = [left.unwrap(), right.unwrap()];
+        counts.sort();
+        assert_eq!(counts, [0, 2]);
+        assert!(old[0].retired.is_cancelled() && old[1].retired.is_cancelled());
+        assert!(!old[2].retired.is_cancelled() && Arc::ptr_eq(&c.current(), &old[2]));
+        for pair in [&a, &b] {
+            assert!(!pair.current().retired.is_cancelled());
+            assert!(!pair.reload().await.unwrap());
+        }
     }
 }
