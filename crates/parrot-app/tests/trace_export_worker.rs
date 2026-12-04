@@ -729,18 +729,7 @@ mod native_recording {
         PATH.get_or_init(|| {
             let root =
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../parrot-abi/tests/fixtures");
-            let output = fixture_build::cargo()
-                .args(["build", "--release", "--locked", "--target-dir"])
-                .arg(root.join("target"))
-                .current_dir(&root)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            root.join("target/release")
+            fixture_build::build_fixtures(&root)
                 .join(format!(
                     "libparrot_abi_recordingcomp.{}",
                     std::env::consts::DLL_EXTENSION

@@ -1,4 +1,26 @@
-use std::process::Command;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub fn build_fixtures(root: &Path) -> PathBuf {
+    // Cargo places the test or benchmark executable under its selected target
+    // directory, including when --target-dir came from the invoking command.
+    let executable = std::env::current_exe().expect("locate fixture consumer");
+    let target = executable.parent().unwrap().join("parrot-abi-fixtures");
+    let output = cargo()
+        .args(["build", "--locked", "--release", "--target-dir"])
+        .arg(&target)
+        .current_dir(root)
+        .output()
+        .expect("spawn cargo for fixture build");
+    assert!(
+        output.status.success(),
+        "fixture build failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    target.join("release")
+}
 
 pub fn cargo() -> Command {
     with_flags(

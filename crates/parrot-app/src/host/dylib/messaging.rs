@@ -377,6 +377,7 @@ unsafe extern "C" fn tell(context: *mut (), destination: AbiStr, msg: AbiMsg, ti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn invalid_ffi_views_count_attempts_and_clear_failed_output() {

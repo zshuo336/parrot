@@ -355,9 +355,7 @@ mod contract {
     }
 }
 
-#[cfg(unix)]
 fn main() {
-    use std::io::Write;
     let mut filters = Vec::new();
     let mut skips = Vec::new();
     let (mut exact, mut list, mut ignored, mut quiet) = (false, false, false, false);
@@ -391,7 +389,7 @@ fn main() {
     let selected: Vec<_> = CASES
         .into_iter()
         .filter(|case| {
-            !ignored
+            (!ignored || !cfg!(unix))
                 && (filters.is_empty()
                     || filters.iter().any(|filter| {
                         if exact {
@@ -404,14 +402,21 @@ fn main() {
         })
         .collect();
     if list {
-        for case in selected {
+        for case in &selected {
             println!("{case}: test");
         }
+        println!("\n{} tests, 0 benchmarks", selected.len());
         return;
     }
+    run_selected(&selected, quiet);
+}
+
+#[cfg(unix)]
+fn run_selected(selected: &[&str], quiet: bool) {
+    use std::io::Write;
     let parent = std::process::id();
     let mut failed = 0;
-    for case in &selected {
+    for case in selected {
         unsafe { libc::alarm(30) };
         if !quiet {
             print!("test {case} ... ");
@@ -441,9 +446,13 @@ fn main() {
 }
 
 #[cfg(not(unix))]
-fn main() {
+fn run_selected(selected: &[&str], _quiet: bool) {
+    for case in selected {
+        println!("test {case} ... ignored, requires Unix fork");
+    }
     println!(
-        "test result: ok. 0 passed; 0 failed; {} ignored; 0 filtered out (requires Unix fork)",
-        CASES.len()
+        "test result: ok. 0 passed; 0 failed; {} ignored; {} filtered out",
+        selected.len(),
+        CASES.len() - selected.len()
     );
 }

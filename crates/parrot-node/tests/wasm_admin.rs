@@ -19,11 +19,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 #[path = "wasm_admin/activation.rs"]
 mod activation;
 #[cfg(unix)]
-#[path = "wasm_admin/cli_recovery.rs"]
-mod cli_recovery;
-#[cfg(unix)]
 #[path = "support/blocked_output.rs"]
 mod blocked_output;
+#[cfg(unix)]
+#[path = "wasm_admin/cli_recovery.rs"]
+mod cli_recovery;
 #[path = "wasm_admin/descendants.rs"]
 mod descendants;
 #[path = "wasm_admin/manifest_wiring.rs"]

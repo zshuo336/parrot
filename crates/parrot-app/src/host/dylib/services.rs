@@ -371,6 +371,7 @@ unsafe extern "C" fn close(context: *mut (), handle: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     fn state(engine: &Arc<ThreadActorSystem>, scope: Arc<RegistrationScope>) -> State {
         State::new(Binding {
             path: "/user/native".into(),
