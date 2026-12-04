@@ -289,7 +289,7 @@ class Benchmark:
         hs = scope.create_many(n, num_cpus=0)
         spawn = elapsed(start)
         identities = {h.identity for h in hs}
-        equal(len(identities), n)
+        rt.require(len(identities) == n, "herd worker identities are not distinct")
         rt.require(all(rt.alive(identity) for identity in identities), "herd worker exited before echo")
         equal(
             rt.all_results([h.actor.echo.remote(i) for i, h in enumerate(hs)]),
@@ -613,7 +613,7 @@ def main():
         if plan.small:
             from bench_contracts import run_contracts
 
-            run_contracts()
+            run_contracts(benchmark)
         benchmark.run()
 
 

@@ -1,6 +1,7 @@
 """Actual Ray failure/ordering/lifetime contracts, never assert-dependent."""
 
 import concurrent.futures as cf
+from dataclasses import replace
 import threading
 import time
 import ray
@@ -17,7 +18,7 @@ def expect_error(kind, action):
     raise RuntimeError("expected an exception, got a normal return")
 
 
-def run_contracts():
+def run_contracts(benchmark):
     passed = []
 
     def check(name, action):
@@ -303,4 +304,21 @@ def run_contracts():
             )
 
     check("all-actors-physically-retired", all_retired)
+
+    def duplicate_worker_identity():
+        class RepeatedIdentityScope(rt.Scope):
+            def create_many(self, *args, **kwargs):
+                handles = super().create_many(*args, **kwargs)
+                # Only the observed receipts are wrong. Retire the real owners.
+                return [replace(h, identity=handles[0].identity) for h in handles]
+
+        with RepeatedIdentityScope() as scope:
+            try:
+                benchmark.herd(scope)
+            except RuntimeError as error:
+                equal(str(error), "herd worker identities are not distinct")
+            else:
+                raise RuntimeError("herd accepted repeated worker identities")
+
+    check("duplicate-herd-worker-identity-rejected", duplicate_worker_identity)
     print("CONTRACTS=" + str(len(passed)), flush=True)
