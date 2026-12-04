@@ -132,9 +132,17 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
         compile_cpp("test_durable_inbox.cpp", &binary).await;
     }
     let erlang = matches!(language, Receiver::Erlang);
-    let traced = matches!(language, Receiver::Jvm { traced: true });
+    let traced = matches!(language, Receiver::Jvm { traced: true }) || erlang;
     if erlang {
-        compile_erlang(root, &["parrot_inbox.erl", "tests/test_inbox_receiver.erl"]).await;
+        compile_erlang(
+            root,
+            &[
+                "parrot_trace.erl",
+                "parrot_inbox.erl",
+                "tests/test_inbox_receiver.erl",
+            ],
+        )
+        .await;
     }
     let [receiver, trusted, guest]: [TlsConfig; 3] = tls_test_nodes(&[
         ("cpp.test", "cpp.test"),
@@ -161,7 +169,7 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
             Receiver::Erlang => erlang_program(root, "test_inbox_receiver", "parrot-erl-inbox"),
         };
         command.arg(root).arg(phase);
-        if traced {
+        if matches!(language, Receiver::Jvm { traced: true }) {
             command.arg("traced");
         }
         command.kill_on_drop(true).spawn().unwrap()
@@ -233,11 +241,104 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
         }
         trusted.shutdown().await.unwrap();
         assert!(launch("inspect").wait().await.unwrap().success());
-        if traced { verify_jvm_traces(root, interrupted); }
+        if erlang { verify_erlang_traces(root, interrupted); }
+        if matches!(language, Receiver::Jvm { traced: true }) { verify_jvm_traces(root, interrupted); }
         let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm { .. } => "JVM", Receiver::Erlang => "ERLANG" };
         let crash = if interrupted { "killed during callback at revision 0, recovered to 7 before reconnect" } else { "lost receipt at 7" };
         println!("{language}-INBOX PASS {crash}, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
     }).await.expect("transactional receiver deadline");
+}
+
+fn verify_erlang_traces(root: &Path, interrupted: bool) {
+    use serde_json::Value;
+    use std::collections::HashSet;
+    let mut transaction_spans = HashSet::new();
+    let sdk = std::env::var("PARROT_ERL_INBOX_SDK").as_deref() == Ok("1");
+    let phases = if interrupted {
+        ["admit", "recover-admit"]
+    } else {
+        ["commit", "recover"]
+    };
+    for phase in phases {
+        let name = format!("beam-{phase}.jsonl");
+        let contents = fs::read_to_string(root.join(&name)).unwrap();
+        let rows: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let ledger: Vec<_> = rows
+            .iter()
+            .filter(|row| row["session"] == "ledger")
+            .collect();
+        let expected: &[u64] = match phase {
+            "recover" => &[2],
+            "recover-admit" => &[1, 2],
+            _ => &[1],
+        };
+        let sequences: Vec<_> = ledger
+            .iter()
+            .map(|row| row["sequence"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            sequences, expected,
+            "unexpected BEAM transaction count in {phase}"
+        );
+        if phase.starts_with("recover") {
+            for n in 1..=4 {
+                assert!(
+                    rows.iter()
+                        .any(|row| row["session"] == "bad-transition" && row["value"] == n)
+                );
+            }
+        } else {
+            assert_eq!(rows.len(), 1);
+        }
+        for row in rows {
+            assert_eq!(row["sdk"], sdk);
+            let value = row["value"].as_u64().unwrap();
+            let traced_id = match row["session"].as_str().unwrap() {
+                "ledger" if row["sequence"] == 1 => {
+                    assert_eq!(row["previous"], 0);
+                    assert_eq!(value, 7);
+                    Some(7)
+                }
+                "ledger" => {
+                    assert_eq!(row["previous"], 7);
+                    assert_eq!(value, 3);
+                    None
+                }
+                "bad-transition" => Some(10 + value),
+                "closing" => None,
+                other => panic!("unexpected session {other} in business callback"),
+            };
+            if let Some(id) = traced_id {
+                assert_eq!(
+                    row["trace"],
+                    format!("{id:02X}").repeat(16),
+                    "BEAM transition lost its request trace"
+                );
+                let span = row["span"].as_str().unwrap();
+                assert_eq!(span.len(), 16);
+                assert_ne!(u64::from_str_radix(span, 16).unwrap(), 0);
+                assert_ne!(
+                    span,
+                    format!("{:02X}", id + 1).repeat(8),
+                    "expected the native transaction child"
+                );
+                assert!(
+                    transaction_spans.insert(span.to_string()),
+                    "reused a transaction span"
+                );
+            } else {
+                assert!(row["trace"].is_null() && row["span"].is_null());
+            }
+        }
+        if let Some(dir) = std::env::var_os("PARROT_ERL_INBOX_EVIDENCE") {
+            fs::create_dir_all(&dir).unwrap();
+            fs::copy(root.join(&name), Path::new(&dir).join(name)).unwrap();
+        }
+    }
+    assert!(!root.join("beam-inspect.jsonl").exists());
 }
 
 fn verify_jvm_traces(root: &Path, interrupted: bool) {

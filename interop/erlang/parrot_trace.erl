@@ -1,6 +1,6 @@
 %% Explicit fixed-size identities; the embedding host owns its OpenTelemetry SDK.
 -module(parrot_trace).
--export([current/0, operation/0, validate/1, split/1, scope/3, capture/1,
+-export([current/0, operation/0, validate/1, split/1, scope/3, capture/1, inbox_scope/2,
          handler/4, set_tracer/1, clear_tracer/0]).
 %% Optional otel_sampler callbacks. The uninstrumented gateway also builds without the SDK.
 -export([setup/1, description/1, should_sample/7]).
@@ -53,6 +53,25 @@ otel_context(undefined) -> otel_ctx:new();
 otel_context(<<1,Trace:128,Span:64>>) ->
     %% Wire carries identities only, not a sampled flag or tracestate.
     otel_tracer:set_current_span(otel_ctx:new(),otel_tracer:from_remote_span(Trace,Span,0)).
+
+%% Called in a fresh worker for a single durable transition. Optional telemetry
+%% must not prevent the transition, retry it, or replace its return value.
+inbox_scope(Parent0,Fun) ->
+    Parent = validate(Parent0),
+    put(?CURRENT,{Parent,'receive'}),
+    Token = case code:is_loaded(otel_ctx) of
+        false -> disabled;
+        _ -> try {attached,otel_ctx:attach(otel_context(Parent))}
+             catch _:_ -> disabled end
+    end,
+    try Fun()
+    after
+        case Token of
+            {attached,T} -> try otel_ctx:detach(T) catch _:_ -> ok end;
+            disabled -> ok
+        end,
+        erase(?CURRENT)
+    end.
 
 with_context(Parent,Operation,Context,Fun) ->
     Previous=get(?CURRENT),Metadata=logger:get_process_metadata(),

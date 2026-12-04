@@ -2,7 +2,10 @@
 //! OTP {packet,4} endpoint for Erlang business transitions on a transactional inbox.
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
-use parrot_api::address::ActorRef;
+use parrot_api::{
+    address::ActorRef,
+    trace::{TraceContext, TraceParent},
+};
 use parrot_config::actor_acl::ActorAcl;
 use parrot_remote::{
     durable::{DurableReceiver, InboxError, InboxHandle, InboxLimits, TransactionalInbox},
@@ -29,6 +32,8 @@ struct Config {
     tls: PathBuf,
     grants: BTreeSet<String>,
     max_state: usize,
+    #[serde(default)]
+    trace_context_v1: bool,
 }
 struct Actor {
     path: String,
@@ -56,6 +61,7 @@ fn code(error: InboxError) -> i8 {
 struct Transition {
     state: Bytes,
     envelope: Bytes,
+    transaction: Option<TraceParent>,
     reply: oneshot::Sender<Result<Bytes, String>>,
 }
 type Endpoint = (TransactionalInbox, Arc<RemoteActorSystem>, u16);
@@ -95,6 +101,11 @@ async fn open(
                 .blocking_send(Transition {
                     state: Bytes::copy_from_slice(state),
                     envelope: message.encode()?,
+                    transaction: if config.trace_context_v1 {
+                        TraceContext::current().map(|ctx| ctx.as_parent())
+                    } else {
+                        None
+                    },
                     reply,
                 })
                 .map_err(|_| "Erlang inbox closed")?;
@@ -143,7 +154,12 @@ async fn process(
                 Err(rc) => { send(0,rc,&[])?; return Ok(false); }
             },
             Some(call) = calls.recv(), if waiting.is_none() => {
-                send(4,0,&[&(call.state.len() as u32).to_be_bytes(), &call.state, &call.envelope])?;
+                let size = (call.state.len() as u32).to_be_bytes();
+                if let Some(parent) = call.transaction {
+                    send(5,0,&[&[1], &parent.trace_id(), &parent.span_id(), &size, &call.state, &call.envelope])?;
+                } else {
+                    send(4,0,&[&size, &call.state, &call.envelope])?;
+                }
                 waiting = Some(call.reply);
             }
             frame = input.next() => {

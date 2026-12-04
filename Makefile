@@ -214,6 +214,11 @@ test-erl-durable: ## Erlang transactional sender and receiver with real crash re
 	$(CARGO) build --locked -p parrot-remote --bin parrot-erl-outbox --bin parrot-erl-inbox
 	$(CARGO) test --locked -p parrot --test test_cpp_outbox erlang_ -- --ignored --nocapture
 
+.PHONY: test-erl-durable-sdk
+test-erl-durable-sdk: ## Check actual OpenTelemetry context inside recovered BEAM transactions
+	python3 -B $(ERL_DIR)/trace_test_deps.py
+	ERL_LIBS="$(abspath $(ERL_DIR)/target/trace-deps)" PARROT_ERL_INBOX_SDK=1 $(MAKE) test-erl-durable
+
 .PHONY: test-erl-delivery
 test-erl-delivery: ## Erlang outbound mTLS completion, cancellation and timeout against a Rust actor
 	$(CARGO) test --locked -p parrot --test test_lite_interop python_delivery::erlang_sender_waits_for_rust_handler -- --exact --ignored --nocapture

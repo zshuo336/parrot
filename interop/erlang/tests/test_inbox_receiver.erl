@@ -9,7 +9,12 @@ run() ->
                  path=>"/counter",tls=>filename:join(Root,"tls"),grants=>["spare.test","rust.test"],
                  initial=><<0>>,max_state=>1},
         Owner = self(),
-        Fun = fun(State,Message) -> transition(Root,Phase,Owner,State,Message) end,
+        Sdk = os:getenv("PARROT_ERL_INBOX_SDK") =:= "1",
+        case Sdk of true -> {module,otel_ctx} = code:ensure_loaded(otel_ctx); false -> ok end,
+        Fun = fun(State,Message) ->
+            record(Root,Phase,State,Message,Sdk),
+            transition(Root,Phase,Owner,State,Message)
+        end,
         {ok,Box,Port} = parrot_inbox:open(Program,Opts,Fun),
         persistent_term:put(box,Box),
         Expected = case Phase of
@@ -44,6 +49,24 @@ run() ->
         {error,closed} = parrot_inbox:snapshot(Box),
         halt(0)
     catch C:R:Stack -> io:format(standard_error,"~p:~p ~p~n",[C,R,Stack]), halt(1) end.
+
+record(Root,Phase,<<Previous>>,#{session:=Session,sequence:=Seq,payload:= <<N>>},Sdk) ->
+    Parent = parrot_trace:current(),
+    {Trace,Span} = case Parent of
+        undefined -> {null,null};
+        <<1,T:16/binary,S:8/binary>> -> {binary:encode_hex(T),binary:encode_hex(S)}
+    end,
+    case Sdk of
+        true ->
+            Ctx = otel_tracer:current_span_ctx(),
+            case Parent of
+                undefined -> false = otel_span:is_valid(Ctx);
+                _ -> Parent = <<1,(otel_span:trace_id(Ctx)):128,(otel_span:span_id(Ctx)):64>>
+            end;
+        false -> ok
+    end,
+    Row = #{session=>Session,sequence=>Seq,value=>N,previous=>Previous,trace=>Trace,span=>Span,sdk=>Sdk},
+    ok = file:write_file(filename:join(Root,"beam-"++Phase++".jsonl"),[json:encode(Row),10],[append,sync]).
 
 transition(Root,_,_,_,#{source:=Source}) when Source =/= <<"rust.test">> ->
     publish(Root,"guest-called",<<>>), error(unexpected_guest);

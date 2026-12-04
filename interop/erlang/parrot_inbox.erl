@@ -14,7 +14,9 @@ open(Program, Options, Transition) when is_function(Transition,2), is_map(Option
         true = is_list(Grants) andalso Grants =/= [] andalso length(Grants) =< 4096,
         Header = maps:from_list([{K,utf8(maps:get(K,Options),4096)} ||
                                  K <- [directory,node,bind,path,tls]]),
-        Json = iolist_to_binary(json:encode(Header#{max_state=>Limit,
+        Trace = code:ensure_loaded(parrot_trace) =:= {module,parrot_trace}
+                andalso erlang:function_exported(parrot_trace,inbox_scope,2),
+        Json = iolist_to_binary(json:encode(Header#{max_state=>Limit,trace_context_v1=>Trace,
                                       grants=>[utf8(G,1024) || G <- Grants]})),
         true = 4 + byte_size(Json) + byte_size(Initial) =< (8 bsl 20),
         Args = {self(),filename:absname(unicode:characters_to_list(Program)),Transition,Limit},
@@ -74,16 +76,11 @@ handle_call(_,_,S) -> {reply,{error,invalid},S}.
 %% The storage worker serializes transitions, including one replay during open.
 %% The linked worker lets snapshots and close proceed during a business callback.
 handle_info({P,{data,<<4,0,Size:32,State:Size/binary,Envelope/binary>>}},
-            S=#box{port=P,worker=undefined,transition=Fun,limit=Limit}) ->
-    Msg = message(Envelope),
-    Worker = spawn_link(fun() ->
-        Reply = try Fun(State,Msg) of
-            Next when is_binary(Next), byte_size(Next) =< Limit -> [<<3,0>>,Next];
-            _ -> <<3,1>>
-        catch _:_ -> <<3,1>> end,
-        exit({transition,Reply})
-    end),
-    {noreply,S#box{worker=Worker}};
+            S=#box{port=P,worker=undefined}) ->
+    start_transition(undefined,State,Envelope,S);
+handle_info({P,{data,<<5,0,Parent:25/binary,Size:32,State:Size/binary,Envelope/binary>>}},
+            S=#box{port=P,worker=undefined}) ->
+    start_transition(Parent,State,Envelope,S);
 handle_info({'EXIT',Worker,Result},S=#box{worker=Worker,port=P}) when is_pid(Worker) ->
     Reply = case Result of {transition,Packet} -> Packet; _ -> <<3,1>> end,
     true = port_command(P,Reply),
@@ -99,6 +96,21 @@ handle_info({P,{exit_status,_}},S=#box{port=P}) -> {stop,normal,S};
 handle_info({'EXIT',P,_},S=#box{port=P}) -> {stop,normal,S};
 handle_info(retire,S) -> {stop,normal,S};
 handle_info(_,S) -> {noreply,S}.
+
+start_transition(Parent,State,Envelope,S=#box{transition=Fun,limit=Limit}) ->
+    Msg = message(Envelope),
+    Worker = spawn_link(fun() ->
+        Apply = fun() -> Fun(State,Msg) end,
+        Reply = try case Parent of
+            undefined -> Apply();
+            _ -> parrot_trace:inbox_scope(Parent,Apply)
+        end of
+            Next when is_binary(Next), byte_size(Next) =< Limit -> [<<3,0>>,Next];
+            _ -> <<3,1>>
+        catch _:_ -> <<3,1>> end,
+        exit({transition,Reply})
+    end),
+    {noreply,S#box{worker=Worker}}.
 
 message(<<1,Seq:64/little,A:16/little,B:16/little,C:16/little,D:16/little,E:16/little,
           Source:A/binary,Session:B/binary,Receiver:C/binary,Path:D/binary,Key:E/binary,Body/binary>>) ->
