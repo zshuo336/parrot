@@ -212,7 +212,7 @@ build-erl: ## 构建通用 Erlang 网关及组件宿主
 .PHONY: test-erl-durable
 test-erl-durable: ## Erlang transactional sender and receiver with real crash recovery
 	$(CARGO) build --locked -p parrot-remote --bin parrot-erl-outbox --bin parrot-erl-inbox
-	$(CARGO) test --locked -p parrot --test test_cpp_outbox erlang_ -- --ignored --nocapture
+	bash scripts/run_durable_interop.sh erlang $(CARGO)
 
 .PHONY: test-erl-durable-sdk
 test-erl-durable-sdk: ## Check actual OpenTelemetry context inside recovered BEAM transactions
@@ -278,7 +278,7 @@ test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖�
 .PHONY: test-jvm-durable
 test-jvm-durable: build-jvm ## JVM transactional WAL and mTLS recovery after both peers exit
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
-	$(CARGO) test --locked -p parrot --test test_cpp_outbox jvm_ -- --ignored --nocapture
+	bash scripts/run_durable_interop.sh jvm $(CARGO)
 
 test-jvm-delivery: build-jvm ## JVM outbound mTLS completion, cancellation and timeout against a Rust actor
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/classes):$$(cat $(JVM_DIR)/target/cp.txt)" \
