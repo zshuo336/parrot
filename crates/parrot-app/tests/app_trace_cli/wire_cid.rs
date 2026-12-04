@@ -163,8 +163,10 @@ async fn replay_recorded_replies(original: &Case, capture: &Path) {
     assert!(received.is_empty());
     assert_eq!(expected.len(), 4);
     let digest = Sha256::digest(serde_json::to_vec(&expected).unwrap());
+    let mut previous_trace = None;
     for pass in 1..=2 {
         let fresh = Case::new("");
+        let collector = Collector::new(200).await;
         let report_path = original.path(&format!("replay-{pass}.json"));
         let mut replay = fresh.start_command(
             "replay",
@@ -175,6 +177,9 @@ async fn replay_recorded_replies(original: &Case, capture: &Path) {
                 "app-host",
                 "--report",
                 report_path.to_str().unwrap(),
+                "--trace-otlp",
+                &collector.url,
+                "--trace-allow-http",
             ],
         );
         assert!(
@@ -191,6 +196,63 @@ async fn replay_recorded_replies(original: &Case, capture: &Path) {
             digest
         );
         assert_eq!(fresh.text("actor.log"), original.text("actor.log"));
+        assert_eq!(fresh.receipt()["complete"], true);
+        let mut spans =
+            collector.service_spans(original, &format!("replay-{pass}-otlp.json"), "trace-case");
+        spans.sort_by_key(|s| attribute(s, "parrot.span.sequence").parse::<u64>().unwrap());
+        let trace = replay_trace(&spans, &expected);
+        let bytes = serde_json::to_vec(&trace).unwrap();
+        std::fs::write(original.path(&format!("replay-{pass}-trace.json")), &bytes).unwrap();
+        let trace_hash = format!("{:x}", Sha256::digest(&bytes));
+        if let Some(first) = previous_trace.replace(trace_hash.clone()) {
+            assert_eq!(
+                first, trace_hash,
+                "fresh instances produced different causal traces"
+            );
+        }
+        std::fs::write(
+            original.path(&format!("replay-{pass}-trace.sha256")),
+            format!("{trace_hash}\n"),
+        )
+        .unwrap();
     }
     std::fs::write(original.path("reply-sha256.txt"), format!("{digest:x}\n")).unwrap();
+}
+
+fn replay_trace(spans: &[Value], replies: &[Value]) -> Vec<Value> {
+    let mut handlers = 0;
+    let mut events = Vec::new();
+    for (index, span) in spans.iter().enumerate() {
+        assert_eq!(span["status"]["code"], 1);
+        let kind = attribute(span, "parrot.span.kind");
+        let parent = span.get("parentSpanId").map(|id| {
+            let matches: Vec<_> = spans
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p["spanId"] == *id && p["traceId"] == span["traceId"])
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "every recorded child must have exactly one parent"
+            );
+            matches[0].0
+        });
+        let mut event = serde_json::json!({"kind":kind, "target":span["name"], "status":span["status"]["code"], "parent":parent});
+        if kind == "dynamic_handler" {
+            assert_eq!(span["name"], "/user/counter");
+            assert_eq!(spans[parent.unwrap()]["name"], "/application/replay");
+            event["reply"] = replies[handlers].clone();
+            handlers += 1;
+        }
+        if let Some(parent) = parent {
+            let nanos = |s: &Value, key: &str| s[key].as_str().unwrap().parse::<u64>().unwrap();
+            assert_ne!(index, parent);
+            assert!(nanos(&spans[parent], "startTimeUnixNano") <= nanos(span, "startTimeUnixNano"));
+            assert!(nanos(span, "endTimeUnixNano") <= nanos(&spans[parent], "endTimeUnixNano"));
+        }
+        events.push(event);
+    }
+    assert_eq!(handlers, replies.len());
+    events
 }

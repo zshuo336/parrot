@@ -270,6 +270,8 @@ mod component_sampling;
 mod compression;
 #[path = "app_trace_cli/configuration.rs"]
 mod configuration;
+#[path = "app_trace_cli/mirror_business.rs"]
+mod mirror_business;
 #[cfg(feature = "dylib")]
 #[path = "support/native_fixture.rs"]
 mod native_fixture;
