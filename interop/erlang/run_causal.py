@@ -52,7 +52,8 @@ def main():
         if code != 0 or (marker and marker not in log.read_text()):
             raise ValueError('causal contract stage failed: ' + name)
 
-    files = sorted(erlang.glob('parrot_*.erl')) + sorted((erlang / 'tests/causal').glob('*.erl'))
+    files = (sorted(erlang.glob('parrot_*.erl')) + sorted((erlang / 'otel').glob('*.erl'))
+             + sorted((erlang / 'tests/causal').glob('*.erl')))
     source = out / 'source'
     source.mkdir()
     for path in files:
@@ -86,6 +87,8 @@ def main():
     for ppm in (0, 1, 500000, 1000000):
         stage(f'sampling-{ppm}', ['erl', '-noshell', '-pa', str(classes), '-eval',
               f'ok=test_causal:run_sampling({ppm}),halt().'], env, f'CAUSAL-SAMPLING-PASS ppm={ppm} ')
+    stage('batch-backpressure', ['erl', '-noshell', '-pa', str(classes), '-eval',
+          'ok=test_causal:run_backpressure(),halt().'], env, 'CAUSAL-BACKPRESSURE-PASS')
     if args.rust:
         env.update(PARROT_ERLANG_CAUSAL_CLASSES=str(classes), PARROT_ERLANG_CAUSAL_EVIDENCE=str(out / 'rust-evidence'),
                    CARGO_BUILD_JOBS='2')

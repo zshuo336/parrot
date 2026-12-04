@@ -1,5 +1,5 @@
 -module(test_causal).
--export([run/0,run_disabled/0,run_sampling/1]).
+-export([run/0,run_disabled/0,run_sampling/1,run_backpressure/0]).
 
 parent(N) -> <<1,N:128,(N+1):64>>.
 reject(Fun) ->
@@ -189,6 +189,98 @@ run_sampling(Ppm) ->
                       [Ppm,length(Observed),length(Actual)])
         after gen_tcp:close(Socket) end
     end).
+
+run_backpressure() ->
+    {ok,Listener} = gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{packet,4},{active,false}]),
+    {ok,Port} = inet:port(Listener),
+    R = parrot_trace_batch:new_receipt(),
+    Config = #{receipt=>R,exporter=>{causal_ack_exporter,Port},max_queue_size=>1,
+               check_table_size_ms=>10,scheduled_delay_ms=>60000,exporting_timeout_ms=>4000},
+    application:load(opentelemetry),
+    ok = application:set_env(opentelemetry,sampler,always_on),
+    ok = application:set_env(opentelemetry,processors,[{parrot_trace_batch,Config}]),
+    {ok,_} = application:ensure_all_started(opentelemetry),
+    ok = parrot_trace:set_tracer(opentelemetry:get_tracer(?MODULE)),
+    Business = atomics:new(1,[]),
+    Handler = fun(_,Body) ->
+        N = atomics:add_get(Business,1,1),
+        {<<"ok">>,term_to_binary({Body,N,parrot_trace:current()})}
+    end,
+    try
+        gateway(Handler,fun(GatewayPort,_) ->
+            S = connect(GatewayPort,true),
+            try backpressure_calls(S,Listener,R)
+            after gen_tcp:close(S) end
+        end)
+    after
+        parrot_trace:clear_tracer(),
+        ok = application:stop(opentelemetry),
+        gen_tcp:close(Listener)
+    end,
+    false = lists:keymember(opentelemetry,1,application:which_applications()),
+    Total = atomics:get(Business,1),
+    #{offered:=Total,exported:=Confirmed,rejected:=Rejected,failed:=2,unconfirmed:=1}
+        = parrot_trace_batch:snapshot(R),
+    Total = Confirmed+Rejected+2+1,
+    io:format("CAUSAL-BACKPRESSURE-PASS replies=~p exported=~p rejected=~p failed=2 unconfirmed=1 sdk_stopped=true~n",
+              [Total,Confirmed,Rejected]),ok.
+
+backpressure_calls(S,Listener,R) ->
+    First = batch_ask(S,1),
+    {FirstBatch,[First]} = collect_batch(Listener),
+    {Accepted,DroppedAt} = fill_until_rejection(S,R,2,[]),
+    true = Accepted =/= [],
+    batch_ask(S,DroppedAt+1),
+    ok = otel_tracer_provider:force_flush(),
+    #{exported:=0,rejected:=2,unconfirmed:=InFlight} = parrot_trace_batch:snapshot(R),
+    InFlight = 1+length(Accepted),
+    acknowledge(FirstBatch,<<"ack">>),
+    {Queued,QueuedIds} = receive_batch(Listener),
+    true = lists:sort(Accepted) =:= lists:sort(QueuedIds),
+    acknowledge(Queued,<<"ack">>),
+    until(fun() -> maps:get(exported,parrot_trace_batch:snapshot(R)) =:= InFlight end),
+    Refused = batch_ask(S,DroppedAt+2),
+    {RefusedBatch,[Refused]} = collect_batch(Listener),
+    acknowledge(RefusedBatch,<<"refuse">>),
+    until(fun() -> maps:get(failed,parrot_trace_batch:snapshot(R)) =:= 1 end),
+    Closed = batch_ask(S,DroppedAt+3),
+    {ClosedBatch,[Closed]} = collect_batch(Listener),
+    gen_tcp:close(ClosedBatch),
+    until(fun() -> maps:get(failed,parrot_trace_batch:snapshot(R)) =:= 2 end),
+    TimedOut = batch_ask(S,DroppedAt+4),
+    {TimedOutBatch,[TimedOut]} = collect_batch(Listener),
+    %% No acknowledgement. The SDK kills its exporting worker at its own deadline.
+    {error,closed} = gen_tcp:recv(TimedOutBatch,0,9000),
+    gen_tcp:close(TimedOutBatch).
+
+fill_until_rejection(S,R,N,Accepted) when N =< 100 ->
+    Id = batch_ask(S,N),
+    case maps:get(rejected,parrot_trace_batch:snapshot(R)) of
+        1 -> {Accepted,N};
+        0 -> receive after 2 -> ok end,fill_until_rejection(S,R,N+1,[Id|Accepted])
+    end.
+
+batch_ask(S,N) ->
+    Cid = N+1,
+    send(S,16#10,Cid,<<"/pressure">>,<<"bin:test">>,parent(N),<<0:32/little,N>>),
+    {16#11,Cid,<<"ok">>,Reply} = read(S),
+    {<<N>>,N,<<1,N:128,Child:64>>} = binary_to_term(Reply,[safe]),
+    true = Child =/= 0 andalso Child =/= N+1,
+    {N,Child,N+1}.
+
+collect_batch(Listener) ->
+    ok = otel_tracer_provider:force_flush(),
+    receive_batch(Listener).
+
+receive_batch(Listener) ->
+    {ok,Batch} = gen_tcp:accept(Listener,3000),
+    {ok,Body} = gen_tcp:recv(Batch,0,3000),
+    {Batch,binary_to_term(Body,[safe])}.
+
+acknowledge(Socket,Reply) ->
+    ok = gen_tcp:send(Socket,Reply),
+    {error,closed} = gen_tcp:recv(Socket,0,3000),
+    gen_tcp:close(Socket).
 
 network_rejection() ->
     Observer=self(),Fun=fun(_,_) -> Observer!unexpected_dispatch,{<<"ok">>,<<>>} end,

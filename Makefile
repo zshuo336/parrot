@@ -218,7 +218,10 @@ test-erl-durable: ## Erlang transactional sender and receiver with real crash re
 test-erl-delivery: ## Erlang outbound mTLS completion, cancellation and timeout against a Rust actor
 	$(CARGO) test --locked -p parrot --test test_lite_interop python_delivery::erlang_sender_waits_for_rust_handler -- --exact --ignored --nocapture
 
-.PHONY: test-erl-causal test-erl-causal-rust test-erl-mtls
+.PHONY: build-erl-otel test-erl-causal test-erl-causal-rust test-erl-mtls
+build-erl-otel: build-erl ## Optional batch receipts for hosts with the OpenTelemetry SDK on their Erlang code path
+	cd $(ERL_DIR) && erlc -Werror otel/parrot_trace_batch.erl
+
 test-erl-mtls: ## Real OTP gateway, Rust TLS peers, actor and admin authorization
 	$(CARGO) test --locked -p parrot-remote --test erlang_gateway_mtls -- --ignored --nocapture
 
