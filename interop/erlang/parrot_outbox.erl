@@ -6,7 +6,7 @@
 
 -define(MAX_BYTES, 16777216).
 -define(MAX_CALLS, 64).
--record(box, {port,owner,reserved=#{},bytes=0,waiters=#{}}).
+-record(box, {port,owner,trace_v1=false,reserved=#{},bytes=0,waiters=#{}}).
 
 open(Executable,Directory,Source,Peer,Path,Session,TlsDir) ->
     try
@@ -22,8 +22,11 @@ argument(Value) ->
 
 submit(Box,Id,Key,Data) when is_binary(Id), is_binary(Key), is_binary(Data) ->
     Size = byte_size(Id)+byte_size(Key)+byte_size(Data),
-    case call(Box,{reserve,Size},infinity) of
-        {ok,Ticket} -> call(Box,{submit,Ticket,Id,Key,Data},infinity);
+    %% A standalone, uninstrumented sender can ship without the trace module.
+    Parent = case code:is_loaded(parrot_trace) of false -> undefined; _ -> parrot_trace:current() end,
+    case call(Box,{reserve,Size,is_binary(Parent)},infinity) of
+        {ok,Ticket,true} -> call(Box,{submit,Ticket,Parent,Id,Key,Data},infinity);
+        {ok,Ticket,false} -> call(Box,{submit,Ticket,<<>>,Id,Key,Data},infinity);
         Error -> Error
     end;
 submit(_,_,_,_) -> {error,invalid}.
@@ -45,26 +48,34 @@ call(Box,Request,Timeout) ->
 init({Owner,Program,Args}) ->
     process_flag(trap_exit,true),
     Mon = monitor(process,Owner),
-    try open_port({spawn_executable,Program},[binary,{packet,4},use_stdio,exit_status,{args,Args}]) of
+    %% An older executable ignores the opt-in and returns its original empty ready reply.
+    Options = [binary,{packet,4},use_stdio,exit_status,{args,Args},
+               {env,[{"PARROT_ERL_OUTBOX_CAPABILITIES","1"}]}],
+    try open_port({spawn_executable,Program},Options) of
         Port ->
             case response(Port,0) of
                 {ok,<<>>} -> {ok,#box{port=Port,owner=Mon}};
+                {ok,<<Flags:64>>} -> {ok,#box{port=Port,owner=Mon,trace_v1=(Flags band 1 =/= 0)}};
                 {error,Reason} -> {stop,Reason}
             end
     catch error:Why -> {stop,Why} end.
 
-handle_call({reserve,Size},{Caller,_},S=#box{reserved=R,bytes=B}) ->
+handle_call({reserve,BusinessBytes,HasParent},{Caller,_},S=#box{reserved=R,bytes=B,trace_v1=Supported})
+  when is_integer(BusinessBytes), BusinessBytes >= 0, is_boolean(HasParent) ->
+    Trace = Supported andalso HasParent,
+    Size = BusinessBytes + case Trace of true -> 25; false -> 0 end,
     if Size+B > ?MAX_BYTES; map_size(R) >= ?MAX_CALLS -> {reply,{error,capacity},S};
        true ->
            Ticket = monitor(process,Caller),
-           {reply,{ok,Ticket},S#box{reserved=R#{Ticket=>{Caller,Size}},bytes=B+Size}}
+           {reply,{ok,Ticket,Trace},S#box{reserved=R#{Ticket=>{Caller,Size}},bytes=B+Size}}
     end;
-handle_call({submit,Ticket,Id,Key,Data},{Caller,_},S=#box{port=P,reserved=R}) ->
-    Size = byte_size(Id)+byte_size(Key)+byte_size(Data),
+handle_call({submit,Ticket,Parent,Id,Key,Data},{Caller,_},S=#box{port=P,reserved=R}) ->
+    Size = byte_size(Parent)+byte_size(Id)+byte_size(Key)+byte_size(Data),
     case maps:find(Ticket,R) of
         {ok,{Caller,Size}} ->
             S1 = release(Ticket,S),
-            Reply = case command(P,2,[<<(byte_size(Id)):32,(byte_size(Key)):32>>,Id,Key,Data]) of
+            Tag = case Parent of <<>> -> 2; _ -> 5 end,
+            Reply = case command(P,Tag,[Parent,<<(byte_size(Id)):32,(byte_size(Key)):32>>,Id,Key,Data]) of
                 {ok,<<Seq:64>>} -> {ok,Seq};
                 Error -> Error
             end,

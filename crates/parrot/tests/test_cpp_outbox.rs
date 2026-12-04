@@ -190,7 +190,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
     let dir = directory.path();
     let executable = std::env::current_exe().unwrap();
     let binary = dir.join("client");
-    let traced = matches!(sender, Sender::Jvm | Sender::Python);
+    let traced = matches!(sender, Sender::Jvm | Sender::Python | Sender::Erlang);
     if traced {
         fs::create_dir(dir.join("trace-receipts")).unwrap();
     }
@@ -198,7 +198,15 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
         compile_cpp("test_durable_outbox.cpp", &binary).await;
     }
     if matches!(sender, Sender::Erlang) {
-        compile_erlang(dir, &["parrot_outbox.erl", "tests/test_outbox_sender.erl"]).await;
+        compile_erlang(
+            dir,
+            &[
+                "parrot_trace.erl",
+                "parrot_outbox.erl",
+                "tests/test_outbox_sender.erl",
+            ],
+        )
+        .await;
     }
 
     let creds =

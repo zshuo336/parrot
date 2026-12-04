@@ -12,11 +12,16 @@ run() ->
         case Phase of "inspect" -> {error,invalid} = Open("wal","different-stream"); _ -> ok end,
         {ok,Box} = Open("wal","ledger"),
         Submit = fun(Id,N) -> parrot_outbox:submit(Box,Id,<<"counter:add">>,<<N>>) end,
+        First = fun(Trace,Span) ->
+            Parent = <<1,(binary:copy(<<Trace,0>>,8))/binary,(binary:copy(<<Span,0>>,4))/binary>>,
+            parrot_trace:scope(Parent,tell,fun() -> Submit(<<"first">>,7) end)
+        end,
         case Phase of
             "commit" ->
-                {ok,1} = Submit(<<"first">>,7),
+                {ok,1} = First(7,8),
                 {error,timeout} = parrot_outbox:wait_for_commit(Box,1,150),
                 {ok,1,0} = parrot_outbox:status(Box),
+                {ok,1} = First(17,18),
                 Mon = monitor(process,Box),
                 [Native] = [P || P <- erlang:ports(), erlang:port_info(P,name) =:= {name,Program}],
                 {os_pid,Pid} = erlang:port_info(Native,os_pid),
@@ -29,7 +34,7 @@ run() ->
             "recover" ->
                 case parrot_outbox:wait_for_commit(Box,1,10000) of
                     ok -> ok; Error -> error({missing_recovered_sequence,Error}) end,
-                {ok,1} = Submit(<<"first">>,7),
+                {ok,1} = First(17,18),
                 {error,rejected} = Submit(<<"first">>,3),
                 {ok,2} = Submit(<<"second">>,3),
                 ok = parrot_outbox:wait_for_commit(Box,2,10000);
@@ -49,6 +54,16 @@ run() ->
 
 offline(Open) ->
     {ok,Box} = Open("offline","other"),
+    %% Both requests have an invalid overlong ID. Only the second fits the
+    %% BEAM reservation and reaches native input validation.
+    Max = 16#1000000,
+    Id = binary:copy(<<"x">>,Max-1-24),
+    ParentId = <<1,1:128,1:64>>,
+    parrot_trace:scope(ParentId,tell,fun() ->
+        {error,capacity} = parrot_outbox:submit(Box,Id,<<"k">>,<<>>),
+        {error,invalid} = parrot_outbox:submit(Box,binary:part(Id,0,byte_size(Id)-1),<<"k">>,<<>>)
+    end),
+    {ok,0,0} = parrot_outbox:status(Box),
     {ok,1} = parrot_outbox:submit(Box,<<16#e4,16#b8,16#80>>,<<"binary">>,<<0,3,0>>),
     {error,rejected} = parrot_outbox:submit(Box,<<16#e4,16#b8,16#80>>,<<"binary">>,<<0,3,1>>),
     Parent = self(),

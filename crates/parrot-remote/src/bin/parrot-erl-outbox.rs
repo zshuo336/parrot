@@ -2,9 +2,13 @@
 //! OTP {packet,4} port. Stdout is reserved for replies and commit notifications.
 use bytes::{Buf, BytesMut};
 use futures::StreamExt;
-use parrot_api::address::ActorRef;
+use parrot_api::{
+    address::ActorRef,
+    trace::{in_scope, TraceContext},
+};
 use parrot_remote::{
     durable::{DurableOutbox, OutboxConfig, OutboxError, OutboxHandle},
+    frame::{decode_trace_parent, TRACE_CONTEXT_BYTES},
     tls::TlsConfig,
     LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig,
 };
@@ -80,7 +84,14 @@ fn reply(tag: u8, rc: i8, values: &[u64]) -> io::Result<()> {
     out.flush()
 }
 
-async fn submit(handle: &OutboxHandle, mut data: BytesMut) -> Result<u64, i8> {
+async fn submit(handle: &OutboxHandle, mut data: BytesMut, traced: bool) -> Result<u64, i8> {
+    let parent = if traced {
+        let parent = decode_trace_parent(&data).map_err(|_| -1)?;
+        data.advance(TRACE_CONTEXT_BYTES);
+        Some(TraceContext::remote_parent(parent))
+    } else {
+        None
+    };
     if data.len() < 8 {
         return Err(-1);
     }
@@ -91,10 +102,11 @@ async fn submit(handle: &OutboxHandle, mut data: BytesMut) -> Result<u64, i8> {
     let key = rest.get(..key_len).ok_or(-1)?;
     let id = std::str::from_utf8(id).map_err(|_| -1)?;
     let key = std::str::from_utf8(key).map_err(|_| -1)?;
-    handle
-        .enqueue_idempotent(id, key, &rest[key_len..])
-        .await
-        .map_err(code)
+    in_scope(parent, || {
+        handle.enqueue_idempotent(id, key, &rest[key_len..])
+    })
+    .await
+    .map_err(code)
 }
 
 async fn serve(handle: OutboxHandle) -> io::Result<()> {
@@ -131,9 +143,9 @@ async fn serve(handle: OutboxHandle) -> io::Result<()> {
                     .unwrap_or(if s.closed { -2 } else { 0 });
                 reply(1, rc, &[s.last_enqueued, s.last_acked])?;
             }
-            2 => match submit(&handle, packet).await {
-                Ok(seq) => reply(2, 0, &[seq])?,
-                Err(rc) => reply(2, rc, &[])?,
+            tag @ (2 | 5) => match submit(&handle, packet, tag == 5).await {
+                Ok(seq) => reply(tag, 0, &[seq])?,
+                Err(rc) => reply(tag, rc, &[])?,
             },
             3 if packet.is_empty() => return Ok(()),
             _ => {
@@ -152,7 +164,11 @@ async fn main() -> io::Result<()> {
         Ok(pair) => pair,
         Err(rc) => return reply(0, rc, &[]),
     };
-    reply(0, 0, &[])?;
+    if std::env::var("PARROT_ERL_OUTBOX_CAPABILITIES").as_deref() == Ok("1") {
+        reply(0, 0, &[1])?; // Bit 0: command 5 accepts a Wire v1 parent.
+    } else {
+        reply(0, 0, &[])?;
+    }
     let result = serve(outbox.handle()).await;
     let closed = outbox.close().await.map_err(code);
     let stopped = system.shutdown().await.map_err(|_| -7);
