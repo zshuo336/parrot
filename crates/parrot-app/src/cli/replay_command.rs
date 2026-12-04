@@ -11,15 +11,8 @@ use std::{fs::File, io::Write, path::PathBuf, sync::Arc};
 const MAX_REPORT_BYTES: usize = 256 * 1024 * 1024;
 
 pub(super) enum ProtectedInput {
-    Direct {
-        local: String,
-        peer: String,
-    },
-    Routed {
-        hub: String,
-        source: String,
-        address: String,
-    },
+    Direct { local: String, peer: String },
+    Routed(crate::debug::replay::RoutedInput),
 }
 
 pub(super) struct ReplayCommand {
@@ -51,16 +44,10 @@ impl ReplayCommand {
                     ProtectedInput::Direct { local, peer } => ReplayLog::load_protected_capture(
                         &input, limits, &local, &peer, &key_files,
                     )?,
-                    ProtectedInput::Routed {
-                        hub,
-                        source,
-                        address,
-                    } => ReplayLog::load_routed_capture(
+                    ProtectedInput::Routed(route) => ReplayLog::load_routed_capture(
                         &input,
                         limits,
-                        &hub,
-                        &source,
-                        &address,
+                        &route,
                         &key_files,
                         options.direction,
                     )?,

@@ -12,6 +12,8 @@ mod recording;
 #[path = "routed_replay.rs"]
 #[cfg(feature = "host")]
 mod routed;
+#[cfg(feature = "host")]
+pub(crate) use routed::RoutedInput;
 #[path = "replay_runtime.rs"]
 mod runtime;
 pub use recording::{Recording, RecordingReport};

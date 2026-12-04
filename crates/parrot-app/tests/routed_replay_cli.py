@@ -12,14 +12,14 @@ import tempfile
 from live_wire_protection import application
 
 
-def certificates(root):
+def certificates(root, extra_nodes=()):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=root, check=True, capture_output=True, timeout=20)
 
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
             "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=Replay CA",
             "-addext", "basicConstraints=critical,CA:TRUE")
-    for node in ("source.test", "hub.test", "target.test"):
+    for node in ("source.test", "hub.test", "target.test", *extra_nodes):
         (root / node).mkdir()
         subject = "/CN=" + node + ("/OU=parrot-role:hub" if node == "hub.test" else "")
         openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",

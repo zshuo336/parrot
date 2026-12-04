@@ -626,6 +626,7 @@ jobs:
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/live_wire_protection.py target/debug/examples/replay_cli
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/wire_key_rotation.py target/debug/examples/replay_cli
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_replay_cli.py target/debug/examples/replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_selection.py target/debug/parrot-app target/debug/examples/replay_cli
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_host_cli.py target/debug/parrot-app target/debug/examples/replay_cli
       - name: Directory release takeover after controller failure or quorum isolation
         shell: bash

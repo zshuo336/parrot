@@ -32,6 +32,113 @@ struct Exchange {
     reply: Bytes,
 }
 
+pub(crate) struct RoutedInput {
+    pub hub: String,
+    pub source: String,
+    pub address: String,
+    pub selective: bool,
+}
+
+fn expanded_frame(
+    record: &JsonlRecord,
+    limits: ReplayLimits,
+    used: &mut usize,
+) -> Result<parrot_remote::frame::Frame, ReplayError> {
+    let mut frame = record.frame(limits)?;
+    frame
+        .expand_zstd_payload(
+            parrot_remote::frame::MAX_FRAME_LEN,
+            limits.max_payload_bytes.min(limits.max_file_bytes - *used),
+        )
+        .map_err(|e| fail(record.seq, e))?;
+    *used = used
+        .checked_add(frame.payload.len())
+        .filter(|n| *n <= limits.max_file_bytes)
+        .ok_or_else(|| fail(record.seq, "expanded routed payload limit exceeded"))?;
+    Ok(frame)
+}
+
+impl RoutedInput {
+    fn select(
+        &self,
+        records: Vec<JsonlRecord>,
+        target: &str,
+        limits: ReplayLimits,
+    ) -> Result<Vec<JsonlRecord>, ReplayError> {
+        let mut origins = HashMap::new();
+        let mut pending = HashMap::new();
+        let mut selected = Vec::new();
+        let mut expanded = 0;
+        for record in records {
+            let seq = record.seq;
+            let wire = record
+                .wire
+                .as_ref()
+                .ok_or_else(|| fail(seq, "missing routed Wire metadata"))?;
+            if wire.local_node != self.hub || wire.version != PROTOCOL_VERSION {
+                return Err(fail(seq, "routed capture identity mismatch"));
+            }
+            let peer = wire.peer_node.as_deref();
+            let incoming = record.dir == "rx";
+            let source_link = peer == Some(self.source.as_str());
+            let target_link = peer == Some(target);
+            let id = (wire.connection, record.cid);
+            let keep = match record.frame_type {
+                frame_type::ASK => {
+                    // The forward has a new CID. Attribute it to the observed ingress
+                    // before looking at replies, which can share the same reply path
+                    // across actors. An unmatched forward cannot be classified safely.
+                    let candidate = record.path == self.address && (incoming || target_link);
+                    let mut keep = false;
+                    if candidate {
+                        let frame = expanded_frame(&record, limits, &mut expanded)?;
+                        if frame.application_key() == CARRIER_KEY {
+                            frame.validate_payload_flags().map_err(|e| fail(seq, e))?;
+                            let (_, body) = frame.split_reply_to().map_err(|e| fail(seq, e))?;
+                            let digest = Sha256::digest(&body);
+                            if incoming {
+                                if peer.is_none() {
+                                    return Err(fail(seq, "missing routed ingress peer"));
+                                }
+                                if origins.insert(digest, source_link).is_some() {
+                                    return Err(fail(seq, "ambiguous routed ingress"));
+                                }
+                                keep = source_link;
+                            } else {
+                                keep = origins.remove(&digest).ok_or_else(|| {
+                                    fail(seq, "missing matching routed source request")
+                                })?;
+                            }
+                        }
+                    }
+                    if ((incoming && source_link) || (!incoming && target_link))
+                        && pending.insert(id, keep).is_some()
+                    {
+                        return Err(fail(seq, "ambiguous routed correlation"));
+                    }
+                    keep
+                }
+                frame_type::REPLY | frame_type::REPLY_ERR
+                    if (!incoming && source_link) || (incoming && target_link) =>
+                {
+                    match pending.remove(&id) {
+                        Some(keep) => keep,
+                        None if record.type_key == CARRIER_KEY => {
+                            return Err(fail(seq, "orphan routed reply"))
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
+            if keep {
+                selected.push(record);
+            }
+        }
+        Ok(selected)
+    }
+}
+
 #[derive(Default)]
 struct Leg {
     pending: HashMap<(u64, u64), (u64, Bytes, CapturedWire)>,
@@ -77,13 +184,16 @@ impl ReplayLog {
     pub(crate) fn load_routed_capture(
         path: &Path,
         limits: ReplayLimits,
-        hub: &str,
-        source: &str,
-        address: &str,
+        route: &RoutedInput,
         files: &[PathBuf],
         direction: ReplayDirection,
     ) -> Result<Self, ReplayError> {
         let recorded = Self::load_capture_with_limits(path, limits)?;
+        let (hub, source, address) = (
+            route.hub.as_str(),
+            route.source.as_str(),
+            route.address.as_str(),
+        );
         let keys = archive_keys(files, limits)?;
         let mut archive = RoutedArchive::new(source, address, keys.iter().map(|key| &**key))
             .map_err(|e| fail(0, e))?;
@@ -95,7 +205,12 @@ impl ReplayLog {
         let mut incoming = Leg::default();
         let mut outgoing = Leg::default();
         let mut expanded = 0;
-        for record in recorded.records {
+        let records = if route.selective {
+            route.select(recorded.records, target, limits)?
+        } else {
+            recorded.records
+        };
+        for record in records {
             let seq = record.seq;
             let wire = record
                 .wire
@@ -114,19 +229,7 @@ impl ReplayLog {
                 frame_type::ASK | frame_type::REPLY => {}
                 _ => return Err(fail(seq, "unexpected frame in routed actor capture")),
             }
-            let mut frame = record.frame(limits)?;
-            frame
-                .expand_zstd_payload(
-                    parrot_remote::frame::MAX_FRAME_LEN,
-                    limits
-                        .max_payload_bytes
-                        .min(limits.max_file_bytes - expanded),
-                )
-                .map_err(|e| fail(seq, e))?;
-            expanded = expanded
-                .checked_add(frame.payload.len())
-                .filter(|n| *n <= limits.max_file_bytes)
-                .ok_or_else(|| fail(seq, "expanded routed payload limit exceeded"))?;
+            let frame = expanded_frame(&record, limits, &mut expanded)?;
             let request = record.frame_type == frame_type::ASK;
             frame.validate_payload_flags().map_err(|e| fail(seq, e))?;
             if frame.application_key() != CARRIER_KEY
