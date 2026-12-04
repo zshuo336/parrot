@@ -5,6 +5,7 @@ import signal
 import sys
 
 from parrot_protocol.durable import OutboxError, OutboxStatus, durable_outbox
+from parrot_protocol.trace import TraceParent, parent_scope
 
 
 def run(library, root, port, phase):
@@ -20,8 +21,12 @@ def run(library, root, port, phase):
         except OutboxError as error:
             assert error.code == -1
     with sender() as box:
+        def first(trace, span):
+            with parent_scope(TraceParent(bytes([trace, 0]) * 8, bytes([span, 0]) * 4)):
+                return box.submit("first", "counter:add", b"\x07")
+
         if phase == "commit":
-            assert box.submit("first", "counter:add", b"\x07") == 1
+            assert first(7, 8) == 1
             try:
                 box.wait(1, timeout_ms=150)
             except TimeoutError:
@@ -29,12 +34,13 @@ def run(library, root, port, phase):
             else:
                 raise AssertionError("received confirmation after receiver exit")
             assert box.status() == OutboxStatus(1, 0)
+            assert first(17, 18) == 1
             (root/"pending").touch()
             while True:
                 signal.pause()
         elif phase == "recover":
             box.wait(1, timeout_ms=10000)
-            assert box.submit("first", "counter:add", b"\x07") == 1
+            assert first(17, 18) == 1
             try:
                 box.submit("first", "counter:add", b"\x03")
             except OutboxError as error:
@@ -61,4 +67,6 @@ def run(library, root, port, phase):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("outbox verification requires Python assertions")
     run(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4])

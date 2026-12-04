@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package parrot.protocol.jvm
 
-import com.sun.jna.{Library, Native, NativeLong, Pointer}
+import com.sun.jna.{Library, Native, NativeLibrary, NativeLong, Pointer}
 import com.sun.jna.ptr.{LongByReference, PointerByReference}
 import java.nio.file.Path
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /** Blocking POSIX sender. Each directory has one live owner. */
-final class DurableOutbox private (api: DurableOutbox.Api, private var handle: Pointer) extends AutoCloseable {
+final class DurableOutbox private (api: DurableOutbox.Api, private var handle: Pointer, supportsTrace: Boolean) extends AutoCloseable {
   import DurableOutbox._
 
   private val lifecycle = new ReentrantReadWriteLock(true)
@@ -29,7 +29,15 @@ final class DurableOutbox private (api: DurableOutbox.Api, private var handle: P
     val key = terminated(typeKey)
     use { sender =>
       val sequence = new LongByReference
-      check("submit", api.pl_outbox_submit(sender, id, key, payload, new NativeLong(payload.length, true), sequence))
+      val size = new NativeLong(payload.length, true)
+      val result = CausalTrace.current match {
+        case Some(parent) if supportsTrace =>
+          val encoded = parent.encode
+          api.pl_outbox_submit_traced_v1(sender, id, key, payload, size,
+            encoded, new NativeLong(encoded.length, true), sequence)
+        case _ => api.pl_outbox_submit(sender, id, key, payload, size, sequence)
+      }
+      check("submit", result)
       sequence.getValue
     }
   }
@@ -68,6 +76,8 @@ object DurableOutbox {
                        session: Array[Byte], tlsDir: Array[Byte], out: PointerByReference): Int
     def pl_outbox_submit(sender: Pointer, id: Array[Byte], key: Array[Byte], payload: Array[Byte],
                          size: NativeLong, sequence: LongByReference): Int
+    def pl_outbox_submit_traced_v1(sender: Pointer, id: Array[Byte], key: Array[Byte], payload: Array[Byte],
+                                  size: NativeLong, parent: Array[Byte], parentSize: NativeLong, sequence: LongByReference): Int
     def pl_outbox_wait(sender: Pointer, sequence: Long, timeoutMillis: Int): Int
     def pl_outbox_status(sender: Pointer, accepted: LongByReference, acknowledged: LongByReference): Int
     def pl_outbox_close(sender: Pointer): Int
@@ -87,10 +97,13 @@ object DurableOutbox {
 
   def open(library: Path, directory: Path, source: String, peer: String, actorPath: String,
            session: String, tlsDir: Path): DurableOutbox = {
-    val api = Native.load(library.toRealPath().toString, classOf[Api])
+    val file = library.toRealPath().toString
+    val api = Native.load(file, classOf[Api])
+    val supportsTrace = try { NativeLibrary.getInstance(file).getFunction("pl_outbox_submit_traced_v1"); true }
+                        catch { case _: UnsatisfiedLinkError => false }
     val out = new PointerByReference
     check("open", api.pl_outbox_open(terminated(directory.toString), terminated(source), terminated(peer),
       terminated(actorPath), terminated(session), terminated(tlsDir.toString), out))
-    new DurableOutbox(api, out.getValue)
+    new DurableOutbox(api, out.getValue, supportsTrace)
   }
 }

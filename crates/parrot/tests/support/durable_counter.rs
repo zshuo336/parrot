@@ -8,17 +8,42 @@ use parrot_remote::{
     },
     tls::TlsConfig,
 };
-use std::{fs, path::Path, sync::Arc};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const PATH: &str = "/user/counter";
 struct Counter {
     inbox: InboxHandle,
     exit_after_commit: bool,
+    journal: Option<PathBuf>,
+}
+
+fn record(journal: &Path, event: &str, message: &DurableEnvelope) {
+    let context = parrot_api::trace::TraceContext::current();
+    let row = serde_json::json!({
+        "event": event, "sequence": message.sequence, "pid": std::process::id(),
+        "trace": context.as_ref().map(|c| c.trace_id()), "span": context.as_ref().map(|c| c.span_id()),
+        "parent": context.and_then(|c| c.parent_span_id())
+    });
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal)
+        .unwrap();
+    writeln!(file, "{row}").unwrap();
+    file.sync_data().unwrap();
 }
 
 #[async_trait::async_trait]
 impl DurableReceiver for Counter {
     async fn receive(&self, message: DurableEnvelope) -> Result<(), InboxError> {
+        if let Some(journal) = &self.journal {
+            record(journal, "received", &message);
+        }
         self.inbox.receive(message).await?;
         if self.exit_after_commit {
             // The real inbox committed, but ingress has not constructed the receipt.
@@ -40,15 +65,19 @@ impl LocalLookup for Lookup {
 }
 
 pub(super) async fn open(dir: &Path) -> TransactionalInbox {
+    let journal = trace_journal(dir);
     TransactionalInbox::open(
         dir.join("inbox"),
         "rust.test",
         PATH,
         Bytes::from_static(&[0]),
         InboxLimits::default(),
-        |state, message| {
+        move |state, message| {
             if message.type_key != "counter:add" || message.payload.len() != 1 {
                 return Err("invalid counter message".into());
+            }
+            if let Some(journal) = &journal {
+                record(journal, "transition", message);
             }
             Ok(Bytes::from(vec![
                 state[0]
@@ -59,6 +88,13 @@ pub(super) async fn open(dir: &Path) -> TransactionalInbox {
     )
     .await
     .unwrap()
+}
+
+fn trace_journal(dir: &Path) -> Option<PathBuf> {
+    let receipts = dir.join("trace-receipts");
+    receipts
+        .is_dir()
+        .then(|| receipts.join("transactions.jsonl"))
 }
 
 pub(super) async fn peer(dir: &Path, exit_after_commit: bool) {
@@ -82,6 +118,7 @@ pub(super) async fn peer(dir: &Path, exit_after_commit: bool) {
         Arc::new(Lookup(Arc::new(Counter {
             inbox: handle,
             exit_after_commit,
+            journal: trace_journal(dir),
         }))),
     )
     .unwrap();

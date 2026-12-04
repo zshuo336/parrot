@@ -190,6 +190,10 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
     let dir = directory.path();
     let executable = std::env::current_exe().unwrap();
     let binary = dir.join("client");
+    let traced = matches!(sender, Sender::Jvm | Sender::Python);
+    if traced {
+        fs::create_dir(dir.join("trace-receipts")).unwrap();
+    }
     if matches!(sender, Sender::Cpp) {
         compile_cpp("test_durable_outbox.cpp", &binary).await;
     }
@@ -264,6 +268,57 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
         assert_eq!(inbox.handle().snapshot().state.as_ref(), &[10], "duplicate or lost business effect");
         inbox.close().await.unwrap();
         let client = match sender { Sender::Python => "PYTHON", Sender::Cpp => "CPP", Sender::Jvm => "JVM", Sender::Erlang => "ERLANG" };
+        if traced { verify_outbox_parent(dir, client); }
         println!("{client}-OUTBOX PASS accepted 1/acked 0 at crash, automatic replay, persisted 2/2, business total 10");
     }).await.expect("durable outbox process recovery deadline");
+}
+
+fn verify_outbox_parent(dir: &Path, client: &str) {
+    use serde_json::{Value, json};
+    let receipts = dir.join("trace-receipts/transactions.jsonl");
+    let rows: Vec<Value> = fs::read_to_string(&receipts)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let trace = json!([7u8, 0].repeat(8));
+    let parent = json!([8u8, 0].repeat(4));
+    let deliveries: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"] == "received" && r["sequence"] == 1)
+        .collect();
+    assert!(deliveries.len() >= 2);
+    assert_ne!(
+        deliveries.first().unwrap()["pid"],
+        deliveries.last().unwrap()["pid"]
+    );
+    for attempt in &deliveries {
+        assert_eq!(
+            attempt["trace"], trace,
+            "replayed request lost its original trace"
+        );
+        assert_eq!(attempt["span"], parent);
+    }
+    let transitions: Vec<_> = rows.iter().filter(|r| r["event"] == "transition").collect();
+    assert_eq!(transitions.len(), 2);
+    assert_eq!(transitions[0]["sequence"], 1);
+    assert_eq!(transitions[0]["pid"], deliveries[0]["pid"]);
+    assert_eq!(transitions[0]["trace"], trace);
+    assert_eq!(transitions[0]["parent"], parent);
+    let span: [u8; 8] = serde_json::from_value(transitions[0]["span"].clone()).unwrap();
+    assert_ne!(span, [0; 8]);
+    assert_ne!(transitions[0]["span"], parent);
+    assert_eq!(transitions[1]["sequence"], 2);
+    assert_eq!(transitions[1]["pid"], deliveries.last().unwrap()["pid"]);
+    assert!(
+        rows.iter()
+            .any(|r| r["event"] == "received" && r["sequence"] == 2)
+    );
+    for row in rows.iter().filter(|r| r["sequence"] == 2) {
+        assert!(row["trace"].is_null() && row["span"].is_null() && row["parent"].is_null());
+    }
+    if let Some(output) = std::env::var_os("PARROT_OUTBOX_PARENT_EVIDENCE") {
+        fs::create_dir_all(&output).unwrap();
+        fs::copy(receipts, Path::new(&output).join(format!("{client}.jsonl"))).unwrap();
+    }
 }

@@ -6,6 +6,8 @@ import threading
 from contextlib import contextmanager
 from typing import NamedTuple
 
+from .trace import capture_parent
+
 
 class OutboxError(RuntimeError):
     """A stable native outbox result code."""
@@ -49,6 +51,9 @@ def _library(path):
     u64_out = c.POINTER(c.c_uint64)
     lib.pl_outbox_open.argtypes = [c.c_char_p] * 6 + [c.POINTER(handle)]
     lib.pl_outbox_submit.argtypes = [handle, c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t, u64_out]
+    traced = getattr(lib, "pl_outbox_submit_traced_v1", None)
+    if traced is not None:
+        traced.argtypes = lib.pl_outbox_submit.argtypes[:-1] + [c.c_void_p, c.c_size_t, u64_out]
     lib.pl_outbox_wait.argtypes = [handle, c.c_uint64, c.c_uint32]
     lib.pl_outbox_status.argtypes = [handle, u64_out, u64_out]
     lib.pl_outbox_close.argtypes = [handle]
@@ -58,6 +63,7 @@ def _library(path):
 class _Outbox:
     def __init__(self, lib, handle):
         self._lib = lib
+        self._submit_traced = getattr(lib, "pl_outbox_submit_traced_v1", None)
         self._handle = handle
         self._pid = os.getpid()
         self._condition = threading.Condition()
@@ -92,8 +98,13 @@ class _Outbox:
             raise TypeError("outbox payload must be bytes")
         sequence = c.c_uint64()
         with self._use() as handle:
-            _check("submit", self._lib.pl_outbox_submit(handle, _text(request_id), _text(type_key),
-                                                        payload, memoryview(payload).nbytes, c.byref(sequence)))
+            args = (handle, _text(request_id), _text(type_key), payload, memoryview(payload).nbytes)
+            parent = capture_parent()
+            if parent is not None and self._submit_traced is not None:
+                code = self._submit_traced(*args, parent, len(parent), c.byref(sequence))
+            else:
+                code = self._lib.pl_outbox_submit(*args, c.byref(sequence))
+            _check("submit", code)
         return sequence.value
 
     def wait(self, sequence, *, timeout_ms):

@@ -29,6 +29,21 @@ int main(int argc, char **argv) {
   const uint8_t seven = 7, three = 3;
   uint64_t seq = 0, accepted = 0, acked = 0;
   if (phase == "commit") {
+    uint8_t parent[25] = {1};
+    auto invalid = [&](const uint8_t *p, size_t n) {
+      seq = 99;
+      require(pl_outbox_submit_traced_v1(box, "invalid", "counter:add", &seven, 1, p, n, &seq)
+              == PL_OUTBOX_INVALID && seq == 0, "invalid trace parent rejected");
+    };
+    invalid(nullptr, sizeof(parent));
+    invalid(parent, sizeof(parent) - 1);
+    invalid(parent, sizeof(parent));
+    parent[1] = 7;
+    invalid(parent, sizeof(parent));
+    parent[17] = 8;
+    parent[0] = 2;
+    invalid(parent, sizeof(parent));
+    require(pl_outbox_status(box, &accepted, &acked) == 0 && !accepted && !acked, "invalid trace did not enter WAL");
     require(pl_outbox_submit(box, "first", "counter:add", &seven, 1, &seq) == 0 && seq == 1, "accept 1");
     require(pl_outbox_wait(box, 1, 150) == PL_OUTBOX_TIMEOUT, "lost receipt");
     require(pl_outbox_status(box, &accepted, &acked) == 0 && accepted == 1 && acked == 0, "pending WAL status");

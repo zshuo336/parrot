@@ -28,6 +28,11 @@ int pl_outbox_open(const char *directory, const char *source, const char *peer,
  * same key and bytes returns the original sequence, including after restart. */
 int pl_outbox_submit(const pl_outbox *box, const char *request_id, const char *key,
                      const uint8_t *bytes, size_t len, uint64_t *sequence);
+/* Optional symbol. parent is the 25-byte Wire v1 trace parent. The first
+ * accepted submission owns its parent across retries and process restarts. */
+int pl_outbox_submit_traced_v1(const pl_outbox *box, const char *request_id, const char *key,
+                               const uint8_t *bytes, size_t len, const uint8_t *parent,
+                               size_t parent_len, uint64_t *sequence);
 
 /* Wait for a previously accepted sequence's persisted remote commit receipt.
  * A positive timeout bounds this wait. Delivery continues after timeout. */

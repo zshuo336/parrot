@@ -1029,7 +1029,8 @@ impl Frame {
     }
 }
 
-fn decode_trace_parent(bytes: &[u8]) -> Result<parrot_api::trace::TraceParent, FrameError> {
+/// Decode the v1 causal prefix at the start of a Wire payload.
+pub fn decode_trace_parent(bytes: &[u8]) -> Result<parrot_api::trace::TraceParent, FrameError> {
     if bytes.len() < TRACE_CONTEXT_BYTES || bytes[0] != 1 {
         return Err(FrameError::InvalidTraceContext);
     }

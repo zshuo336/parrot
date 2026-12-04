@@ -120,6 +120,37 @@ pub unsafe extern "C" fn pl_outbox_submit(
 }
 
 /// # Safety
+/// Same input lifetimes as pl_outbox_submit. parent points to parent_len readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pl_outbox_submit_traced_v1(
+    sender: *const Sender,
+    id: *const c_char,
+    key: *const c_char,
+    bytes: *const u8,
+    len: usize,
+    parent: *const u8,
+    parent_len: usize,
+    sequence: *mut u64,
+) -> i32 {
+    use parrot_remote::frame::{decode_trace_parent, TRACE_CONTEXT_BYTES};
+    status(|| {
+        *sequence.as_mut().ok_or(INVALID)? = 0;
+        if parent.is_null() || parent_len != TRACE_CONTEXT_BYTES {
+            return Err(INVALID);
+        }
+        let parent = decode_trace_parent(std::slice::from_raw_parts(parent, parent_len))
+            .map_err(|_| INVALID)?;
+        let rc = parrot_api::trace::TraceContext::remote_parent(parent)
+            .in_scope(|| pl_outbox_submit(sender, id, key, bytes, len, sequence));
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    })
+}
+
+/// # Safety
 /// Handle must stay live until this call returns.
 #[no_mangle]
 pub unsafe extern "C" fn pl_outbox_wait(

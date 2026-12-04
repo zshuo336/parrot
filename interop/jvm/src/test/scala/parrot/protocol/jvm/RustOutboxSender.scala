@@ -19,18 +19,24 @@ object RustOutboxSender {
       "/user/counter", session, root.resolve("client-tls"))
     if (phase == "inspect") rejected(-1)(open("different-session").close())
     val box = open("ledger")
+    def first(parent: CausalTrace.Parent): Long = CausalTrace.withParent(Some(parent)) {
+      box.submit("first", "counter:add", Array[Byte](7))
+    }
+    val original = CausalTrace.Parent("0700" * 8, "0800" * 4)
+    val retry = CausalTrace.Parent("1100" * 8, "1200" * 4)
     try {
       phase match {
         case "commit" =>
-          require(box.submit("first", "counter:add", Array[Byte](7)) == 1)
+          require(first(original) == 1)
           try { box.waitForCommit(1, 150); throw new AssertionError("confirmed after receiver exited") }
           catch { case _: TimeoutException => () }
           require(box.status() == DurableOutbox.Status(1, 0))
+          require(first(retry) == 1)
           Files.createFile(root.resolve("pending"))
           new CountDownLatch(1).await()
         case "recover" =>
           box.waitForCommit(1, 10000)
-          require(box.submit("first", "counter:add", Array[Byte](7)) == 1)
+          require(first(retry) == 1)
           rejected(-5)(box.submit("first", "counter:add", Array[Byte](3)))
           require(box.submit("second", "counter:add", Array[Byte](3)) == 2)
           box.waitForCommit(2, 10000)
