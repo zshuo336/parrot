@@ -1,5 +1,5 @@
 -module(test_causal).
--export([run/0,run_disabled/0]).
+-export([run/0,run_disabled/0,run_sampling/1]).
 
 parent(N) -> <<1,N:128,(N+1):64>>.
 reject(Fun) ->
@@ -150,6 +150,44 @@ network() ->
             until(fun() -> length(causal_fixture:snapshot())=:=2 end),
             true=lists:any(fun(#{trace:=T,parent:=P}) -> T=:=19 andalso P=:=20 end,causal_fixture:snapshot())
         after gen_tcp:close(S) end
+    end).
+
+run_sampling(Ppm) ->
+    [reject(fun() -> otel_sampler:new({parrot_trace,Invalid}) end)
+     || Invalid <- [-1,1000001,0.5]],
+    Edge = 72057521980333899,
+    Four = [{0,false},{(1 bsl 55)-1,false},{1 bsl 55,true},{(1 bsl 56)-1,true}],
+    Cases = case Ppm of
+        0 -> [{N,false} || {N,_} <- Four];
+        1 -> [{Edge-1,false},{Edge,true}];
+        500000 -> Four;
+        1000000 -> [{N,true} || {N,_} <- Four]
+    end,
+    ok = causal_fixture:start_sdk({parrot_trace,Ppm}),
+    Handler = fun(_,Body) ->
+        Span = otel_tracer:current_span_ctx(),
+        {<<"ok">>,term_to_binary({Body,parrot_trace:current(),otel_span:is_recording(Span)})}
+    end,
+    gateway(Handler,fun(Port,_) ->
+        Socket = connect(Port,true),
+        try
+            Parent = 16#0303030303030303,
+            Observed = [begin
+                Trace = (16#f1f1f1f1f1f1f1f1f1 bsl 56) bor Low,
+                send(Socket,16#10,Cid,<<"/sampling">>,<<"bin:test">>,
+                     <<1,Trace:128,Parent:64>>,<<0:32/little,Cid>>),
+                {16#11,Cid,<<"ok">>,Reply} = read(Socket),
+                {<<Cid>>,<<1,Trace:128,Child:64>>,Selected} = binary_to_term(Reply,[safe]),
+                true = Child =/= 0 andalso Child =/= Parent,
+                {Trace,Child,Selected}
+            end || {{Low,Selected},Cid} <- lists:zip(Cases,lists:seq(2,1+length(Cases)))],
+            Expected = lists:sort([{Trace,Child,Parent,true} || {Trace,Child,true} <- Observed]),
+            Actual = lists:sort([{maps:get(trace,S), maps:get(span,S), maps:get(parent,S),
+                                  maps:get(ended,S)} || S <- causal_fixture:snapshot()]),
+            Expected = Actual,
+            io:format("CAUSAL-SAMPLING-PASS ppm=~p replies=~p exported=~p~n",
+                      [Ppm,length(Observed),length(Actual)])
+        after gen_tcp:close(Socket) end
     end).
 
 network_rejection() ->

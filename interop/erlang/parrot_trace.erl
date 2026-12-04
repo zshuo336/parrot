@@ -2,6 +2,9 @@
 -module(parrot_trace).
 -export([current/0, operation/0, validate/1, split/1, scope/3, capture/1,
          handler/4, set_tracer/1, clear_tracer/0]).
+%% Optional otel_sampler callbacks. The uninstrumented gateway also builds without the SDK.
+-export([setup/1, description/1, should_sample/7]).
+-define(SAMPLE_SPACE, (1 bsl 56)).
 -define(CURRENT, {?MODULE,current}).
 -define(TRACER, {?MODULE,tracer}).
 
@@ -24,6 +27,18 @@ set_tracer({Module,_}=Tracer) when is_atom(Module) ->
     persistent_term:put(?TRACER,Tracer),ok;
 set_tracer(_) -> erlang:error(invalid_tracer).
 clear_tracer() -> persistent_term:erase(?TRACER),ok.
+
+setup(Ppm) when is_integer(Ppm), Ppm >= 0, Ppm =< 1000000 ->
+    {Ppm, ?SAMPLE_SPACE - (?SAMPLE_SPACE * Ppm div 1000000)};
+setup(_) -> erlang:error(badarg).
+
+description({Ppm, _}) ->
+    iolist_to_binary(["ParrotTraceSampler(", integer_to_binary(Ppm), "/1000000)"]).
+
+should_sample(Ctx, TraceId, _Links, _Name, _Kind, _Attributes, {_, Threshold}) ->
+    Low56 = TraceId band (?SAMPLE_SPACE - 1),
+    Decision = case Low56 >= Threshold of true -> record_and_sample; false -> drop end,
+    {Decision, [], otel_span:tracestate(otel_tracer:current_span_ctx(Ctx))}.
 
 scope(Parent0,Operation,Fun) when is_function(Fun,0),
                                (Operation=:=ask orelse Operation=:=tell orelse Operation=:='receive') ->

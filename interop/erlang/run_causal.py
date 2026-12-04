@@ -83,6 +83,9 @@ def main():
     env['PARROT_CAUSAL_ARTIFACT'] = str(artifact)
     stage('actual-sdk-and-guests', ['erl', '-noshell', '-pa', str(classes), '-eval',
           'ok=test_causal:run(),halt().'], env, 'CAUSAL-ALL-PASS tests=10')
+    for ppm in (0, 1, 500000, 1000000):
+        stage(f'sampling-{ppm}', ['erl', '-noshell', '-pa', str(classes), '-eval',
+              f'ok=test_causal:run_sampling({ppm}),halt().'], env, f'CAUSAL-SAMPLING-PASS ppm={ppm} ')
     if args.rust:
         env.update(PARROT_ERLANG_CAUSAL_CLASSES=str(classes), PARROT_ERLANG_CAUSAL_EVIDENCE=str(out / 'rust-evidence'),
                    CARGO_BUILD_JOBS='2')
@@ -98,7 +101,8 @@ def main():
         raise ValueError('source changed during execution')
     record = dict(status='passed', stages=rows, source_inputs=sources,
                   classfiles={path.name: sha(path) for path in classes.glob('*.beam')},
-                  tests=10, rust_profiles=['debug', 'release'] if args.rust else [],
+                  tests=10, sampling_rates_ppm=[0, 1, 500000, 1000000],
+                  rust_profiles=['debug', 'release'] if args.rust else [],
                   disabled_sdk_gate=True, installed=False, formal_acceptance=False)
     with (out / 'verified.json').open('x') as output:
         json.dump(record, output, indent=2)

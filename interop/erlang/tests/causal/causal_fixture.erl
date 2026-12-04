@@ -1,14 +1,16 @@
 -module(causal_fixture).
 -include_lib("opentelemetry/include/otel_span.hrl").
 -include_lib("opentelemetry_api/include/opentelemetry.hrl").
--export([parrot_init/1,parrot_service/3,start_sdk/0,snapshot/0]).
+-export([parrot_init/1,parrot_service/3,start_sdk/0,start_sdk/1,snapshot/0]).
 
-start_sdk() ->
+start_sdk() -> start_sdk(always_on).
+
+start_sdk(Sampler) ->
     case ets:info(parrot_causal_spans) of
         undefined ->
             ets:new(parrot_causal_spans,[named_table,public,bag]),
             application:load(opentelemetry),
-            ok=application:set_env(opentelemetry,sampler,always_on),
+            ok=application:set_env(opentelemetry,sampler,Sampler),
             ok=application:set_env(opentelemetry,processors,
                 [{otel_simple_processor,#{exporter=>{otel_exporter_tab,parrot_causal_spans}}}]),
             {ok,_}=application:ensure_all_started(opentelemetry);
