@@ -250,9 +250,14 @@ impl AppSupervisor {
             Some(release) => release.resolve(remote, self, &observed).await?,
             None => BTreeMap::new(),
         };
-        let addresses = self
-            .reconcile_wiring(&peers, &observed, Some(generations), journal, &overrides)
-            .await?;
+        let addresses = Box::pin(self.reconcile_wiring(
+            &peers,
+            &observed,
+            Some(generations),
+            journal,
+            &overrides,
+        ))
+        .await?;
         inspect().await?;
         if let Some(release) = release {
             if release.resolve(remote, self, &observed).await? != overrides {
@@ -373,8 +378,7 @@ impl AppSupervisor {
         }
         report.actions = actions;
         let addresses = if report.converged {
-            self.reconcile_wiring(&peers, &observed, None, None, &BTreeMap::new())
-                .await?
+            Box::pin(self.reconcile_wiring(&peers, &observed, None, None, &BTreeMap::new())).await?
         } else {
             BTreeMap::new()
         };
@@ -393,6 +397,28 @@ impl AppSupervisor {
         journal: Option<&mut (dyn ActivationJournal + Send + Sync)>,
         overrides: &BTreeMap<String, ComponentAddress>,
     ) -> Result<BTreeMap<String, ComponentAddress>, String> {
+        let prepared = Box::pin(self.prepare_wiring(
+            peers,
+            observed,
+            generations,
+            journal.as_deref(),
+            overrides,
+        ))
+        .await?;
+        let barrier = prepared.len() > 1
+            || !overrides.is_empty()
+            || journal.as_ref().is_some_and(|j| j.ordered());
+        Box::pin(self.publish_wiring(peers, prepared, journal, barrier)).await
+    }
+
+    async fn prepare_wiring<'a>(
+        &self,
+        peers: &BTreeMap<&str, ComponentPeer>,
+        observed: &'a ObservedState,
+        generations: Option<&BTreeMap<String, [u8; 16]>>,
+        journal: Option<&(dyn ActivationJournal + Send + Sync)>,
+        overrides: &BTreeMap<String, ComponentAddress>,
+    ) -> Result<BTreeMap<&'a str, Vec<ComponentWiring>>, String> {
         let manifest = self.desired();
         let mut grouped = BTreeMap::<&str, BTreeMap<String, ComponentAddress>>::new();
         for wire in &manifest.wiring {
@@ -467,10 +493,17 @@ impl AppSupervisor {
                 }
             }
         }
+        Ok(prepared)
+    }
+
+    async fn publish_wiring(
+        &self,
+        peers: &BTreeMap<&str, ComponentPeer>,
+        prepared: BTreeMap<&str, Vec<ComponentWiring>>,
+        journal: Option<&mut (dyn ActivationJournal + Send + Sync)>,
+        barrier: bool,
+    ) -> Result<BTreeMap<String, ComponentAddress>, String> {
         let mut addresses = BTreeMap::new();
-        let barrier = prepared.len() > 1
-            || !overrides.is_empty()
-            || journal.as_ref().is_some_and(|j| j.ordered());
         if barrier {
             for (node, sources) in &prepared {
                 self.require_current()?;

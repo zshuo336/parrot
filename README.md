@@ -126,6 +126,17 @@ make test-app-polyglot
 
 These targets fail on missing prerequisites. Workspace tests alone do not establish gateway, Linux/container, release-performance, or deployment acceptance. CI runs separate jobs for some of these scopes; the repair ledger records actual results and remaining gaps.
 
+To test receipt recovery across two machines, build the integration test on both
+hosts with `cargo test --locked -p parrot-remote --test component_receipt_recovery --no-run`.
+Use each host's test executable in the command below. The source host needs OpenSSL
+and SSH access to the Linux target, which runs the executable in a compatible Docker
+image. The driver checks both named tests and the ASK/TELL recovery assertions.
+
+```sh
+python3 scripts/check_component_receipts_cross_host.py --host "$LINUX_HOST" \
+  --local-binary "$LOCAL_TEST" --linux-binary "$LINUX_TEST" --image "$LINUX_IMAGE"
+```
+
 The [A5 registration performance contract](docs/A5_PERFORMANCE.md) distinguishes the current reference-host floor (>50000 registrations/s) from the original, still unmet >300000/s target. Both execute the full 20000-actor workload, validate 40000 replies, and require actual retirement. Passing the current floor does not establish the original target or portable performance across hardware.
 
 ## Observability

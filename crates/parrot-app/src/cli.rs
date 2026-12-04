@@ -53,17 +53,30 @@ fn next_node(
 /// point from their own binary. Keep the future and runtime alive through cleanup.
 pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Error> {
     let mut args = arguments.into_iter();
-    let replay_mode = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+    let verb = args.next();
+    // Embedded deploys may open a TLS connection deep inside a caller's future.
+    // Dispatch them without keeping the application runner's poll frame on stack.
+    let deployment = match verb.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("deploy") => remote_deploy::Command::Deploy,
+        Some("stage") => remote_deploy::Command::Stage,
+        #[cfg(unix)]
+        Some("activate") => remote_deploy::Command::Activate,
+        Some("retire") => remote_deploy::Command::Retire,
+        _ => return Box::pin(execute_command(verb, args)).await,
+    };
+    Box::pin(remote_deploy::execute(args, deployment)).await
+}
+
+async fn execute_command(
+    verb: Option<std::ffi::OsString>,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Error> {
+    let replay_mode = match verb.as_deref().and_then(std::ffi::OsStr::to_str) {
             Some("routed-call") => return routed_call::execute(args).await,
             #[cfg(unix)]
             Some("trace") => return trace_query::execute(args).await,
             #[cfg(unix)]
             Some("mirror-debug") => return mirror_debug::execute(args).await,
-            Some("deploy") => return remote_deploy::execute(args, remote_deploy::Command::Deploy).await,
-            Some("stage") => return remote_deploy::execute(args, remote_deploy::Command::Stage).await,
-            #[cfg(unix)]
-            Some("activate") => return remote_deploy::execute(args, remote_deploy::Command::Activate).await,
-            Some("retire") => return remote_deploy::execute(args, remote_deploy::Command::Retire).await,
             Some("migrate-inbox") => return migrate_inbox::execute(args).await,
             Some("inspect-inbox") => return inspect_inbox::execute(args).await,
             Some("inspect-mirror-target") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Target).await,

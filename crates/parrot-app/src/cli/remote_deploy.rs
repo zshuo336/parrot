@@ -303,7 +303,9 @@ pub(super) async fn execute(
         } else {
             None
         };
-        let operation = async {
+        // The election races a complete deployment, including its nested connection
+        // and reconciliation futures. Keep that operation out of the select frame.
+        let operation = Box::pin(async {
             #[cfg(unix)]
             let intent = if matches!(command, Command::Activate) {
                 journal
@@ -464,7 +466,7 @@ pub(super) async fn execute(
                 }
             }
             Err("remote deployment did not stabilize within its dependency passes".into())
-        };
+        });
         #[cfg(unix)]
         if let Some((mut election, epoch)) = election {
             return tokio::select! { biased;
