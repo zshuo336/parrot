@@ -85,6 +85,7 @@ pub mod macros;
 pub mod message;
 mod owned_input;
 pub mod priority;
+pub mod published_state;
 pub mod receptionist;
 mod receptionist_scope;
 #[cfg(feature = "remote")]

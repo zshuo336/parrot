@@ -303,6 +303,11 @@ pub trait ActorRef: Send + Sync + Debug {
     /// Returns a reference to the actor as a `dyn Any`
     fn as_any(&self) -> &dyn Any;
 
+    /// Optional projection explicitly published by the application for this actor instance.
+    fn published_state(&self) -> Option<crate::published_state::StateView> {
+        None
+    }
+
     /// Generation-specific lifecycle capability. Raw or unsupported references
     /// return None; engines must expose the same handle through every clone.
     fn death_watch(&self) -> Option<crate::death_watch::DeathWatch> {

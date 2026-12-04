@@ -98,6 +98,12 @@ impl WiredRef {
     }
 }
 impl ActorRef for WiredRef {
+    fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
+        if !matches!(self.access, Access::Component) || self.check().is_err() {
+            return None;
+        }
+        self.target.published_state()
+    }
     fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
         match self.access {
             Access::Connection => None,

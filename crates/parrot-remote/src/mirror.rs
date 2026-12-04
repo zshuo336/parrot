@@ -362,6 +362,11 @@ impl Drop for Encoding<'_> {
 #[derive(Clone)]
 pub struct WireMirrorHandle(Arc<Entry>);
 impl WireMirrorHandle {
+    /// Read capability supplied by this assembly's exact local shadow reference.
+    pub fn shadow_state_view(&self) -> Option<parrot_api::published_state::StateView> {
+        self.0.owners.target.as_ref()?.published_state()
+    }
+
     /// Enable operator-paced dispatch for this exact shadow generation. Its bounded
     /// queue retains copies at a breakpoint. Only intentional worker holds are
     /// excluded from the deadline of each pending copy.

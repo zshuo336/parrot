@@ -2587,6 +2587,9 @@ impl ArcActorRef {
 
 #[async_trait]
 impl ActorRef for ArcActorRef {
+    fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
+        self.0.published_state()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.0.retirement_status()
     }

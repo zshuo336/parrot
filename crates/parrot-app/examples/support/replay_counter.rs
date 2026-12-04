@@ -5,6 +5,7 @@ use parrot_api::{
     actor::{Actor, ActorState, EmptyConfig},
     address::ActorRef,
     errors::ActorError,
+    published_state::StatePublisher,
     types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -20,6 +21,7 @@ parrot_api::message::inventory::submit! {
 }
 pub struct Counter {
     value: i64,
+    published: Option<StatePublisher>,
     delay: Duration,
     journal: Option<PathBuf>,
     fail_stop: bool,
@@ -68,6 +70,11 @@ impl Actor for Counter {
                 .value
                 .checked_add(count.0)
                 .ok_or_else(|| ActorError::MessageHandlingError("counter overflow".into()))?;
+            if let Some(state) = &self.published {
+                state
+                    .publish(&self.value.to_string())
+                    .map_err(|e| ActorError::InternalError(e.into()))?;
+            }
             note(self.journal.as_deref(), &format!("value {}", self.value))?;
             Ok(Box::new(Count(self.value)) as BoxedMessage)
         })
@@ -105,11 +112,24 @@ pub(super) fn spawn(
                 "delay_ms must be in 0..=60000".into(),
             ));
         }
+        let published = match config.get("publish_state") {
+            Some(toml::Value::Boolean(true)) => Some(
+                StatePublisher::new("0").map_err(|e| ActorError::InitializationError(e.into()))?,
+            ),
+            Some(toml::Value::Boolean(false)) | None => None,
+            _ => {
+                return Err(ActorError::InitializationError(
+                    "publish_state must be a boolean".into(),
+                ))
+            }
+        };
+        let view = published.as_ref().map(StatePublisher::view);
         note(journal.as_deref(), "started")?;
         let actor = engine
             .spawn_at(
                 Counter {
                     value: 0,
+                    published,
                     delay: Duration::from_millis(delay as u64),
                     journal,
                     fail_stop: config
@@ -123,6 +143,10 @@ pub(super) fn spawn(
             )
             .await
             .map_err(|e| ActorError::InternalError(e.to_string()))?;
+        let actor = match view {
+            Some(view) => actor.with_published_state(view),
+            None => actor,
+        };
         Ok(Box::new(actor) as BoxedActorRef)
     })
 }
