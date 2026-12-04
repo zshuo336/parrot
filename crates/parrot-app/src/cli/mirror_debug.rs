@@ -125,9 +125,11 @@ impl Server {
 }
 
 pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
-    let usage = "usage: mirror-debug --socket <path> <source-path> inspect [view-id]|pause|step|resume|slow <milliseconds>";
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--socket")) {
-        return Err(usage.into());
+    let usage = "usage: mirror-debug --socket <path> <source-path> inspect [view-id]|pause|step|resume|slow <milliseconds>; or mirror-debug --config <controller.toml> --scope <target.json> inspect [view-id]";
+    match args.next().as_deref().and_then(|a| a.to_str()) {
+        Some("--config") => return inspect_remote(args).await,
+        Some("--socket") => {}
+        _ => return Err(usage.into()),
     }
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let source = args
@@ -182,5 +184,84 @@ pub(super) async fn execute(mut args: impl Iterator<Item = OsString>) -> Result<
         return Err(error.to_owned().into());
     }
     println!("{result}");
+    Ok(())
+}
+
+async fn inspect_remote(mut args: impl Iterator<Item = OsString>) -> Result<(), Error> {
+    use parrot_remote::{mirror_control::MirrorControl, RemoteActorSystem, RemoteConfig};
+    use std::{io::Read, sync::Arc};
+    let usage = "mirror-debug --config <controller.toml> --scope <target.json> inspect [view-id]";
+    let config = super::next_path(&mut args, "--config")?;
+    if args.next().as_deref().and_then(|a| a.to_str()) != Some("--scope") {
+        return Err(usage.into());
+    }
+    let scope = super::next_path(&mut args, "--scope")?;
+    if args.next().as_deref().and_then(|a| a.to_str()) != Some("inspect") {
+        return Err(usage.into());
+    }
+    let view_id = args
+        .next()
+        .map(|a| {
+            a.into_string()
+                .map_err(|_| usage)?
+                .parse()
+                .map_err(|_| usage)
+        })
+        .transpose()?;
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(scope)?
+        .take(65537)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        return Err("mirror scope exceeds 64 KiB".into());
+    }
+    let super::inspect_mirror_target::Scope { slot, target } = serde_json::from_slice(&bytes)?;
+    let settings = parrot_config::ParrotConfig::builder()
+        .load_file(config)?
+        .build()?;
+    let config = RemoteConfig::from_resolved_async(&settings, TIMEOUT).await?;
+    let node = target.address.node.clone();
+    let addr = config
+        .seeds
+        .iter()
+        .find(|a| a.node_id == node)
+        .ok_or("mirror target must be a direct configured seed")?
+        .clone();
+    let remote = RemoteActorSystem::new(
+        config.with_seeds(vec![]),
+        Arc::new(super::remote_deploy::Controller),
+    )?;
+    remote.start().await?;
+    let result = tokio::time::timeout(TIMEOUT, async {
+        remote.connect(&addr).await?;
+        remote
+            .control_mirror(
+                &node,
+                MirrorControl::ReadTargetState {
+                    session: slot,
+                    target,
+                    view_id,
+                },
+            )
+            .await
+    })
+    .await;
+    let shutdown = remote.shutdown().await;
+    let parrot_remote::mirror_control::MirrorControlReply::TargetState {
+        session,
+        target,
+        business_state,
+    } = result??
+    else {
+        return Err("unexpected target state response".into());
+    };
+    shutdown?;
+    println!(
+        "{}",
+        json!({"slot":session,"target":target,"business_state":business_state})
+    );
     Ok(())
 }

@@ -33,7 +33,7 @@ pub(super) async fn wait_file(path: &Path) {
     .unwrap_or_else(|_| panic!("missing {}", path.display()));
 }
 
-struct Ledger(PathBuf);
+struct Ledger(PathBuf, parrot_api::published_state::StatePublisher);
 impl Actor for Ledger {
     type Config = EmptyConfig;
     type Context = ThreadContext<Self>;
@@ -60,6 +60,7 @@ impl Actor for Ledger {
                 .unwrap();
             writeln!(file, "{amount}").unwrap();
             file.sync_data().unwrap();
+            self.1.publish(&amount.to_string()).unwrap();
             if amount == 41 && self.0.join("hold-after-sync").exists() {
                 fs::write(self.0.join("synced"), []).unwrap();
                 wait_file(&self.0.join("return")).await;
@@ -77,11 +78,13 @@ fn spawn_ledger(
     Box::pin(async move {
         let dir = std::env::var_os(DIR)
             .ok_or_else(|| ActorError::InitializationError("missing ledger directory".into()))?;
+        let state = parrot_api::published_state::StatePublisher::new("0").unwrap();
+        let view = state.view();
         let actor = engine
-            .spawn_at(Ledger(dir.into()), &path, None, Default::default())
+            .spawn_at(Ledger(dir.into(), state), &path, None, Default::default())
             .await
             .map_err(|e| ActorError::InitializationError(e.to_string()))?;
-        Ok(Box::new(actor) as BoxedActorRef)
+        Ok(Box::new(actor.with_published_state(view)) as BoxedActorRef)
     })
 }
 parrot_api::message::inventory::submit! {
@@ -134,24 +137,24 @@ pub(super) async fn increment(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accepted_shadow_finishes_before_target_responsibility_is_released() {
     if let Some(dir) = std::env::var_os(DIR) {
-        return ledger_node(dir.into()).await;
+        return Box::pin(ledger_node(dir.into())).await;
     }
-    exercise_slow_ledger(Journal::Fresh).await;
+    Box::pin(exercise_slow_ledger(Journal::Fresh)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_allocation_recovers_with_a_target_mailbox_receipt() {
-    exercise_slow_ledger(Journal::Allocated).await;
+    Box::pin(exercise_slow_ledger(Journal::Allocated)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn applied_legacy_mirror_waits_for_its_original_target_mailbox() {
-    exercise_slow_ledger(Journal::Applied).await;
+    Box::pin(exercise_slow_ledger(Journal::Applied)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unconfirmed_legacy_delivery_remains_owned_after_restart() {
-    exercise_slow_ledger(Journal::Unconfirmed).await;
+    Box::pin(exercise_slow_ledger(Journal::Unconfirmed)).await;
 }
 
 #[derive(PartialEq, Eq)]
@@ -170,6 +173,18 @@ pub(super) async fn start_ledger_binary(
     dir: &Path,
     binary: &Path,
 ) -> (tokio::process::Child, NodeAddr) {
+    start_ledger_with_seed(dir, binary, None).await
+}
+
+async fn start_ledger_with_seed(
+    dir: &Path,
+    binary: &Path,
+    source: Option<&NodeAddr>,
+) -> (tokio::process::Child, NodeAddr) {
+    let seeds: Vec<_> = source
+        .iter()
+        .map(|a| format!("tcp://{}@{}", a.node_id, a.addr))
+        .collect();
     fs::write(
         dir.join("target.toml"),
         format!(
@@ -178,9 +193,10 @@ pub(super) async fn start_ledger_binary(
 node_id = "{TARGET}"
 scheme = "tcp"
 bind = "127.0.0.1:0"
+seeds = {seeds:?}
 [remote.security]
 mode = "mtls"
-admin_nodes = ["operator.test", "second-node.test", "observer.test", "z-source.test"]
+admin_nodes = ["operator.test", "second-node.test", "observer.test", "z-source.test", "debug-reader.test"]
 cert_path = "{d}/{TARGET}.crt"
 key_path = "{d}/{TARGET}.key"
 ca_path = "{d}/ca.pem"
@@ -244,6 +260,106 @@ delivery_timeout_ms=2500
     .unwrap()
 }
 
+async fn inspect_ledger_cli(
+    dir: &Path,
+    address: &NodeAddr,
+    binary: &std::ffi::OsStr,
+    slot: parrot_remote::mirror_control::MirrorSessionId,
+    target: &MirrorTarget,
+    id: uuid::Uuid,
+    live: bool,
+) {
+    let scope = dir.join("debug-scope.json");
+    fs::write(
+        &scope,
+        serde_json::to_vec(&serde_json::json!({"slot":slot,"target":target})).unwrap(),
+    )
+    .unwrap();
+    for identity in ["debug-reader.test", "ordinary.test"] {
+        let config = dir.join(format!("{identity}.toml"));
+        let d = dir.display();
+        fs::write(
+            &config,
+            format!(
+                r#"
+[remote.node]
+node_id = "{identity}"
+scheme = "tcp"
+bind = "127.0.0.1:0"
+seeds = ["tcp://{TARGET}@{}"]
+[remote.security]
+mode = "mtls"
+cert_path = "{d}/{identity}.crt"
+key_path = "{d}/{identity}.key"
+ca_path = "{d}/ca.pem"
+"#,
+                address.addr
+            ),
+        )
+        .unwrap();
+        let output = tokio::process::Command::new(binary)
+            .arg("mirror-debug")
+            .arg("--config")
+            .arg(&config)
+            .arg("--scope")
+            .arg(&scope)
+            .arg("inspect")
+            .arg(id.to_string())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if identity == "ordinary.test" {
+            assert!(
+                !output.status.success(),
+                "ordinary client read business state"
+            );
+            assert!(
+                stderr.contains("authorized")
+                    || stderr.contains("Forbidden")
+                    || stderr.contains("0x0403"),
+                "{stderr}"
+            );
+        } else if live {
+            assert!(output.status.success(), "{stderr}");
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(reply["business_state"]["value"], "37");
+            assert_eq!(reply["business_state"]["view_id"], id.to_string());
+            eprintln!(
+                "remote CLI {}",
+                String::from_utf8_lossy(&output.stdout).trim()
+            );
+        } else {
+            assert!(!output.status.success());
+            assert!(stderr.contains("binding is unavailable"), "{stderr}");
+        }
+    }
+    if let Some(exchange) = std::env::var_os("PARROT_MIRROR_OPERATOR_EXCHANGE") {
+        let exchange = PathBuf::from(exchange);
+        let phase = if live { "live" } else { "retired" };
+        if live {
+            for name in [
+                "debug-reader.test.crt",
+                "debug-reader.test.key",
+                "debug-scope.json",
+            ] {
+                fs::copy(dir.join(name), exchange.join(name)).unwrap();
+            }
+            fs::write(
+                exchange.join("inspection.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "port":address.addr.port(), "node":address.node_id, "view_id":id
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        fs::write(exchange.join(phase), []).unwrap();
+        wait_file(&exchange.join(format!("{phase}-checked"))).await;
+    }
+}
+
 async fn exercise_slow_ledger(journal_format: Journal) {
     let applied_legacy = matches!(journal_format, Journal::Applied | Journal::Unconfirmed);
     let temp = Temp::new();
@@ -257,8 +373,22 @@ async fn exercise_slow_ledger(journal_format: Journal) {
         Arc::new(Empty),
     )
     .unwrap();
-    let (mut target_proc, target_addr) = start_ledger_node(dir).await;
-    let (mut source_proc, source_addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
+    let external = if journal_format == Journal::Fresh
+        && std::env::var_os("PARROT_NATIVE_PEER_EXCHANGE").is_some()
+    {
+        Some(external_peer(&temp, SOURCE).await)
+    } else {
+        None
+    };
+    let (mut target_proc, target_addr) =
+        start_ledger_with_seed(dir, &std::env::current_exe().unwrap(), external.as_ref()).await;
+    let (mut source_proc, source_addr) = match external {
+        Some(addr) => (None, addr),
+        None => {
+            let (child, addr) = start_node(&temp, SOURCE, "tcp", Some(&target_addr)).await;
+            (Some(child), addr)
+        }
+    };
     let client = RemoteActorSystem::new(
         RemoteConfig::tcp("operator.test", None).with_mtls(operator, []),
         Arc::new(Empty),
@@ -351,7 +481,7 @@ async fn exercise_slow_ledger(journal_format: Journal) {
     };
     let inspect = MirrorControl::InspectTarget {
         session: slot,
-        target: binding,
+        target: binding.clone(),
     };
     if !applied_legacy {
         assert!(matches!(
@@ -366,6 +496,43 @@ async fn exercise_slow_ledger(journal_format: Journal) {
     assert_eq!(increment(&client, SOURCE, "reader", 41).await, 78);
     wait_file(&dir.join("handling")).await;
     assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "37\n");
+    let read = |id| MirrorControl::ReadTargetState {
+        session: slot,
+        target: binding.clone(),
+        view_id: id,
+    };
+    let mut view_id = None;
+    if journal_format == Journal::Fresh {
+        let reply = observer.control_mirror(TARGET, read(None)).await.unwrap();
+        let MirrorControlReply::TargetState {
+            business_state: Some(value),
+            ..
+        } = reply
+        else {
+            panic!("missing target projection: {reply:?}");
+        };
+        assert_eq!(value.value, "37");
+        view_id = Some(value.view_id);
+        if let Some(binary) = std::env::var_os("PARROT_TEST_APP_BINARY") {
+            issue("debug-reader.test");
+            issue("ordinary.test");
+            inspect_ledger_cli(
+                dir,
+                &target_addr,
+                &binary,
+                slot,
+                &binding,
+                value.view_id,
+                true,
+            )
+            .await;
+        }
+        assert!(observer
+            .control_mirror(TARGET, read(Some(uuid::Uuid::nil())))
+            .await
+            .is_err());
+        eprintln!("committed shadow=37; second primary reply=78; stale view refused");
+    }
     let mut removed = manifest.clone();
     removed.mirrors.clear();
     controller.submit(removed).unwrap();
@@ -402,7 +569,7 @@ async fn exercise_slow_ledger(journal_format: Journal) {
             MirrorIntentPhase::Closing
         );
         assert_eq!(increment(&client, TARGET, "neighbor", 7).await, 7);
-        stop_node(&mut source_proc, "unconfirmed legacy source").await;
+        stop_node(source_proc.as_mut().unwrap(), "unconfirmed legacy source").await;
         fs::write(dir.join("finish"), []).unwrap();
         assert!(tokio::time::timeout(LIMIT, target_proc.wait())
             .await
@@ -465,7 +632,19 @@ async fn exercise_slow_ledger(journal_format: Journal) {
         "retirement completed before the shadow handler's write"
     );
     assert_eq!(increment(&client, TARGET, "neighbor", 7).await, 7);
-    stop_node(&mut source_proc, "retired source").await;
+    if let Some(source) = &mut source_proc {
+        stop_node(source, "retired source").await;
+    }
+    if let Some(id) = view_id {
+        let error = observer
+            .control_mirror(TARGET, read(Some(id)))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("binding is unavailable"),
+            "{error}"
+        );
+    }
     {
         let retry = recovered.reconcile_once(&state, &client);
         tokio::pin!(retry);
@@ -478,6 +657,20 @@ async fn exercise_slow_ledger(journal_format: Journal) {
     assert!(recovered.responsibilities().is_empty());
     assert_eq!(fs::read_to_string(dir.join("ledger")).unwrap(), "37\n41\n");
     assert_eq!(increment(&client, TARGET, "ledger", 53).await, 53);
+    if let Some(id) = view_id {
+        let error = observer
+            .control_mirror(TARGET, read(Some(id)))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("binding is unavailable"),
+            "{error}"
+        );
+        if let Some(binary) = std::env::var_os("PARROT_TEST_APP_BINARY") {
+            inspect_ledger_cli(dir, &target_addr, &binary, slot, &binding, id, false).await;
+        }
+        eprintln!("retired slot refused while the original actor committed 53");
+    }
     fs::write(dir.join("finish"), []).unwrap();
     assert!(tokio::time::timeout(LIMIT, target_proc.wait())
         .await

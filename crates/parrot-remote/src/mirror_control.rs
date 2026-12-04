@@ -99,12 +99,38 @@ pub enum MirrorControl {
         owner: String,
         policies: Vec<MirrorPolicySpec>,
     },
+    /// Read only the state projection captured by an active target binding.
+    ReadTargetState {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+        view_id: Option<uuid::Uuid>,
+    },
 }
 impl MirrorControl {
     /// Reject a reply for another operation or generation. Transport callback
     /// correlation alone cannot prove that a policy revision was applied.
     pub(crate) fn accepts(&self, reply: &MirrorControlReply) -> bool {
         match (self, reply) {
+            (
+                Self::ReadTargetState {
+                    session,
+                    target,
+                    view_id,
+                },
+                MirrorControlReply::TargetState {
+                    session: actual,
+                    target: bound,
+                    business_state,
+                },
+            ) => {
+                session == actual
+                    && target == bound
+                    && business_state.as_ref().is_none_or(|v| {
+                        v.value.len() <= parrot_api::published_state::StatePublisher::MAX_BYTES
+                    })
+                    && view_id
+                        .is_none_or(|id| business_state.as_ref().is_some_and(|v| v.view_id == id))
+            }
             (
                 Self::ConfirmLegacyAdmissions { session, .. },
                 MirrorControlReply::LegacyAdmissions {
@@ -209,6 +235,9 @@ impl MirrorControl {
             }
             Self::BindTarget { session, target }
             | Self::RetireTarget { session, target }
+            | Self::ReadTargetState {
+                session, target, ..
+            }
             | Self::InspectTarget { session, target } => {
                 if session.sequence == 0 {
                     return Err("invalid mirror target slot".into());
@@ -271,6 +300,17 @@ pub enum MirrorControlReply {
         session: MirrorSessionId,
         applied: bool,
     },
+    TargetState {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+        business_state: Option<PublishedValue>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedValue {
+    pub view_id: uuid::Uuid,
+    pub value: String,
 }
 impl MirrorControlReply {
     pub fn session(&self) -> MirrorSessionId {
@@ -279,6 +319,7 @@ impl MirrorControlReply {
             | Self::Retired { session }
             | Self::Candidate { session }
             | Self::BoundTarget { session, .. }
+            | Self::TargetState { session, .. }
             | Self::LegacyAdmissions { session, .. } => *session,
         }
     }
@@ -506,6 +547,7 @@ impl MirrorControlStore {
                 MirrorControl::TargetCandidate
                 | MirrorControl::BindTarget { .. }
                 | MirrorControl::InspectTarget { .. }
+                | MirrorControl::ReadTargetState { .. }
                 | MirrorControl::RetireTarget { .. } => {
                     return Err("target operation requires target ingress".into())
                 }

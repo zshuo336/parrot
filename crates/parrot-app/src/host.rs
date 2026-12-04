@@ -722,6 +722,9 @@ pub fn shared_actor_ref(actor: Arc<dyn parrot_api::address::ActorRef>) -> BoxedA
 
 #[async_trait::async_trait]
 impl parrot_api::address::ActorRef for ArcActorRef {
+    fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
+        self.0.published_state()
+    }
     fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
         self.0.business_drain()
     }

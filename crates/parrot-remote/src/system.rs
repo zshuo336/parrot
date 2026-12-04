@@ -2399,6 +2399,17 @@ impl RemoteActorSystem {
         let peer;
         let destination = if matches!(
             command,
+            crate::mirror_control::MirrorControl::ReadTargetState { .. }
+        ) {
+            peer = self.direct_peer(node)?;
+            if !peer.sender.mirror_state {
+                return Err(RemoteError::Transport(
+                    "peer lacks negotiated mirror state inspection".into(),
+                ));
+            }
+            AdminTarget::Pinned(&peer)
+        } else if matches!(
+            command,
             crate::mirror_control::MirrorControl::ConfirmLegacyAdmissions { .. }
         ) {
             // This command can operate on path projections in trusted memory
@@ -2890,6 +2901,10 @@ impl crate::ingress::SysEventHook for AdminHook {
                             command,
                             crate::mirror_control::MirrorControl::ConfirmLegacyAdmissions { .. }
                         ) && !back.legacy_mirror_confirmation)
+                        || (matches!(
+                            command,
+                            crate::mirror_control::MirrorControl::ReadTargetState { .. }
+                        ) && !back.mirror_state)
                     {
                         Err("mirror control capability was not negotiated".into())
                     } else if let Some(system) = self.system.upgrade() {

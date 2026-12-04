@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -38,9 +39,59 @@ def until_ready(check, process):
         time.sleep(0.15)
 
 
+def verify_native_inspector(args, root, inside, ssh, test):
+    def wait_for(name):
+        until_ready(lambda: subprocess.run(inside("test", "-f", "/exchange/" + name)).returncode == 0, test)
+
+    wait_for("live")
+    inspection = json.loads(run(inside("cat", "/exchange/inspection.json")))
+    for name in ("debug-reader.test.crt", "debug-reader.test.key", "debug-scope.json"):
+        (root / name).write_bytes(run(inside("cat", "/exchange/" + name)))
+    (root / "debug-reader.test.key").chmod(0o600)
+    for _ in range(5):
+        with socket.socket() as candidate:
+            candidate.bind(("127.0.0.1", 0))
+            port = candidate.getsockname()[1]
+        route = f"127.0.0.1:{port}:127.0.0.1:{int(inspection['port'])}"
+        if subprocess.run([*ssh, "-O", "forward", "-L", route, "--", args.host]).returncode == 0:
+            break
+    else:
+        raise RuntimeError("could not forward the target's inspection port")
+    scope = json.loads((root / "debug-scope.json").read_bytes())
+    require(inspection["node"] == scope["target"]["address"]["node"] == "wasm-node.test", "wrong target")
+    config = root / "operator.toml"
+    config.write_text(f'''[remote.node]
+node_id = "debug-reader.test"
+scheme = "tcp"
+bind = "127.0.0.1:0"
+seeds = ["tcp://wasm-node.test@127.0.0.1:{port}"]
+[remote.security]
+mode = "mtls"
+cert_path = "debug-reader.test.crt"
+key_path = "debug-reader.test.key"
+ca_path = "ca.pem"
+''')
+    command = [str(args.local_cli.resolve()), "mirror-debug", "--config", str(config), "--scope",
+               str(root / "debug-scope.json"), "inspect", inspection["view_id"]]
+    live = subprocess.run(command, cwd=root, capture_output=True, check=True, timeout=15)
+    reply = json.loads(live.stdout)
+    require(reply["business_state"] == {"view_id": inspection["view_id"], "value": "37"}
+            and reply["slot"] == scope["slot"] and reply["target"] == scope["target"], reply)
+    run(inside("touch", "/exchange/live-checked"))
+    wait_for("retired")
+    retired = subprocess.run(command, cwd=root, capture_output=True, timeout=15)
+    require(retired.returncode != 0 and b"binding is unavailable" in retired.stderr, retired.stderr)
+    run(inside("touch", "/exchange/retired-checked"))
+    return dict(inspection=reply, retired=retired.stderr.decode().strip(),
+                local_cli_sha256=hashlib.sha256(args.local_cli.read_bytes()).hexdigest())
+
+
 def exercise(args, root):
+    if args.scenario == "mirror-state":
+        require(args.local_cli and args.local_cli.is_file(), "mirror-state requires --local-cli")
     retirement = args.scenario != "switch"
-    test_name = {"retirement": RETIRE_TEST, "typed-retirement": TYPED_RETIRE_TEST, "switch": SWITCH_TEST}[args.scenario]
+    test_name = {"retirement": RETIRE_TEST, "typed-retirement": TYPED_RETIRE_TEST, "switch": SWITCH_TEST,
+                 "mirror-state": "mirror_ledger::accepted_shadow_finishes_before_target_responsibility_is_released"}[args.scenario]
     node = "second-node.test" if retirement else "wasm-node.test"
     ssh = ["ssh", "-T", "-S", str(root / "mux"), "-o", "BatchMode=yes", "-p", str(args.port)]
     if args.identity:
@@ -63,16 +114,18 @@ def exercise(args, root):
                    "-v", f"{args.source}:/workspace:ro", "-v", f"{args.build}:/build:ro",
                    "--entrypoint", "sleep", args.image, "300"))
         stack.callback(run, remote("docker", "rm", "-f", container))
-        fixture = "/build/release/deps/" + args.fixture
-        cli = "/build/release/parrot-app"
+        binaries = "/build/" + args.profile
+        fixture = binaries + "/deps/" + args.fixture
+        cli = binaries + "/parrot-app"
         report = dict(local=platform.system() + " " + platform.machine(),
                       remote=run(remote("uname", "-snm")).decode().strip(),
                       local_node=hashlib.sha256(args.local_node.read_bytes()).hexdigest(),
-                      linux_binaries=run(inside("sha256sum", fixture, cli, "/build/release/parrot-node")).decode().splitlines())
+                      linux_binaries=run(inside("sha256sum", fixture, cli, binaries + "/parrot-node")).decode().splitlines())
         log = stack.enter_context(tempfile.TemporaryFile())
         test = subprocess.Popen(inside("env", "PARROT_NATIVE_PEER_EXCHANGE=/exchange",
+                                       *(["PARROT_MIRROR_OPERATOR_EXCHANGE=/exchange"] if args.scenario == "mirror-state" else []),
                                        "PARROT_TEST_APP_BINARY=" + cli, fixture, test_name,
-                                       "--ignored", "--exact", "--nocapture"), stdout=log, stderr=log)
+                                       *(["--ignored"] if args.scenario != "mirror-state" else []), "--exact", "--nocapture"), stdout=log, stderr=log)
         stack.callback(terminate, test)
         try:
             def remote_ready():
@@ -103,6 +156,8 @@ def exercise(args, root):
             require(0 < forwarded < 65536, "invalid allocated port")
             run(inside("sh", "-ec", "cat >/exchange/port.tmp && mv /exchange/port.tmp /exchange/port"),
                 str(forwarded).encode())
+            if args.scenario == "mirror-state":
+                report.update(verify_native_inspector(args, root, inside, ssh, test))
             require(test.wait(timeout=120) == 0, "Linux test failed")
             require(native.poll() is None, "native target exited during test")
             native.terminate()
@@ -112,6 +167,8 @@ def exercise(args, root):
             output = log.read()
             sys.stderr.buffer.write(output)
         markers = {
+            "mirror-state": [b"remote CLI ", b"committed shadow=37; second primary reply=78; stale view refused",
+                             b"retired slot refused while the original actor committed 53"],
             "switch": [b"conflicting rollback refused",
                        b"native increment=41; unaffected counter=17; rollback up=8; native resume=41; replaced candidate refused"],
             "retirement": [b"three roots on two hosts remained sealed after drain timeout",
@@ -130,10 +187,12 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--identity")
     parser.add_argument("--local-node", required=True, type=Path)
+    parser.add_argument("--local-cli", type=Path)
     parser.add_argument("--source", required=True)
     parser.add_argument("--build", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--fixture", required=True)
-    parser.add_argument("--scenario", choices=("switch", "retirement", "typed-retirement"), default="switch")
+    parser.add_argument("--scenario", choices=("switch", "retirement", "typed-retirement", "mirror-state"), default="switch")
+    parser.add_argument("--profile", choices=("debug", "release"), default="release")
     with tempfile.TemporaryDirectory(prefix="parrot-release-", dir="/tmp") as directory:
         print(json.dumps(exercise(parser.parse_args(), Path(directory)), indent=2))

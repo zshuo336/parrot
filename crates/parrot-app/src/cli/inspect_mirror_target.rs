@@ -107,9 +107,9 @@ pub(super) async fn archive(args: impl Iterator<Item = OsString>, mode: Mode) ->
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scope {
-    slot: MirrorSessionId,
-    target: MirrorTarget,
+pub(super) struct Scope {
+    pub(super) slot: MirrorSessionId,
+    pub(super) target: MirrorTarget,
 }
 
 fn reconcile(

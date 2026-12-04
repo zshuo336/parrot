@@ -38,6 +38,17 @@ impl HostedLookup {
 
 #[async_trait::async_trait]
 impl LocalLookup for HostedLookup {
+    fn mirror_state_view(
+        &self,
+        address: &parrot_remote::component_instance::ComponentAddress,
+    ) -> Option<parrot_api::published_state::StateView> {
+        crate::executor_v2::NodeComponentExecutor::node_instance(
+            &address.component,
+            address.generation,
+            &address.path,
+        )?
+        .published_state()
+    }
     fn mirror_path_mailbox_receipt(
         &self,
         path: &str,

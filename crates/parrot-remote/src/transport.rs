@@ -60,6 +60,7 @@ pub struct FrameSender {
     pub(crate) component_receipts: bool,
     pub(crate) instance_shadow: bool,
     pub(crate) legacy_mirror_confirmation: bool,
+    pub(crate) mirror_state: bool,
     pub(crate) path_shadow_drain: bool,
     pub(crate) path_mailbox_id: bool,
     pub(crate) path_target_journal: bool,
@@ -136,6 +137,7 @@ impl FrameSender {
             component_receipts: false,
             instance_shadow: false,
             legacy_mirror_confirmation: false,
+            mirror_state: false,
             path_shadow_drain: false,
             path_mailbox_id: false,
             path_target_journal: false,
@@ -965,6 +967,7 @@ where
                 if mtls && owner.is_some() {
                     crate::handshake::offer_component_receipts(&mut body);
                     crate::handshake::offer_instance_shadow(&mut body);
+                    crate::handshake::offer_mirror_state(&mut body);
                 }
                 if path_receipts {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
@@ -1100,6 +1103,9 @@ where
                 if extensions.instance_shadow && mtls && owner.is_some() {
                     crate::handshake::offer_instance_shadow(&mut body);
                 }
+                if extensions.mirror_state && mtls && owner.is_some() {
+                    crate::handshake::offer_mirror_state(&mut body);
+                }
                 if extensions.legacy_mirror_confirmation && path_receipts {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
                 }
@@ -1165,6 +1171,7 @@ where
             local_window.zip(extensions.tell_window),
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
+            extensions.mirror_state && mtls && owner.is_some(),
             extensions.legacy_mirror_confirmation && path_receipts,
             extensions.path_shadow_drain && path_receipts,
             extensions.path_shadow_drain && extensions.path_mailbox_id && path_receipts,
@@ -1182,6 +1189,7 @@ where
         tell_window,
         component_receipts,
         instance_shadow,
+        mirror_state,
         legacy_mirror_confirmation,
         path_shadow_drain,
         path_mailbox_id,
@@ -1243,6 +1251,7 @@ where
         tell_window.map(|(local, peer)| Arc::new(tell_window::Window::new(local, peer)));
     back_sender.component_receipts = component_receipts;
     back_sender.instance_shadow = instance_shadow;
+    back_sender.mirror_state = mirror_state;
     back_sender.legacy_mirror_confirmation = legacy_mirror_confirmation;
     back_sender.path_shadow_drain = path_shadow_drain;
     back_sender.path_mailbox_id = path_mailbox_id;

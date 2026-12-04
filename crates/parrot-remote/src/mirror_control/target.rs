@@ -64,6 +64,7 @@ struct Binding {
     closing: bool,
     admissions: Arc<Semaphore>,
     mailbox: MailboxReceipt,
+    view: Result<Option<parrot_api::published_state::StateView>, &'static str>,
 }
 
 #[derive(Default)]
@@ -90,6 +91,42 @@ impl Default for Targets {
 }
 
 impl Targets {
+    pub fn read_state(
+        &self,
+        session: MirrorSessionId,
+        target: MirrorTarget,
+        expected: Option<uuid::Uuid>,
+    ) -> Result<Reply, String> {
+        let state = self.state.lock().unwrap();
+        let binding = self
+            .open_binding(&state, session)
+            .filter(|binding| binding.target == target)
+            .ok_or("mirror target binding is unavailable")?;
+        let view = binding
+            .view
+            .as_ref()
+            .map_err(|reason| reason.to_string())?
+            .as_ref();
+        if expected.is_some() && view.map(|v| v.id()) != expected {
+            return Err("shadow state view no longer matches".into());
+        }
+        let business_state = match view {
+            Some(v) => Some(super::PublishedValue {
+                view_id: v.id(),
+                value: v
+                    .read()
+                    .ok_or("shadow state publisher retired")?
+                    .to_string(),
+            }),
+            None => None,
+        };
+        Ok(Reply::TargetState {
+            session,
+            target,
+            business_state,
+        })
+    }
+
     pub fn inspect(&self, session: MirrorSessionId, target: MirrorTarget) -> Result<Reply, String> {
         if session.incarnation != self.incarnation
             && self.journal.as_ref().is_some_and(|log| {
@@ -182,6 +219,9 @@ impl Targets {
             .map_err(|_| "target mailbox capture panicked")?
             .ok_or("exact target mailbox receipt unavailable")?;
         let mailbox = share_mailbox(mailbox);
+        let view = Cleanup::default()
+            .call(|| local.mirror_state_view(&target.address))
+            .map_err(|_| "shadow state capability lookup panicked");
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = validate(&state)? {
             return Ok(existing);
@@ -193,6 +233,7 @@ impl Targets {
                 closing: false,
                 admissions: Arc::new(Semaphore::new(PERMITS as usize)),
                 mailbox,
+                view,
             },
         );
         state.issued = session.sequence;

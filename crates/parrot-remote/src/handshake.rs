@@ -36,6 +36,7 @@ pub mod tlv_tag {
     pub const PATH_SHADOW_DRAIN: u8 = 18;
     pub const PATH_MAILBOX_ID: u8 = 19;
     pub const PATH_TARGET_JOURNAL: u8 = 20;
+    pub const MIRROR_STATE: u8 = 21;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -322,7 +323,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::PATH_TARGET_JOURNAL as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::MIRROR_STATE as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -388,6 +389,9 @@ pub(crate) fn offer_component_receipts(buf: &mut BytesMut) {
 pub(crate) fn offer_instance_shadow(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::INSTANCE_SHADOW, 1, 0, 1]);
 }
+pub(crate) fn offer_mirror_state(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::MIRROR_STATE, 1, 0, 1]);
+}
 
 pub(crate) fn offer_legacy_mirror_confirmation(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::LEGACY_MIRROR_CONFIRMATION, 1, 0, 1]);
@@ -405,6 +409,7 @@ pub(crate) fn offer_path_target_journal(buf: &mut BytesMut) {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Extensions {
+    pub mirror_state: bool,
     pub tell_window: Option<crate::transport::tell_window::Limits>,
     pub legacy_mirror_confirmation: bool,
     pub path_shadow_drain: bool,
@@ -421,6 +426,7 @@ pub(crate) struct Extensions {
 impl Extensions {
     fn decode(tlvs: &TlvFields<'_>, common: &HandshakeBody) -> Result<Self, HandshakeError> {
         Ok(Self {
+            mirror_state: version_one(tlvs, tlv_tag::MIRROR_STATE)?,
             tell_window: decode_tell_window(tlvs)?,
             component_receipts: version_one(tlvs, tlv_tag::COMPONENT_RECEIPTS)?,
             instance_shadow: version_one(tlvs, tlv_tag::INSTANCE_SHADOW)?,
@@ -786,6 +792,33 @@ mod tests {
             HandshakeBody::decode_tlv(&body),
             Err(HandshakeError::DuplicateTag(tlv_tag::DIRECTORY_REPLICAS))
         );
+    }
+
+    #[test]
+    fn mirror_state_requires_its_own_versioned_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |b: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(b).map(|(_, e)| e.mirror_state)
+                } else {
+                    HandshakeBody::decode_extensions(b).map(|(_, e)| e.mirror_state)
+                }
+            };
+            offer_instance_shadow(&mut body);
+            assert_eq!(decode(&body), Ok(false));
+            offer_mirror_state(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            offer_mirror_state(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::MIRROR_STATE))
+            );
+        }
     }
 
     #[test]

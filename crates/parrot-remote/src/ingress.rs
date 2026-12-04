@@ -97,6 +97,13 @@ pub trait LocalLookup: Send + Sync + 'static {
     ) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
         None
     }
+    /// Optional application projection for this exact deployment generation.
+    fn mirror_state_view(
+        &self,
+        _address: &crate::component_instance::ComponentAddress,
+    ) -> Option<parrot_api::published_state::StateView> {
+        None
+    }
     async fn lookup_wire_target(
         &self,
         component: &str,
@@ -1815,6 +1822,11 @@ impl Ingress {
             MirrorControl::InspectTarget { session, target } => {
                 self.mirror_targets.inspect(session, target)
             }
+            MirrorControl::ReadTargetState {
+                session,
+                target,
+                view_id,
+            } => self.mirror_targets.read_state(session, target, view_id),
             MirrorControl::BindTarget { session, target } => {
                 if !self
                     .relay

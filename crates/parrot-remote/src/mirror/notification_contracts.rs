@@ -360,6 +360,7 @@ fn detached(registry: &WireMirrorRegistry) -> (WireMirrorHandle, mpsc::Receiver<
     let (done, closed) = watch::channel(false);
     let entry = Arc::new(Entry {
         owners: Default::default(),
+        playback: Default::default(),
         source_session: None,
         instance: None,
         path_mailboxes: Default::default(),
