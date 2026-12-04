@@ -282,7 +282,7 @@ test-jvm-delivery: build-jvm ## JVM outbound mTLS completion, cancellation and t
 .PHONY: test-jvm-causal
 test-jvm-causal: build-jvm ## Production Rust sender, JVM handler spans, panic recovery and process retirement
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/classes):$$(cat $(JVM_DIR)/target/cp.txt)" \
-	$(CARGO) test --locked -p parrot-remote --test jvm_causal_context -- --ignored --exact rust_sender_observes_actual_jvm_handler_children_and_retirement --nocapture
+	$(CARGO) test --locked -p parrot-remote --test jvm_causal_context -- --ignored --nocapture
 
 build-python: ## Python 语法预热（compileall；依赖见 pyproject.toml）
 	cd $(PY_DIR) && python3 -m compileall -q parrot_protocol tests
