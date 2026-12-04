@@ -60,7 +60,8 @@ def main():
         shutil.copy2(path, source / path.name)
     controllers = [Path(__file__).resolve(), erlang / 'trace_test_deps.py', ROOT / 'apps/test_support/owned_process.py']
     if args.rust:
-        controllers += [ROOT / 'crates/parrot-remote/tests/erlang_causal_context.rs', ROOT / 'Cargo.lock']
+        controllers += [ROOT / 'crates/parrot-remote/tests/erlang_causal_context.rs',
+                        ROOT / 'crates/parrot-remote/tests/erlang_causal_context/in_flight.rs', ROOT / 'Cargo.lock']
     for path in controllers:
         shutil.copy2(path, source / path.name)
     sources = {str(path.relative_to(ROOT)): sha(path) for path in [*files, *controllers]}
@@ -101,8 +102,12 @@ def main():
             command = ['cargo', 'test', '--locked', '-p', 'parrot-remote', '--test', 'erlang_causal_context']
             if profile == 'release':
                 command.append('--release')
-            stage('rust-erlang-' + profile, command + ['--', '--ignored', '--exact',
-                  'rust_sender_observes_actual_erlang_handlers_and_guest_retirement', '--nocapture'], env, timeout=900)
+            for label, test in [
+                ('rust-erlang-', 'rust_sender_observes_actual_erlang_handlers_and_guest_retirement'),
+                ('rust-in-flight-', 'in_flight::accepted_ask_survives_caller_disconnect_and_records_receiver_exit'),
+            ]:
+                stage(label + profile, command + ['--', '--ignored', '--exact', test, '--nocapture'],
+                      env, marker='test ' + test + ' ... ok', timeout=900)
         stage('rust-clippy', ['cargo', 'clippy', '--locked', '-p', 'parrot-remote', '--test',
               'erlang_causal_context', '--', '-D', 'warnings'], env, timeout=900)
     if any(sha(ROOT / name) != digest for name, digest in sources.items()):
