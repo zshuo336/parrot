@@ -288,6 +288,9 @@ class Benchmark:
         start = rt.now_ns()
         hs = scope.create_many(n, num_cpus=0)
         spawn = elapsed(start)
+        identities = {h.identity for h in hs}
+        equal(len(identities), n)
+        rt.require(all(rt.alive(identity) for identity in identities), "herd worker exited before echo")
         equal(
             rt.all_results([h.actor.echo.remote(i) for i, h in enumerate(hs)]),
             list(range(n)),
@@ -296,13 +299,14 @@ class Benchmark:
         for i, h in enumerate(hs):
             snapshot(h.actor, 1, i)
         self.retire(scope)
+        rt.require(not any(rt.alive(identity) for identity in identities), "herd worker survived retirement")
         self.record(
             "herd-150-actors",
             n,
             wall,
             [],
             True,
-            f"all {n} actor processes validated; ready-spawn seconds={spawn:.6f}; wall includes echoes",
+            f"distinct workers={len(identities)} retired={n}; ready-spawn seconds={spawn:.6f}; wall includes echoes",
         )
 
     def longrun(self, scope):
