@@ -231,7 +231,7 @@ retire_remote(E) ->
 kill_entries(Entries) ->
     Local=[R || P <- lists:usort(lists:append([owned_pids(E) || E <- maps:values(Entries)])),
           R <- [kill_wait(P)],R=/=ok],
-    Local++lists:append([retire_remote(E) || E <- maps:values(Entries)]).
+    Local++[R || E <- maps:values(Entries),R <- retire_remote(E),R=/=aborted].
 
 cleanup_pending(Results) -> lists:any(fun({retired_with_error,_}) -> false; (_) -> true end,Results).
 
@@ -286,7 +286,9 @@ retire_row(N,V,Paths,{owned,M,Es},Selected,Mode,Deadline) ->
             [] ->
                 Retired=retire_pid(maps:get(pid,Entry),Mode,Deadline),
                 Worker=kill_wait(maps:get(worker,Entry)),
-                {Retired,[R || R <- [Retired,Worker],is_tuple(R)]++retire_remote(Entry)};
+                Remote=retire_remote(Entry),
+                Outcome=case lists:member(aborted,Remote) of true -> aborted; false -> Retired end,
+                {Outcome,[R || R <- [Retired,Worker|Remote],is_tuple(R)]};
             _ -> {aborted,kill_entries(#{P=>Entry})}
         end,
         Lost=lists:usort(maps:get(retirement_errors,Entry,[])++[R || {retired_with_error,R} <- Problems]),

@@ -1,6 +1,6 @@
 -module(test_causal).
 -export([run/0,run_disabled/0,run_sampling/1,run_backpressure/0,run_capacity/1,run_batch_modes/0]).
--export([guest_final_export/0]).
+-export([guest_final_export/0,guest_crash_after_reply/0]).
 
 parent(N) -> <<1,N:128,(N+1):64>>.
 reject(Fun) ->
@@ -506,6 +506,68 @@ guest_identity(S,Path,N) ->
     {16#11,N,_,<<1,N:128,Child:64>>}=read(S),
     true=Child=/=0 andalso Child=/=N+1,
     {N,Child,N+1}.
+
+guest_crash_after_reply() ->
+    Ledger=os:getenv("PARROT_CAUSAL_CRASH_LEDGER"),
+    ok=file:write_file(Ledger,<<>>,[exclusive]),
+    guest_crash_after_reply(Ledger,drain,90),
+    guest_crash_after_reply(Ledger,stop,92),
+    guest_crash_after_reply(Ledger,drain_during_exit,94),
+    io:format("GUEST-CRASH-AFTER-REPLY-PASS~n"),ok.
+
+guest_crash_after_reply(Ledger,Mode,N) ->
+    {ok,Before}=file:read_file(Ledger),
+    Artifact=list_to_binary(os:getenv("PARROT_CAUSAL_ARTIFACT")),
+    {ok,L}=gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{packet,4},{active,false}]),
+    {ok,Collector}=inet:port(L),
+    try gateway(fun parrot_gw:service/3,fun(Port,_) ->
+        {deployed,[Path]}=parrot_gw:admin_deploy({<<"guest">>,<<"1">>,
+            {beam,<<"causal_fixture">>,<<"file://",Artifact/binary>>},singleton,<<"batch",Collector:16,1000:16>>}),
+        [{_,_,_,{owned,{isolated,Host},Entries}}]=ets:lookup(parrot_admin_components,<<"guest">>),
+        #{pid:=Gate}=maps:get(Path,Entries),
+        #{peer:=Peer,dir:=Dir,os_pid:=Pid}=parrot_beam_host:describe(Host),
+        S=connect(Port,true),
+        try
+            First=guest_commit(S,Path,N),
+            ok=peer:call(Peer,otel_tracer_provider,force_flush,[]),
+            {Batch,[{N,Span,Parent}]}=receive_batch(L),
+            <<1,N:128,Span:64>>=First,Parent=N+1,
+            acknowledge(Batch,<<"ack">>),
+            Last=guest_commit(S,Path,N+1),
+            Expected= <<Before/binary,First/binary,Last/binary>>,
+            {ok,Expected}=file:read_file(Ledger),
+            {error,timeout}=gen_tcp:accept(L,50),
+            case Mode of drain_during_exit -> ok=sys:suspend(Host); _ -> ok end,
+            peer:cast(Peer,erlang,halt,[17]),
+            until(fun() -> not is_process_alive(Peer) andalso not os_pid_alive(list_to_binary(Pid)) end),
+            Reply=case Mode of
+                drain_during_exit ->
+                    Self=self(),
+                    Drainer=spawn_link(fun() -> Self ! {self(),parrot_gw:admin_drain(Path,3000)} end),
+                    try until(fun() -> not is_process_alive(Gate) end)
+                    after ok=sys:resume(Host) end,
+                    receive {Drainer,Result} -> Result after 10000 -> error(drain_timeout) end;
+                _ ->
+                    until(fun() -> not is_process_alive(Host) andalso not is_process_alive(Gate) end),
+                    {status_reply,[{Path,<<"failed">>,_}]}=parrot_gw:admin_status(Path),
+                    case Mode of drain -> parrot_gw:admin_drain(Path,3000); stop -> parrot_gw:admin_stop(Path) end
+            end,
+            io:format("GUEST_CRASH mode=~p commits=~p confirmed=~p management=~p~n",[Mode,[First,Last],First,Reply]),
+            case Mode of stop -> stopped=Reply; _ -> {drained_reply,0,1}=Reply end,
+            until(fun() -> not is_process_alive(Host) andalso not filelib:is_dir(Dir)
+                           andalso ets:info(parrot_beam_hosts,size)=:=0 end),
+            []=ets:lookup(parrot_admin_components,<<"guest">>),
+            {failed,_,<<"component not found">>}=parrot_gw:admin_stop(Path),
+            {ok,Expected}=file:read_file(Ledger),
+            {error,timeout}=gen_tcp:accept(L,50)
+        after gen_tcp:close(S) end
+    end) after gen_tcp:close(L) end.
+
+guest_commit(S,Path,N) ->
+    send(S,16#10,N,Path,<<"commit">>,parent(N),<<0:32>>),
+    {16#11,N,<<"committed">>,Id = <<1,N:128,Child:64>>}=read(S),
+    true=Child=/=0 andalso Child=/=N+1,
+    Id.
 
 os_pid_alive(Pid) ->
     true=binary_to_integer(Pid)>1,

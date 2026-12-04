@@ -47,6 +47,10 @@ parrot_service(<<"bin:erlang.context">>,Body,State) ->
 parrot_service(<<"panic">>,_,_) -> erlang:error(<<"private-exception-text">>);
 parrot_service(<<"identity">>,_,State) ->
     {reply,{<<"identity">>,parrot_trace:current()},State+1};
+parrot_service(<<"commit">>,_,State) ->
+    Id=parrot_trace:current(),
+    ok=file:write_file(os:getenv("PARROT_CAUSAL_CRASH_LEDGER"),Id,[append,sync]),
+    {reply,{<<"committed">>,Id},State+1};
 parrot_service(<<"snapshot">>,_,State) -> {reply,{<<"spans">>,term_to_binary(snapshot())},State};
 parrot_service(<<"forward">>,Path,State) ->
     {<<"inspect">>,Next}=parrot_gw:service(Path,<<"inspect">>,<<>>),

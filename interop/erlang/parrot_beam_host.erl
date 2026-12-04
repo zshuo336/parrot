@@ -99,8 +99,14 @@ call_retire(Host,Command) ->
     catch exit:_ ->
         case ets:info(?TAB) of
             undefined -> {error,beam_host_owner_stopped};
-            _ -> case [R || {_,H,_,_,_,_}=R <- ets:tab2list(?TAB),H=:=Host] of
-                [] -> ok; Rows -> cleanup_rows(Rows) end
+            _ ->
+                Rows=[R || {_,H,_,_,_,_}=R <- ets:tab2list(?TAB),H=:=Host],
+                case {cleanup_rows(Rows),Command} of
+                    %% Cleanup can confirm resource release after a crash.
+                    %% Only the guest can acknowledge an orderly retirement.
+                    {ok,{retire,_}} -> aborted;
+                    {Result,_} -> Result
+                end
         end
     end.
 handle_call(describe,_,S) -> {reply,maps:without([guard],S),S};

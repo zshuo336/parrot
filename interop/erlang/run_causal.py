@@ -90,6 +90,9 @@ def main():
           'ok=test_causal:run(),halt().'], env, 'CAUSAL-ALL-PASS tests=10')
     stage('guest-final-export', ['erl', '-noshell', '-pa', str(classes), '-eval',
           'ok=test_causal:guest_final_export(),halt().'], env, 'GUEST-FINAL-EXPORT-PASS')
+    stage('guest-crash-after-reply', ['erl', '-noshell', '-pa', str(classes), '-eval',
+          'ok=test_causal:guest_crash_after_reply(),halt().'],
+          dict(env, PARROT_CAUSAL_CRASH_LEDGER=str(out / 'guest-business.bin')), 'GUEST-CRASH-AFTER-REPLY-PASS')
     for ppm in (0, 1, 500000, 1000000):
         stage(f'sampling-{ppm}', ['erl', '-noshell', '-pa', str(classes), '-eval',
               f'ok=test_causal:run_sampling({ppm}),halt().'], env, f'CAUSAL-SAMPLING-PASS ppm={ppm} ')
