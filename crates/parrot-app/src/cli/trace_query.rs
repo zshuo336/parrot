@@ -5,6 +5,7 @@ use parrot_api::trace::SpanForest;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
+    num::NonZeroU64,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -26,6 +27,8 @@ const IO_BUDGET: Duration = Duration::from_secs(5);
 struct Request {
     version: u8,
     app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cid: Option<NonZeroU64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +36,8 @@ struct Request {
 struct Response {
     version: u8,
     app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cid: Option<NonZeroU64>,
     recorder: String,
     completed: u64,
     history_evicted: u64,
@@ -160,10 +165,10 @@ impl Server {
                     let application = app.clone();
                     // Always join finite serialization, including during shutdown.
                     let response = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
-                        let view = view.snapshot();
+                        let view = view.snapshot_matching(request.cid);
                         let rendered = SpanForest::new(&view.snapshot)?.render_text(TEXT_LIMIT)?;
                         let response = Response {
-                            version: 1, app: application,
+                            version: 1, app: application, cid: request.cid,
                             recorder: view.snapshot.recorder_id.iter().map(|b| format!("{b:02x}")).collect(),
                             completed: view.snapshot.counts.completed,
                             history_evicted: view.evicted,
@@ -219,7 +224,7 @@ async fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<(), Error>
     Ok(())
 }
 
-async fn query(path: &Path, app: &str) -> Result<Response, Error> {
+async fn query(path: &Path, app: &str, cid: Option<NonZeroU64>) -> Result<Response, Error> {
     tokio::time::timeout(IO_BUDGET, async {
         let mut stream = UnixStream::connect(path).await?;
         write_frame(
@@ -227,12 +232,14 @@ async fn query(path: &Path, app: &str) -> Result<Response, Error> {
             &serde_json::to_vec(&Request {
                 version: 1,
                 app: app.into(),
+                cid,
             })?,
         )
         .await?;
         let response: Response = decode_object(&read_frame(&mut stream, RESPONSE_LIMIT).await?)?;
         if response.version != 1
             || response.app != app
+            || response.cid != cid
             || response.recorder.len() != 32
             || !response.recorder.bytes().all(|b| b.is_ascii_hexdigit())
             || response.text.len() > TEXT_LIMIT
@@ -260,6 +267,7 @@ pub(super) async fn execute(arguments: impl IntoIterator<Item = OsString>) -> Re
         return Err("invalid trace application name".into());
     }
     let mut socket = None;
+    let mut cid = None;
     let mut follow = false;
     let mut interval = None;
     while let Some(argument) = args.next() {
@@ -270,6 +278,17 @@ pub(super) async fn execute(arguments: impl IntoIterator<Item = OsString>) -> Re
                 ))
             }
             Some("--follow") if !follow => follow = true,
+            Some("--cid") if cid.is_none() => {
+                let value = args
+                    .next()
+                    .ok_or("--cid requires a nonzero Wire request ID")?;
+                cid = Some(
+                    value
+                        .to_str()
+                        .and_then(|v| v.parse::<NonZeroU64>().ok())
+                        .ok_or("--cid requires a nonzero u64")?,
+                );
+            }
             Some("--interval-ms") if interval.is_none() => {
                 let value = args.next().ok_or("--interval-ms requires a value")?;
                 let value: u64 = value
@@ -297,7 +316,7 @@ pub(super) async fn execute(arguments: impl IntoIterator<Item = OsString>) -> Re
             biased;
             _ = terminate.recv() => return interrupted(follow),
             _ = interrupt.recv() => return interrupted(follow),
-            response = query(&socket, &app) => response?,
+            response = query(&socket, &app, cid) => response?,
         };
         if last.as_ref()
             != Some(&(
@@ -308,6 +327,9 @@ pub(super) async fn execute(arguments: impl IntoIterator<Item = OsString>) -> Re
         {
             use std::io::Write;
             let mut output = std::io::stdout().lock();
+            if let Some(cid) = cid {
+                writeln!(output, "wire_cid={cid}")?;
+            }
             writeln!(
                 output,
                 "application={app:?} history_evicted={} history_counters_overflowed={}",
@@ -363,6 +385,7 @@ mod tests {
     #[tokio::test]
     async fn client_rejects_duplicate_response_fields_before_printing() {
         let response = serde_json::to_string(&Response {
+            cid: None,
             version: 1,
             app: "orders".into(),
             recorder: "0".repeat(32),
@@ -411,7 +434,7 @@ mod tests {
                 .unwrap();
             stream.write_all(&bytes).await.unwrap();
         });
-        let result = query(&path, "orders").await;
+        let result = query(&path, "orders", None).await;
         server.await.unwrap();
         result
     }
@@ -430,6 +453,7 @@ mod tests {
         for (field, value) in [
             ("version", serde_json::json!(2)),
             ("app", serde_json::json!("other")),
+            ("cid", serde_json::json!(1)),
             ("recorder", serde_json::json!("x".repeat(32))),
             ("recorder", serde_json::json!("0".repeat(31))),
             ("text", serde_json::json!("terminal\u{1b}[2J")),
@@ -483,7 +507,7 @@ mod tests {
             started.send(()).unwrap();
             finished.await.unwrap();
         });
-        let reader = tokio::spawn(async move { query(&path, "orders").await });
+        let reader = tokio::spawn(async move { query(&path, "orders", None).await });
         received.await.unwrap();
         tokio::time::pause();
         tokio::time::advance(IO_BUDGET + Duration::from_millis(1)).await;

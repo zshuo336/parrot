@@ -298,11 +298,12 @@ impl Ingress {
         lease: &'a Lease,
         path: &str,
         parent: Option<parrot_api::trace::TraceParent>,
+        cid: u64,
     ) -> Result<(PinnedActor, tokio::sync::RwLockReadGuard<'a, ()>), ErrCode> {
         let guard = lease.lookups.try_read().map_err(|_| ErrCode::Stopped)?;
         let cleanup = Cleanup::default();
         let lookup = parrot_api::trace::scope(
-            self.trace_recorder.context(parent),
+            self.trace_recorder.context(parent, cid),
             unwind::run(&cleanup, || self.local.lookup(super::local_path(path))),
         );
         let found = tokio::select! {
@@ -1115,7 +1116,7 @@ impl Ingress {
         };
         let (actor, _lookup_guard) = if let Some(id) = admission {
             match self
-                .pin_ordered_actor(&lease, &frame.frame.path, parent)
+                .pin_ordered_actor(&lease, &frame.frame.path, parent, cid)
                 .await
             {
                 Ok((actor, guard)) => (Some(actor), Some(guard)),

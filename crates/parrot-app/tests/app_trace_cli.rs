@@ -281,6 +281,8 @@ mod python_sampling;
 mod receiver_exit;
 #[path = "app_trace_cli/remote_replay.rs"]
 mod remote_replay;
+#[path = "app_trace_cli/wire_cid.rs"]
+mod wire_cid;
 
 #[async_trait::async_trait]
 impl LocalLookup for Empty {
@@ -974,6 +976,23 @@ async fn invalid_query_arguments_fail_before_connecting() {
         vec![""],
         vec!["orders\n"],
         vec!["orders", "--socket"],
+        vec!["orders", "--socket", "missing.sock", "--cid", "0"],
+        vec![
+            "orders",
+            "--socket",
+            "missing.sock",
+            "--cid",
+            "18446744073709551616",
+        ],
+        vec![
+            "orders",
+            "--socket",
+            "missing.sock",
+            "--cid",
+            "1",
+            "--cid",
+            "1",
+        ],
         vec!["orders", "--socket", "missing.sock", "--follow", "--follow"],
         vec!["orders", "--socket", "missing.sock", "--interval-ms", "250"],
         vec![

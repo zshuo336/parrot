@@ -270,8 +270,12 @@ impl<'a> SpanForest<'a> {
         let snapshot = self.snapshot;
         let c = &snapshot.counts;
         let d = &self.diagnostics;
+        let origin = match snapshot.origin.duration_since(std::time::UNIX_EPOCH) {
+            Ok(offset) => offset.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
         format!(
-            "recorder={} records={} emitted={} omitted={} closed={} terminal={} retained={}\ncounts started={} in_flight={} completed={} ok={} errors={} panicked={} cancelled={} overwritten={} drained={} rejected_after_close={} targets_truncated={} sampled_out={} counters_overflowed={}\nforest reused_identity_records={} unobserved_parent_records={} ambiguous_parent_records={} cycle_records={}\n",
+            "recorder={} records={} emitted={} omitted={} closed={} terminal={} retained={} clock=monotonic origin_unix_ns={origin}\ncounts started={} in_flight={} completed={} ok={} errors={} panicked={} cancelled={} overwritten={} drained={} rejected_after_close={} targets_truncated={} sampled_out={} counters_overflowed={}\nforest reused_identity_records={} unobserved_parent_records={} ambiguous_parent_records={} cycle_records={}\n",
             hex(snapshot.recorder_id), self.nodes.len(), emitted, omitted, snapshot.closed,
             snapshot.terminal, snapshot.retained, c.started, c.in_flight, c.completed, c.ok,
             c.errors, c.panicked, c.cancelled, c.overwritten, c.drained, c.rejected_after_close,

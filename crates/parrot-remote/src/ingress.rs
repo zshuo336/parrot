@@ -1244,7 +1244,8 @@ impl Ingress {
                                 if matches!(&event, crate::admin::SysEvent::AdminCommandV2(_))
                                     && crate::admin::admin_allowed(&self.control_policy, back)
                                 {
-                                    self.trace_recorder.context(parent)
+                                    self.trace_recorder
+                                        .context(parent, frame.header.correlation_id)
                                 } else {
                                     None
                                 };
@@ -2096,7 +2097,9 @@ impl Ingress {
         frame: &mut Frame,
     ) -> Result<Option<parrot_api::trace::TraceContext>, crate::frame::FrameError> {
         let parent = frame.take_trace_parent()?;
-        Ok(self.trace_recorder.context(parent))
+        Ok(self
+            .trace_recorder
+            .context(parent, frame.header.correlation_id))
     }
 
     #[cfg(test)]

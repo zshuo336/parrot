@@ -144,8 +144,10 @@ pub enum RecordingError {
     Allocation(std::collections::TryReserveError),
 }
 
+type WireCid = Option<std::num::NonZeroU64>;
+
 struct Buffer {
-    records: VecDeque<SpanRecord>,
+    records: VecDeque<(SpanRecord, WireCid)>,
     counts: RecordingCounts,
     closed: bool,
 }
@@ -256,23 +258,46 @@ impl TraceRecorder {
 
     /// Copy retained records and a consistent receipt without consuming them.
     pub fn snapshot(&self) -> RecordingSnapshot {
-        self.read(false)
+        self.read(false, None)
     }
 
     /// Consume retained records atomically. Cumulative counters are not reset.
     pub fn drain(&self) -> RecordingSnapshot {
-        self.read(true)
+        self.read(true, None)
     }
 
-    fn read(&self, drain: bool) -> RecordingSnapshot {
+    /// Copy the snapshot and its local Wire request IDs in the same completion order.
+    pub fn snapshot_with_wire_cids(
+        &self,
+    ) -> (RecordingSnapshot, Vec<Option<std::num::NonZeroU64>>) {
+        let mut ids = Vec::new();
+        (self.read(false, Some(&mut ids)), ids)
+    }
+
+    /// Drain records and request IDs atomically for a consumer retaining both.
+    pub fn drain_with_wire_cids(&self) -> (RecordingSnapshot, Vec<Option<std::num::NonZeroU64>>) {
+        let mut ids = Vec::new();
+        (self.read(true, Some(&mut ids)), ids)
+    }
+
+    fn read(&self, drain: bool, mut cids: Option<&mut Vec<WireCid>>) -> RecordingSnapshot {
         let mut buffer = self.0.lock();
+        if let Some(ids) = &mut cids {
+            ids.reserve_exact(buffer.records.len());
+        }
+        let project = |(record, cid)| {
+            if let Some(ids) = &mut cids {
+                ids.push(cid);
+            }
+            record
+        };
         let records = if drain {
             let count = buffer.records.len() as u64;
             let counts = &mut buffer.counts;
             add(&mut counts.drained, count, &mut counts.counters_overflowed);
-            buffer.records.drain(..).collect()
+            buffer.records.drain(..).map(project).collect()
         } else {
-            buffer.records.iter().cloned().collect()
+            buffer.records.iter().cloned().map(project).collect()
         };
         RecordingSnapshot {
             recorder_id: self.0.id,
@@ -326,6 +351,7 @@ impl TraceRecorder {
         }
         Some(Owner {
             recorder: self.clone(),
+            wire_cid: context.0.wire_cid,
             record: Some(SpanRecord {
                 sequence: counts.started,
                 trace_id: context.trace_id(),
@@ -344,6 +370,7 @@ impl TraceRecorder {
 
 struct Owner {
     recorder: TraceRecorder,
+    wire_cid: WireCid,
     record: Option<SpanRecord>,
 }
 impl Owner {
@@ -381,7 +408,7 @@ impl Owner {
             let counts = &mut buffer.counts;
             add(&mut counts.overwritten, 1, &mut counts.counters_overflowed);
         }
-        buffer.records.push_back(record);
+        buffer.records.push_back((record, self.wire_cid));
     }
 }
 impl Drop for Owner {
