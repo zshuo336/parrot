@@ -82,6 +82,8 @@ def main():
     disabled = dict(os.environ, ERL_LIBS='')
     stage('without-sdk', ['erl', '-noshell', '-pa', str(classes), '-eval',
           'ok=test_causal:run_disabled(),halt().'], disabled, 'CAUSAL-DISABLED-PASS')
+    stage('shutdown-queue', ['erl', '-noshell', '-pa', str(classes), '-eval',
+          'ok=causal_exit_fixture:check_shutdown_queue(),halt().'], disabled, 'SHUTDOWN-QUEUE-PASS')
     env['PARROT_CAUSAL_ARTIFACT'] = str(artifact)
     stage('actual-sdk-and-guests', ['erl', '-noshell', '-pa', str(classes), '-eval',
           'ok=test_causal:run(),halt().'], env, 'CAUSAL-ALL-PASS tests=10')
@@ -105,6 +107,7 @@ def main():
             for label, test in [
                 ('rust-erlang-', 'rust_sender_observes_actual_erlang_handlers_and_guest_retirement'),
                 ('rust-in-flight-', 'in_flight::accepted_ask_survives_caller_disconnect_and_records_receiver_exit'),
+                ('rust-cli-shutdown-', 'in_flight::standalone_shutdown_drains_accepted_ask_and_waits_for_export'),
             ]:
                 stage(label + profile, command + ['--', '--ignored', '--exact', test, '--nocapture'],
                       env, marker='test ' + test + ' ... ok', timeout=900)

@@ -15,6 +15,7 @@
 -include_lib("kernel/include/file.hrl").
 -include_lib("public_key/include/public_key.hrl").
 -export([init/1, start_owned_work/1, start_owned_driver/3, start_owned_driver/4]).
+-export([handle_event/2, handle_call/2, handle_info/2, terminate/2, code_change/3]).
 -export([artifact_source/2, load_beam/2]).
 -export([open_delivery_socket/2, parse_frame_full/2]).
 -export([main/1, start/1, start/2, start/3, service/2, service/3, service/4, build_frame/5, build_frame/6,
@@ -306,6 +307,9 @@ with_connection(Raw, Direction, F) ->
 
 %% A real OTP tree: a direct connection is a child supervisor, so parent
 %% retirement joins all descendants rather than just killing the dialer PID.
+init({{cli_signals,Owner},_}) ->
+    {ok,Default} = erl_signal_handler:init([]),
+    {ok,{Owner,Default}};
 init(connection) ->
     {ok, {#{strategy => one_for_one, intensity => 0, period => 1}, []}};
 init({direct, Node, Addr}) -> init({direct, Node, Addr, gateway_security()});
@@ -1075,6 +1079,13 @@ lease_call(Action) ->
 
 lease_owner_loop(Leases, Root) ->
     receive
+        {lease, Caller, Reply, stop_network} ->
+            %% Listeners, the registrar and accepted socket owners all attach
+            %% here. Keep the component registry owner alive during their exit.
+            {links,Links} = process_info(self(),links),
+            Refs = [begin Ref = monitor(process,P), exit(P,kill), Ref end || P <- Links,is_pid(P)],
+            [receive {'DOWN',Ref,process,_,_} -> ok end || Ref <- Refs],
+            Caller ! {Reply,ok};
         {lease, Pid, Reply, own_network} ->
             link(Pid),
             Pid ! {Reply, ok},
@@ -1633,6 +1644,13 @@ socket_close(S) -> gen_tcp:close(S).
 main(Args) ->
     try
         {Port, Bind, Target} = gateway_arguments(Args),
+        case os:type() of
+            {unix,_} ->
+                Handlers = gen_event:which_handlers(erl_signal_server),
+                Old = case lists:member(?MODULE,Handlers) of true -> ?MODULE; false -> erl_signal_handler end,
+                ok = gen_event:swap_handler(erl_signal_server,{Old,[]},{?MODULE,{cli_signals,self()}});
+            _ -> ok
+        end,
         Load = fun() -> gateway_security(Target =/= undefined) end,
         Security = case Load() of
             plain -> plain;
@@ -1641,11 +1659,38 @@ main(Args) ->
         {ok, RealPort} = start_bound(Port, Bind, fun ?MODULE:service/3, Security),
         io:format("PARROT_ERL_PORT=~p~n", [RealPort]),
         case Target of undefined -> ok; _ -> register_parrot(Target, Security) end,
-        receive stop_gateway -> halt(0) end
+        receive stop_gateway -> shutdown_gateway() end
     catch C:R ->
         io:format(standard_error, "gateway startup failed: ~p:~p~n", [C,R]),
         halt(2)
     end.
+
+%% Only the standalone entry point takes ownership of SIGTERM. Keep the
+%% platform's stock handling of other signals, including SIGQUIT and SIGUSR1.
+handle_event(sigterm,{Owner,Default}=State) ->
+    case is_process_alive(Owner) of
+        true -> Owner ! stop_gateway,{ok,State};
+        false -> {ok,Next} = erl_signal_handler:handle_event(sigterm,Default),{ok,{Owner,Next}}
+    end;
+handle_event(Signal,{Owner,Default}) ->
+    {ok,Next} = erl_signal_handler:handle_event(Signal,Default),{ok,{Owner,Next}}.
+handle_call(_,State) -> {ok,ok,State}.
+handle_info(_,State) -> {ok,State}.
+terminate(_,_) -> ok.
+code_change(_,State,_) -> {ok,State}.
+
+shutdown_gateway() ->
+    Code = try
+        ok = lease_call(stop_network),
+        case parrot_component_runtime:shutdown(30000) of
+            {retired,_,0} -> 0;
+            Other -> log("component shutdown incomplete: ~p~n",[Other]),1
+        end
+    catch C:R -> log("gateway shutdown failed: ~p:~p~n",[C,R]),1 end,
+    %% OTP now stops host applications and their SDK processors. Keep the
+    %% escript entry alive until that shutdown completes.
+    ok = init:stop(Code),
+    receive after infinity -> ok end.
 
 gateway_arguments([]) -> {0, {0,0,0,0}, undefined};
 gateway_arguments([PortText | Options]) ->
@@ -1772,6 +1817,7 @@ register_parrot(Target, Security) ->
     end),
     receive
         registered           -> ok;
+        stop_gateway         -> shutdown_gateway();
         {register_failed, R} -> halt(1), exit({register_failed, R})
     after 15000 -> halt(2)
     end,

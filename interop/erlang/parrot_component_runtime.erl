@@ -1,7 +1,7 @@
 %% Gateway-owned registry coordinator and serial, independently owned instances.
 -module(parrot_component_runtime).
 -behaviour(gen_server).
--export([ensure/1, deploy/5, retire/3, invoke/3, invoke/4, status/1, select_paths/3]).
+-export([ensure/1, deploy/5, retire/3, shutdown/1, invoke/3, invoke/4, status/1, select_paths/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -define(TAB,parrot_admin_components).
 
@@ -14,6 +14,11 @@ ensure(Root) ->
 deploy(Name,Version,Paths,Load,Config) ->
     manage({deploy,Name,Version,Paths,Load,Config}).
 retire(Prefix,Mode,Timeout) -> manage({retire,Prefix,Mode,Timeout}).
+shutdown(Timeout) ->
+    case whereis(?MODULE) of
+        undefined -> {retired,0,0};
+        Gate -> gen_server:call(Gate,{shutdown,now_ms()+Timeout},Timeout+5000)
+    end.
 manage(Request) -> gen_server:call(?MODULE,{submit,Request,erlang:external_size(Request)},infinity).
 invoke(Entry,Key,Payload) -> invoke(Entry,Key,Payload,16777216).
 invoke(#{pid:=Pid,status:=running}=Entry,Key,Payload,ReplyBytes) when is_integer(ReplyBytes), ReplyBytes>=0, ReplyBytes=<16777216 ->
@@ -59,6 +64,12 @@ init({instance,Owner,Module,legacy,_Context}) ->
 gate(Worker,Kind) -> #{kind=>Kind,worker=>Worker,active=>none,queue=>queue:new(),count=>0,bytes=>0,retire=>none}.
 
 handle_call(executor,_From,#{worker:=Pid}=State) -> {reply,Pid,State};
+handle_call({shutdown,Deadline},From,#{kind:=management,count:=Count}=State) ->
+    %% Fence new management work, then retire the registry state produced by
+    %% every earlier accepted deployment, including one still initializing.
+    {noreply,enqueue({From,{shutdown,Deadline},0},State#{count:=Count+1,closing=>true})};
+handle_call({submit,_,_},_From,#{closing:=true}=State) ->
+    {reply,{error,component_management_stopped},State};
 handle_call({submit,Request,Size},From,#{count:=Count,bytes:=Bytes,retire:=Retire,kind:=Kind}=State) ->
     case {Retire,Count<64 andalso Size>=0 andalso Size+Bytes=<16*1024*1024} of
         {none,true} ->
@@ -84,6 +95,13 @@ execute({deploy,Name,V,Paths,Load,Config},registry) ->
     {Reply,registry};
 execute({retire,Prefix,Mode,Timeout},registry) ->
     Reply=try retire_owned(Prefix,Mode,Timeout) catch C:R -> {error,{C,R}} end,
+    {Reply,registry};
+execute({shutdown,Deadline},registry) ->
+    Rows=[{N,V,Paths,Owned,Paths} || {N,V,Paths,Owned} <- ets:tab2list(?TAB)],
+    Reply=case retire_selected(Rows,drain,max(0,Deadline-now_ms())) of
+        not_found -> {retired,0,0};
+        Result -> Result
+    end,
     {Reply,registry};
 execute({invoke,K,B,ReplyBytes,Path,Parent,Operation},{instance,M,Mode,Old}=State) ->
     try
@@ -225,7 +243,8 @@ start_all(M,Mode,[P|Rest],Context,Deadline,Acc) ->
 
 retire_owned(Prefix,Mode,Timeout) ->
     Rows=[{N,V,Ps,O,select_paths(Prefix,N,Ps)} || {N,V,Ps,O} <- ets:tab2list(?TAB)],
-    Selected=[R || {_,_,_,_,[_|_]}=R <- Rows],
+    retire_selected([R || {_,_,_,_,[_|_]}=R <- Rows],Mode,Timeout).
+retire_selected(Selected,Mode,Timeout) ->
     case Selected of
         [] -> not_found;
         _ ->

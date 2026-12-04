@@ -32,6 +32,14 @@ async fn accepted_ask_survives_caller_disconnect_and_records_receiver_exit() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Erlang and its OpenTelemetry SDK; run make test-erl-causal-rust"]
+async fn standalone_shutdown_drains_accepted_ask_and_waits_for_export() {
+    for phase in ["sigterm", "stop-gateway"] {
+        exercise(phase).await;
+    }
+}
+
 async fn exercise(phase: &str) {
     let parent = std::env::var_os("PARROT_ERLANG_CAUSAL_EVIDENCE").unwrap();
     std::fs::create_dir_all(&parent).unwrap();
@@ -56,7 +64,25 @@ async fn exercise(phase: &str) {
         .unwrap();
     let ready = receipt(&dir.join("ready.json")).await;
     assert_eq!(ready["pid"], child.id().unwrap());
-    let port = u16::try_from(ready["port"].as_u64().unwrap()).unwrap();
+    let cli = matches!(phase, "sigterm" | "stop-gateway");
+    let port: u16 = if cli {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let log = std::fs::read_to_string(dir.join("gateway.log")).unwrap();
+                if let Some(port) = log
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PARROT_ERL_PORT="))
+                {
+                    break port.parse().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    } else {
+        u16::try_from(ready["port"].as_u64().unwrap()).unwrap()
+    };
     let client = RemoteActorSystem::new(
         RemoteConfig::tcp("erlang-exit-caller", None),
         Arc::new(NoLookup),
@@ -77,6 +103,15 @@ async fn exercise(phase: &str) {
         records(&business).len(),
         if phase == "kill-after" { 4 } else { 3 }
     );
+    if cli {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while std::fs::metadata(&exports).map_or(true, |m| m.len() == 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     assert_eq!(records(&exports).len(), 1);
     assert!(!subject.is_finished());
     if phase == "disconnect" {
@@ -84,6 +119,13 @@ async fn exercise(phase: &str) {
             .await
             .unwrap()
             .unwrap();
+    } else if phase == "sigterm" {
+        assert_eq!(
+            unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+            0
+        );
+    } else if phase == "stop-gateway" {
+        std::fs::write(dir.join("request-stop"), []).unwrap();
     } else {
         child.start_kill().unwrap();
     }
@@ -97,20 +139,52 @@ async fn exercise(phase: &str) {
         "{err:?}"
     );
     assert!(client.callbacks.is_empty());
-    if phase == "disconnect" {
+    if phase == "disconnect" || cli {
+        if cli {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match tokio::net::TcpStream::connect(address).await {
+                        Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            break
+                        }
+                        Err(error) => panic!("cannot verify gateway listener closure: {error}"),
+                    }
+                }
+            })
+            .await
+            .expect("listener still open before releasing the admitted handler");
+        }
         assert_eq!(records(&business).len(), 3);
         std::fs::write(dir.join("release"), []).unwrap();
-        std::fs::write(dir.join("stop"), []).unwrap();
+        if cli {
+            receipt(&dir.join("awaiting-confirmation.json")).await;
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(!dir.join("sdk-closed.json").exists());
+            assert_eq!(records(&business).len(), 4);
+            std::fs::write(dir.join("confirm"), []).unwrap();
+        } else {
+            std::fs::write(dir.join("stop"), []).unwrap();
+        }
     }
     let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
         .unwrap()
         .unwrap();
-    if phase == "disconnect" {
+    if phase == "disconnect" || cli {
         assert!(status.success(), "{status}");
     } else {
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+    if phase != "disconnect" {
         client.shutdown().await.unwrap();
+    }
+    if cli {
+        assert_eq!(
+            receipt(&dir.join("sdk-closed.json")).await,
+            json!({"offered":2,"exported":2,"unconfirmed":0,"rejected":0,"failed":0})
+        );
     }
     let mut expected_business = Vec::new();
     let mut expected_exports = Vec::new();
@@ -129,7 +203,7 @@ async fn exercise(phase: &str) {
             event["event"] = json!("committed");
             expected_business.push(event);
         }
-        if id == 1 || phase == "disconnect" {
+        if id == 1 || phase == "disconnect" || cli {
             expected_exports.push(
                 json!({"trace":row["trace"],"span":span,"parent":parent,"outcome":"Returned"}),
             );
