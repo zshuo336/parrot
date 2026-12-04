@@ -659,20 +659,36 @@ jobs:
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_replay_cli.py target/debug/examples/replay_cli
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_selection.py target/debug/parrot-app target/debug/examples/replay_cli
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_host_cli.py target/debug/parrot-app target/debug/examples/replay_cli
-      - name: Directory release takeover after controller failure or quorum isolation
+      - name: Directory release and inbox takeover after controller failure
         shell: bash
         run: |
           set -euo pipefail
           cargo build --locked -p parrot-app --features host --bin parrot-app
-          export PARROT_TEST_APP_BINARY="$PWD/target/debug/parrot-app"
-          cargo test --locked -p parrot-node --features wasm --test wasm_admin -- \
-            --ignored --exact cli_recovery::entry_crash_after_business_commit \
-            | tee "$RUNNER_TEMP/cli-business-recovery.log"
-          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cli-business-recovery.log"
-          cargo test --locked -p parrot-node --features wasm --test directory_cluster_process -- \
-            --ignored release_controller:: \
-            | tee "$RUNNER_TEMP/release-takeover.log"
-          grep -Fq 'test result: ok. 5 passed; 0 failed;' "$RUNNER_TEMP/release-takeover.log"
+          target_dir=$(cargo metadata --locked --no-deps --format-version=1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          export PARROT_TEST_APP_BINARY="$target_dir/debug/parrot-app"
+          export PARROT_COHORT_RUNNER="$PARROT_TEST_APP_BINARY"
+          run_cases() {
+            local target=$1 log="$RUNNER_TEMP/$2.log" case_name
+            shift 2
+            cargo test --locked -p parrot-node --features wasm --test "$target" -- \
+              --ignored --exact --test-threads=2 "$@" | tee "$log"
+            for case_name in "$@"; do
+              grep -Fxq "test $case_name ... ok" "$log" || return 1
+            done
+            # Child libtest processes can print their own successful summaries.
+            awk '/^test result:/ {last=$0} END {print last}' "$log" |
+              grep -Eq "^test result: ok\. $# passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;"
+          }
+          run_cases wasm_admin cli-business-recovery cli_recovery::entry_crash_after_business_commit
+          run_cases directory_cluster_process release-takeover \
+            release_controller::delayed_publish_expires_before_host_observes_successor \
+            release_controller::live_minority_controller_cannot_replay_after_takeover \
+            release_controller::resume_recovers_native_route_without_original_target_files \
+            release_controller::retirement_preserves_forwarded_call_and_resumes_after_controller_exit \
+            release_controller::second_controller_finishes_partially_published_release_from_quorum
+          PYTHONOPTIMIZE=1 run_cases directory_cluster_process inbox-takeover \
+            inbox_controller::elected_publish_survives_lost_authority_and_fences_late_delivery \
+            inbox_controller::large_managed_cohort_recovers_from_committed_receipt_digests
       - name: Node default feature rejection and ownership
         run: cargo test --locked -p parrot-node --no-default-features --test admin_ownership --test artifact_channel --test native_configuration --test wasm_policy
       - name: Wasm-only host feature quality

@@ -8,20 +8,25 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest import TestCase
+
+
+check = TestCase()
 
 
 def command(argv, *, failure=None, data=None):
     result = subprocess.run(argv, text=True, input=data, capture_output=True, timeout=85)
     if failure:
-        assert result.returncode and failure in result.stderr, result
+        check.assertNotEqual(result.returncode, 0, result)
+        check.assertIn(failure, result.stderr)
         return result.stderr
-    assert result.returncode == 0, result
+    check.assertEqual(result.returncode, 0, result)
     return result.stdout.strip()
 
 
 def receipt(argv, prefix):
     tag, payload = command(argv).split(" ", 1)
-    assert tag == prefix, tag
+    check.assertEqual(tag, prefix)
     return json.loads(payload)
 
 
@@ -41,14 +46,17 @@ def check_register(binary, root):
             "--config", root/f"controller-{controller}.test.toml"], input=data, capture_output=True, text=True, timeout=75)
     value = '{"x":"' + "a" * (4096 - len('{"x":""}')) + '"}'
     first = session("a", value + "\n" + value + " \n")
-    assert first.returncode and "exceeds Directory register capacity" in first.stderr, first
+    check.assertNotEqual(first.returncode, 0, first)
+    check.assertIn("exceeds Directory register capacity", first.stderr)
     hello, ack = map(json.loads, first.stdout.splitlines())
-    assert hello["journal"] is None and ack["saved"] > 0
+    check.assertIsNone(hello["journal"])
+    check.assertGreater(ack["saved"], 0)
     second = session("b", '{}\n')
-    assert second.returncode == 0, second
+    check.assertEqual(second.returncode, 0, second)
     recovered, new_ack = map(json.loads, second.stdout.splitlines())
-    assert recovered["journal"] == json.loads(value) and recovered["epoch"] > hello["epoch"]
-    assert new_ack["saved"] > ack["saved"]
+    check.assertEqual(recovered["journal"], json.loads(value))
+    check.assertGreater(recovered["epoch"], hello["epoch"])
+    check.assertGreater(new_ack["saved"], ack["saved"])
     print("register: 4096 bytes committed; 4097 refused; new leader read original and committed again", flush=True)
 
 
@@ -83,7 +91,8 @@ def exercise(root, binary):
             transfers[member] = dict(snapshot=snapshot.split(" ",1)[1],receipt=seal.split(" ",1)[1])
         file = work/"transfers.json"
         file.write_text(json.dumps(transfers))
-        assert set(receipt([*origin,"--receive",file], "revisions").values()) == {1}
+        revisions = receipt([*origin, "--receive", file], "revisions")
+        check.assertEqual(revisions, dict.fromkeys(members, 1))
         plan[node] = dict(runner=str(wrapper),manifest=str(work/"target.toml"),directory=str(target),
                           transfers=str(file), source=dict(runner=str(wrapper),manifest=str(work/"origin.toml"),
                                                           directory=str(source)))
@@ -99,11 +108,12 @@ def exercise(root, binary):
     tickets = json.loads(operate("prepare", script=old or coordinator, who="a"))
     if old:
         operate("seal", script=old, who="a", failure="exceeds Directory register capacity")
-        assert all((root/n/"origin/live").readlink() == Path("group.json") for n in plan)
+        for node in plan:
+            check.assertEqual((root/node/"origin/live").readlink(), Path("group.json"))
         print("legacy coordinator failed the replicated commit after both sources were sealed", flush=True)
     exports = json.loads(operate("seal"))
     size = len(json.dumps(dict(exports=exports,tickets=tickets), separators=(",",":")).encode())
-    assert size > 4096, size
+    check.assertGreater(size, 4096)
     for node, files in exports.items():
         local = {}
         for member, item in files.items():
@@ -111,32 +121,35 @@ def exercise(root, binary):
             Path(item["snapshot"]).rename(dest)
             local[member] = {**item,"snapshot":str(dest)}
         Path(plan[node]["transfers"]).write_text(json.dumps(local))
-    assert json.loads(operate("seal", who="a")) == exports
+    resealed = operate("seal", who="a")
+    check.assertEqual(json.loads(resealed), exports)
     alternate = root/"first/alternate.toml"
     write_manifest(alternate, "first", {"orders":root/"first/alternate"})
     snapshot, seal = command([binary, "migrate-inbox", "--manifest", alternate, "--component", "orders",
                               "--seal-for", tickets["first"]["orders"]]).splitlines()
     swapped = dict(snapshot=snapshot.split(" ",1)[1],receipt=seal.split(" ",1)[1])
-    assert swapped["receipt"] != exports["first"]["orders"]["receipt"]
+    check.assertNotEqual(swapped["receipt"], exports["first"]["orders"]["receipt"])
     file = Path(plan["first"]["transfers"])
     good = file.read_bytes()
     file.write_text(json.dumps({**json.loads(good),"orders":swapped}))
     operate("publish", failure="target transfers do not match committed source receipts")
-    assert not list((root/"first/target/members").glob("*/inbox.state"))
-    assert not (root/"first/target/live/orders").exists()
+    check.assertEqual(list((root/"first/target/members").glob("*/inbox.state")), [])
+    check.assertFalse((root/"first/target/live/orders").exists())
     file.write_bytes(good)
     print("alternate state 999 with same destination ticket refused before first member installation", flush=True)
     (root/"interrupt").touch()
     operate("publish", failure="interrupted before second publication")
-    assert (root/"first/target/live/orders/inbox.state").is_file()
-    assert not (root/"second/target/live/orders").exists()
+    check.assertTrue((root/"first/target/live/orders/inbox.state").is_file())
+    check.assertFalse((root/"second/target/live/orders").exists())
     observed = json.loads(command([binary,"inbox-authority","--name","large","--group","singleton-process",
                                    "--config",root/"controller-a.test.toml"], data=""))["journal"]
     digest = lambda obj: hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",",":")).encode()).hexdigest()
-    assert observed["format"] == 2 and observed["published"] == 1
-    assert observed["tickets"] == digest(tickets) and observed["exports"] == digest(exports)
+    check.assertEqual(observed["format"], 2)
+    check.assertEqual(observed["published"], 1)
+    check.assertEqual(observed["tickets"], digest(tickets))
+    check.assertEqual(observed["exports"], digest(exports))
     header_size = len(json.dumps(observed,separators=(",",":")).encode())
-    assert header_size < 4096
+    check.assertLess(header_size, 4096)
     for node in plan:
         Path(plan[node]["transfers"]).unlink()
         for file in (root/node).glob("upload-*"):
@@ -148,13 +161,15 @@ def exercise(root, binary):
     state_file.write_text(json.dumps(altered))
     (root/"interrupt").unlink()
     operate("publish", who="a", failure="stage proofs do not match the replicated journal")
-    assert not (root/"second/target/live/orders").exists()
+    check.assertFalse((root/"second/target/live/orders").exists())
     # Preserve the latest target fence installed by the unsuccessful attempt.
     repaired = json.loads(state_file.read_bytes())
     repaired["received"] = json.loads(saved)["received"]
     state_file.write_text(json.dumps(repaired))
-    assert operate("publish").splitlines() == ["published second", "cohort published"]
-    assert json.loads(operate("prepare", who="a")) == tickets
+    publication = operate("publish")
+    check.assertEqual(publication.splitlines(), ["published second", "cohort published"])
+    prepared = operate("prepare", who="a")
+    check.assertEqual(json.loads(prepared), tickets)
     print(f"20 inboxes; ticket/export JSON {size} bytes; committed header {header_size} bytes; sealed receipts recovered without snapshots; "
           "altered published member refused; second target resumed without transfer files", flush=True)
 

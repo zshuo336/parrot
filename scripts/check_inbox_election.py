@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from unittest import TestCase
 
 
 def wait_for(check, timeout=60):
@@ -47,6 +48,7 @@ def stop(process):
 
 
 def exercise(root, binary):
+    check = TestCase()
     exchange = os.environ.get("PARROT_CROSS_HOST_EXCHANGE")
     coordinator = Path(__file__).resolve().parents[1] / "tools/migrate_inbox_cohort.py"
     wrapper = root / "test-runner"
@@ -78,7 +80,7 @@ def exercise(root, binary):
 
     def successful(p):
         out, err = p.communicate(timeout=75)
-        assert p.returncode == 0, err
+        check.assertEqual(p.returncode, 0, err)
         return out
 
     for who in ("primary","backup"):
@@ -97,19 +99,22 @@ def exercise(root, binary):
         primary = invoke("publish","primary","controller-a.test")
         stack.callback(stop, primary)
         wait_for(lambda: (root/"delayed.json").exists() or primary.poll() is not None)
-        assert primary.poll() is None, primary.communicate()
+        if primary.poll() is not None:
+            raise AssertionError(primary.communicate())
         primary_term = json.loads((root/"second/target/group.json").read_text())["target_control"]["epoch"]
-        assert (root/"first/target/live/orders/inbox.state").is_file()
-        assert not (root/"second/target/live/orders").exists()
+        check.assertTrue((root/"first/target/live/orders/inbox.state").is_file())
+        check.assertFalse((root/"second/target/live/orders").exists())
         delayed = json.loads((root/"delayed.json").read_text())
         prefix = delayed[:delayed.index("--publish")]
         premature = subprocess.run([binary,*prefix,"--claim-source"],capture_output=True,text=True,timeout=10)
-        assert premature.returncode and "only a published source" in premature.stderr, premature
+        check.assertNotEqual(premature.returncode, 0, premature)
+        check.assertIn("only a published source", premature.stderr)
         backup = invoke("publish","backup","controller-b.test")
         stack.callback(stop, backup)
         wait_for((root/"backup.pid").exists)
         time.sleep(1)
-        assert not (root/"claimed").exists() and backup.poll() is None
+        check.assertFalse((root/"claimed").exists())
+        check.assertIsNone(backup.poll())
         # Stop renewal without releasing the delayed participant process.
         helper = None
         if exchange:
@@ -122,9 +127,10 @@ def exercise(root, binary):
             for name in plan:
                 (root/name/"transfers.json").unlink()
             wait_for(lambda: (root/"claimed").exists() or backup.poll() is not None)
-            assert backup.poll() is None, backup.communicate()
+            if backup.poll() is not None:
+                raise AssertionError(backup.communicate())
             new_term = json.loads((root/"second/target/group.json").read_text())["target_control"]["epoch"]
-            assert new_term > primary_term
+            check.assertGreater(new_term, primary_term)
             if helper is not None:
                 os.kill(helper, signal.SIGCONT)
             else:
@@ -132,15 +138,18 @@ def exercise(root, binary):
                 wait_for((Path(exchange) / "reconnected").exists)
             (root/"deliver").touch()
             _, err = primary.communicate(timeout=10)
-            assert primary.returncode and "stale or missing inbox controller" in err, err
+            check.assertNotEqual(primary.returncode, 0, err)
+            check.assertIn("stale or missing inbox controller", err)
             stale = json.loads((root/"delayed.json").read_text())
             del stale[stale.index("--epoch"):stale.index("--epoch")+2]
             bypass = subprocess.run([binary,*stale],capture_output=True,text=True,timeout=10)
-            assert bypass.returncode and "stale or missing inbox controller" in bypass.stderr
-            assert not (root/"second/target/live/orders").exists()
+            check.assertNotEqual(bypass.returncode, 0, bypass)
+            check.assertIn("stale or missing inbox controller", bypass.stderr)
+            check.assertFalse((root/"second/target/live/orders").exists())
             (root/"finish").touch()
-            assert successful(backup).splitlines() == ["published second", "cohort published"]
-            assert (root/"second/target/live/orders/inbox.state").is_file()
+            publication = successful(backup)
+            check.assertEqual(publication.splitlines(), ["published second", "cohort published"])
+            check.assertTrue((root/"second/target/live/orders/inbox.state").is_file())
             print(f"controller epochs {primary_term} -> {new_term}; delayed publication and unversioned replay refused")
         finally:
             if helper is not None and primary.poll() is None:
