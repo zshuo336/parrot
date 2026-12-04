@@ -146,10 +146,10 @@ class TraceRecorder:
                 self._dropped += 1
         if not admitted:
             try:
-                # An unrecorded root still propagates its sampling decision
-                # through the trace ID to subsequent handlers.
-                if parent is None and trace_id is not None:
-                    parent = TraceParent(trace_id, _identity(8))
+                # Sampling and capacity can both skip a root record. Its
+                # downstream requests still need a single causal identity.
+                if parent is None and (eligible or trace_id is not None):
+                    parent = TraceParent(trace_id or _identity(16), _identity(8))
                 with parent_scope(parent):
                     yield parent
             finally:

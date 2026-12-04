@@ -370,5 +370,6 @@ class TraceExporter:
             thread = self._thread
         thread.join(max(0, end - time.monotonic()))
         status = self.status()
-        return dict(status, ok=not status['running'] and status['pending'] == 0 and status['active'] == 0
-                    and status['error'] is None)
+        drained = (not status['running'] and status['pending'] == 0 and status['active'] == 0
+                   and status['error'] is None)
+        return dict(status, ok=drained, complete=drained and status['dropped'] == 0)

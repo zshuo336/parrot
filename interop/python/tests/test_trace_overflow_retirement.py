@@ -4,7 +4,7 @@ import threading
 import asyncio
 import pytest
 
-from parrot_protocol.trace import parent_scope
+from parrot_protocol.trace import TraceParent, current_parent, parent_scope
 from parrot_protocol.trace_recording import TraceConfig, TraceExportConfig, TraceRecorder
 from test_causal_context import PARENT
 from test_trace_export import collector, wait_for
@@ -18,10 +18,12 @@ def test_finish_cannot_claim_completion_while_an_overflow_handler_is_running():
         entered = threading.Event()
         release = threading.Event()
         errors = []
+        identities = []
         def business():
             try:
                 with recorder.handler('/user/overflow', 'slow', 'ask') as child:
-                    assert child is None
+                    assert isinstance(child, TraceParent) and current_parent() == child
+                    identities.append(child)
                     entered.set()
                     assert release.wait(10), 'test did not release the active handler'
             except BaseException as error:
@@ -37,7 +39,7 @@ def test_finish_cannot_claim_completion_while_an_overflow_handler_is_running():
             wait_for(lambda: recorder.export_status()['exported'] == 1)
             status = recorder.finish_export(0.1)
             assert thread.is_alive() and not release.is_set()
-            assert status['ok'] is False, status
+            assert status['ok'] is False and status['complete'] is False, status
             assert status['active'] == 1 and status['running'], status
             assert status['dropped'] == 1 and status['pending'] == 0
         finally:
@@ -47,8 +49,9 @@ def test_finish_cannot_claim_completion_while_an_overflow_handler_is_running():
                 thread.join(5)
             result = recorder.finish_export(5)
             assert not thread.is_alive() and not errors, errors
-            assert result['ok'] and not result['running'] and result['active'] == 0
+            assert result['ok'] and not result['complete'] and not result['running'] and result['active'] == 0
         assert len(sink.spans()) == 1
+        assert sink.spans()[0]['traceId'] != identities[0].trace_id.hex()
 
 
 @pytest.mark.parametrize('error', [ValueError, asyncio.CancelledError])

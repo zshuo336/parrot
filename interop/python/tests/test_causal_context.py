@@ -160,7 +160,7 @@ def test_trace_header_is_charged_to_frame_size_limit(monkeypatch):
 
 
 @contextmanager
-def gateway_connection(*, capabilities=3 | wire.CAPS_TRACE_CONTEXT, worker=None, ray=None):
+def gateway_connection(*, capabilities=3 | wire.CAPS_TRACE_CONTEXT, worker=None, ray=None, trace_config=None):
     dispatcher = ray_gw.ParrotDispatcher()
     calls = []
     @dispatcher.handler('bin:context')
@@ -175,6 +175,8 @@ def gateway_connection(*, capabilities=3 | wire.CAPS_TRACE_CONTEXT, worker=None,
         peer = socket.create_connection(listener.getsockname(), timeout=3)
         local, _ = listener.accept()
     state = ray_gw.RayAdminState()
+    if trace_config is not None:
+        state.local_runtime = ray_gw._ComponentRuntime(dispatcher, trace_config=trace_config)
     errors = []
     def drive():
         try:
@@ -205,6 +207,8 @@ def gateway_connection(*, capabilities=3 | wire.CAPS_TRACE_CONTEXT, worker=None,
         assert not thread.is_alive() and not errors, errors
         state.management.close(__import__('time').monotonic() + 5)
         state.ask_admission.wait(__import__('time').monotonic() + 5)
+        if trace_config is not None:
+            assert state.local_runtime.trace_finish()['ok']
 
 
 def ask(cid, payload, parent):
