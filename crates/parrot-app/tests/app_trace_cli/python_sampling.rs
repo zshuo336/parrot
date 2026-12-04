@@ -137,6 +137,6 @@ async fn exercise(relay_rate: u32, leaf_rate: u32) {
     assert_eq!(receipt["accepted_spans"], leaf_spans.len());
     assert_eq!(
         receipt["sampled_out"].as_u64().unwrap() + leaf_spans.len() as u64,
-        7
+        8
     );
 }

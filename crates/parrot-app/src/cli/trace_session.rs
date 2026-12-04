@@ -134,6 +134,12 @@ impl Session {
     ) -> impl Future<Output = Result<T, E>> {
         record_operation(self.exporter.root(), "/application/replay", operation)
     }
+    pub(super) fn teardown<T, E>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        record_operation(self.exporter.root(), "/application/teardown", operation)
+    }
     pub(super) async fn finish(self) -> Result<(), Error> {
         let Self {
             mut exporter,

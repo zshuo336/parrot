@@ -57,9 +57,9 @@ async fn manifest_controls_real_export_and_query_without_trace_flags() {
     case.signal(&host);
     assert!(case.wait(&mut host).await, "{}", case.text("stderr.log"));
     assert_eq!(case.receipt()["complete"], true);
-    assert_eq!(case.receipt()["accepted_spans"], 3);
+    assert_eq!(case.receipt()["accepted_spans"], 5);
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), 3);
+    assert_eq!(spans.len(), 5);
     startup_span(&spans);
     let received = spans
         .iter()
@@ -111,7 +111,7 @@ async fn file_endpoint_accepts_partial_cli_configuration() {
     case.signal(&host);
     assert!(case.wait(&mut host).await, "{}", case.text("stderr.log"));
     assert_eq!(case.receipt()["complete"], true);
-    assert_eq!(collector.spans(&case).len(), 5);
+    assert_eq!(collector.spans(&case).len(), 7);
     assert!(!socket.exists());
 }
 
@@ -134,7 +134,7 @@ async fn cli_endpoint_overrides_file_when_manifest_does_not_override_it() {
     assert!(case.wait(&mut host).await, "{}", case.text("stderr.log"));
     assert_eq!(case.receipt()["complete"], true);
     let spans = selected.spans(&case);
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 4);
     startup_span(&spans);
     assert!(file.documents.lock().unwrap().is_empty());
 }
@@ -160,7 +160,7 @@ async fn manifest_endpoint_overrides_cli_and_file_collectors() {
     assert!(case.wait(&mut host).await, "{}", case.text("stderr.log"));
     assert_eq!(case.receipt()["complete"], true);
     let spans = selected.spans(&case);
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 4);
     startup_span(&spans);
     assert!(cli.documents.lock().unwrap().is_empty());
     assert!(file.documents.lock().unwrap().is_empty());
@@ -350,10 +350,10 @@ async fn trace_id_sampling_agrees_across_processes_without_skipping_business() {
             receipt["accepted_spans"].as_u64().unwrap(),
             docs.len() as u64
         );
-        // Startup + init share their random root. Four business requests have fixed IDs.
+        // Startup and teardown each have an actor child. Four requests have fixed IDs.
         assert_eq!(
             receipt["sampled_out"].as_u64().unwrap() + docs.len() as u64,
-            6
+            8
         );
         assert!(case
             .text("actor.log")

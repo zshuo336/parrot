@@ -263,10 +263,16 @@ impl Drop for Collector {
 }
 struct Empty;
 
+#[cfg(any(feature = "dylib", feature = "wasm"))]
+#[path = "app_trace_cli/component_sampling.rs"]
+mod component_sampling;
 #[path = "app_trace_cli/compression.rs"]
 mod compression;
 #[path = "app_trace_cli/configuration.rs"]
 mod configuration;
+#[cfg(feature = "dylib")]
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
 #[path = "app_trace_cli/python_cancellation.rs"]
 mod python_cancellation;
 #[path = "app_trace_cli/python_sampling.rs"]
@@ -342,14 +348,22 @@ fn handler_span(spans: &[serde_json::Value]) -> &serde_json::Value {
 }
 fn unconfirmed_startup(case: &Case, collector: &Collector, attempts: usize) {
     let receipt = case.receipt();
-    assert_eq!(receipt["completed"], 2);
+    // An exhausted exporter closes the recorder before teardown. A hung one
+    // stays open through teardown until the host's shutdown deadline.
+    let completed = if receipt["end"] == "ShutdownDeadline" {
+        4
+    } else {
+        2
+    };
+    assert_eq!(receipt["completed"], completed);
+    assert_eq!(receipt["rejected_after_close"], 4 - completed);
     assert_eq!(receipt["in_flight"], 0);
     assert_eq!(receipt["terminal"], true);
     assert_eq!(receipt["accepted_spans"], 0);
     assert_eq!(receipt["overwritten"], 0);
     let pending = receipt["pending_spans"].as_u64().unwrap();
-    assert!((1..=2).contains(&pending));
-    assert_eq!(pending + receipt["retained"].as_u64().unwrap(), 2);
+    assert!((1..=completed).contains(&pending));
+    assert_eq!(pending + receipt["retained"].as_u64().unwrap(), completed);
     let spans = collector.spans(case);
     assert_eq!(spans.len(), pending as usize * attempts);
     // Initialization may finish in an earlier export batch than the startup
@@ -360,7 +374,7 @@ fn unconfirmed_startup(case: &Case, collector: &Collector, attempts: usize) {
             assert_eq!(attribute(span, "parrot.span.status"), "ok");
             assert!(matches!(
                 attribute(span, "parrot.span.kind"),
-                "actor_init" | "application"
+                "actor_init" | "application" | "actor_before_stop"
             ));
         }
     }
@@ -506,11 +520,11 @@ async fn cli_records_real_untraced_and_traced_work_and_flushes_after_signal() {
     assert!(case.text("actor.log").ends_with("stopped\ndisposed\n"));
     let receipt = case.receipt();
     assert_eq!(receipt["complete"], true);
-    assert_eq!(receipt["accepted_spans"], 5);
+    assert_eq!(receipt["accepted_spans"], 7);
     assert_eq!(receipt["in_flight"], 0);
     assert!(std::fs::metadata(capture).unwrap().len() > 0);
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), 5);
+    assert_eq!(spans.len(), 7);
     assert_eq!(attribute(startup_span(&spans), "parrot.span.status"), "ok");
     assert!(spans.iter().all(|s| s["status"]["code"] == 1));
     let known = spans
@@ -522,7 +536,7 @@ async fn cli_records_real_untraced_and_traced_work_and_flushes_after_signal() {
         .iter()
         .map(|s| s["traceId"].as_str().unwrap())
         .collect();
-    assert_eq!(ids.len(), 4);
+    assert_eq!(ids.len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -605,7 +619,7 @@ async fn live_trace_query_keeps_real_spans_after_collector_acceptance() {
     assert_eq!(case.receipt()["complete"], true);
     assert_eq!(
         collector.spans(&case).len(),
-        3,
+        5,
         "queries must not create, consume or acknowledge spans"
     );
 }
@@ -820,7 +834,7 @@ async fn malformed_query_frames_preserve_service_history_and_export_receipt() {
     case.signal(&host);
     assert!(case.wait(&mut host).await, "{}", case.text("stderr.log"));
     assert_eq!(case.receipt()["complete"], true);
-    assert_eq!(collector.spans(&case).len(), 2);
+    assert_eq!(collector.spans(&case).len(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -862,7 +876,7 @@ async fn stalled_query_expires_then_next_client_observes_real_history() {
     case.signal(&host);
     assert!(case.wait(&mut host).await);
     assert_eq!(case.receipt()["complete"], true);
-    assert_eq!(collector.spans(&case).len(), 2);
+    assert_eq!(collector.spans(&case).len(), 4);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collector_rejection_stops_host_and_reports_unconfirmed_spans() {
@@ -887,16 +901,16 @@ async fn startup_without_requests_records_real_assembly_and_no_handler_or_transp
     assert!(case.wait(&mut child).await);
     assert_eq!(
         case.receipt()["accepted_spans"],
-        2,
-        "startup must record its application root and actual initialization"
+        4,
+        "startup, initialization, pre-stop and teardown must each be recorded"
     );
     assert_eq!(case.receipt()["complete"], true);
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 4);
     assert_eq!(attribute(startup_span(&spans), "parrot.span.status"), "ok");
     assert!(spans.iter().all(|span| matches!(
         attribute(span, "parrot.span.kind"),
-        "application" | "actor_init"
+        "application" | "actor_init" | "actor_before_stop"
     )));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1060,11 +1074,11 @@ async fn failed_startup_joins_trace_worker_and_keeps_startup_error() {
         assert_eq!(case.receipt()["complete"], true);
         assert_eq!(
             case.receipt()["accepted_spans"],
-            expected,
+            expected + 1,
             "failed startup must retain its application span and any invoked hook"
         );
         let spans = collector.spans(&case);
-        assert_eq!(spans.len(), expected);
+        assert_eq!(spans.len(), expected + 1);
         let root = startup_span(&spans);
         assert_eq!(
             attribute(root, "parrot.span.status"),
@@ -1074,7 +1088,9 @@ async fn failed_startup_joins_trace_worker_and_keeps_startup_error() {
         for span in &spans {
             assert_eq!(
                 span["status"]["code"],
-                if attribute(span, "parrot.span.kind") == "actor_init" {
+                if span["name"] == "/application/teardown"
+                    || attribute(span, "parrot.span.kind") == "actor_init"
+                {
                     1
                 } else {
                     2
@@ -1099,9 +1115,9 @@ async fn failed_startup_joins_trace_worker_and_keeps_startup_error() {
     assert!(case.text("stderr.log").contains("CLI_ERROR="));
     assert!(case.text("actor.log").ends_with("stopped\ndisposed\n"));
     assert_eq!(case.receipt()["complete"], true);
-    assert_eq!(case.receipt()["accepted_spans"], 2);
+    assert_eq!(case.receipt()["accepted_spans"], 4);
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 4);
     assert_eq!(
         attribute(startup_span(&spans), "parrot.span.status"),
         "error",
@@ -1151,18 +1167,27 @@ async fn accepted_http_does_not_hide_overwritten_records() {
         actor.send(Box::new(counter::Count(1))).await.unwrap();
     }
     collector.release.notify_one();
+    // Establish the end of the overflow scenario before the two retirement
+    // spans enter the same bounded ring.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while collector.spans(&case).len() < first.len() + 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     client.shutdown().await.unwrap();
     case.signal(&child);
     assert!(!case.wait(&mut child).await);
     let receipt = case.receipt();
     assert_eq!(receipt["end"], "Complete");
     assert_eq!(receipt["complete"], false);
-    assert_eq!(receipt["completed"], 6);
+    assert_eq!(receipt["completed"], 8);
     assert_eq!(receipt["overwritten"], 4 - first.len());
-    assert_eq!(receipt["accepted_spans"], first.len() + 2);
+    assert_eq!(receipt["accepted_spans"], first.len() + 4);
     assert_eq!(receipt["pending_spans"], 0);
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), first.len() + 2);
+    assert_eq!(spans.len(), first.len() + 4);
     assert_eq!(
         spans
             .iter()
@@ -1187,9 +1212,9 @@ async fn actual_handler_error_is_not_relabelled_as_successful_ingress() {
     case.wait(&mut child).await;
     let receipt = case.receipt();
     assert_eq!(receipt["complete"], true);
-    assert_eq!(receipt["accepted_spans"], 3);
+    assert_eq!(receipt["accepted_spans"], 4);
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), 3);
+    assert_eq!(spans.len(), 4);
     assert_eq!(startup_span(&spans)["status"]["code"], 1);
     let handler = handler_span(&spans);
     assert_eq!(handler["status"]["code"], 2);
@@ -1208,11 +1233,11 @@ async fn startup_root_reaches_real_start_hook_and_completes_before_serving() {
     assert_eq!(case.receipt()["complete"], true);
     assert_eq!(
         case.receipt()["accepted_spans"],
-        3,
-        "initialization, startup hook and application root must all be recorded"
+        5,
+        "initialization, startup hook, pre-stop and both application roots"
     );
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), 3);
+    assert_eq!(spans.len(), 5);
     let root = startup_span(&spans);
     let hook = handler_span(&spans);
     assert_eq!(attribute(root, "parrot.span.status"), "ok");
@@ -1245,11 +1270,11 @@ async fn signal_during_start_hook_records_cancelled_startup_and_joins_owners() {
     assert_eq!(case.receipt()["in_flight"], 0);
     assert_eq!(
         case.receipt()["accepted_spans"],
-        3,
-        "cancelled startup must retain root, initialization and active hook"
+        4,
+        "cancelled startup retains initialization, hook, cancelled root and teardown"
     );
     let spans = collector.spans(&case);
-    assert_eq!(spans.len(), 3);
+    assert_eq!(spans.len(), 4);
     let root = startup_span(&spans);
     assert_eq!(
         attribute(root, "parrot.span.status"),

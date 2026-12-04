@@ -818,7 +818,12 @@ async fn cmd_run(
     if let Err(error) = result {
         errors.push(error.to_string());
     }
-    if let Err(error) = context.teardown_for_host_exit(&deployer).await {
+    let teardown = context.teardown_for_host_exit(&deployer);
+    let retired = match &trace_session {
+        Some(session) => session.teardown(teardown).await,
+        None => teardown.await,
+    };
+    if let Err(error) = retired {
         errors.push(error.to_string());
     }
     if let Err(error) = gateway.procs().kill_all().await {
