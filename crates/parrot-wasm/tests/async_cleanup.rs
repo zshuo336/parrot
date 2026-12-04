@@ -430,13 +430,28 @@ fn poll_and_disposal_panics_are_isolated_in_an_owned_process() {
     run_worker("poll_and_disposal_worker");
 }
 fn run_worker(name: &str) {
+    use std::io::Read;
+
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            name,
+            "--ignored",
+            "--format=pretty",
+            "--color=never",
+        ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .unwrap();
+    // Drain the pipe while the worker runs, including libtest's failure diagnostics.
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut timed_out = false;
     while child.try_wait().unwrap().is_none() {
@@ -447,16 +462,46 @@ fn run_worker(name: &str) {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let output = child.wait_with_output().unwrap();
+    let status = child.wait().unwrap();
+    let bytes = reader.join().unwrap();
+    let stdout = String::from_utf8_lossy(&bytes);
     assert!(!timed_out, "worker exceeded deadline: {name}");
     assert!(
-        output.status.success(),
-        "worker {:?}\n{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        status.success() && completed_worker(&stdout, name),
+        "worker {name} returned {status}\n{stdout}"
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"));
+}
+
+fn completed_worker(output: &str, name: &str) -> bool {
+    let expected = format!("test {name} ... ok");
+    output.lines().any(|line| line == expected)
+        && output.lines().any(|line| {
+            line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;")
+        })
+}
+
+#[test]
+fn worker_receipt_requires_the_selected_case_and_exactly_one_pass() {
+    let pass = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out;";
+    assert!(completed_worker(
+        &format!("test selected ... ok\n{pass}"),
+        "selected"
+    ));
+    assert!(!completed_worker(
+        &format!("test other ... ok\n{pass}"),
+        "selected"
+    ));
+    assert!(!completed_worker(
+        &format!(
+            "test selected ... ok\n{}",
+            pass.replace("1 passed", "11 passed")
+        ),
+        "selected"
+    ));
+    assert!(!completed_worker(
+        "test result: ok. 0 passed; 0 failed; 0 ignored;",
+        "selected"
+    ));
 }
 
 #[tokio::test]
