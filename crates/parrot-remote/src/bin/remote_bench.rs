@@ -1,6 +1,7 @@
 //! remote-bench：远程性能基准（DEV_01 §6）。
 //!
 //! 在同进程的两个节点之间使用真实 TCP 回环，测量顺序 ASK 和分批 TELL。
+//! 同一 EchoStub 的直接 ASK 提供对照，绕过 TCP、编解码与节点调度。
 //! `--gate p1` 按 DEV_01 §6 检查 ASK p50 及每条已核对 TELL 的平均耗时。
 //! `--gate p1-backpressure` 验证慢接收器的千条突发、发送背压和另一连接的响应。
 
@@ -122,6 +123,25 @@ fn stats(samples: &mut [u64]) -> (u64, u64, u64) {
     (p50, p99, max)
 }
 
+async fn sample_asks(
+    actor: &dyn ActorRef,
+    limit: usize,
+    duration: Duration,
+) -> (Vec<u64>, Duration) {
+    let mut samples = Vec::with_capacity(limit);
+    let start = Instant::now();
+    for value in 0..limit as u64 {
+        let tick = Instant::now();
+        let reply = actor.send(Box::new(BenchPing(value))).await.unwrap();
+        samples.push(tick.elapsed().as_nanos() as u64);
+        assert_eq!(reply.downcast_ref::<BenchPong>().unwrap().0, value);
+        if start.elapsed() >= duration {
+            break;
+        }
+    }
+    (samples, start.elapsed())
+}
+
 const TELL_BATCH: usize = 1000;
 
 async fn verify_batch(receiver: &mut mpsc::Receiver<u64>, first: u64) -> Result<(), String> {
@@ -211,12 +231,13 @@ async fn check_backpressure(
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
-    let arguments: Vec<_> = std::env::args().skip(1).collect();
-    let gate = match arguments.as_slice() {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let strings: Vec<_> = arguments.iter().map(|arg| arg.to_str()).collect();
+    let gate = match strings.as_slice() {
         [] => None,
-        [flag] if flag == "--gate" => Some("p1"),
-        [flag, name] if flag == "--gate" => Some(name.as_str()),
-        [flag] if flag.starts_with("--gate=") => flag.strip_prefix("--gate="),
+        [Some("--gate")] => Some("p1"),
+        [Some("--gate"), Some(name)] => Some(*name),
+        [Some(flag)] if flag.starts_with("--gate=") => flag.strip_prefix("--gate="),
         _ => Some(""),
     };
     if !matches!(gate, None | Some("p1" | "p1-backpressure")) {
@@ -231,15 +252,16 @@ async fn main() {
         TELL_BATCH
     };
     let (received, mut receipts) = mpsc::channel(capacity);
+    let direct_echo = Arc::new(EchoStub(received));
     let server = RemoteActorSystem::new(
         RemoteConfig::tcp("bench-server", Some("127.0.0.1:0".parse().unwrap())),
-        Arc::new(EchoStub(received)),
+        direct_echo.clone(),
     )
     .unwrap();
     server.start().await.unwrap();
     let address = server.local_addr().expect("TCP listener has started");
 
-    // Only the server owns the sink that certifies target deliveries.
+    // The source node cannot satisfy target receipts via local lookup.
     let client = RemoteActorSystem::new(
         RemoteConfig::tcp("bench-client", None),
         Arc::new(ClientLookup),
@@ -255,6 +277,7 @@ async fn main() {
         .remote_ref("parrot://bench-server/user/echo")
         .unwrap();
     if gate == Some("p1-backpressure") {
+        drop(direct_echo);
         let result = check_backpressure(address, &echo, &mut receipts).await;
         client.shutdown().await.unwrap();
         server.shutdown().await.unwrap();
@@ -276,19 +299,12 @@ async fn main() {
     }
 
     // seq-ask（采样 30s 或 200k 次取先到）
-    let mut lat = Vec::with_capacity(200_000);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut n = 0u64;
-    while Instant::now() < deadline && lat.len() < 200_000 {
-        let t0 = Instant::now();
-        let r = echo.send(Box::new(BenchPing(n))).await.unwrap();
-        let dt = t0.elapsed().as_nanos() as u64;
-        assert_eq!(r.downcast_ref::<BenchPong>().unwrap().0, n);
-        lat.push(dt);
-        n += 1;
-    }
+    let (mut lat, ask_elapsed) = sample_asks(&echo, 200_000, Duration::from_secs(30)).await;
     let (p50, p99, mx) = stats(&mut lat);
-    let ask_thruput = (lat.len() as f64) / (lat.iter().map(|v| *v as f64).sum::<f64>() / 1e9);
+    let ask_thruput = lat.len() as f64 / ask_elapsed.as_secs_f64();
+    let (mut direct_lat, _) = sample_asks(direct_echo.as_ref(), lat.len(), Duration::MAX).await;
+    drop(direct_echo);
+    let (direct_p50, direct_p99, _) = stats(&mut direct_lat);
 
     // tell-throughput
     let t0 = Instant::now();
@@ -325,8 +341,12 @@ async fn main() {
         1e9 / tell_rt
     );
     println!(
-        "remote-tax : p50 - local(~3µs) ≈ {:.1}µs",
-        p50 as f64 / 1000.0 - 3.0
+        "direct-echo: n={} p50={}ns p99={}ns | loopback p50={}ns | difference={}ns",
+        direct_lat.len(),
+        direct_p50,
+        direct_p99,
+        p50,
+        i128::from(p50) - i128::from(direct_p50)
     );
 
     if gate == Some("p1") {
