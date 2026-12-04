@@ -56,6 +56,7 @@ pub struct RemoteConfig {
     pub node_id: String,
     /// Optional bounded frame capture; disabled by default.
     pub capture: Option<crate::capture::FrameCapture>,
+    pub wire_protection: Option<crate::wire_protection::WirePair>,
     pub security: crate::security::RemoteSecurity,
     /// Node identity to service-key grants for local and incoming discovery.
     /// Denies all registrations/subscriptions unless explicitly configured.
@@ -138,6 +139,7 @@ impl RemoteConfig {
         Self {
             node_id: node_id.into(),
             capture: None,
+            wire_protection: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
             actor_acl: None,
@@ -221,6 +223,7 @@ impl RemoteConfig {
         Self {
             node_id: node_id.into(),
             capture: None,
+            wire_protection: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
             actor_acl: None,
@@ -252,6 +255,7 @@ impl RemoteConfig {
         Self {
             node_id: node_id.into(),
             capture: None,
+            wire_protection: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
             actor_acl: None,
@@ -615,6 +619,15 @@ impl RemoteConfig {
     }
 
     fn validate(&self) -> Result<(), RemoteError> {
+        if self
+            .wire_protection
+            .as_ref()
+            .is_some_and(|pair| pair.peer == self.node_id)
+        {
+            return Err(RemoteError::Handshake(
+                "protected Wire endpoints must be distinct".into(),
+            ));
+        }
         if !self.actor_relays.is_empty()
             && !matches!(self.security, crate::RemoteSecurity::MutualTls { .. })
         {
@@ -1015,6 +1028,7 @@ impl RemoteActorSystem {
         let membership = Arc::new(tokio::sync::Mutex::new(crate::swim::Membership::new(0)));
         let metrics = Arc::new(crate::metrics::TransportMetrics::default());
         let mut admission = crate::transport::ConnectionAdmission::new(knobs);
+        admission.wire_protection = config.wire_protection.clone();
         admission.system_tell_window = true;
         admission.path_target_journal = config.mirror_receipt_dir.is_some();
         admission.development_path_receipts =

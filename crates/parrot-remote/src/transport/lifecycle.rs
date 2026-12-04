@@ -60,6 +60,7 @@ pub(crate) async fn notify_safely<F: Future>(future: F) -> F::Output {
 
 #[derive(Clone)]
 pub(crate) struct ConnectionAdmission {
+    pub(crate) wire_protection: Option<crate::wire_protection::WirePair>,
     pub(crate) system_tell_window: bool,
     pub(crate) development_path_receipts: bool,
     pub(crate) path_target_journal: bool,
@@ -83,6 +84,7 @@ impl ConnectionAdmission {
         Self {
             outbound: super::OutboundBudget::new(knobs),
             system_tell_window: false,
+            wire_protection: None,
             development_path_receipts: false,
             path_target_journal: false,
             directory_replicas: Default::default(),

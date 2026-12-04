@@ -623,6 +623,7 @@ jobs:
           "$RUNNER_TEMP/replay-python/bin/pip" install './interop/python[tls]'
           cargo build --locked -p parrot-app --features host --example replay_cli
           "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/protected_replay.py target/debug/examples/replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/live_wire_protection.py target/debug/examples/replay_cli
       - name: Directory release takeover after controller failure or quorum isolation
         shell: bash
         run: |

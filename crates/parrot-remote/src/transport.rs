@@ -909,6 +909,12 @@ where
     let local_window = owner
         .filter(|o| o.admission.system_tell_window)
         .map(|_| tell_window::Limits::configured(knobs));
+    let protection = owner.and_then(|o| o.admission.wire_protection.as_ref());
+    let wire_error = |s: &'static str| RemoteError::Handshake(s.to_owned());
+    if protection.is_some_and(|pair| pair.peer == local_handshake.node_id) {
+        return Err(wire_error("protected Wire endpoints must be distinct"));
+    }
+    let mut traffic = None;
     let handshake = async {
         let mtls = peer.authentication() == crate::PeerAuthentication::MutualTls;
         let path_target_journal = (mtls
@@ -963,7 +969,14 @@ where
                 if receive_origin {
                     crate::handshake::request_actor_origin(&mut body);
                 }
-                let frame = Frame::handshake(body.freeze());
+                if let Some(pair) = protection {
+                    pair.sign(&mut body, &[]).map_err(wire_error)?;
+                }
+                let hello = body.freeze();
+                let mut frame = Frame::handshake(hello.clone());
+                if protection.is_some() {
+                    frame.header.correlation_id = 1;
+                }
                 if let Some(capture) = &capture {
                     capture.observe(crate::capture::CaptureDirection::Tx, &frame);
                 }
@@ -979,6 +992,16 @@ where
                     &metrics,
                 )
                 .await?;
+                if let Some(pair) = protection {
+                    validate_protected_handshake(&ack)?;
+                    if ack.header.correlation_id != 1 {
+                        return Err(wire_error("protected ACK correlation mismatch"));
+                    }
+                    traffic = Some(
+                        pair.traffic(&hello, &ack.payload, &local_handshake.node_id, true)
+                            .map_err(wire_error)?,
+                    );
+                }
                 let (ack_body, extensions) = HandshakeAckBody::decode_extensions(&ack.payload)
                     .map_err(|e| RemoteError::Handshake(format!("ack decode: {e}")))?;
                 let common = negotiate_caps(local_handshake.capabilities, ack_body.capabilities)
@@ -1016,6 +1039,10 @@ where
                     &metrics,
                 )
                 .await?;
+                if let Some(pair) = protection {
+                    validate_protected_handshake(&hs)?;
+                    pair.verify_hello(&hs.payload).map_err(wire_error)?;
+                }
                 let (theirs, extensions) = HandshakeBody::decode_extensions(&hs.payload)
                     .map_err(|e| RemoteError::Handshake(format!("decode: {e}")))?;
                 peer.verify(&theirs.node_id, theirs.topology_role)?;
@@ -1084,7 +1111,20 @@ where
                 {
                     crate::handshake::offer_prefix_routes(&mut body);
                 }
-                let frame = Frame::handshake_ack(body.freeze());
+                if let Some(pair) = protection {
+                    if pair.peer != theirs.node_id {
+                        return Err(wire_error("protected Wire endpoint identity mismatch"));
+                    }
+                    pair.sign(&mut body, &hs.payload).map_err(wire_error)?;
+                    traffic = Some(
+                        pair.traffic(&hs.payload, &body, &local_handshake.node_id, false)
+                            .map_err(wire_error)?,
+                    );
+                }
+                let mut frame = Frame::handshake_ack(body.freeze());
+                if protection.is_some() {
+                    frame.header.correlation_id = hs.header.correlation_id;
+                }
                 if let Some(capture) = &capture {
                     capture.observe(crate::capture::CaptureDirection::Tx, &frame);
                 }
@@ -1149,6 +1189,17 @@ where
     sink.encoder_mut()
         .set_max_frame_len(local_handshake.max_frame_len.min(peer_body.max_frame_len));
     reader.max_frame_len = sink.encoder().max_frame_len;
+    let tag_bytes = if traffic.is_some() {
+        crate::wire_protection::TAG_BYTES
+    } else {
+        0
+    };
+    if reader.max_frame_len < crate::frame::BODY_FIXED_OVERHEAD as u32 + tag_bytes {
+        return Err(wire_error(
+            "negotiated frame limit cannot carry protected Wire header",
+        ));
+    }
+    let (mut outgoing_key, mut incoming_key) = traffic.unzip();
     if let Some(capture) = &capture {
         capture.established(&peer_body.node_id);
     }
@@ -1193,7 +1244,8 @@ where
     back_sender.max_frame_len = local_handshake
         .max_frame_len
         .min(peer_body.max_frame_len)
-        .min(crate::frame::MAX_FRAME_LEN);
+        .min(crate::frame::MAX_FRAME_LEN)
+        - tag_bytes;
     let sender = back_sender.clone();
     let cancelled = sender.cancelled.clone();
     let disconnected_sender = sender.clone();
@@ -1230,6 +1282,12 @@ where
                     metrics.received(&frame);
                     if let Some(capture) = &capture {
                         capture.observe(crate::capture::CaptureDirection::Rx, &frame);
+                    }
+                    if let Some(key) = &mut incoming_key {
+                        if let Err(reason) = key.open(&mut frame) {
+                            tracing::warn!(node = %node_id_cb, %reason, "closing protected Wire connection");
+                            return;
+                        }
                     }
                     last_seen.send_replace(tokio::time::Instant::now());
                     // Buffered control frames need not touch Tokio IO/channels;
@@ -1429,6 +1487,12 @@ where
                     if back_sender.negotiated_capabilities & crate::handshake::caps::ZSTD != 0 {
                         frame.compress_payload();
                     }
+                    if let Some(key) = &mut outgoing_key {
+                        if let Err(reason) = key.seal(&mut frame) {
+                            tracing::warn!(node = %node_id_cb, %reason, "closing protected Wire connection");
+                            return;
+                        }
+                    }
                     if tracing::enabled!(tracing::Level::TRACE) || crate::frame::trace_enabled() {
                         eprintln!("[parrot-trace] TX {}", frame.trace_line());
                     }
@@ -1518,6 +1582,20 @@ async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
     if shutdown.wait_for(|closed| *closed).await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+fn validate_protected_handshake(frame: &Frame) -> Result<(), RemoteError> {
+    if frame.header.flags != 0
+        || frame.header.seq != 0
+        || frame.header.hop_count != 0
+        || !frame.path.is_empty()
+        || !matches!(frame.type_key.as_str(), "" | "__handshake__")
+    {
+        return Err(RemoteError::Handshake(
+            "invalid protected Wire handshake header".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn recv_expect<S>(

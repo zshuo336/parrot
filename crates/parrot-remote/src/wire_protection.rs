@@ -1,13 +1,100 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Authenticated reading of the Python direct Wire protection v1 profile.
+//! Pairwise authenticated Wire v1 sessions for direct endpoints and local replay.
 use crate::frame::{flags, Frame, MAX_FRAME_LEN};
 use crate::handshake::{HandshakeAckBody, HandshakeBody};
 use bytes::BytesMut;
-use ring::{aead, hkdf, hmac};
+use ring::{
+    aead, hkdf, hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use sha2::{Digest, Sha256};
+use std::{io::Read, path::Path, sync::Arc};
+use zeroize::Zeroizing;
 
 const DOMAIN: &[u8] = b"Parrot Wire direct AEAD v1\0";
 const EXTENSION: [u8; 4] = [21, 65, 0, 1];
+pub(crate) const TAG_BYTES: u32 = 16;
+
+/// One operator-provisioned peer. This adds no mTLS or administrative grants.
+#[derive(Clone)]
+pub struct WirePair {
+    pub(crate) peer: String,
+    secret: Arc<Zeroizing<[u8; 32]>>,
+}
+
+impl WirePair {
+    pub fn from_file(peer: String, path: &Path) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind::InvalidInput};
+        parrot_config::endpoint::validate_node_id(&peer)
+            .map_err(|e| Error::new(InvalidInput, e))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let mut file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != 32 {
+            return Err(Error::new(
+                InvalidInput,
+                "Wire key requires a regular 32-byte file",
+            ));
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        file.read_exact(&mut key[..])?;
+        if file.read(&mut [0; 1])? != 0 {
+            return Err(Error::new(InvalidInput, "invalid Wire key length"));
+        }
+        Ok(Self {
+            peer,
+            secret: Arc::new(key),
+        })
+    }
+
+    pub(crate) fn sign(&self, body: &mut BytesMut, hello: &[u8]) -> Result<(), &'static str> {
+        let mut random = [0; 32];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| "Wire handshake randomness unavailable")?;
+        body.extend_from_slice(&EXTENSION);
+        body.extend_from_slice(&random);
+        let role: &[u8] = if hello.is_empty() { b"hello" } else { b"ack" };
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret[..]);
+        let mut mac = hmac::Context::with_key(&key);
+        for part in [DOMAIN, role, &Sha256::digest(hello), &body[..]] {
+            mac.update(part);
+        }
+        body.extend_from_slice(mac.sign().as_ref());
+        Ok(())
+    }
+
+    pub(crate) fn verify_hello(&self, body: &[u8]) -> Result<(), &'static str> {
+        verify(&self.secret, b"hello", &[], body)
+    }
+
+    pub(crate) fn traffic(
+        &self,
+        hello: &[u8],
+        ack: &[u8],
+        local: &str,
+        dialer: bool,
+    ) -> Result<(TrafficKey, TrafficKey), &'static str> {
+        let (initiator, listener) = if dialer {
+            (local, self.peer.as_str())
+        } else {
+            (self.peer.as_str(), local)
+        };
+        let stream =
+            ProtectedStream::from_handshake(&self.secret, hello, ack, initiator, listener)?;
+        Ok(if dialer {
+            (stream.request, stream.response)
+        } else {
+            (stream.response, stream.request)
+        })
+    }
+}
 
 struct TrafficMaterial;
 impl hkdf::KeyType for TrafficMaterial {
@@ -18,16 +105,16 @@ impl hkdf::KeyType for TrafficMaterial {
 
 /// Holds independent ordered readers for both directions of a verified transcript.
 pub struct ProtectedStream {
-    request: Reader,
-    response: Reader,
+    request: TrafficKey,
+    response: TrafficKey,
     pub transcript_id: [u8; 32],
-    frame_limit: u32,
 }
 
-struct Reader {
+pub(crate) struct TrafficKey {
     key: aead::LessSafeKey,
     records: u64,
     bytes: u64,
+    frame_limit: u32,
 }
 
 fn verify(secret: &[u8; 32], role: &[u8], hello: &[u8], body: &[u8]) -> Result<(), &'static str> {
@@ -67,66 +154,93 @@ impl ProtectedStream {
         prk.expand(&[DOMAIN, b"traffic"], TrafficMaterial)
             .and_then(|k| k.fill(keys.as_mut()))
             .map_err(|_| "Wire traffic key derivation failed")?;
-        let reader = |key: &[u8]| -> Result<Reader, &'static str> {
+        let reader = |key: &[u8]| -> Result<TrafficKey, &'static str> {
             let key = aead::UnboundKey::new(&aead::AES_256_GCM, key)
                 .map_err(|_| "invalid Wire traffic key")?;
-            Ok(Reader {
+            Ok(TrafficKey {
                 key: aead::LessSafeKey::new(key),
                 records: 0,
                 bytes: 0,
+                frame_limit: offer
+                    .max_frame_len
+                    .min(accepted.max_frame_len)
+                    .min(MAX_FRAME_LEN),
             })
         };
         Ok(Self {
             request: reader(&keys[..32])?,
             response: reader(&keys[32..])?,
             transcript_id,
-            frame_limit: offer
-                .max_frame_len
-                .min(accepted.max_frame_len)
-                .min(MAX_FRAME_LEN),
         })
     }
 
     /// Authenticate a complete frame, preserving its ciphertext and the counter on failure.
     pub fn open(&mut self, from_dialer: bool, frame: &mut Frame) -> Result<(), &'static str> {
-        if frame.header.flags & flags::APP_ENCRYPTED == 0 {
-            return Err("expected a protected Wire frame");
-        }
-        let size = frame
-            .validate_size(self.frame_limit)
-            .map_err(|_| "protected frame exceeds limit")?;
         let reader = if from_dialer {
             &mut self.request
         } else {
             &mut self.response
         };
-        let charged = reader.bytes + u64::from(size);
-        if reader.records >= 1 << 24 || charged > 1 << 34 {
+        reader.open(frame)
+    }
+}
+
+impl TrafficKey {
+    fn apply(&mut self, frame: &mut Frame, seal: bool) -> Result<(), &'static str> {
+        let size = frame
+            .validate_size(self.frame_limit)
+            .map_err(|_| "protected frame exceeds limit")?
+            + if seal { TAG_BYTES } else { 0 };
+        if size > self.frame_limit {
+            return Err("protected frame exceeds limit");
+        }
+        let charged = self.bytes + u64::from(size);
+        if self.records >= 1 << 24 || charged > 1 << 34 {
             return Err("protected Wire session limit exceeded");
         }
         let mut header = frame.clone();
+        header.header.flags |= flags::APP_ENCRYPTED;
         header.payload = Default::default();
         let mut aad = BytesMut::new();
         header
             .encode(&mut aad)
             .map_err(|_| "invalid protected frame header")?;
         let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&reader.records.to_be_bytes());
+        nonce[4..].copy_from_slice(&self.records.to_be_bytes());
+        let nonce = aead::Nonce::assume_unique_for_key(nonce);
+        let aad = aead::Aad::from(&aad[4..]);
         let mut buf = frame.payload.to_vec();
-        let size = reader
-            .key
-            .open_in_place(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(&aad[4..]),
-                &mut buf,
-            )
-            .map_err(|_| "protected Wire frame authentication failed")?
-            .len();
-        buf.truncate(size);
+        if seal {
+            self.key
+                .seal_in_place_append_tag(nonce, aad, &mut buf)
+                .map_err(|_| "Wire frame sealing failed")?;
+            frame.header.flags |= flags::APP_ENCRYPTED;
+            frame.header.frame_len = size;
+        } else {
+            let len = self
+                .key
+                .open_in_place(nonce, aad, &mut buf)
+                .map_err(|_| "protected Wire frame authentication failed")?
+                .len();
+            buf.truncate(len);
+            frame.header.flags &= !flags::APP_ENCRYPTED;
+            frame.header.frame_len = size - TAG_BYTES;
+        }
         frame.payload = buf.into();
-        frame.header.flags &= !flags::APP_ENCRYPTED;
-        reader.records += 1;
-        reader.bytes = charged;
+        self.records += 1;
+        self.bytes = charged;
         Ok(())
+    }
+    pub(crate) fn open(&mut self, frame: &mut Frame) -> Result<(), &'static str> {
+        if frame.header.flags & flags::APP_ENCRYPTED == 0 {
+            return Err("expected a protected Wire frame");
+        }
+        self.apply(frame, false)
+    }
+    pub(crate) fn seal(&mut self, frame: &mut Frame) -> Result<(), &'static str> {
+        if frame.header.flags & flags::APP_ENCRYPTED != 0 {
+            return Err("frame already protected");
+        }
+        self.apply(frame, true)
     }
 }

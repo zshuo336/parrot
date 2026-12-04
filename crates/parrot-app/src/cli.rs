@@ -89,7 +89,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node>] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file>] (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file>] (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
@@ -100,6 +100,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     let mut call_timeout = None;
     let mut allow_legacy = false;
     let mut protection = None;
+    let mut wire_pair = None;
     let mut manifest = None;
     let mut bind = None;
     let mut record = None;
@@ -212,6 +213,9 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 }
                 protection = Some((local, peer, next_path(&mut args, flag)?));
             }
+            Some(flag @ "--wire-peer") if wire_pair.is_none() => {
+                wire_pair = Some((next_node(&mut args, flag)?, next_path(&mut args, flag)?));
+            }
             Some("--call-timeout-ms") if replay_mode && call_timeout.is_none() => {
                 let value = args.next().ok_or("--call-timeout-ms requires a value")?;
                 let value: u64 = value
@@ -292,6 +296,14 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         }
     }
     let manifest = manifest.ok_or("--manifest is required")?;
+    if replay_mode && wire_pair.is_some() && remote_node.is_none() {
+        return Err("--wire-peer in replay mode requires --remote-node".into());
+    }
+    if let (Some((peer, _)), Some(remote)) = (&wire_pair, &remote_node) {
+        if peer != remote {
+            return Err("--wire-peer must match --remote-node".into());
+        }
+    }
     if protection.is_some() && (allow_legacy || remote_node.is_some()) {
         return Err("--protected-wire requires a complete capture and local replay".into());
     }
@@ -371,6 +383,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             socket: trace_socket.as_deref(),
         },
         RunHost {
+            wire_pair,
             wasm_epoch_ticks,
             trusted_native: &trusted_native,
             #[cfg(feature = "dylib")]
@@ -418,6 +431,7 @@ struct RunTracing<'a> {
 }
 
 struct RunHost<'a> {
+    wire_pair: Option<(String, PathBuf)>,
     wasm_epoch_ticks: Option<u64>,
     trusted_native: &'a [String],
     #[cfg(feature = "dylib")]
@@ -439,6 +453,7 @@ async fn cmd_run(
     replay: replay_command::Execution<'_>,
 ) -> Result<(), Error> {
     let RunHost {
+        wire_pair,
         wasm_epoch_ticks,
         trusted_native,
         #[cfg(feature = "dylib")]
@@ -500,6 +515,14 @@ async fn cmd_run(
     let trace_socket = resolved.tracing.socket.as_deref();
     let mut remote_config =
         RemoteConfig::from_resolved_async(&resolved, std::time::Duration::from_secs(5)).await?;
+    if let Some((peer, key_path)) = wire_pair {
+        remote_config.wire_protection = Some(
+            tokio::task::spawn_blocking(move || {
+                parrot_remote::wire_protection::WirePair::from_file(peer, &key_path)
+            })
+            .await??,
+        );
+    }
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(unix)]
