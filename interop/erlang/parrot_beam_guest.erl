@@ -1,7 +1,7 @@
 %% Fixed RPC boundary: component terms/exceptions never cross into the gateway.
 -module(parrot_beam_guest).
 -behaviour(gen_server).
--export([boot/7,invoke/3,invoke/4,invoke/6,retire/1,status/1]).
+-export([boot/7,invoke/3,invoke/4,invoke/6,retire/1,status/1,close_sdk/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2]).
 boot(App,Dir,Name,Version,Paths,Config,Timeout) ->
     try
@@ -43,6 +43,25 @@ status(Path) ->
         {status_reply,[{Path,<<"running">>,_}]} -> <<0>>;
         _ -> <<1>>
     end catch _:_ -> <<1>> end.
+
+%% Capture receipt handles before OTP stops the processor processes. Only a
+%% fixed-size status crosses the guest boundary. Other SDK processors retain
+%% their own export semantics and still receive OTP application shutdown.
+close_sdk() ->
+    Live = [R || {parrot_trace_batch,N,R} <- global:registered_names(), N =:= node()],
+    Configured = case application:get_env(opentelemetry,processors,[]) of
+        List when is_list(List) -> [R || {parrot_trace_batch,#{receipt:=R}} <- List];
+        _ -> []
+    end,
+    case application:stop(opentelemetry) of
+        ok -> ok;
+        {error,{not_started,opentelemetry}} -> ok
+    end,
+    {Rejected,Failed,Pending} = lists:foldl(fun(R,{A,B,C}) ->
+        #{rejected:=X,failed:=Y,unconfirmed:=Z} = parrot_trace_batch:snapshot(R),
+        {A+X,B+Y,C+Z}
+    end,{0,0,0},lists:usort(Live++Configured)),
+    <<Rejected:64,Failed:64,Pending:64>>.
 diagnostic(Class,Reason) ->
     B=unicode:characters_to_binary(io_lib:format("~p: ~P",[Class,Reason,8],[{chars_limit,1024}])),
     <<4,B/binary>>.

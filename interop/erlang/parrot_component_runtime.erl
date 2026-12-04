@@ -185,7 +185,19 @@ deploy_owned(Name,V,Paths,Load,Config) ->
             case kill_entries(Old) of
                 [] ->
                     ets:insert(?TAB,{Name,V,Paths,{owned,Module,Started}}),{deployed,Paths};
-                Errors -> {error,{replacement_retirement_unconfirmed,Errors}}
+                Errors ->
+                    case cleanup_pending(Errors) of
+                        true -> {error,{replacement_retirement_unconfirmed,Errors}};
+                        false ->
+                            %% The old guest is gone, but its export failed.
+                            %% The replacement was never admitted to traffic.
+                            Rollback=kill_entries(Started),
+                            case cleanup_pending(Rollback) of
+                                true -> {error,{replacement_cleanup_unconfirmed,Errors,Rollback}};
+                                false -> ets:delete(?TAB,Name),
+                                         {error,{replacement_retired_with_errors,Errors++Rollback}}
+                            end
+                    end
             end
     end.
 component_mode({isolated,_}) -> isolated;
@@ -220,6 +232,8 @@ kill_entries(Entries) ->
     Local=[R || P <- lists:usort(lists:append([owned_pids(E) || E <- maps:values(Entries)])),
           R <- [kill_wait(P)],R=/=ok],
     Local++lists:append([retire_remote(E) || E <- maps:values(Entries)]).
+
+cleanup_pending(Results) -> lists:any(fun({retired_with_error,_}) -> false; (_) -> true end,Results).
 
 start_all(_,_,[],_,_,Acc) -> {ok,Acc};
 start_all(M,Mode,[P|Rest],Context,Deadline,Acc) ->
@@ -258,24 +272,29 @@ retire_selected(Selected,Mode,Timeout) ->
              end || {N,V,Ps,O,Sel} <- Selected],
             Results=lists:append([retire_row(N,V,Ps,O,Sel,Mode,Deadline) || {N,V,Ps,O,Sel} <- Selected]),
             Errors=[R || {error,R} <- Results],
-            case Errors of
-                [] -> {retired,length([ok || drained <- Results]),length([ok || aborted <- Results])};
-                _ -> {error,{retirement_unconfirmed,Errors}}
+            Terminal=lists:append([Rs || {retired_with_errors,Rs} <- Results]),
+            case {Errors,Terminal} of
+                {[],[]} -> {retired,length([ok || drained <- Results]),length([ok || aborted <- Results])};
+                {[],_} -> {error,{retired_with_errors,Terminal}};
+                _ -> {error,{retirement_unconfirmed,Errors++Terminal}}
             end
     end.
 retire_row(N,V,Paths,{owned,M,Es},Selected,Mode,Deadline) ->
     {Results,Left}=lists:foldl(fun(P,{Rs,Entries}) ->
         Entry=maps:get(P,Entries),
-        Result=case maps:get(retiring,Entry,[]) of
+        {Done,Problems}=case maps:get(retiring,Entry,[]) of
             [] ->
                 Retired=retire_pid(maps:get(pid,Entry),Mode,Deadline),
-                case {kill_wait(maps:get(worker,Entry)),retire_remote(Entry)} of
-                    {ok,[]} -> Retired; {E,Errors} -> {error,{E,Errors}} end;
-            _ -> case kill_entries(#{P=>Entry}) of [] -> aborted; Errors -> {error,Errors} end
+                Worker=kill_wait(maps:get(worker,Entry)),
+                {Retired,[R || R <- [Retired,Worker],is_tuple(R)]++retire_remote(Entry)};
+            _ -> {aborted,kill_entries(#{P=>Entry})}
         end,
-        case Result of
-            {error,_} -> {[Result|Rs],Entries#{P:=(maps:get(P,Entries))#{status=>draining}}};
-            _ -> {[Result|Rs],maps:remove(P,Entries)}
+        Lost=lists:usort(maps:get(retirement_errors,Entry,[])++[R || {retired_with_error,R} <- Problems]),
+        case {cleanup_pending(Problems),Lost} of
+            {true,_} -> {[{error,{cleanup_pending,Problems,Lost}}|Rs],
+                         Entries#{P:=Entry#{status=>draining,retirement_errors=>Lost}}};
+            {false,[]} -> {[Done|Rs],maps:remove(P,Entries)};
+            {false,_} -> {[{retired_with_errors,Lost}|Rs],maps:remove(P,Entries)}
         end
     end,{[],Es},Selected),
     Remaining=[P || P <- Paths,maps:is_key(P,Left)],

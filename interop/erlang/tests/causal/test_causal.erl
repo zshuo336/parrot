@@ -1,5 +1,6 @@
 -module(test_causal).
 -export([run/0,run_disabled/0,run_sampling/1,run_backpressure/0,run_capacity/1,run_batch_modes/0]).
+-export([guest_final_export/0]).
 
 parent(N) -> <<1,N:128,(N+1):64>>.
 reject(Fun) ->
@@ -434,6 +435,77 @@ isolated() ->
             io:format("GUEST_OS_RETIRED pid=~s~n",[OS])
         after gen_tcp:close(S) end
     end).
+
+guest_final_export() ->
+    [guest_final_export(Mode) || Mode <- [ack,refuse,timeout,replace,cleanup_retry]],
+    io:format("GUEST-FINAL-EXPORT-PASS~n"),ok.
+
+guest_final_export(Mode) ->
+    Artifact=list_to_binary(os:getenv("PARROT_CAUSAL_ARTIFACT")),
+    {ok,L}=gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{packet,4},{active,false}]),
+    {ok,Collector}=inet:port(L),
+    Deploy=fun(Version) ->
+        parrot_gw:admin_deploy({<<"guest">>,Version,
+            {beam,<<"causal_fixture">>,<<"file://",Artifact/binary>>},{pool,2},<<"batch",Collector:16,800:16>>})
+    end,
+    try gateway(fun parrot_gw:service/3,fun(Port,_) ->
+        {deployed,[First,Last]}=Deploy(<<"1">>),
+        [{_,_,_,{owned,{isolated,Host},_}}]=ets:lookup(parrot_admin_components,<<"guest">>),
+        #{dir:=Dir,os_pid:=Pid}=parrot_beam_host:describe(Host), OS=list_to_binary(Pid),
+        S=connect(Port,true),
+        try
+            A=guest_identity(S,First,80),
+            stopped=parrot_gw:admin_stop(First),
+            true=os_pid_alive(OS),true=filelib:is_dir(Dir),
+            B=guest_identity(S,Last,81),
+            {error,timeout}=gen_tcp:accept(L,50),
+            [{_,Host,Guard,_,_,_}]=ets:tab2list(parrot_beam_hosts),
+            case Mode of cleanup_retry -> true=erlang:suspend_process(Guard); _ -> ok end,
+            Self=self(),
+            Caller=spawn_link(fun() ->
+                Result=case Mode of
+                    replace -> Deploy(<<"2">>);
+                    _ -> parrot_gw:admin_drain(Last,3000)
+                end,
+                Self ! {self(),Result}
+            end),
+            {Socket,Spans}=receive_batch(L),
+            [A,B]=lists:sort(Spans),
+            receive {Caller,Early} -> error({management_ack_before_export,Early}) after 40 -> ok end,
+            case Mode of
+                ack -> acknowledge(Socket,<<"ack">>);
+                timeout -> {error,closed}=gen_tcp:recv(Socket,0,5000), gen_tcp:close(Socket);
+                _ -> acknowledge(Socket,<<"refuse">>)
+            end,
+            Initial=receive {Caller,Value} -> Value after 22000 -> error(management_timeout) end,
+            Reply=case Mode of
+                cleanup_retry ->
+                    {failed,_,Message}=Initial,
+                    {_,_}=binary:match(Message,<<"cleanup_pending">>),
+                    true=is_process_alive(Host),true=filelib:is_dir(Dir),false=os_pid_alive(OS),
+                    true=erlang:resume_process(Guard),
+                    parrot_gw:admin_stop(Last);
+                _ -> Initial
+            end,
+            case {Mode,Reply} of
+                {ack,{drained_reply,1,0}} -> ok;
+                {replace,{failed,_,Why}} -> {_,_}=binary:match(Why,<<"replacement_retired_with_errors">>);
+                {timeout,{failed,_,Why}} -> {_,_}=binary:match(Why,<<"{guest_export_incomplete,0,0,2}">>);
+                {M,{failed,_,Why}} when M=:=refuse; M=:=cleanup_retry ->
+                    {_,_}=binary:match(Why,<<"{guest_export_incomplete,0,2,0}">>)
+            end,
+            []=ets:lookup(parrot_admin_components,<<"guest">>),
+            {failed,_,<<"component not found">>}=parrot_gw:admin_stop(Last),
+            false=os_pid_alive(OS),false=filelib:is_dir(Dir),0=ets:info(parrot_beam_hosts,size),
+            io:format("GUEST_FINAL mode=~p spans=~p reply=~p released=true~n",[Mode,Spans,Reply])
+        after gen_tcp:close(S) end
+    end) after gen_tcp:close(L) end.
+
+guest_identity(S,Path,N) ->
+    send(S,16#10,N,Path,<<"identity">>,parent(N),<<0:32>>),
+    {16#11,N,_,<<1,N:128,Child:64>>}=read(S),
+    true=Child=/=0 andalso Child=/=N+1,
+    {N,Child,N+1}.
 
 os_pid_alive(Pid) ->
     true=binary_to_integer(Pid)>1,

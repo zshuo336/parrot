@@ -105,6 +105,8 @@ call_retire(Host,Command) ->
     end.
 handle_call(describe,_,S) -> {reply,maps:without([guard],S),S};
 handle_call(peer,_,#{peer:=P}=S) -> {reply,P,S};
+handle_call(abort,_,#{retirement_outcome:=Outcome}=S) -> finish(S,Outcome);
+handle_call({retire,_},_,#{retirement_outcome:=Outcome}=S) -> finish(S,Outcome);
 handle_call(abort,_,S) -> finish(S#{paths:=[]});
 handle_call({retire,Path},_,#{peer:=P,paths:=Paths}=S) ->
     Reply=case lists:member(Path,Paths) of
@@ -114,25 +116,41 @@ handle_call({retire,Path},_,#{peer:=P,paths:=Paths}=S) ->
     case Reply of
         <<0>> ->
             Next=S#{paths:=lists:delete(Path,Paths)},
-            case maps:get(paths,Next) of [] -> finish(Next); _ -> {reply,ok,Next} end;
+            case maps:get(paths,Next) of [] -> retire_vm(Next); _ -> {reply,ok,Next} end;
         _ -> {reply,{error,guest_retirement_unconfirmed},S}
     end.
-finish(#{guard:=Guard,ref:=Resource}=S) ->
+retire_vm(#{peer:=Peer,os_pid:=Pid}=S) ->
+    Outcome = try peer:call(Peer,parrot_beam_guest,close_sdk,[],6500) of
+        <<Rejected:64,Failed:64,Pending:64>> ->
+            peer:cast(Peer,init,stop,[]),
+            case await_os_exit(Pid,erlang:monotonic_time(millisecond)+6000) of
+                ok when Rejected+Failed+Pending =:= 0 -> ok;
+                ok -> {retired_with_error,{guest_export_incomplete,Rejected,Failed,Pending}};
+                _ -> {retired_with_error,{guest_shutdown_unconfirmed,Rejected,Failed,Pending}}
+            end;
+        _ -> {retired_with_error,guest_sdk_shutdown_unconfirmed}
+    catch _:_ -> {retired_with_error,guest_sdk_shutdown_unconfirmed} end,
+    finish(S,Outcome).
+
+finish(S) -> finish(S,ok).
+finish(#{guard:=Guard,ref:=Resource}=S,Outcome) ->
     Ref=make_ref(),Mon=monitor(process,Guard),Guard!{cleanup,self(),Ref},
+    Pending=S#{retirement_outcome=>Outcome},
     try receive
-        {Ref,ok} -> {stop,normal,ok,S};
-        {Ref,Error} -> {reply,Error,S};
+        {Ref,ok} -> {stop,normal,Outcome,S};
+        {Ref,Error} -> {reply,Error,Pending};
         {'DOWN',Mon,process,Guard,_} ->
             %% An earlier timed-out cleanup may have completed while this
             %% retry was queued. Its receipt belongs to the earlier call.
             case ets:info(?TAB)=/=undefined andalso not ets:member(?TAB,Resource) of
-                true -> {stop,normal,ok,S};
-                false -> {reply,{error,beam_cleanup_unconfirmed},S}
+                true -> {stop,normal,Outcome,S};
+                false -> {reply,{error,beam_cleanup_unconfirmed},Pending}
             end
-    after 15000 -> {reply,{error,beam_host_cleanup_timeout},S} end
+    after 15000 -> {reply,{error,beam_host_cleanup_timeout},Pending} end
     after demonitor(Mon,[flush]) end.
 
 handle_cast(_,S) -> {noreply,S}.
+handle_info({'EXIT',P,_},#{peer:=P,retirement_outcome:=_}=S) -> {noreply,S};
 handle_info({'EXIT',P,_},#{peer:=P}=S) -> {stop,normal,S};
 handle_info(_,S) -> {noreply,S}.
 

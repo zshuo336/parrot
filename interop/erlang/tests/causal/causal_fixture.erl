@@ -18,17 +18,35 @@ start_sdk(Sampler) ->
     end,
     parrot_trace:set_tracer(otel_tracer_provider:get_tracer(?MODULE,undefined,undefined)).
 
-parrot_init(_) ->
+parrot_init(#{config:=Config}) ->
     %% Dependencies are component-owned inside this guest, not loaded in the gateway.
     Dir=filename:dirname(code:which(?MODULE)),
     [case filelib:is_dir(filename:join([Dir,Name,"ebin"])) of
         true -> true=code:add_patha(filename:join([Dir,Name,"ebin"])); false -> ok end
      || Name <- ["opentelemetry_api","opentelemetry"]],
-    ok=start_sdk(),{ok,0}.
+    case Config of
+        <<"batch",Port:16,Timeout:16>> ->
+            case application:get_env(opentelemetry,processors) of
+                {ok,[{parrot_trace_batch,_}]} -> ok;
+                _ ->
+                    application:load(opentelemetry),
+                    R=parrot_trace_batch:new_receipt(),
+                    Batch=#{receipt=>R,exporter=>{causal_ack_exporter,Port},
+                            scheduled_delay_ms=>60000,exporting_timeout_ms=>Timeout},
+                    ok=application:set_env(opentelemetry,processors,[{parrot_trace_batch,Batch}]),
+                    ok=application:set_env(opentelemetry,sampler,always_on),
+                    {ok,_}=application:ensure_all_started(opentelemetry)
+            end,
+            ok=parrot_trace:set_tracer(otel_tracer_provider:get_tracer(?MODULE,undefined,undefined));
+        _ -> ok=start_sdk()
+    end,
+    {ok,0}.
 
 parrot_service(<<"bin:erlang.context">>,Body,State) ->
     {reply,{<<"bin:erlang.context">>,causal_rust_fixture:service(Body)},State+1};
 parrot_service(<<"panic">>,_,_) -> erlang:error(<<"private-exception-text">>);
+parrot_service(<<"identity">>,_,State) ->
+    {reply,{<<"identity">>,parrot_trace:current()},State+1};
 parrot_service(<<"snapshot">>,_,State) -> {reply,{<<"spans">>,term_to_binary(snapshot())},State};
 parrot_service(<<"forward">>,Path,State) ->
     {<<"inspect">>,Next}=parrot_gw:service(Path,<<"inspect">>,<<>>),

@@ -75,7 +75,8 @@ def main():
     stage('strict-compile', ['erlc', '-Werror', '-o', str(classes), *map(str, files)], env)
     artifact = out / 'artifact'
     artifact.mkdir()
-    for name in ['causal_fixture.beam', 'causal_rust_fixture.beam']:
+    for name in ['causal_fixture.beam', 'causal_rust_fixture.beam', 'causal_ack_exporter.beam',
+                 'parrot_trace_batch.beam', 'parrot_trace_queue.beam']:
         shutil.copy2(classes / name, artifact / name)
     for package in ['opentelemetry_api', 'opentelemetry']:
         shutil.copytree(sdk / package / 'ebin', artifact / package / 'ebin')
@@ -87,6 +88,8 @@ def main():
     env['PARROT_CAUSAL_ARTIFACT'] = str(artifact)
     stage('actual-sdk-and-guests', ['erl', '-noshell', '-pa', str(classes), '-eval',
           'ok=test_causal:run(),halt().'], env, 'CAUSAL-ALL-PASS tests=10')
+    stage('guest-final-export', ['erl', '-noshell', '-pa', str(classes), '-eval',
+          'ok=test_causal:guest_final_export(),halt().'], env, 'GUEST-FINAL-EXPORT-PASS')
     for ppm in (0, 1, 500000, 1000000):
         stage(f'sampling-{ppm}', ['erl', '-noshell', '-pa', str(classes), '-eval',
               f'ok=test_causal:run_sampling({ppm}),halt().'], env, f'CAUSAL-SAMPLING-PASS ppm={ppm} ')
