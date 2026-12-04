@@ -77,9 +77,10 @@ class CausalTraceSpec extends AnyFunSuite {
 
   class Runtime(traceEnabled: Boolean = true, record: Boolean = true,
                 resolver: Option[Promise[Option[akka.actor.typed.ActorRef[Any]]]] = None,
-                limits: GatewayAskLimits = GatewayAskLimits(), targetName: String = "/user/actor") extends AutoCloseable {
+                limits: GatewayAskLimits = GatewayAskLimits(), targetName: String = "/user/actor",
+                sampler: Sampler = Sampler.alwaysOn()) extends AutoCloseable {
     val exporter = InMemorySpanExporter.create()
-    val provider = SdkTracerProvider.builder().setSampler(Sampler.alwaysOn())
+    val provider = SdkTracerProvider.builder().setSampler(sampler)
       .addSpanProcessor(SimpleSpanProcessor.create(exporter)).build()
     val system = ActorSystem[Any](Behaviors.empty, "causal-" + java.util.UUID.randomUUID())
     if (record) CausalTrace(system).setTracer(provider.get("parrot-test"))
@@ -123,8 +124,9 @@ class CausalTraceSpec extends AnyFunSuite {
 
   def runtime(action: Runtime => Unit, tracing: Boolean = true, record: Boolean = true,
               resolver: Option[Promise[Option[akka.actor.typed.ActorRef[Any]]]] = None,
-              limits: GatewayAskLimits = GatewayAskLimits(), targetName: String = "/user/actor"): Unit = {
-    val owner = new Runtime(tracing, record, resolver, limits, targetName)
+              limits: GatewayAskLimits = GatewayAskLimits(), targetName: String = "/user/actor",
+              sampler: Sampler = Sampler.alwaysOn()): Unit = {
+    val owner = new Runtime(tracing, record, resolver, limits, targetName, sampler)
     try { owner.transport.listen(0); action(owner) } finally owner.close()
   }
 
@@ -221,6 +223,38 @@ class CausalTraceSpec extends AnyFunSuite {
       assert(spans.map(s => (s.getTraceId, s.getParentSpanId)).toSet == Set((first.traceId, first.spanId), (second.traceId, second.spanId)))
       assert(spans.map(_.getAttributes.get(AttributeKey.stringKey("parrot.kind"))).toSet == Set("Ask", "Tell"))
     })
+  }
+
+  test("Parrot sampling agrees at shared trace ID boundaries and every TCP ASK replies") {
+    intercept[IllegalArgumentException](new ParrotTraceSampler(-1))
+    intercept[IllegalArgumentException](new ParrotTraceSampler(1000001))
+    val low56 = Vector(0L, (1L << 55) - 1, 1L << 55, (1L << 56) - 1)
+    val oneInMillion = 72057521980333899L
+    val cases = Seq(
+      (0, low56, Vector.empty[Long]),
+      (500000, low56, low56.takeRight(2)),
+      (1000000, low56, low56),
+      (1, Vector(oneInMillion - 1, oneInMillion), Vector(oneInMillion)))
+    for ((ppm, inputs, selected) <- cases) {
+      runtime({ owner =>
+        val peer = owner.connect()
+        def parent(low: Long) = CausalTrace.Parent("f1" * 9 + f"$low%014x", "03" * 8)
+        try {
+          assert((peer.handshake().capabilities & WireFrame.CAPS_TRACE_CONTEXT) != 0)
+          for ((low, index) <- inputs.zipWithIndex) {
+            val payload = Array(index.toByte)
+            assert(peer.ask(payload, Some(parent(low))).payload.sameElements(payload))
+            val observed = owner.next()
+            assert(observed.current.exists(_.traceId == parent(low).traceId))
+            assert(observed.recording == selected.contains(low), s"ppm=$ppm low=$low")
+          }
+        } finally peer.close()
+        owner.system.terminate()
+        Await.result(owner.system.whenTerminated, 15.seconds)
+        assert(owner.spans.map(s => (s.getTraceId, s.getParentSpanId)) ==
+          selected.map(low => (parent(low).traceId, parent(low).spanId)))
+      }, sampler = new ParrotTraceSampler(ppm))
+    }
   }
 
   test("disabled recording still transfers identity and never inherits an untraced request") {
