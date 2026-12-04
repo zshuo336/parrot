@@ -20,6 +20,27 @@ enum Session {
     },
 }
 
+pub(super) fn archive_keys(
+    key_files: &[PathBuf],
+    limits: ReplayLimits,
+) -> Result<Vec<Zeroizing<[u8; 32]>>, ReplayError> {
+    let key_limits = ReplayLimits {
+        max_file_bytes: 32,
+        ..limits
+    };
+    let mut keys = Vec::with_capacity(key_files.len());
+    for path in key_files {
+        let mut file = open_regular(path, false, key_limits)?;
+        let mut key = Zeroizing::new([0; 32]);
+        file.read_exact(&mut key[..]).map_err(super::io)?;
+        if file.read(&mut [0; 1]).map_err(super::io)? != 0 {
+            return Err(super::io("protected Wire key requires exactly 32 bytes"));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
 impl ReplayLog {
     /// Authenticate both directions before returning any plaintext to the local replay host.
     pub(crate) fn load_protected_capture(
@@ -30,20 +51,7 @@ impl ReplayLog {
         key_files: &[PathBuf],
     ) -> Result<Self, ReplayError> {
         let mut log = Self::load_capture_with_limits(path, limits)?;
-        let key_limits = ReplayLimits {
-            max_file_bytes: 32,
-            ..limits
-        };
-        let mut keys = Vec::with_capacity(key_files.len());
-        for path in key_files {
-            let mut file = open_regular(path, false, key_limits)?;
-            let mut key = Zeroizing::new([0; 32]);
-            file.read_exact(&mut key[..]).map_err(super::io)?;
-            if file.read(&mut [0; 1]).map_err(super::io)? != 0 {
-                return Err(super::io("protected Wire key requires exactly 32 bytes"));
-            }
-            keys.push(key);
-        }
+        let keys = archive_keys(key_files, limits)?;
         let fail = |seq, reason: &str| ReplayError::Delivery {
             seq,
             completed: 0,

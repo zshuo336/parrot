@@ -12,6 +12,11 @@ async fn main() -> std::process::ExitCode {
         } else {
             counter::capture(std::path::PathBuf::from(&args[1])).await
         }
+    } else if args.first().and_then(|a| a.to_str()) == Some("capture-routed") {
+        match &args[1..] {
+            [path, pki, key] => counter::capture_routed(path.as_ref(), pki.as_ref(), key.as_ref()).await,
+            _ => Err("capture-routed requires a new capture path, a TLS directory and a binary Wire key file".into()),
+        }
     } else {
         parrot_app::cli::execute(args).await
     };

@@ -28,7 +28,7 @@ pub enum ReplayDirection {
     Rx,
 }
 impl ReplayDirection {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Tx => "tx",
             Self::Rx => "rx",

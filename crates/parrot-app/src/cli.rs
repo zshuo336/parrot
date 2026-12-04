@@ -89,7 +89,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file>] [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | --routed-wire <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
@@ -212,7 +212,26 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 if local == peer {
                     return Err("protected Wire requires distinct node names".into());
                 }
-                protection = Some((local, peer, next_path(&mut args, flag)?));
+                protection = Some((
+                    replay_command::ProtectedInput::Direct { local, peer },
+                    next_path(&mut args, flag)?,
+                ));
+            }
+            Some(flag @ "--routed-wire") if replay_mode && protection.is_none() => {
+                let hub = next_node(&mut args, flag)?;
+                let source = next_node(&mut args, flag)?;
+                let address = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or("--routed-wire requires a qualified actor address")?;
+                protection = Some((
+                    replay_command::ProtectedInput::Routed {
+                        hub,
+                        source,
+                        address,
+                    },
+                    next_path(&mut args, flag)?,
+                ));
             }
             Some(flag @ "--wire-peer") if wire_pair.is_none() => {
                 wire_pair = Some((next_node(&mut args, flag)?, next_path(&mut args, flag)?));
@@ -304,7 +323,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     }
     let manifest = manifest.ok_or("--manifest is required")?;
     if protection.is_none() && !archive_keys.is_empty() {
-        return Err("--wire-archive-key requires --protected-wire".into());
+        return Err("--wire-archive-key requires --protected-wire or --routed-wire".into());
     }
     if replay_mode && wire_pair.is_some() && remote_node.is_none() {
         return Err("--wire-peer in replay mode requires --remote-node".into());
@@ -315,7 +334,18 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         }
     }
     if protection.is_some() && (allow_legacy || remote_node.is_some()) {
-        return Err("--protected-wire requires a complete capture and local replay".into());
+        return Err("protected Wire requires a complete capture and local replay".into());
+    }
+    if let Some((replay_command::ProtectedInput::Routed { address, .. }, _)) = &protection {
+        let target = parrot_remote::node::node_of_path(address)
+            .ok_or("expected a qualified routed actor address")?;
+        if target_node
+            .as_deref()
+            .is_some_and(|explicit| explicit != target)
+        {
+            return Err("--target-node conflicts with --routed-wire actor address".into());
+        }
+        target_node = Some(target.to_owned());
     }
     if replay_mode
         && (trace_endpoint.is_some() || trace_allow_http || trace_capacity.is_some())
@@ -374,9 +404,9 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 options,
                 allow_legacy,
                 remote_node,
-                protection.map(|(local, peer, key)| {
+                protection.map(|(mode, key)| {
                     archive_keys.insert(0, key);
-                    (local, peer, archive_keys)
+                    (mode, archive_keys)
                 }),
             )
             .await?,

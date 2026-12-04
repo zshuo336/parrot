@@ -9,6 +9,9 @@
 mod protected;
 #[path = "recording.rs"]
 mod recording;
+#[path = "routed_replay.rs"]
+#[cfg(feature = "host")]
+mod routed;
 #[path = "replay_runtime.rs"]
 mod runtime;
 pub use recording::{Recording, RecordingReport};

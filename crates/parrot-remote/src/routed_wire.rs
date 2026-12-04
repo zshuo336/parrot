@@ -23,6 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+mod archive;
+pub use archive::RoutedArchive;
+
+pub const CARRIER_KEY: &str = "bin:parrot.RoutedWire#v1";
 
 const HELLO: u8 = 1;
 const RECORD: u8 = 2;
@@ -32,7 +36,7 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
 struct Packet(Vec<u8>);
 parrot_api::message::inventory::submit! { parrot_api::message::CodecRegistration {
-    type_key: "bin:parrot.RoutedWire#v1", type_id: std::any::TypeId::of::<Packet>(),
+    type_key: CARRIER_KEY, type_id: std::any::TypeId::of::<Packet>(),
     encode: |m| Ok(m.downcast_ref::<Packet>().ok_or("expected Wire carrier")?.0.clone()),
     decode: |bytes| Ok(Box::new(Packet(bytes.to_vec()))),
 } }
@@ -172,27 +176,51 @@ impl RoutedWireRef {
             &packet(self.route.send(Box::new(Packet(request))).await?)?,
             &mut rx,
         )?;
-        if reply.header.correlation_id != 1 || reply.header.flags != 0 {
-            return Err(invalid("protected reply identity mismatch"));
+        validate_reply(&reply, path, completion)?;
+        if reply.header.frame_type == frame_type::REPLY_ERR {
+            let (code, reason) = decode_err_payload(&reply.payload).map_err(invalid)?;
+            return Err(code.to_actor_error(reason));
         }
-        match reply.header.frame_type {
-            frame_type::REPLY
-                if completion
-                    && reply.path.is_empty()
-                    && reply.type_key == TELL_COMPLETION_KEY
-                    && reply.payload.is_empty()
-                    && reply.header.seq == 0
-                    && reply.header.hop_count == 0 =>
-            {
-                Ok(reply)
-            }
-            frame_type::REPLY if !completion && reply.path == path => Ok(reply),
-            frame_type::REPLY_ERR if reply.path == path => {
-                let (code, reason) = decode_err_payload(&reply.payload).map_err(invalid)?;
-                Err(code.to_actor_error(reason))
-            }
-            _ => Err(invalid("expected protected reply")),
+        Ok(reply)
+    }
+}
+
+fn validate_reply(reply: &Frame, path: &str, completion: bool) -> ActorResult<()> {
+    if reply.header.correlation_id != 1 || reply.header.flags != 0 {
+        return Err(invalid("protected reply identity mismatch"));
+    }
+    match reply.header.frame_type {
+        frame_type::REPLY
+            if completion
+                && reply.path.is_empty()
+                && reply.type_key == TELL_COMPLETION_KEY
+                && reply.payload.is_empty()
+                && reply.header.seq == 0
+                && reply.header.hop_count == 0 =>
+        {
+            Ok(())
         }
+        frame_type::REPLY if !completion && reply.path == path => Ok(()),
+        frame_type::REPLY_ERR if reply.path == path => {
+            decode_err_payload(&reply.payload).map_err(invalid)?;
+            Ok(())
+        }
+        _ => Err(invalid("expected protected reply")),
+    }
+}
+
+fn request_payload<'a>(frame: &'a Frame, path: &str, capabilities: u32) -> ActorResult<&'a [u8]> {
+    if frame.header.correlation_id != 1 || frame.path != path {
+        return Err(invalid("protected request identity mismatch"));
+    }
+    match (frame.header.frame_type, frame.header.flags) {
+        (frame_type::ASK, 0) => frame.borrowed_ask_payload().map_err(invalid),
+        (frame_type::TELL, flags::TELL_ACK)
+            if frame.header.seq == 0 && capabilities & caps::TELL_COMPLETION != 0 =>
+        {
+            Ok(&frame.payload)
+        }
+        _ => Err(invalid("unsupported protected request")),
     }
 }
 
@@ -302,21 +330,9 @@ impl RoutedWireEndpoint {
                     let frame = opened(&body[32..], &mut entry.rx)?;
                     (pending.remove(id).unwrap(), frame)
                 };
-                if frame.header.correlation_id != 1 || frame.path != self.address.as_ref() {
-                    return Err(invalid("protected request identity mismatch"));
-                }
                 let registry = CodecRegistry::global();
                 let completion = frame.header.frame_type == frame_type::TELL;
-                let payload = match (frame.header.frame_type, frame.header.flags) {
-                    (frame_type::ASK, 0) => frame.borrowed_ask_payload().map_err(invalid)?,
-                    (frame_type::TELL, flags::TELL_ACK)
-                        if frame.header.seq == 0
-                            && challenge.rx.capabilities & caps::TELL_COMPLETION != 0 =>
-                    {
-                        &frame.payload
-                    }
-                    _ => return Err(invalid("unsupported protected request")),
-                };
+                let payload = request_payload(&frame, &self.address, challenge.rx.capabilities)?;
                 let result = async {
                     let message = registry
                         .decode_incoming(&frame.type_key, payload)

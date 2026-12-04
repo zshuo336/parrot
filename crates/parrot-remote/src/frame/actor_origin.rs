@@ -30,7 +30,7 @@ impl Frame {
         self.ordinary_application(key).then_some((node, key))
     }
 
-    pub(crate) fn application_key(&self) -> &str {
+    pub fn application_key(&self) -> &str {
         self.actor_origin().map_or(&self.type_key, |(_, key)| key)
     }
 

@@ -10,6 +10,18 @@ use std::{fs::File, io::Write, path::PathBuf, sync::Arc};
 
 const MAX_REPORT_BYTES: usize = 256 * 1024 * 1024;
 
+pub(super) enum ProtectedInput {
+    Direct {
+        local: String,
+        peer: String,
+    },
+    Routed {
+        hub: String,
+        source: String,
+        address: String,
+    },
+}
+
 pub(super) struct ReplayCommand {
     log: ReplayLog,
     options: ReplayOptions,
@@ -27,15 +39,32 @@ impl ReplayCommand {
         options: ReplayOptions,
         legacy: bool,
         remote_node: Option<String>,
-        protection: Option<(String, String, Vec<PathBuf>)>,
+        protection: Option<(ProtectedInput, Vec<PathBuf>)>,
     ) -> Result<Self, Error> {
         // Validate the entire input before starting host resources or reserving
         // the report. The descriptor and allocation limits are enforced by the
         // same library loader used for normal recordings.
         let limits = options.limits;
         let (log, report) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
-            let log = if let Some((local, peer, key_files)) = protection {
-                ReplayLog::load_protected_capture(&input, limits, &local, &peer, &key_files)?
+            let log = if let Some((mode, key_files)) = protection {
+                match mode {
+                    ProtectedInput::Direct { local, peer } => ReplayLog::load_protected_capture(
+                        &input, limits, &local, &peer, &key_files,
+                    )?,
+                    ProtectedInput::Routed {
+                        hub,
+                        source,
+                        address,
+                    } => ReplayLog::load_routed_capture(
+                        &input,
+                        limits,
+                        &hub,
+                        &source,
+                        &address,
+                        &key_files,
+                        options.direction,
+                    )?,
+                }
             } else if legacy {
                 ReplayLog::load_with_limits(&input, limits)?
             } else {
