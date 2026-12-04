@@ -9,6 +9,8 @@ mod multi_hub;
 mod pki;
 #[path = "topology_routing/prefixes.rs"]
 mod prefixes;
+#[path = "topology_routing/protected.rs"]
+mod protected;
 #[path = "topology_routing/qos.rs"]
 mod qos;
 use futures::FutureExt;

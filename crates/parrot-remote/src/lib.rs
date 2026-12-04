@@ -39,6 +39,7 @@ pub mod ref_;
 pub mod registry;
 pub mod resolve;
 pub mod roles;
+pub mod routed_wire;
 pub mod security;
 pub mod sharding;
 pub mod singleton;

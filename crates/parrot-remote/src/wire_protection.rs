@@ -110,6 +110,21 @@ impl WirePair {
 }
 
 impl KeyGeneration {
+    /// Separate routed actor traffic from direct Wire and bind both ends to one address.
+    pub(crate) fn for_actor(&self, path: &str) -> Self {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret[..]);
+        let mut derive = hmac::Context::with_key(&key);
+        derive.update(b"Parrot Wire routed actor v1\0");
+        derive.update(path.as_bytes());
+        let mut secret = Zeroizing::new([0; 32]);
+        secret.copy_from_slice(derive.sign().as_ref());
+        Self {
+            peer: self.peer.clone(),
+            secret,
+            retired: self.retired.clone(),
+        }
+    }
+
     pub(crate) fn sign(&self, body: &mut BytesMut, hello: &[u8]) -> Result<(), &'static str> {
         let mut random = [0; 32];
         SystemRandom::new()
