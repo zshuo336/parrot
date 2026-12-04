@@ -126,13 +126,8 @@ pub fn parse_actor_attrs(attrs: &[Attribute]) -> darling::Result<ActorOptions> {
 /// The generated code contains **zero concrete engine symbol paths**
 /// (no `parrot::actix::*`, no `parrot::thread::*`). Instead, all
 /// engine-specific types are referenced through the `__parrot_engine`
-/// module alias which the user binds at the use site:
-///
-/// ```ignore
-/// use parrot::actix as __parrot_engine;   // actix engine
-/// // or
-/// use parrot::thread as __parrot_engine;  // thread engine
-/// ```
+/// module alias which the user binds at the use site. The runtime documents
+/// both bindings with executable examples on its `actix` and `thread` modules.
 ///
 /// Each engine exposes the neutral face consumed by the generated code:
 /// - `__parrot_engine::EngineContext<A>` — the engine's context type for A

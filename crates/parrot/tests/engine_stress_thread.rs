@@ -463,9 +463,9 @@ impl Actor for ChunkActor {
 
 // Fixed-work CPU experiments can take several minutes; duration depends on the host.
 //   cargo test -p parrot --release            # 跳过压测
-//   cargo test -p parrot --release -- --ignored --nocapture   # 只跑压测
+//   cargo test -p parrot --release --test engine_stress_thread -- --ignored --nocapture
 #[test]
-#[ignore]
+#[ignore = "fixed-work thread-engine stress suite; run separately in release mode on a controlled host"]
 #[allow(non_local_definitions)] // bench 场景内聚：类型与 impl 同点定义
 fn thread_engine_full_suite() {
     let rt = tokio::runtime::Builder::new_multi_thread()

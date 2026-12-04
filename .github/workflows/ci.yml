@@ -884,7 +884,14 @@ jobs:
       - name: Measured metrics over a real owned transport
         run: cargo run --locked -p parrot-remote --example measured_metrics
       - name: Cloud proxy five-minute TCP outage and recovery
-        run: cargo test --locked -p parrot-app --features host --test cloud_proxy cloud_proxy_offline_five_minutes -- --ignored --nocapture
+        shell: bash
+        run: |
+          set -eo pipefail
+          case_name=cloud_proxy_offline_five_minutes_reconnects_without_loss_or_duplicate_state
+          log="$RUNNER_TEMP/cloud-five-minute.log"
+          cargo test --locked -p parrot-app --features host --test cloud_proxy -- --ignored --exact "$case_name" | tee "$log"
+          grep -Fxq "test $case_name ... ok" "$log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
 
   test:
     name: Test (debug)

@@ -469,9 +469,9 @@ impl Actor for ChunkActor {
 
 // Fixed-work CPU experiments can take several minutes; duration depends on the host.
 //   cargo test -p parrot --release            # 跳过压测
-//   cargo test -p parrot --release -- --ignored --nocapture   # 只跑压测
+//   cargo test -p parrot --release --test engine_stress_actix -- --ignored --nocapture
 #[test]
-#[ignore]
+#[ignore = "fixed-work Actix stress suite; run separately in release mode on a controlled host"]
 fn actix_engine_full_suite() {
     // Actix 需要 System 上下文；在其内运行 tokio multi-thread 不冲突（actix System 自带 arbiter）
     actix::System::new().block_on(async {

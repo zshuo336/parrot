@@ -13,7 +13,7 @@ def list_cases(binary, ignored=False):
     if ignored:
         command.append("--ignored")
     lines = subprocess.check_output(command, text=True, timeout=60).splitlines()
-    counts = re.fullmatch(r"(\d+) tests?, (\d+) benchmarks?", lines[-1])
+    counts = re.fullmatch(r"(\d+) tests?, (\d+) benchmarks?", lines[-1]) if lines else None
     if not counts:
         raise ValueError(f"{binary}: missing libtest summary")
     cases = {}
@@ -25,6 +25,25 @@ def list_cases(binary, ignored=False):
     if tuple(list(cases.values()).count(k) for k in ("test", "benchmark")) != tuple(map(int, counts.groups())):
         raise ValueError(f"{binary}: inconsistent libtest summary")
     return cases
+
+
+def ignore_reasons(binary, names):
+    if not names:
+        return {}
+    # Without --ignored, libtest prints the reasons without running the cases.
+    output = subprocess.check_output(
+        [binary, "--exact", "--test-threads=1", *sorted(names)],
+        text=True, timeout=60,
+    )
+    reasons = {}
+    for name, reason in re.findall(r"^test (.+?) \.\.\. ignored(?:, (.*))?$", output, re.MULTILINE):
+        if name in reasons:
+            raise ValueError(f"{binary}: duplicate ignored result for {name}")
+        reasons[name] = reason or None
+    summary = rf"^test result: ok\. 0 passed; 0 failed; {len(names)} ignored;"
+    if reasons.keys() != names.keys() or not re.search(summary, output, re.MULTILINE):
+        raise ValueError(f"{binary}: unexpected results when collecting ignore reasons")
+    return reasons
 
 
 def inventory(messages):
@@ -49,6 +68,7 @@ def inventory(messages):
             "tests": sorted(name for name, kind in cases.items() if kind == "test"),
             "benchmarks": sorted(name for name, kind in cases.items() if kind == "benchmark"),
             "ignored": sorted(ignored),
+            "ignore_reasons": ignore_reasons(binary, ignored),
         })
     if not targets:
         raise ValueError("no compiled test targets")
