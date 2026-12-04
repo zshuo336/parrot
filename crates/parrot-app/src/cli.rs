@@ -89,7 +89,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file>] (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file>] [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
@@ -100,6 +100,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     let mut call_timeout = None;
     let mut allow_legacy = false;
     let mut protection = None;
+    let mut archive_keys = Vec::new();
     let mut wire_pair = None;
     let mut manifest = None;
     let mut bind = None;
@@ -216,6 +217,12 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some(flag @ "--wire-peer") if wire_pair.is_none() => {
                 wire_pair = Some((next_node(&mut args, flag)?, next_path(&mut args, flag)?));
             }
+            Some(flag @ "--wire-archive-key") if replay_mode => {
+                if archive_keys.len() >= 7 {
+                    return Err("at most seven additional Wire archive keys are allowed".into());
+                }
+                archive_keys.push(next_path(&mut args, flag)?);
+            }
             Some("--call-timeout-ms") if replay_mode && call_timeout.is_none() => {
                 let value = args.next().ok_or("--call-timeout-ms requires a value")?;
                 let value: u64 = value
@@ -296,6 +303,9 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         }
     }
     let manifest = manifest.ok_or("--manifest is required")?;
+    if protection.is_none() && !archive_keys.is_empty() {
+        return Err("--wire-archive-key requires --protected-wire".into());
+    }
     if replay_mode && wire_pair.is_some() && remote_node.is_none() {
         return Err("--wire-peer in replay mode requires --remote-node".into());
     }
@@ -364,7 +374,10 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 options,
                 allow_legacy,
                 remote_node,
-                protection,
+                protection.map(|(local, peer, key)| {
+                    archive_keys.insert(0, key);
+                    (local, peer, archive_keys)
+                }),
             )
             .await?,
         )
@@ -523,6 +536,14 @@ async fn cmd_run(
             .await??,
         );
     }
+    #[cfg(unix)]
+    let mut wire_reload = if replay.is_none() && remote_config.wire_protection.is_some() {
+        Some(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::hangup(),
+        )?)
+    } else {
+        None
+    };
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(unix)]
@@ -691,6 +712,17 @@ async fn cmd_run(
                 return match error { Some(error) => Err(error.into()), None => Ok(()) };
             }
             // Readiness was published; serve until the outer signal branch wins.
+            #[cfg(unix)]
+            if let (Some(hup), Some(pair)) = (&mut wire_reload, &remote.config.wire_protection) {
+                while hup.recv().await.is_some() {
+                    match pair.reload().await {
+                        Ok(true) => eprintln!("[parrot-app] Wire key reloaded"),
+                        Ok(false) => eprintln!("[parrot-app] Wire key unchanged"),
+                        Err(error) => eprintln!("[parrot-app] Wire key reload rejected: {error}"),
+                    }
+                }
+                return Err("Wire key reload signal stream closed".into());
+            }
             std::future::pending::<Result<(), Error>>().await
                 } => result,
             }

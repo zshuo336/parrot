@@ -4,7 +4,7 @@ use parrot_remote::frame::{frame_type, PROTOCOL_VERSION};
 use parrot_remote::wire_protection::ProtectedStream;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 enum Session {
@@ -27,18 +27,22 @@ impl ReplayLog {
         limits: ReplayLimits,
         local: &str,
         peer: &str,
-        key_file: &Path,
+        key_files: &[PathBuf],
     ) -> Result<Self, ReplayError> {
         let mut log = Self::load_capture_with_limits(path, limits)?;
         let key_limits = ReplayLimits {
             max_file_bytes: 32,
             ..limits
         };
-        let mut file = open_regular(key_file, false, key_limits)?;
-        let mut key = Zeroizing::new([0; 32]);
-        file.read_exact(&mut key[..]).map_err(super::io)?;
-        if file.read(&mut [0; 1]).map_err(super::io)? != 0 {
-            return Err(super::io("protected Wire key requires exactly 32 bytes"));
+        let mut keys = Vec::with_capacity(key_files.len());
+        for path in key_files {
+            let mut file = open_regular(path, false, key_limits)?;
+            let mut key = Zeroizing::new([0; 32]);
+            file.read_exact(&mut key[..]).map_err(super::io)?;
+            if file.read(&mut [0; 1]).map_err(super::io)? != 0 {
+                return Err(super::io("protected Wire key requires exactly 32 bytes"));
+            }
+            keys.push(key);
         }
         let fail = |seq, reason: &str| ReplayError::Delivery {
             seq,
@@ -107,8 +111,8 @@ impl ReplayLog {
                     } else {
                         (peer, local)
                     };
-                    let stream = ProtectedStream::from_handshake(
-                        &key,
+                    let stream = ProtectedStream::from_keyring(
+                        keys.iter().map(|key| &**key),
                         &body,
                         &frame.payload,
                         dialer,

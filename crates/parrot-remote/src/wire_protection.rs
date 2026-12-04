@@ -8,7 +8,12 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::Path, sync::Arc};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 const DOMAIN: &[u8] = b"Parrot Wire direct AEAD v1\0";
@@ -18,15 +23,68 @@ pub(crate) const TAG_BYTES: u32 = 16;
 /// One operator-provisioned peer. This adds no mTLS or administrative grants.
 #[derive(Clone)]
 pub struct WirePair {
+    inner: Arc<PairState>,
+}
+
+struct PairState {
+    file: PathBuf,
+    reload: tokio::sync::Mutex<()>,
+    active: RwLock<Arc<KeyGeneration>>,
+}
+
+pub(crate) struct KeyGeneration {
     pub(crate) peer: String,
-    secret: Arc<Zeroizing<[u8; 32]>>,
+    secret: Zeroizing<[u8; 32]>,
+    pub(crate) retired: CancellationToken,
 }
 
 impl WirePair {
     pub fn from_file(peer: String, path: &Path) -> std::io::Result<Self> {
-        use std::io::{Error, ErrorKind::InvalidInput};
         parrot_config::endpoint::validate_node_id(&peer)
-            .map_err(|e| Error::new(InvalidInput, e))?;
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let file = std::path::absolute(path)?;
+        let secret = Self::read_secret(&file)?;
+        Ok(Self {
+            inner: Arc::new(PairState {
+                file,
+                reload: Default::default(),
+                active: RwLock::new(Arc::new(KeyGeneration {
+                    peer,
+                    secret,
+                    retired: CancellationToken::new(),
+                })),
+            }),
+        })
+    }
+
+    pub(crate) fn current(&self) -> Arc<KeyGeneration> {
+        self.inner.active.read().unwrap().clone()
+    }
+
+    /// Reload the provisioned file and retire sessions using the replaced key.
+    /// A failed read or identical key keeps existing sessions live.
+    pub async fn reload(&self) -> std::io::Result<bool> {
+        let _reload = self.inner.reload.lock().await;
+        let path = self.inner.file.clone();
+        let next = tokio::task::spawn_blocking(move || Self::read_secret(&path)).await??;
+        let old = {
+            let mut active = self.inner.active.write().unwrap();
+            if Sha256::digest(&active.secret[..]) == Sha256::digest(&next[..]) {
+                return Ok(false);
+            }
+            let replacement = KeyGeneration {
+                peer: active.peer.clone(),
+                secret: next,
+                retired: CancellationToken::new(),
+            };
+            std::mem::replace(&mut *active, Arc::new(replacement))
+        };
+        old.retired.cancel();
+        Ok(true)
+    }
+
+    fn read_secret(path: &Path) -> std::io::Result<Zeroizing<[u8; 32]>> {
+        use std::io::{Error, ErrorKind::InvalidInput};
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -47,12 +105,11 @@ impl WirePair {
         if file.read(&mut [0; 1])? != 0 {
             return Err(Error::new(InvalidInput, "invalid Wire key length"));
         }
-        Ok(Self {
-            peer,
-            secret: Arc::new(key),
-        })
+        Ok(key)
     }
+}
 
+impl KeyGeneration {
     pub(crate) fn sign(&self, body: &mut BytesMut, hello: &[u8]) -> Result<(), &'static str> {
         let mut random = [0; 32];
         SystemRandom::new()
@@ -135,7 +192,28 @@ impl ProtectedStream {
         dialer: &str,
         acceptor: &str,
     ) -> Result<Self, &'static str> {
-        verify(secret, b"hello", &[], hello)?;
+        Self::from_keyring(std::iter::once(secret), hello, ack, dialer, acceptor)
+    }
+
+    /// Find the authorized key for one recorded session by its authenticated HELLO.
+    pub fn from_keyring<'a>(
+        keys: impl IntoIterator<Item = &'a [u8; 32]>,
+        hello: &[u8],
+        ack: &[u8],
+        dialer: &str,
+        acceptor: &str,
+    ) -> Result<Self, &'static str> {
+        let mut reason = "no authorized Wire key";
+        let secret = keys
+            .into_iter()
+            .find(|secret| match verify(secret, b"hello", &[], hello) {
+                Ok(()) => true,
+                Err(error) => {
+                    reason = error;
+                    false
+                }
+            })
+            .ok_or(reason)?;
         verify(secret, b"ack", hello, ack)?;
         let offer = HandshakeBody::decode_tlv(&hello[..hello.len() - 68])
             .map_err(|_| "invalid protected HELLO")?;

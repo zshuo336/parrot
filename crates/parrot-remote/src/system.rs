@@ -622,7 +622,7 @@ impl RemoteConfig {
         if self
             .wire_protection
             .as_ref()
-            .is_some_and(|pair| pair.peer == self.node_id)
+            .is_some_and(|pair| pair.current().peer == self.node_id)
         {
             return Err(RemoteError::Handshake(
                 "protected Wire endpoints must be distinct".into(),

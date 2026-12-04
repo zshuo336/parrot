@@ -48,6 +48,7 @@ pub struct FrameSender {
     /// 构造后不变）。
     peer_node: Arc<PeerState>,
     cancelled: tokio_util::sync::CancellationToken,
+    wire_retired: Option<tokio_util::sync::CancellationToken>,
     authentication: crate::security::PeerAuthentication,
     peer_role: crate::handshake::TopologyRole,
     peer_capabilities: u32,
@@ -123,6 +124,7 @@ impl FrameSender {
             tx,
             peer_node,
             cancelled: tokio_util::sync::CancellationToken::new(),
+            wire_retired: None,
             authentication: crate::security::PeerAuthentication::Unauthenticated,
             peer_role: crate::handshake::TopologyRole::Normal,
             peer_capabilities: 0,
@@ -484,6 +486,10 @@ impl FrameSender {
             .closed
             .load(std::sync::atomic::Ordering::Acquire)
             || self.cancelled.is_cancelled()
+            || self
+                .wire_retired
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
             || self.tx.is_closed()
     }
 
@@ -509,6 +515,7 @@ impl FrameSender {
         }
         tokio::select! {
             _ = self.cancelled.cancelled() => {},
+            _ = wire_retirement(&self.wire_retired) => {},
             _ = self.tx.closed() => {},
         }
     }
@@ -909,7 +916,11 @@ where
     let local_window = owner
         .filter(|o| o.admission.system_tell_window)
         .map(|_| tell_window::Limits::configured(knobs));
-    let protection = owner.and_then(|o| o.admission.wire_protection.as_ref());
+    let generation = owner
+        .and_then(|o| o.admission.wire_protection.as_ref())
+        .map(|pair| pair.current());
+    let protection = generation.as_deref();
+    let retirement = protection.map(|g| g.retired.clone());
     let wire_error = |s: &'static str| RemoteError::Handshake(s.to_owned());
     if protection.is_some_and(|pair| pair.peer == local_handshake.node_id) {
         return Err(wire_error("protected Wire endpoints must be distinct"));
@@ -1180,6 +1191,7 @@ where
     ) = tokio::select! {
         biased;
         _ = connection_token.cancelled() => return Err(RemoteError::Transport("TLS credentials retired during handshake".into())),
+        _ = wire_retirement(&retirement) => return Err(wire_error("Wire key retired during handshake")),
         _ = wait_shutdown(&mut shutdown) => return Err(RemoteError::Transport("connection shut down during handshake".into())),
         result = tokio::time::timeout(Duration::from_secs(5), handshake) => {
             result.map_err(|_| RemoteError::Handshake("handshake timeout 5s".into()))??
@@ -1222,6 +1234,7 @@ where
     let mut back_sender =
         FrameSender::with_writer(Writer::Managed(tx, budget), Some(remote_node_id.clone()));
     back_sender.cancelled = connection_token;
+    back_sender.wire_retired = retirement.clone();
     back_sender.authentication = peer.authentication();
     back_sender.send_actor_origin = send_origin;
     back_sender.receive_actor_origin = receive_origin;
@@ -1554,6 +1567,7 @@ where
             biased;
             _ = cancelled.cancelled() => {},
             _ = owner_cancel.cancelled() => {},
+            _ = wire_retirement(&retirement) => {},
             _ = wait_shutdown(&mut shutdown) => {},
             _ = drive => {},
         };
@@ -1581,6 +1595,13 @@ where
 async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
     if shutdown.wait_for(|closed| *closed).await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+async fn wire_retirement(token: &Option<tokio_util::sync::CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
     }
 }
 

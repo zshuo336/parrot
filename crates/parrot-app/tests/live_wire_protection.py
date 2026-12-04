@@ -47,7 +47,7 @@ def listen(binary, directory, key, record):
             while not ready.exists():
                 assert host.poll() is None and time.monotonic() < deadline, (directory / "process.log").read_text()
                 time.sleep(.02)
-            yield ready.read_text().strip()
+            yield ready.read_text().strip(), host
         finally:
             if host.poll() is None:
                 host.send_signal(signal.SIGTERM)
@@ -75,7 +75,7 @@ def run(binary, root):
                            node_id=node, protection=protection), 5))
 
     rejected = root / "rejected"
-    with listen(binary, rejected, key, False) as endpoint:
+    with listen(binary, rejected, key, False) as (endpoint, _):
         for protection, node in [(WireProtection("server", wrong), "client"), (client, "stranger"), (None, "client")]:
             try:
                 call(endpoint, ask, protection, node)
@@ -87,7 +87,7 @@ def run(binary, root):
     print("wrong key, wrong identity, unprotected client: zero handler calls")
 
     server = root / "server"
-    with listen(binary, server, key, True) as endpoint:
+    with listen(binary, server, key, True) as (endpoint, _):
         tell = wire.Frame(wire.FT_TELL, 16, "/user/counter", TYPE, b"\x0e", wire.FLAG_TELL_ACK)
         receipt = call(endpoint, tell, client)
         assert (receipt.ft, receipt.type_key, receipt.payload) == (wire.FT_REPLY, wire.TELL_COMPLETION_KEY, b"")
