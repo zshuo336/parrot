@@ -1,6 +1,7 @@
 //! Message matrix: dynamic/typed payloads, ask, admission throughput and allocation windows.
 //!
-//! The six ignored experiments require release and each runs in a separate process.
+//! The six ignored experiments require release. This harness runs their child processes
+//! one at a time even when libtest schedules the parent tests concurrently.
 //! Ordinary small semantic tests run the same workloads in every profile. Every ask
 //! checks its reply; tell batches check admission and then verify a FIFO processing
 //! barrier before another workload starts. Timing rows for tell measure admission;
@@ -16,8 +17,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -722,8 +723,10 @@ fn run_f(n: u64, warmup: u64, mixed: u64) {
 
 fn isolated(name: &str, ignored: bool, body: impl FnOnce()) {
     const CHILD: &str = "PARROT_MESSAGE_MATRIX_CHILD";
+    static CHILD_SLOT: Mutex<()> = Mutex::new(());
     if std::env::var(CHILD).as_deref() == Ok(name) {
         body();
+        println!("completed matrix case: {name}");
         return;
     }
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -733,14 +736,30 @@ fn isolated(name: &str, ignored: bool, body: impl FnOnce()) {
     if ignored {
         command.arg("--ignored");
     }
-    let output = command.output().expect("matrix subprocess");
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    let output = {
+        let _slot = CHILD_SLOT.lock().unwrap();
+        command.output()
+    }
+    .expect("matrix subprocess");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         output.status.success(),
         "matrix subprocess failed: {}",
         output.status
     );
+    let receipt = format!("completed matrix case: {name}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with(&receipt)),
+        "missing completed matrix case: {name}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "missing completed matrix case")]
+fn missing_matrix_case_cannot_pass_in_an_empty_child() {
+    isolated("absent_matrix_workload", false, || unreachable!());
 }
 macro_rules! experiment {
     ($name:ident,$body:expr) => {
