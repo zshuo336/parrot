@@ -11,13 +11,13 @@ import sys
 import tempfile
 
 from parrot_protocol import wire
-from parrot_protocol.loopback_client import _session
+from parrot_protocol.loopback_client import _session, exchange
 from parrot_protocol.wire_protection import WireProtection
 
 TYPE = "bin:example.ReplayCount#v1"
 
 
-async def capture(key):
+async def capture(key, client_file=None):
     records = []
     finished = asyncio.get_running_loop().create_future()
     server_key = WireProtection("client", key)
@@ -52,11 +52,16 @@ async def capture(key):
             await send(wire.build_frame(wire.FT_HANDSHAKE_ACK, hello.cid, "", "__handshake__", ack))
             channel = server_key.channel(hello.payload, ack, dialer=False)
             total = 0
-            for _ in range(2):
+            for _ in range(1 if client_file else 2):
                 frame = channel.open(await recv())
                 assert frame.ft == wire.FT_ASK and frame.path == "/user/counter" and frame.type_key == TYPE
                 _, payload = wire.split_reply_to(frame.payload)
                 total += payload[0] // 2  # bincode standard ZigZag for these small positive i64s
+                if client_file:
+                    ping = wire.Frame(wire.FT_HEARTBEAT, 19, "", "", b"")
+                    await send(channel.seal(ping, wire.MAX_FRAME_LEN))
+                    pong = channel.open(await recv())
+                    assert (pong.ft, pong.cid) == (wire.FT_HEARTBEAT_ACK, ping.cid)
                 reply = wire.Frame(wire.FT_REPLY, frame.cid, "", TYPE, bytes([2 * total]))
                 await send(channel.seal(reply, wire.MAX_FRAME_LEN))
             finished.set_result(total)
@@ -68,6 +73,13 @@ async def capture(key):
 
     async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
+        if client_file:
+            request = wire.Frame(wire.FT_ASK, 18, "/user/counter", TYPE, wire.with_reply_to_prefix("/caller", b"\x0e"))
+            reply = await exchange(port, request, node_id="client", protection=WireProtection("server", key),
+                                   record_to=client_file)
+            assert (reply.ft, reply.cid, reply.payload) == (wire.FT_REPLY, 18, b"\x0e")
+            assert await finished == 7
+            return records
         async with _session(port, "client", wire.CAPS_BIN_PB, WireProtection("server", key)) as session:
             writer, receive, _, limit, channel = session
             for cid, delta, expected in [(14, 3, 3), (15, 4, 7)]:
@@ -91,7 +103,8 @@ def exercise(binary, directory):
     assert [row["wire"]["flags"] for row in records] == [0, 0, 32, 32, 32, 32]
     manifest = (Path(__file__).resolve().parents[1] / "examples/replay-counter.app.toml").read_text()
 
-    def run(label, rows, *, secret=key, local="server", peer="client", direction="rx", failure=None):
+    def run(label, rows, *, secret=key, local="server", peer="client", direction="rx", failure=None,
+            original_file=None):
         case = directory / label
         case.mkdir()
         journal = case / "actor.log"
@@ -100,8 +113,9 @@ def exercise(binary, directory):
         stats = dict(observed=len(rows), queued=len(rows), lost=0)
         contents = [{"start": {"version": 1}}, *[{"frame": row} for row in rows],
                     {"end": dict(written=len(rows), stats=stats, complete=True)}]
-        source = case / "capture.jsonl"
-        source.write_text("".join(json.dumps(line) + "\n" for line in contents))
+        source = original_file or case / "capture.jsonl"
+        if not original_file:
+            source.write_text("".join(json.dumps(line) + "\n" for line in contents))
         report = case / "report.json"
         proc = subprocess.run([binary, "replay", "--manifest", app, "--input", source,
                                "--report", report, "--direction", direction,
@@ -115,6 +129,13 @@ def exercise(binary, directory):
         else:
             assert proc.returncode == 0, proc.stderr
             receipt = json.loads(report.read_bytes())
+            if original_file:
+                assert receipt["status"] == "succeeded" and receipt["delivered"] == 1
+                reply, = receipt["replies"]
+                assert (reply["seq"], reply["cid"], reply["type_key"], reply["payload_hex"]) == (2, 18, TYPE, "0e")
+                assert journal.read_text().splitlines() == ["started", "handling 7", "value 7", "stopped", "disposed"]
+                print(label, "unmodified client capture replayed; ASK=7, heartbeat acknowledged, actor retired")
+                return
             assert receipt["status"] == "succeeded" and receipt["delivered"] == 2
             assert [(r["seq"], r["cid"], r["type_key"], r["payload_hex"]) for r in receipt["replies"]] == [
                 (2, 14, TYPE, "06"), (4, 15, TYPE, "0e")]
@@ -123,6 +144,15 @@ def exercise(binary, directory):
             print(label, "2 requests completed, values 3 and 7")
 
     run("receiver", records)
+    original = directory / "exchange.jsonl"
+    actual = asyncio.run(asyncio.wait_for(capture(key, original), 15))
+    recorded = [json.loads(line)["frame"] for line in original.read_bytes().splitlines()[1:-1]]
+    assert len(recorded) == len(actual) == 6
+    for client, server in zip(recorded, actual):
+        assert client["dir"] != server["dir"]
+        for field in ("frame_type", "cid", "path", "type_key", "payload_hex"):
+            assert client[field] == server[field]
+    run("public-exchange", recorded, local="client", peer="server", direction="tx", original_file=original)
     mirrored = copy.deepcopy(records)
     for row in mirrored:
         row["dir"] = "tx" if row["dir"] == "rx" else "rx"

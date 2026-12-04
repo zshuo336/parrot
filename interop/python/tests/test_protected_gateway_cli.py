@@ -44,7 +44,7 @@ def test_protected_ray_gateway_business_through_opaque_tcp_proxy(tmp_path):
                 request = wire.Frame(wire.FT_ASK, 17, '/user/probe', 'bin:u:Add',
                                      wire.with_reply_to_prefix('/client', payload))
                 reply = asyncio.run(asyncio.wait_for(exchange(port, request, node_id='sender',
-                                    protection=WireProtection('receiver', key)), 15))
+                                    protection=WireProtection('receiver', key), record_to=out / 'capture.jsonl'), 15))
                 assert reply.ft == wire.FT_REPLY and reply.type_key == 'bin:u:AddR'
                 assert struct.unpack('<Q', reply.payload) == (sum(values) + 1000,)
                 wire_hex = json.loads(proxy.communicate(timeout=15)[0])
@@ -57,6 +57,20 @@ def test_protected_ray_gateway_business_through_opaque_tcp_proxy(tmp_path):
             assert [f.ft for f in frames] == [wire.FT_HANDSHAKE, wire.FT_HANDSHAKE_ACK, wire.FT_ASK, wire.FT_REPLY]
             assert all(f.flags == wire.FLAG_APP_ENCRYPTED for f in frames[2:])
             assert payload not in frames[2].payload and reply.payload not in frames[3].payload
+            rows = [json.loads(line) for line in (out / 'capture.jsonl').read_bytes().splitlines()]
+            assert rows[0] == {'start': {'version': 1}}
+            assert rows[-1] == {'end': {'written': 4, 'complete': True,
+                                        'stats': {'observed': 4, 'queued': 4, 'lost': 0}}}
+            assert len(rows) == 6
+            for seq, (frame, row) in enumerate(zip(frames, rows[1:-1])):
+                record = row['frame']
+                assert (record['seq'], record['dir']) == (seq, ('tx', 'rx')[seq % 2])
+                meta = record['wire']
+                assert (meta['local_node'], meta['peer_node'], meta['connection']) == ('sender', 'receiver', 1)
+                observed = wire.Frame(record['frame_type'], record['cid'], record['path'], record['type_key'],
+                                      bytes.fromhex(record['payload_hex']), meta['flags'], meta['hop_count'],
+                                      meta['hop_limit'], meta['wire_seq'])
+                assert observed == frame
             (out / 'wire.json').write_text(json.dumps(wire_hex))
             (out / 'business.json').write_text(json.dumps(dict(inputs=values, reply=sum(values) + 1000,
                         cid=reply.cid, type_key=reply.type_key, flags=[f.flags for f in frames])))

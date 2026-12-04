@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import asyncio
+import json
 import os
 import socket
 import threading
@@ -10,6 +11,7 @@ from dataclasses import replace
 import pytest
 
 from parrot_protocol import wire
+from parrot_protocol.exchange_capture import _Capture
 from parrot_protocol.loopback_client import exchange
 from parrot_protocol.ray_gw import ParrotDispatcher, RayAdminState, _serve_connection_guarded
 from parrot_protocol.wire_protection import WireProtection
@@ -158,3 +160,112 @@ def test_no_plaintext_fallback_when_keys_or_modes_disagree(pair, tmp_path, monke
             with pytest.raises((RuntimeError, ValueError)):
                 asyncio.run(asyncio.wait_for(exchange(port, request, node_id='sender', protection=client), 5))
         assert not calls
+
+
+def test_capture_rejects_missing_key_or_existing_file_before_connect(pair, tmp_path, monkeypatch):
+    dial, _ = pair
+    def unexpected(*args):
+        pytest.fail("opened a connection before reserving the protected capture")
+    monkeypatch.setattr(asyncio, "open_connection", unexpected)
+    path = tmp_path / "capture.jsonl"
+    req = wire.Frame(wire.FT_ASK, 7, "/counter", "bin:test", b"")
+    with pytest.raises(ValueError, match="requires Wire protection"):
+        asyncio.run(exchange(1, req, record_to=path))
+    assert not path.exists()
+    path.write_bytes(b"existing file")
+    with pytest.raises(FileExistsError):
+        asyncio.run(exchange(1, req, protection=dial, record_to=path))
+    assert path.read_bytes() == b"existing file"
+
+
+@pytest.mark.parametrize("failure", ["count", "bytes", "sync"])
+def test_capture_failure_cannot_publish_success(pair, tmp_path, monkeypatch, failure):
+    dial, accept = pair
+    path = tmp_path / "record.jsonl"
+    req = wire.Frame(wire.FT_ASK, 7, "/user/test", "bin:echo", wire.with_reply_to_prefix("", b"hello"))
+    if failure == "count":
+        monkeypatch.setattr(_Capture, "MAX_RECORDS", 3)
+    elif failure == "bytes":
+        monkeypatch.setattr(_Capture, "MAX_BYTES", 1100)
+    else:
+        def fail_sync(_):
+            raise OSError("capture sync failed")
+        monkeypatch.setattr(os, "fsync", fail_sync)
+    with listener(accept, monkeypatch) as (port, calls, _):
+        with pytest.raises((OSError, ValueError), match="capture"):
+            asyncio.run(asyncio.wait_for(exchange(port, req, node_id="sender", protection=dial, record_to=path), 5))
+    assert all("end" not in json.loads(line) for line in path.read_bytes().splitlines())
+    if failure == "sync":
+        assert calls == [b"hello"]
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o077 == 0
+
+
+def test_cancelled_exchange_releases_socket_and_leaves_incomplete_capture(pair, tmp_path):
+    dial, _ = pair
+    path = tmp_path / "record.jsonl"
+    async def scenario():
+        received = asyncio.Event()
+        disconnected = asyncio.Event()
+        async def hold(reader, writer):
+            try:
+                size = int.from_bytes(await reader.readexactly(4), "little")
+                await reader.readexactly(size)
+                received.set()
+                assert await reader.read(1) == b""
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                disconnected.set()
+        async with await asyncio.start_server(hold, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            req = wire.Frame(wire.FT_ASK, 7, "/counter", "bin:test", b"")
+            task = asyncio.create_task(exchange(port, req, protection=dial, record_to=path))
+            await received.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await disconnected.wait()
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert rows[0] == {"start": {"version": 1}} and all("end" not in row for row in rows)
+
+
+@pytest.mark.parametrize("failure", ["handshake", "reply"])
+def test_capture_rejects_invalid_ack_or_nonreply_for_ask(pair, tmp_path, failure):
+    dial, accept = pair
+    path = tmp_path / "record.jsonl"
+    async def scenario():
+        done = asyncio.get_running_loop().create_future()
+        async def respond(reader, writer):
+            async def read():
+                size = int.from_bytes(await reader.readexactly(4), "little")
+                return wire._parse_body(await reader.readexactly(size))
+            try:
+                hello = await read()
+                ack = accept.sign(wire.handshake_ack_body("receiver"), hello.payload)
+                cid = 2 if failure == "handshake" else hello.cid
+                writer.write(wire.build_frame(wire.FT_HANDSHAKE_ACK, cid, "", "", ack))
+                await writer.drain()
+                if failure == "reply":
+                    channel = accept.channel(hello.payload, ack, dialer=False)
+                    req = channel.open(await read())
+                    wrong = wire.Frame(wire.FT_HEARTBEAT_ACK, req.cid, "", "", b"")
+                    writer.write(channel.seal(wrong, wire.MAX_FRAME_LEN))
+                    await writer.drain()
+                assert await reader.read(1) == b""
+                done.set_result(None)
+            except Exception as exc:
+                done.set_exception(exc)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            req = wire.Frame(wire.FT_ASK, 7, "/counter", "bin:test", wire.with_reply_to_prefix("", b"test"))
+            reason = "ACK header" if failure == "handshake" else "ASK response type"
+            with pytest.raises(RuntimeError, match=reason):
+                await exchange(port, req, node_id="sender", protection=dial, record_to=path)
+            await done
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert all("end" not in json.loads(line) for line in path.read_bytes().splitlines())
