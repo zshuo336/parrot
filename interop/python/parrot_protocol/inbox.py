@@ -7,6 +7,7 @@ import threading
 from typing import NamedTuple
 
 from .durable import _claim_native_process, _path, _text
+from .trace import TraceParent, parent_scope
 
 
 class InboxError(RuntimeError):
@@ -55,6 +56,10 @@ def _library(path):
         c.POINTER(c.c_void_p), c.POINTER(c.c_uint16),
     ]
     lib.pl_inbox_set_state.argtypes = [c.c_void_p, _Bytes]
+    read_trace = getattr(lib, "pl_inbox_transition_trace_v1", None)
+    if read_trace is not None:
+        read_trace.argtypes = [c.c_void_p, c.POINTER(c.c_uint8)]
+        read_trace.restype = c.c_int
     lib.pl_inbox_snapshot.argtypes = [
         c.c_void_p, c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t), c.POINTER(c.c_uint64),
     ]
@@ -63,6 +68,8 @@ def _library(path):
 
 
 def _callback(lib, transition, limit):
+    read_trace = getattr(lib, "pl_inbox_transition_trace_v1", None)
+
     @_Transition
     def apply(state, message, update, _user):
         # A Python exception must never unwind through the foreign callback.
@@ -70,7 +77,15 @@ def _callback(lib, transition, limit):
             m = message.contents
             envelope = InboxMessage(m.source.copy().decode(), m.session.copy().decode(),
                                     m.type_key.copy().decode(), m.payload.copy(), m.sequence)
-            result = transition(state.copy(), envelope)
+            parent = None
+            if read_trace is not None:
+                identity = (c.c_uint8 * 32)()
+                if read_trace(update, identity):
+                    return -1
+                if any(identity):
+                    parent = TraceParent(bytes(identity[:16]), bytes(identity[16:24]))
+            with parent_scope(parent):
+                result = transition(state.copy(), envelope)
             if not isinstance(result, bytes) or memoryview(result).nbytes > limit:
                 return -1
             return lib.pl_inbox_set_state(update, _Bytes.view(result))
@@ -101,7 +116,8 @@ class _Inbox:
         self._limit = limit
         self._transition = transition
         self._pid = os.getpid()
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
+        self._opening = False
         self._owner = None
         self._handle = None
         self._callback = None
@@ -121,21 +137,29 @@ class _Inbox:
                 raise RuntimeError("inbox context has already been entered")
             self._lib = _library(self._library)
             self._callback = _callback(self._lib, self._transition, self._limit)
-            handle, port = c.c_void_p(), c.c_uint16()
-            self._handle = handle
+            self._owner = threading.current_thread()
+            self._opening = True
             _live.add(self)
-            try:
-                result = self._lib.pl_inbox_open(
-                    *self._args, self._grants, len(self._grants), _Bytes.view(self._initial),
-                    self._limit, self._callback, None, c.byref(handle), c.byref(port),
-                )
-                if result:
-                    raise InboxError("open", result)
-                self._port = port.value
-                self._owner = threading.current_thread()
-            finally:
-                if not handle:
+        handle, port = c.c_void_p(), c.c_uint16()
+        try:
+            # Startup can replay a transaction synchronously on another thread.
+            result = self._lib.pl_inbox_open(
+                *self._args, self._grants, len(self._grants), _Bytes.view(self._initial),
+                self._limit, self._callback, None, c.byref(handle), c.byref(port),
+            )
+            if result:
+                raise InboxError("open", result)
+        finally:
+            with self._lock:
+                if handle:
+                    self._handle = handle
+                    self._port = port.value
+                else:
+                    self._owner = None
+                    self._callback = None
                     _live.discard(self)
+                self._opening = False
+                self._lock.notify_all()
         return self
 
     def _check_process(self):
@@ -168,6 +192,7 @@ class _Inbox:
 
     def _close(self):
         with self._lock:
+            self._lock.wait_for(lambda: not self._opening)
             handle, self._handle = self._handle, None
         if handle:
             # Close joins native callback threads. Drop the lock before joining.

@@ -88,6 +88,11 @@ async fn python_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
 }
 
 #[tokio::test]
+async fn python_inbox_replays_admitted_transaction_before_open_returns() {
+    inbox_recovery(Receiver::Python, true).await;
+}
+
+#[tokio::test]
 #[ignore = "requires built JVM gateway; run make test-jvm-durable"]
 async fn jvm_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
     inbox_recovery(Receiver::Jvm { traced: false }, false).await;
@@ -132,7 +137,7 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
         compile_cpp("test_durable_inbox.cpp", &binary).await;
     }
     let erlang = matches!(language, Receiver::Erlang);
-    let traced = matches!(language, Receiver::Jvm { traced: true }) || erlang;
+    let traced = matches!(language, Receiver::Jvm { traced: true } | Receiver::Python) || erlang;
     if erlang {
         compile_erlang(
             root,
@@ -241,7 +246,8 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
         }
         trusted.shutdown().await.unwrap();
         assert!(launch("inspect").wait().await.unwrap().success());
-        if erlang { verify_erlang_traces(root, interrupted); }
+        if erlang { verify_transaction_traces(root, interrupted, "beam", "PARROT_ERL_INBOX_EVIDENCE"); }
+        if matches!(language, Receiver::Python) { verify_transaction_traces(root, interrupted, "python", "PARROT_PYTHON_INBOX_EVIDENCE"); }
         if matches!(language, Receiver::Jvm { traced: true }) { verify_jvm_traces(root, interrupted); }
         let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm { .. } => "JVM", Receiver::Erlang => "ERLANG" };
         let crash = if interrupted { "killed during callback at revision 0, recovered to 7 before reconnect" } else { "lost receipt at 7" };
@@ -249,7 +255,7 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
     }).await.expect("transactional receiver deadline");
 }
 
-fn verify_erlang_traces(root: &Path, interrupted: bool) {
+fn verify_transaction_traces(root: &Path, interrupted: bool, prefix: &str, evidence_env: &str) {
     use serde_json::Value;
     use std::collections::HashSet;
     let mut transaction_spans = HashSet::new();
@@ -260,7 +266,7 @@ fn verify_erlang_traces(root: &Path, interrupted: bool) {
         ["commit", "recover"]
     };
     for phase in phases {
-        let name = format!("beam-{phase}.jsonl");
+        let name = format!("{prefix}-{phase}.jsonl");
         let contents = fs::read_to_string(root.join(&name)).unwrap();
         let rows: Vec<Value> = contents
             .lines()
@@ -281,7 +287,7 @@ fn verify_erlang_traces(root: &Path, interrupted: bool) {
             .collect();
         assert_eq!(
             sequences, expected,
-            "unexpected BEAM transaction count in {phase}"
+            "unexpected {prefix} transaction count in {phase}"
         );
         if phase.starts_with("recover") {
             for n in 1..=4 {
@@ -294,7 +300,9 @@ fn verify_erlang_traces(root: &Path, interrupted: bool) {
             assert_eq!(rows.len(), 1);
         }
         for row in rows {
-            assert_eq!(row["sdk"], sdk);
+            if prefix == "beam" {
+                assert_eq!(row["sdk"], sdk);
+            }
             let value = row["value"].as_u64().unwrap();
             let traced_id = match row["session"].as_str().unwrap() {
                 "ledger" if row["sequence"] == 1 => {
@@ -315,7 +323,7 @@ fn verify_erlang_traces(root: &Path, interrupted: bool) {
                 assert_eq!(
                     row["trace"],
                     format!("{id:02X}").repeat(16),
-                    "BEAM transition lost its request trace"
+                    "{prefix} transition lost its request trace"
                 );
                 let span = row["span"].as_str().unwrap();
                 assert_eq!(span.len(), 16);
@@ -333,12 +341,12 @@ fn verify_erlang_traces(root: &Path, interrupted: bool) {
                 assert!(row["trace"].is_null() && row["span"].is_null());
             }
         }
-        if let Some(dir) = std::env::var_os("PARROT_ERL_INBOX_EVIDENCE") {
+        if let Some(dir) = std::env::var_os(evidence_env) {
             fs::create_dir_all(&dir).unwrap();
             fs::copy(root.join(&name), Path::new(&dir).join(name)).unwrap();
         }
     }
-    assert!(!root.join("beam-inspect.jsonl").exists());
+    assert!(!root.join(format!("{prefix}-inspect.jsonl")).exists());
 }
 
 fn verify_jvm_traces(root: &Path, interrupted: bool) {
