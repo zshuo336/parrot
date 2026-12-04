@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package parrot.protocol.jvm
 
-import com.sun.jna.{Native, NativeLong, Pointer, StringArray}
+import com.sun.jna.{Native, NativeLibrary, NativeLong, Pointer, StringArray}
+import io.opentelemetry.api.trace.Tracer
 import com.sun.jna.ptr.{LongByReference, NativeLongByReference, PointerByReference, ShortByReference}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Path
@@ -54,22 +55,51 @@ object DurableInbox {
 
   def open(library: Path, directory: Path, node: String, bind: String, actorPath: String, tlsDir: Path,
            allowedPeers: Seq[String], initial: Array[Byte], maxStateBytes: Int = 1024 * 1024)
-          (transition: (Array[Byte], Message) => Array[Byte]): DurableInbox = {
+          (transition: (Array[Byte], Message) => Array[Byte]): DurableInbox =
+    openImpl(library, directory, node, bind, actorPath, tlsDir, allowedPeers, initial, maxStateBytes, None)(transition)
+
+  /** Records the JVM transition callback; durable state and ACK settle outside that callback. */
+  def openTraced(library: Path, directory: Path, node: String, bind: String, actorPath: String, tlsDir: Path,
+                 allowedPeers: Seq[String], initial: Array[Byte], tracer: Tracer, maxStateBytes: Int = 1024 * 1024)
+                (transition: (Array[Byte], Message) => Array[Byte]): DurableInbox = {
+    require(tracer != null, "null inbox tracer")
+    openImpl(library, directory, node, bind, actorPath, tlsDir, allowedPeers, initial, maxStateBytes, Some(tracer))(transition)
+  }
+
+  private def openImpl(library: Path, directory: Path, node: String, bind: String, actorPath: String, tlsDir: Path,
+                       allowedPeers: Seq[String], initial: Array[Byte], maxStateBytes: Int, tracer: Option[Tracer])
+                      (transition: (Array[Byte], Message) => Array[Byte]): DurableInbox = {
     require(maxStateBytes >= 1 && maxStateBytes <= 1024 * 1024, "invalid state limit")
     require(initial != null && initial.length <= maxStateBytes && transition != null, "invalid initial state or transition")
     require(allowedPeers != null && allowedPeers.nonEmpty && allowedPeers.size <= 4096, "invalid grants")
     val peers = allowedPeers.toArray
     peers.foreach(DurableOutbox.terminated)
     val grants = new StringArray(peers, UTF_8.name())
-    val api = Native.load(library.toRealPath().toString, classOf[InboxNative])
+    val file = library.toRealPath().toString
+    val api = Native.load(file, classOf[InboxNative])
+    val hasTrace = try {
+      NativeLibrary.getInstance(file).getFunction("pl_inbox_transition_trace_v1")
+      true
+    } catch { case _: UnsatisfiedLinkError if tracer.isEmpty => false }
     val callback: InboxNative.Transition = (state, m, update, _) => {
       try {
         inTransition.set(true)
         val message = Message(new String(m.source.copy(), UTF_8), new String(m.session.copy(), UTF_8),
           new String(m.typeKey.copy(), UTF_8), m.payload.copy(), m.sequence)
-        val next = transition(state.copy(), message)
-        if (next == null || next.length > maxStateBytes) -1
-        else api.pl_inbox_set_state(update, InboxNative.Bytes.view(next))
+        val identity = if (hasTrace) {
+          val bytes = new Array[Byte](32)
+          check("transition trace", api.pl_inbox_transition_trace_v1(update, bytes))
+          if (bytes.forall(_ == 0)) None else {
+            val hex = java.util.HexFormat.of()
+            Some((CausalTrace.Parent(hex.formatHex(bytes, 0, 16), hex.formatHex(bytes, 16, 24)),
+              hex.formatHex(bytes, 24, 32)))
+          }
+        } else None
+        CausalTrace.inboxTransition(identity, tracer, actorPath) {
+          val next = transition(state.copy(), message)
+          if (next == null || next.length > maxStateBytes) -1
+          else api.pl_inbox_set_state(update, InboxNative.Bytes.view(next))
+        }
       } catch {
         // No JVM throwable may unwind through the C worker.
         case _: Throwable => -1

@@ -59,6 +59,7 @@ pub struct Update {
     next: Option<Bytes>,
     limit: usize,
     failed: bool,
+    context: Option<parrot_api::trace::TraceContext>,
 }
 type Transition = unsafe extern "C" fn(ByteView, *const Message, *mut Update, *mut c_void) -> i32;
 struct Handler {
@@ -81,6 +82,7 @@ impl Handler {
             next: None,
             limit: self.limit,
             failed: false,
+            context: parrot_api::trace::TraceContext::current(),
         };
         let rc = unsafe { (self.transition)(state.into(), &message, &mut update, self.user) };
         if rc != 0 || update.failed {
@@ -90,6 +92,25 @@ impl Handler {
             .next
             .ok_or_else(|| "C inbox transition omitted state".into())
     }
+}
+/// # Safety
+/// update is borrowed from the active transition; out points to 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pl_inbox_transition_trace_v1(
+    update: *const Update,
+    out: *mut [u8; 32],
+) -> i32 {
+    status(|| {
+        let update = update.as_ref().ok_or(INVALID)?;
+        let out = out.as_mut().ok_or(INVALID)?;
+        *out = [0; 32];
+        if let Some(context) = &update.context {
+            out[..16].copy_from_slice(&context.trace_id());
+            out[16..24].copy_from_slice(&context.span_id());
+            out[24..].copy_from_slice(&context.parent_span_id().ok_or(RUNTIME)?);
+        }
+        Ok(())
+    })
 }
 /// # Safety
 /// update belongs to this active callback. next points to len live bytes.

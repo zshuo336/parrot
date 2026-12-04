@@ -3,6 +3,9 @@ package parrot.protocol.jvm
 
 import java.nio.file.{Files, Paths, StandardCopyOption}
 import java.util.concurrent.atomic.AtomicReference
+import io.opentelemetry.sdk.trace.SdkTracerProvider
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
+import io.opentelemetry.sdk.trace.samplers.Sampler
 
 /** Receiver process driven by the Rust authenticated lost-receipt test. */
 object RustInboxReceiver {
@@ -17,8 +20,11 @@ object RustInboxReceiver {
       require(snapshot.revision == revision && snapshot.state.sameElements(Array(value.toByte)),
         s"expected state=$value revision=$revision, got state=${snapshot.state.mkString(",")} revision=${snapshot.revision}")
     }
-    val box = DurableInbox.open(Paths.get(args(0)), root.resolve("inbox"), "cpp.test", "127.0.0.1:0",
-      "/counter", root.resolve("tls"), Seq("spare.test", "rust.test"), Array[Byte](0), 1) { (state, message) =>
+    val observer = Option.when(args.lift(3).contains("traced"))(new InboxTraceProbe(root, phase))
+    val provider = observer.map(p => SdkTracerProvider.builder().setSampler(Sampler.alwaysOn())
+      .addSpanProcessor(SimpleSpanProcessor.create(p)).build())
+    val transition = (state: Array[Byte], message: DurableInbox.Message) => {
+      observer.foreach(_.invoked(message, CausalTrace.current))
       if (message.source != "rust.test") {
         touch("guest-called")
         throw new AssertionError("unexpected sender")
@@ -48,25 +54,41 @@ object RustInboxReceiver {
           touch("callback-leaving")
           null
         case "ledger" =>
-          require(message.sequence == (if (phase == "commit") 1L else 2L), "duplicate business invocation")
-          if (phase == "commit") {
+          if (phase == "commit" || phase == "admit") {
+            require(message.sequence == 1L)
             touch("in-handler")
             until(Files.exists(root.resolve("disconnected")))
+            if (phase == "admit") {
+              expectState(active.get(), 0, 0)
+              Runtime.getRuntime.halt(86)
+            }
+          } else if (phase == "recover-admit" && message.sequence == 1L) {
+            require(active.get() == null && !Files.exists(root.resolve("port")), "pending recovery ran after open")
+          } else {
+            require(message.sequence == 2L, "duplicate business invocation")
           }
           Array((state(0) + message.payload(0)).toByte)
       }
     }
+    val library = Paths.get(args(0))
+    val grants = Seq("spare.test", "rust.test")
+    val box = provider match {
+      case Some(p) => DurableInbox.openTraced(library, root.resolve("inbox"), "cpp.test", "127.0.0.1:0",
+        "/counter", root.resolve("tls"), grants, Array[Byte](0), p.get("durable-inbox-test"), 1)(transition)
+      case None => DurableInbox.open(library, root.resolve("inbox"), "cpp.test", "127.0.0.1:0",
+        "/counter", root.resolve("tls"), grants, Array[Byte](0), 1)(transition)
+    }
     active.set(box)
     try {
       phase match {
-        case "commit" => expectState(box, 0, 0)
-        case "recover" => expectState(box, 7, 1)
+        case "commit" | "admit" => expectState(box, 0, 0)
+        case "recover" | "recover-admit" => expectState(box, 7, 1)
         case "inspect" => expectState(box, 10, 2)
       }
       if (phase != "inspect") {
         val tmp = Files.writeString(root.resolve("port.tmp"), box.port.toString)
         Files.move(tmp, root.resolve("port"), StandardCopyOption.ATOMIC_MOVE)
-        if (phase == "commit") {
+        if (phase == "commit" || phase == "admit") {
           until(box.snapshot().revision == 1)
           expectState(box, 7, 1)
           Runtime.getRuntime.halt(86)
@@ -78,8 +100,8 @@ object RustInboxReceiver {
         expectState(box, 10, 2)
       }
       require(!Files.exists(root.resolve("guest-called")))
-    } finally box.close()
-    if (phase == "recover") {
+    } finally { try box.close() finally provider.foreach(_.close()) }
+    if (phase == "recover" || phase == "recover-admit") {
       require(Files.exists(root.resolve("callback-leaving")), "close returned before callback")
       (1 to 4).foreach(i => require(Files.exists(root.resolve(s"bad-${i}-called"))))
     }

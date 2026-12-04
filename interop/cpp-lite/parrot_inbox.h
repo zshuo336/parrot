@@ -23,6 +23,10 @@ typedef struct {
 typedef int (*pl_inbox_transition)(pl_inbox_bytes state, const pl_inbox_message *message,
                                     pl_inbox_update *update, void *user);
 int pl_inbox_set_state(pl_inbox_update *update, pl_inbox_bytes next);
+/* During a transition, copy the trace ID (16 bytes), native transaction span
+ * ID (8), and its parent span ID (8). An untraced transaction returns 32
+ * zero bytes. Returns 0 on success. Older libraries lack this optional symbol. */
+int pl_inbox_transition_trace_v1(const pl_inbox_update *update, uint8_t out[32]);
 
 /* Authenticated POSIX build, link libparrot_cpp_tls. bind is IP:port
  * (port 0 selects an ephemeral port). One handle owns one actor and storage

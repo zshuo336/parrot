@@ -755,7 +755,7 @@ jobs:
       - name: Node process, runtime and JVM startup contracts
         run: cargo test --locked -p parrot-node --tests
       - name: Build and test real JVM gateway
-        run: make check-jvm test-jvm-gateway test-jvm-causal test-ts-jvm
+        run: make check-jvm test-jvm-gateway test-jvm-causal test-jvm-durable test-ts-jvm
       - name: Application host and CLI business contracts
         run: make test-app-host
       - uses: actions/setup-python@v5

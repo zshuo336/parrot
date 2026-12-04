@@ -73,58 +73,66 @@ fn address(root: &Path) -> SocketAddr {
 enum Receiver {
     Cpp,
     Python,
-    Jvm,
-    Erlang { interrupt_transition: bool },
+    Jvm { traced: bool },
+    Erlang,
 }
 
 #[tokio::test]
 async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
-    inbox_recovery(Receiver::Cpp).await;
+    inbox_recovery(Receiver::Cpp, false).await;
 }
 
 #[tokio::test]
 async fn python_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
-    inbox_recovery(Receiver::Python).await;
+    inbox_recovery(Receiver::Python, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires built JVM gateway; run make test-jvm-durable"]
 async fn jvm_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
-    inbox_recovery(Receiver::Jvm).await;
+    inbox_recovery(Receiver::Jvm { traced: false }, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires built JVM gateway; run make test-jvm-durable"]
+async fn jvm_traced_inbox_reconciles_callback_spans_with_reopened_state() {
+    inbox_recovery(Receiver::Jvm { traced: true }, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires built JVM gateway; run make test-jvm-durable"]
+async fn jvm_traced_inbox_resumes_admitted_transaction_during_open() {
+    inbox_recovery(Receiver::Jvm { traced: true }, true).await;
+}
+
+async fn scoped<F: std::future::Future>(traced: bool, id: u8, operation: F) -> F::Output {
+    use parrot_api::trace::{TraceContext, TraceParent};
+    let parent = traced
+        .then(|| TraceContext::remote_parent(TraceParent::new([id; 16], [id + 1; 8]).unwrap()));
+    parrot_api::trace::scope(parent, operation).await
 }
 
 #[tokio::test]
 #[ignore = "requires OTP and the native inbox port; run make test-erl-durable"]
 async fn erlang_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
-    inbox_recovery(Receiver::Erlang {
-        interrupt_transition: false,
-    })
-    .await;
+    inbox_recovery(Receiver::Erlang, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires OTP and the native inbox port; run make test-erl-durable"]
 async fn erlang_inbox_replays_admitted_transition_during_open() {
-    inbox_recovery(Receiver::Erlang {
-        interrupt_transition: true,
-    })
-    .await;
+    inbox_recovery(Receiver::Erlang, true).await;
 }
 
-async fn inbox_recovery(language: Receiver) {
+async fn inbox_recovery(language: Receiver, interrupted: bool) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let binary = root.join("receiver");
     if matches!(language, Receiver::Cpp) {
         compile_cpp("test_durable_inbox.cpp", &binary).await;
     }
-    let erlang = matches!(language, Receiver::Erlang { .. });
-    let interrupted = matches!(
-        language,
-        Receiver::Erlang {
-            interrupt_transition: true
-        }
-    );
+    let erlang = matches!(language, Receiver::Erlang);
+    let traced = matches!(language, Receiver::Jvm { traced: true });
     if erlang {
         compile_erlang(root, &["parrot_inbox.erl", "tests/test_inbox_receiver.erl"]).await;
     }
@@ -149,17 +157,14 @@ async fn inbox_recovery(language: Receiver) {
         let mut command = match language {
             Receiver::Cpp => cpp_program(&binary),
             Receiver::Python => python_program("run_durable_inbox.py"),
-            Receiver::Jvm => jvm_program("parrot.protocol.jvm.RustInboxReceiver"),
-            Receiver::Erlang { .. } => {
-                erlang_program(root, "test_inbox_receiver", "parrot-erl-inbox")
-            }
+            Receiver::Jvm { .. } => jvm_program("parrot.protocol.jvm.RustInboxReceiver"),
+            Receiver::Erlang => erlang_program(root, "test_inbox_receiver", "parrot-erl-inbox"),
         };
-        command
-            .arg(root)
-            .arg(phase)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
+        command.arg(root).arg(phase);
+        if traced {
+            command.arg("traced");
+        }
+        command.kill_on_drop(true).spawn().unwrap()
     };
     tokio::time::timeout(Duration::from_secs(45), async {
         let mut first = launch(if interrupted { "admit" } else { "commit" });
@@ -175,7 +180,7 @@ async fn inbox_recovery(language: Receiver) {
         let trusted = sender("rust.test", trusted).await;
         let wal = root.join("wal");
         let mut first_outbox = outbox(&wal, &trusted, via, "ledger").await;
-        assert_eq!(first_outbox.handle().enqueue("counter:add", &[7]).await.unwrap(), 1);
+        assert_eq!(scoped(traced, 7, async {first_outbox.handle().enqueue("counter:add", &[7]).await.unwrap()}).await, 1);
         wait_for_file(&mut first, &root.join("in-handler")).await;
         // Drop both real sockets before allowing the transition to finish.
         proxy_task.abort();
@@ -199,22 +204,22 @@ async fn inbox_recovery(language: Receiver) {
         assert_eq!(handle.enqueue("counter:add", &[3]).await.unwrap(), 2);
         handle.wait_acked(2).await.unwrap();
         assert_eq!(handle.status().last_acked, 2);
-        if matches!(language, Receiver::Jvm) || erlang {
+        if matches!(language, Receiver::Jvm { .. }) || erlang {
             wait_for_file(&mut second, &root.join("checked-state")).await;
         }
         let guest = sender("guest.test", guest).await;
         let mut denied = outbox(&root.join("guest-wal"), &guest, target, "ledger").await;
-        require_rejection(&denied, 50, "actor access denied").await;
+        scoped(traced, 50, require_rejection(&denied, 50, "actor access denied")).await;
         denied.close().await.unwrap();
         guest.shutdown().await.unwrap();
         let first_error = if matches!(language, Receiver::Cpp) { "omitted state" } else { "transition failed" };
         for (value, error) in [(1, first_error), (2, "transition failed"), (3, "transition failed"), (4, "transition failed")] {
             let mut rejected = outbox(&root.join(format!("bad-{value}")), &trusted, target, "bad-transition").await;
-            require_rejection(&rejected, value, error).await;
+            scoped(traced, 10 + value, require_rejection(&rejected, value, error)).await;
             rejected.close().await.unwrap();
         }
         recovered.close().await.unwrap();
-        if matches!(language, Receiver::Jvm) || erlang {
+        if matches!(language, Receiver::Jvm { .. }) || erlang {
             let mut closing = outbox(&root.join("closing"), &trusted, target, "closing").await;
             closing.handle().enqueue("counter:add", &[9]).await.unwrap();
             wait_for_file(&mut second, &root.join("closing-handler")).await;
@@ -228,8 +233,119 @@ async fn inbox_recovery(language: Receiver) {
         }
         trusted.shutdown().await.unwrap();
         assert!(launch("inspect").wait().await.unwrap().success());
-        let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm => "JVM", Receiver::Erlang { .. } => "ERLANG" };
+        if traced { verify_jvm_traces(root, interrupted); }
+        let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm { .. } => "JVM", Receiver::Erlang => "ERLANG" };
         let crash = if interrupted { "killed during callback at revision 0, recovered to 7 before reconnect" } else { "lost receipt at 7" };
         println!("{language}-INBOX PASS {crash}, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
     }).await.expect("transactional receiver deadline");
+}
+
+fn verify_jvm_traces(root: &Path, interrupted: bool) {
+    use serde_json::Value;
+    use std::collections::HashSet;
+    let read = |name: &str| -> Vec<Value> {
+        fs::read_to_string(root.join(name))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let mut ids = HashSet::new();
+    let mut interrupted_span = None;
+    if interrupted {
+        let entered = read("callback-admit.jsonl");
+        assert_eq!(entered.len(), 1);
+        assert_eq!(entered[0]["trace"], "07".repeat(16));
+        assert!(!root.join("sdk-admit.jsonl").exists());
+        interrupted_span = Some(entered[0]["span"].clone());
+    }
+    let phases: &[&str] = if interrupted {
+        &["recover-admit"]
+    } else {
+        &["commit", "recover"]
+    };
+    for &phase in phases {
+        let callbacks = read(&format!("callback-{phase}.jsonl"));
+        let spans = read(&format!("sdk-{phase}.jsonl"));
+        let traced: Vec<_> = callbacks
+            .iter()
+            .filter(|row| row.get("trace").is_some())
+            .collect();
+        assert_eq!(spans.len(), traced.len());
+        let ledger: Vec<_> = callbacks
+            .iter()
+            .filter(|row| row["session"] == "ledger")
+            .collect();
+        assert_eq!(
+            ledger.len(),
+            if interrupted { 2 } else { 1 },
+            "unexpected business callback count"
+        );
+        if phase == "commit" {
+            assert_eq!(callbacks.len(), 1);
+            assert_eq!(spans.len(), 1);
+            assert_eq!(ledger[0]["sequence"], 1);
+        } else {
+            if let Some(span) = &interrupted_span {
+                assert_eq!(ledger[0]["sequence"], 1);
+                assert_eq!(ledger[0]["trace"], "07".repeat(16));
+                assert_ne!(&ledger[0]["span"], span);
+            }
+            let plain = ledger.last().unwrap();
+            assert_eq!(plain["sequence"], 2);
+            assert!(
+                plain.get("trace").is_none(),
+                "plain request inherited a trace"
+            );
+            for value in 1..=4 {
+                assert!(
+                    traced
+                        .iter()
+                        .any(|row| row["session"] == "bad-transition" && row["payload"] == value)
+                );
+            }
+        }
+        for (span, row) in spans.iter().zip(traced) {
+            let payload = u8::try_from(row["payload"].as_u64().unwrap()).unwrap();
+            let success = row["session"] == "ledger";
+            let id = if success { 7 } else { 10 + payload };
+            assert_eq!(row["trace"], format!("{id:02x}").repeat(16));
+            assert_eq!(span["trace"], row["trace"]);
+            assert_eq!(span["span"], row["span"]);
+            assert_eq!(span["request"], format!("{:02x}", id + 1).repeat(8));
+            assert_eq!(span["name"], "parrot.jvm.inbox.transition");
+            assert_eq!(span["status"], if success { "UNSET" } else { "ERROR" });
+            assert_ne!(span["transaction"], span["request"]);
+            for key in ["transaction", "span"] {
+                let value = span[key].as_str().unwrap();
+                assert!(
+                    value.len() == 16
+                        && value.bytes().all(|c| c.is_ascii_hexdigit())
+                        && value != "0000000000000000"
+                );
+                assert!(
+                    ids.insert(value.to_owned()),
+                    "reused transaction or callback identity"
+                );
+            }
+        }
+        if let Some(dir) = std::env::var_os("PARROT_JVM_INBOX_EVIDENCE") {
+            fs::create_dir_all(&dir).unwrap();
+            if interrupted {
+                fs::copy(
+                    root.join("callback-admit.jsonl"),
+                    Path::new(&dir).join("callback-admit.jsonl"),
+                )
+                .unwrap();
+            }
+            for prefix in ["sdk", "callback"] {
+                let name = format!("{prefix}-{phase}.jsonl");
+                fs::copy(root.join(&name), Path::new(&dir).join(name)).unwrap();
+            }
+        }
+    }
+    assert!(!root.join("sdk-inspect.jsonl").exists());
+    println!(
+        "JVM-INBOX TRACE PASS traced commit, plain continuation, four failed transitions, no duplicate after reopen"
+    );
 }

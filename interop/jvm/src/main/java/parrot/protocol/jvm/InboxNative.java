@@ -56,6 +56,7 @@ public interface InboxNative extends Library {
                       NativeLong maxStateBytes, Transition transition, Pointer user,
                       PointerByReference handle, ShortByReference port);
     int pl_inbox_set_state(Pointer update, Bytes next);
+    int pl_inbox_transition_trace_v1(Pointer update, byte[] trace);
     int pl_inbox_snapshot(Pointer handle, byte[] buffer, NativeLong capacity,
                           NativeLongByReference size, LongByReference revision);
     int pl_inbox_close(Pointer handle);
