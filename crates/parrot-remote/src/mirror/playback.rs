@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Mutex, time::Duration};
 use tokio::{sync::Notify, time::Instant};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorPlaybackCommand {
     Inspect,
@@ -13,7 +13,7 @@ pub enum MirrorPlaybackCommand {
     Slow(u32),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorPlaybackSnapshot {
     pub paused: bool,
     pub delay_ms: u32,
@@ -21,6 +21,32 @@ pub struct MirrorPlaybackSnapshot {
     pub waiting_type_truncated: bool,
     pub waiting_bytes: Option<usize>,
     pub released: u64,
+}
+
+impl MirrorPlaybackSnapshot {
+    pub(crate) fn confirms(&self, command: MirrorPlaybackCommand, expected: Option<u64>) -> bool {
+        if self.delay_ms > 60_000
+            || self.paused && self.delay_ms != 0
+            || self.waiting_type.is_some() != self.waiting_bytes.is_some()
+            || self
+                .waiting_type
+                .as_ref()
+                .is_some_and(|key| key.len() > 256)
+            || self.waiting_type_truncated && self.waiting_type.is_none()
+        {
+            return false;
+        }
+        match command {
+            MirrorPlaybackCommand::Inspect => true,
+            MirrorPlaybackCommand::Pause => self.paused,
+            // The worker cannot consume the step until this snapshot releases the lock.
+            MirrorPlaybackCommand::Step => {
+                self.paused && self.waiting_type.is_some() && expected == Some(self.released)
+            }
+            MirrorPlaybackCommand::Resume => !self.paused && self.delay_ms == 0,
+            MirrorPlaybackCommand::Slow(ms) => !self.paused && self.delay_ms == ms,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -52,8 +78,12 @@ impl Gate {
     pub(super) fn control(
         &self,
         cmd: MirrorPlaybackCommand,
+        expected_released: Option<u64>,
     ) -> Result<MirrorPlaybackSnapshot, &'static str> {
         let mut state = self.state.lock().unwrap();
+        if expected_released.is_some_and(|expected| expected != state.released) {
+            return Err("mirror release count has changed");
+        }
         match cmd {
             MirrorPlaybackCommand::Inspect => {}
             MirrorPlaybackCommand::Step

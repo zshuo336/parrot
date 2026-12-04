@@ -61,6 +61,7 @@ pub struct FrameSender {
     pub(crate) instance_shadow: bool,
     pub(crate) legacy_mirror_confirmation: bool,
     pub(crate) mirror_state: bool,
+    pub(crate) mirror_playback: bool,
     pub(crate) path_shadow_drain: bool,
     pub(crate) path_mailbox_id: bool,
     pub(crate) path_target_journal: bool,
@@ -138,6 +139,7 @@ impl FrameSender {
             instance_shadow: false,
             legacy_mirror_confirmation: false,
             mirror_state: false,
+            mirror_playback: false,
             path_shadow_drain: false,
             path_mailbox_id: false,
             path_target_journal: false,
@@ -968,6 +970,7 @@ where
                     crate::handshake::offer_component_receipts(&mut body);
                     crate::handshake::offer_instance_shadow(&mut body);
                     crate::handshake::offer_mirror_state(&mut body);
+                    crate::handshake::offer_mirror_playback(&mut body);
                 }
                 if path_receipts {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
@@ -1106,6 +1109,9 @@ where
                 if extensions.mirror_state && mtls && owner.is_some() {
                     crate::handshake::offer_mirror_state(&mut body);
                 }
+                if extensions.mirror_playback && mtls && owner.is_some() {
+                    crate::handshake::offer_mirror_playback(&mut body);
+                }
                 if extensions.legacy_mirror_confirmation && path_receipts {
                     crate::handshake::offer_legacy_mirror_confirmation(&mut body);
                 }
@@ -1172,6 +1178,7 @@ where
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
             extensions.mirror_state && mtls && owner.is_some(),
+            extensions.mirror_playback && mtls && owner.is_some(),
             extensions.legacy_mirror_confirmation && path_receipts,
             extensions.path_shadow_drain && path_receipts,
             extensions.path_shadow_drain && extensions.path_mailbox_id && path_receipts,
@@ -1190,6 +1197,7 @@ where
         component_receipts,
         instance_shadow,
         mirror_state,
+        mirror_playback,
         legacy_mirror_confirmation,
         path_shadow_drain,
         path_mailbox_id,
@@ -1252,6 +1260,7 @@ where
     back_sender.component_receipts = component_receipts;
     back_sender.instance_shadow = instance_shadow;
     back_sender.mirror_state = mirror_state;
+    back_sender.mirror_playback = mirror_playback;
     back_sender.legacy_mirror_confirmation = legacy_mirror_confirmation;
     back_sender.path_shadow_drain = path_shadow_drain;
     back_sender.path_mailbox_id = path_mailbox_id;

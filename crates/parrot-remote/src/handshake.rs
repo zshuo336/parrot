@@ -37,6 +37,7 @@ pub mod tlv_tag {
     pub const PATH_MAILBOX_ID: u8 = 19;
     pub const PATH_TARGET_JOURNAL: u8 = 20;
     pub const MIRROR_STATE: u8 = 21;
+    pub const MIRROR_PLAYBACK: u8 = 22;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -323,7 +324,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::MIRROR_STATE as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::MIRROR_PLAYBACK as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -392,6 +393,9 @@ pub(crate) fn offer_instance_shadow(buf: &mut BytesMut) {
 pub(crate) fn offer_mirror_state(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::MIRROR_STATE, 1, 0, 1]);
 }
+pub(crate) fn offer_mirror_playback(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::MIRROR_PLAYBACK, 1, 0, 1]);
+}
 
 pub(crate) fn offer_legacy_mirror_confirmation(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::LEGACY_MIRROR_CONFIRMATION, 1, 0, 1]);
@@ -410,6 +414,7 @@ pub(crate) fn offer_path_target_journal(buf: &mut BytesMut) {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Extensions {
     pub mirror_state: bool,
+    pub mirror_playback: bool,
     pub tell_window: Option<crate::transport::tell_window::Limits>,
     pub legacy_mirror_confirmation: bool,
     pub path_shadow_drain: bool,
@@ -427,6 +432,7 @@ impl Extensions {
     fn decode(tlvs: &TlvFields<'_>, common: &HandshakeBody) -> Result<Self, HandshakeError> {
         Ok(Self {
             mirror_state: version_one(tlvs, tlv_tag::MIRROR_STATE)?,
+            mirror_playback: version_one(tlvs, tlv_tag::MIRROR_PLAYBACK)?,
             tell_window: decode_tell_window(tlvs)?,
             component_receipts: version_one(tlvs, tlv_tag::COMPONENT_RECEIPTS)?,
             instance_shadow: version_one(tlvs, tlv_tag::INSTANCE_SHADOW)?,

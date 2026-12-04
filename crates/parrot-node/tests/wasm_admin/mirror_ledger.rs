@@ -22,6 +22,8 @@ use std::{fs, io::Write, path::Path};
 
 const DIR: &str = "PARROT_TEST_MIRROR_LEDGER_NODE";
 const LIMIT: Duration = Duration::from_secs(30);
+#[path = "mirror_ledger/playback.rs"]
+mod playback;
 
 pub(super) async fn wait_file(path: &Path) {
     tokio::time::timeout(LIMIT, async {

@@ -2399,6 +2399,17 @@ impl RemoteActorSystem {
         let peer;
         let destination = if matches!(
             command,
+            crate::mirror_control::MirrorControl::SourcePlayback { .. }
+        ) {
+            peer = self.direct_peer(node)?;
+            if !peer.sender.mirror_playback {
+                return Err(RemoteError::Transport(
+                    "peer lacks negotiated source mirror playback".into(),
+                ));
+            }
+            AdminTarget::Pinned(&peer)
+        } else if matches!(
+            command,
             crate::mirror_control::MirrorControl::ReadTargetState { .. }
         ) {
             peer = self.direct_peer(node)?;
@@ -2905,6 +2916,10 @@ impl crate::ingress::SysEventHook for AdminHook {
                             command,
                             crate::mirror_control::MirrorControl::ReadTargetState { .. }
                         ) && !back.mirror_state)
+                        || (matches!(
+                            command,
+                            crate::mirror_control::MirrorControl::SourcePlayback { .. }
+                        ) && !back.mirror_playback)
                     {
                         Err("mirror control capability was not negotiated".into())
                     } else if let Some(system) = self.system.upgrade() {

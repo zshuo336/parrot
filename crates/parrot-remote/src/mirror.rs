@@ -382,7 +382,7 @@ impl WireMirrorHandle {
             return Err("mirror generation is retiring");
         }
         let gate = self.0.playback.get().ok_or("mirror playback is disabled")?;
-        gate.control(command)
+        gate.control(command, None)
     }
 
     pub fn close(&self) {
@@ -527,7 +527,32 @@ impl WireMirrorGroup {
     pub(crate) fn seal(&self) {
         for handle in &self.handles {
             handle.0.admission.lock().unwrap().sealed = true;
+            // Legacy retirement must drain admitted copies even at a breakpoint.
+            if let Some(gate) = handle.0.playback.get() {
+                let _ = gate.control(MirrorPlaybackCommand::Resume, None);
+            }
         }
+    }
+
+    pub(crate) fn control_source(
+        &self,
+        prefix: &str,
+        command: MirrorPlaybackCommand,
+        expected: Option<u64>,
+    ) -> Result<MirrorPlaybackSnapshot, &'static str> {
+        let handle = self
+            .handles
+            .iter()
+            .find(|handle| handle.0.policy.source_prefix == prefix)
+            .ok_or("no mirror policy with this exact source prefix")?;
+        if !self.is_current() {
+            return Err("mirror policy has been superseded");
+        }
+        handle
+            .0
+            .playback
+            .get_or_init(Default::default)
+            .control(command, expected)
     }
     // Read after sealing or closing when using this as a retirement proof.
     pub(crate) fn published(&self) -> bool {

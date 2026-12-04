@@ -24,6 +24,14 @@ pub struct MirrorSessionId {
     pub incarnation: [u8; 16],
     pub sequence: u64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorPlaybackScope {
+    pub session: MirrorSessionId,
+    pub revision: u64,
+    pub source_prefix: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorPolicySpec {
     pub source_prefix: String,
@@ -105,12 +113,28 @@ pub enum MirrorControl {
         target: MirrorTarget,
         view_id: Option<uuid::Uuid>,
     },
+    SourcePlayback {
+        scope: MirrorPlaybackScope,
+        command: crate::mirror::MirrorPlaybackCommand,
+        expected_released: Option<u64>,
+    },
 }
 impl MirrorControl {
     /// Reject a reply for another operation or generation. Transport callback
     /// correlation alone cannot prove that a policy revision was applied.
     pub(crate) fn accepts(&self, reply: &MirrorControlReply) -> bool {
         match (self, reply) {
+            (
+                Self::SourcePlayback {
+                    scope,
+                    command,
+                    expected_released,
+                },
+                MirrorControlReply::Playback {
+                    scope: actual,
+                    playback,
+                },
+            ) => scope == actual && playback.confirms(*command, *expected_released),
             (
                 Self::ReadTargetState {
                     session,
@@ -211,6 +235,27 @@ impl MirrorControl {
     }
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::SourcePlayback {
+                scope,
+                command,
+                expected_released,
+            } => {
+                use crate::mirror::MirrorPlaybackCommand;
+                if scope.session.sequence == 0
+                    || scope.revision == 0
+                    || scope.source_prefix.len() > 4096
+                    || !parrot_config::actor_acl::canonical_actor_path(&scope.source_prefix)
+                {
+                    return Err("invalid mirror playback scope".into());
+                }
+                if matches!(command, MirrorPlaybackCommand::Step) != expected_released.is_some() {
+                    return Err("only step requires the observed release count".into());
+                }
+                if matches!(command, MirrorPlaybackCommand::Slow(0 | 60001..)) {
+                    return Err("delay must be 1..=60000 milliseconds".into());
+                }
+                Ok(())
+            }
             Self::ConfirmLegacyAdmissions {
                 session,
                 owner,
@@ -305,6 +350,10 @@ pub enum MirrorControlReply {
         target: MirrorTarget,
         business_state: Option<PublishedValue>,
     },
+    Playback {
+        scope: MirrorPlaybackScope,
+        playback: crate::mirror::MirrorPlaybackSnapshot,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +364,7 @@ pub struct PublishedValue {
 impl MirrorControlReply {
     pub fn session(&self) -> MirrorSessionId {
         match self {
+            Self::Playback { scope, .. } => scope.session,
             Self::Session { session, .. }
             | Self::Retired { session }
             | Self::Candidate { session }
@@ -544,6 +594,25 @@ impl MirrorControlStore {
             }
             match command {
                 MirrorControl::ConfirmLegacyAdmissions { .. } => unreachable!(),
+                MirrorControl::SourcePlayback {
+                    scope,
+                    command,
+                    expected_released,
+                } => {
+                    self.check(&state, scope.session)?;
+                    let session = state
+                        .sessions
+                        .get(&scope.session.sequence)
+                        .filter(|s| !s.closing && s.revision == scope.revision)
+                        .ok_or("mirror playback revision is no longer active")?;
+                    let group = session
+                        .group
+                        .as_ref()
+                        .ok_or("mirror policy is unavailable")?;
+                    let playback =
+                        group.control_source(&scope.source_prefix, command, expected_released)?;
+                    return Ok(MirrorControlReply::Playback { scope, playback });
+                }
                 MirrorControl::TargetCandidate
                 | MirrorControl::BindTarget { .. }
                 | MirrorControl::InspectTarget { .. }
@@ -738,6 +807,50 @@ mod tests {
     use super::*;
     use crate::ingress::LocalLookup;
     use parrot_api::types::BoxedMessage;
+    #[test]
+    fn playback_receipt_confirms_the_requested_action() {
+        use crate::mirror::{MirrorPlaybackCommand as Action, MirrorPlaybackSnapshot};
+        let scope = MirrorPlaybackScope {
+            session: MirrorSessionId {
+                incarnation: [1; 16],
+                sequence: 1,
+            },
+            revision: 1,
+            source_prefix: "/user/reader".into(),
+        };
+        let accepts = |command, expected_released, playback: &MirrorPlaybackSnapshot| {
+            MirrorControl::SourcePlayback {
+                scope: scope.clone(),
+                command,
+                expected_released,
+            }
+            .accepts(&MirrorControlReply::Playback {
+                scope: scope.clone(),
+                playback: playback.clone(),
+            })
+        };
+        let paused = MirrorPlaybackSnapshot {
+            paused: true,
+            delay_ms: 0,
+            waiting_type: Some("count".into()),
+            waiting_type_truncated: false,
+            waiting_bytes: Some(4),
+            released: 3,
+        };
+        assert!(accepts(Action::Pause, None, &paused));
+        assert!(!accepts(Action::Resume, None, &paused));
+        assert!(accepts(Action::Step, Some(3), &paused));
+        assert!(!accepts(Action::Step, Some(2), &paused));
+        let slow = MirrorPlaybackSnapshot {
+            paused: false,
+            delay_ms: 100,
+            ..paused.clone()
+        };
+        assert!(!accepts(Action::Pause, None, &slow));
+        assert!(accepts(Action::Slow(100), None, &slow));
+        assert!(!accepts(Action::Slow(200), None, &slow));
+    }
+
     #[test]
     fn allocation_requires_its_own_negotiated_capability_and_exact_receipt() {
         let session = MirrorSessionId {

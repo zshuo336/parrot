@@ -91,7 +91,8 @@ def exercise(args, root):
         require(args.local_cli and args.local_cli.is_file(), "mirror-state requires --local-cli")
     retirement = args.scenario != "switch"
     test_name = {"retirement": RETIRE_TEST, "typed-retirement": TYPED_RETIRE_TEST, "switch": SWITCH_TEST,
-                 "mirror-state": "mirror_ledger::accepted_shadow_finishes_before_target_responsibility_is_released"}[args.scenario]
+                 "mirror-state": "mirror_ledger::accepted_shadow_finishes_before_target_responsibility_is_released",
+                 "mirror-playback": "mirror_ledger::playback::controls_only_the_selected_source_revision"}[args.scenario]
     node = "second-node.test" if retirement else "wasm-node.test"
     ssh = ["ssh", "-T", "-S", str(root / "mux"), "-o", "BatchMode=yes", "-p", str(args.port)]
     if args.identity:
@@ -125,7 +126,8 @@ def exercise(args, root):
         test = subprocess.Popen(inside("env", "PARROT_NATIVE_PEER_EXCHANGE=/exchange",
                                        *(["PARROT_MIRROR_OPERATOR_EXCHANGE=/exchange"] if args.scenario == "mirror-state" else []),
                                        "PARROT_TEST_APP_BINARY=" + cli, fixture, test_name,
-                                       *(["--ignored"] if args.scenario != "mirror-state" else []), "--exact", "--nocapture"), stdout=log, stderr=log)
+                                       *(["--ignored"] if args.scenario in ("retirement", "typed-retirement", "switch") else []),
+                                       "--exact", "--nocapture"), stdout=log, stderr=log)
         stack.callback(terminate, test)
         try:
             def remote_ready():
@@ -167,6 +169,8 @@ def exercise(args, root):
             output = log.read()
             sys.stderr.buffer.write(output)
         markers = {
+            "mirror-playback": [b"source totals 2,5,10,17,28,41; shadow commits 2,3,5,13",
+                                b"stale step and replaced session refused"],
             "mirror-state": [b"remote CLI ", b"committed shadow=37; second primary reply=78; stale view refused",
                              b"retired slot refused while the original actor committed 53"],
             "switch": [b"conflicting rollback refused",
@@ -192,7 +196,7 @@ if __name__ == "__main__":
     parser.add_argument("--build", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--fixture", required=True)
-    parser.add_argument("--scenario", choices=("switch", "retirement", "typed-retirement", "mirror-state"), default="switch")
+    parser.add_argument("--scenario", choices=("switch", "retirement", "typed-retirement", "mirror-state", "mirror-playback"), default="switch")
     parser.add_argument("--profile", choices=("debug", "release"), default="release")
     with tempfile.TemporaryDirectory(prefix="parrot-release-", dir="/tmp") as directory:
         print(json.dumps(exercise(parser.parse_args(), Path(directory)), indent=2))
