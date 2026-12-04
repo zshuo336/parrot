@@ -16,7 +16,7 @@ start_sdk(Sampler) ->
             {ok,_}=application:ensure_all_started(opentelemetry);
         _ -> ok
     end,
-    parrot_trace:set_tracer(opentelemetry:get_tracer(?MODULE)).
+    parrot_trace:set_tracer(otel_tracer_provider:get_tracer(?MODULE,undefined,undefined)).
 
 parrot_init(_) ->
     %% Dependencies are component-owned inside this guest, not loaded in the gateway.

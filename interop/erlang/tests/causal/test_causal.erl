@@ -1,5 +1,5 @@
 -module(test_causal).
--export([run/0,run_disabled/0,run_sampling/1,run_backpressure/0]).
+-export([run/0,run_disabled/0,run_sampling/1,run_backpressure/0,run_capacity/1,run_batch_modes/0]).
 
 parent(N) -> <<1,N:128,(N+1):64>>.
 reject(Fun) ->
@@ -191,16 +191,26 @@ run_sampling(Ppm) ->
     end).
 
 run_backpressure() ->
+    with_batch_gateway(#{max_queue_size=>1},fun(S,Listener,R) -> backpressure_calls(S,Listener,R) end,
+        fun(Total,#{offered:=Count,exported:=Confirmed,rejected:=Rejected,failed:=2,unconfirmed:=1}) ->
+            Total = Count,
+            Total = Confirmed+Rejected+2+1,
+            io:format("CAUSAL-BACKPRESSURE-PASS replies=~p exported=~p rejected=~p failed=2 unconfirmed=1 sdk_stopped=true~n",
+                      [Total,Confirmed,Rejected]),ok
+        end).
+
+with_batch_gateway(Options,Test,Verify) ->
     {ok,Listener} = gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{packet,4},{active,false}]),
     {ok,Port} = inet:port(Listener),
     R = parrot_trace_batch:new_receipt(),
-    Config = #{receipt=>R,exporter=>{causal_ack_exporter,Port},max_queue_size=>1,
-               check_table_size_ms=>10,scheduled_delay_ms=>60000,exporting_timeout_ms=>4000},
+    Config = maps:merge(#{receipt=>R,exporter=>{causal_ack_exporter,Port},
+                          check_table_size_ms=>60000,scheduled_delay_ms=>60000,
+                          exporting_timeout_ms=>4000},Options),
     application:load(opentelemetry),
     ok = application:set_env(opentelemetry,sampler,always_on),
     ok = application:set_env(opentelemetry,processors,[{parrot_trace_batch,Config}]),
     {ok,_} = application:ensure_all_started(opentelemetry),
-    ok = parrot_trace:set_tracer(opentelemetry:get_tracer(?MODULE)),
+    ok = parrot_trace:set_tracer(otel_tracer_provider:get_tracer(?MODULE,undefined,undefined)),
     Business = atomics:new(1,[]),
     Handler = fun(_,Body) ->
         N = atomics:add_get(Business,1,1),
@@ -209,7 +219,7 @@ run_backpressure() ->
     try
         gateway(Handler,fun(GatewayPort,_) ->
             S = connect(GatewayPort,true),
-            try backpressure_calls(S,Listener,R)
+            try Test(S,Listener,R)
             after gen_tcp:close(S) end
         end)
     after
@@ -218,12 +228,87 @@ run_backpressure() ->
         gen_tcp:close(Listener)
     end,
     false = lists:keymember(opentelemetry,1,application:which_applications()),
-    Total = atomics:get(Business,1),
-    #{offered:=Total,exported:=Confirmed,rejected:=Rejected,failed:=2,unconfirmed:=1}
-        = parrot_trace_batch:snapshot(R),
-    Total = Confirmed+Rejected+2+1,
-    io:format("CAUSAL-BACKPRESSURE-PASS replies=~p exported=~p rejected=~p failed=2 unconfirmed=1 sdk_stopped=true~n",
-              [Total,Confirmed,Rejected]),ok.
+    Verify(atomics:get(Business,1),parrot_trace_batch:snapshot(R)).
+
+run_capacity(Limit) ->
+    with_batch_gateway(#{max_queue_size=>Limit},fun(S,Listener,R) -> capacity_calls(S,Listener,R,Limit) end,
+        fun(29,#{offered:=29,rejected:=Dropped,exported:=Exported,failed:=0,unconfirmed:=2}) ->
+            Dropped = 24-Limit,
+            Exported = Limit+3,
+            io:format("CAUSAL-CAPACITY-PASS limit=~p burst=24 queued=~p replies=29 exported=~p rejected=~p unconfirmed=2~n",
+                      [Limit,Limit,Exported,Dropped]),ok
+        end).
+
+run_batch_modes() ->
+    ok = with_batch_gateway(#{max_queue_size=>0},fun(S,Listener,_) ->
+        batch_ask(S,1),
+        ok = otel_tracer_provider:force_flush(),
+        {error,timeout} = gen_tcp:accept(Listener,50)
+    end,fun(1,#{offered:=1,rejected:=1,exported:=0,unconfirmed:=0}) -> ok end),
+    ok = with_batch_gateway(#{max_queue_size=>infinity,scheduled_delay_ms=>30,exporting_timeout_ms=>800},
+        fun(S,Listener,_) ->
+            First = batch_ask(S,1),
+            {InFlight,[First]} = receive_batch(Listener),
+            Second = batch_ask(S,2),
+            %% The processor is stopped below while the scheduled export is unacknowledged.
+            spawn_link(fun() ->
+                {error,closed} = gen_tcp:recv(InFlight,0,3000),
+                {Final,[Second]} = receive_batch(Listener),
+                acknowledge(Final,<<"ack">>)
+            end)
+        end,fun(2,#{offered:=2,exported:=1,rejected:=0,failed:=0,unconfirmed:=1}) -> ok end),
+    io:format("CAUSAL-BATCH-MODES-PASS zero=true scheduled=true shutdown_timeout=true final_drain=true~n"),ok.
+
+capacity_calls(S,Listener,R,Limit) ->
+    First = batch_ask(S,1),
+    {Blocked,[First]} = collect_batch(Listener),
+    {ok,{_,Port}} = inet:peername(S),
+    Replies = concurrent_asks(Port,lists:seq(2,25)),
+    Ordinals = lists:sort([Ordinal || {Ordinal,_} <- Replies]),
+    Ordinals = lists:seq(2,25),
+    #{offered:=25,exported:=0,rejected:=Dropped,unconfirmed:=Outstanding} = parrot_trace_batch:snapshot(R),
+    Dropped = 24-Limit,
+    Outstanding = Limit+1,
+    ok = otel_tracer_provider:force_flush(),
+    {error,closed} = gen_tcp:recv(Blocked,0,9000),
+    gen_tcp:close(Blocked),
+    {Batch,Ids} = receive_batch(Listener),
+    Limit = length(Ids),
+    Limit = length(lists:usort(Ids)),
+    true = lists:all(fun(Id) -> lists:keymember(Id,2,Replies) end,Ids),
+    acknowledge(Batch,<<"ack">>),
+    Recovered = batch_ask(S,26),
+    {AfterTimeout,[Recovered]} = collect_batch(Listener),
+    acknowledge(AfterTimeout,<<"ack">>),
+    %% A queued span dies with the processor. Existing tracer handles must
+    %% route subsequent calls to the restarted processor and its new queue.
+    batch_ask(S,27),
+    Name = {parrot_trace_batch,node(),R},
+    Old = global:whereis_name(Name),
+    exit(Old,kill),
+    until(fun() -> Pid = global:whereis_name(Name), is_pid(Pid) andalso Pid =/= Old end),
+    Restarted = batch_ask(S,28),
+    {AfterRestart,[Restarted]} = collect_batch(Listener),
+    acknowledge(AfterRestart,<<"ack">>),
+    Final = batch_ask(S,29),
+    %% Only provider shutdown can dispatch this last batch.
+    spawn_link(fun() ->
+        {Last,[Final]} = receive_batch(Listener),
+        acknowledge(Last,<<"ack">>)
+    end),ok.
+
+concurrent_asks(Port,Requests) ->
+    Coordinator = self(),
+    Clients = [spawn_link(fun() ->
+        Socket = connect(Port,true),
+        try
+            Coordinator ! {ready,self()},
+            receive go -> Coordinator ! {reply,self(),batch_request(Socket,N)} end
+        after gen_tcp:close(Socket) end
+    end) || N <- Requests],
+    [receive {ready,Pid} -> ok after 3000 -> erlang:error(client_start_timeout) end || Pid <- Clients],
+    [Pid ! go || Pid <- Clients],
+    [receive {reply,Pid,Result} -> Result after 3000 -> erlang:error(client_reply_timeout) end || Pid <- Clients].
 
 backpressure_calls(S,Listener,R) ->
     First = batch_ask(S,1),
@@ -261,12 +346,16 @@ fill_until_rejection(S,R,N,Accepted) when N =< 100 ->
     end.
 
 batch_ask(S,N) ->
+    {N,Id} = batch_request(S,N),
+    Id.
+
+batch_request(S,N) ->
     Cid = N+1,
     send(S,16#10,Cid,<<"/pressure">>,<<"bin:test">>,parent(N),<<0:32/little,N>>),
     {16#11,Cid,<<"ok">>,Reply} = read(S),
-    {<<N>>,N,<<1,N:128,Child:64>>} = binary_to_term(Reply,[safe]),
+    {<<N>>,Ordinal,<<1,N:128,Child:64>>} = binary_to_term(Reply,[safe]),
     true = Child =/= 0 andalso Child =/= N+1,
-    {N,Child,N+1}.
+    {Ordinal,{N,Child,N+1}}.
 
 collect_batch(Listener) ->
     ok = otel_tracer_provider:force_flush(),

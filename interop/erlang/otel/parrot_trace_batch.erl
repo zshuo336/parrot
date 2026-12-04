@@ -25,24 +25,24 @@ snapshot(R) ->
     #{offered => Offered, rejected => Rejected, exported => Exported,
       failed => Failed, unconfirmed => Offered - Rejected - Exported - Failed}.
 
-start_link(Config = #{receipt := R, exporter := Exporter}) ->
-    otel_batch_processor:start_link(Config#{exporter => {?MODULE,{R,Exporter}}}).
+start_link(Config) -> parrot_trace_queue:start_link(Config).
+on_start(_Ctx, Span, _Config) -> Span.
 
-on_start(Ctx, Span, Config) -> otel_batch_processor:on_start(Ctx, Span, Config).
-
-on_end(Span = #span{trace_flags=Flags}, Config = #{receipt := R}) when ?IS_SAMPLED(Flags) ->
+on_end(Span = #span{trace_flags=Flags}, Config = #{receipt:=R}) when ?IS_SAMPLED(Flags) ->
     atomics:add(R, ?OFFERED, 1),
-    case otel_batch_processor:on_end(Span, Config) of
+    case parrot_trace_queue:offer(Span, Config) of
         true -> true;
-        Refused -> atomics:add(R, ?REJECTED, 1), Refused
+        false -> atomics:add(R, ?REJECTED, 1), dropped
     end;
-on_end(Span, Config) -> otel_batch_processor:on_end(Span, Config).
+on_end(#span{}, _) -> dropped;
+on_end(_, _) -> {error,invalid_span}.
 
-force_flush(Config) -> otel_batch_processor:force_flush(Config).
+force_flush(Config) -> parrot_trace_queue:force_flush(Config).
 
-init({R, ExporterConfig}) ->
-    case otel_exporter_traces:init(ExporterConfig) of
-        {_,_} = Exporter -> {ok,{R,Exporter}};
+%% Also usable as a counting exporter with an independently owned processor.
+init({R,Config}) ->
+    case otel_exporter_traces:init(Config) of
+        {_,_}=Exporter -> {ok,{R,Exporter}};
         _ -> ignore
     end.
 

@@ -89,6 +89,11 @@ def main():
               f'ok=test_causal:run_sampling({ppm}),halt().'], env, f'CAUSAL-SAMPLING-PASS ppm={ppm} ')
     stage('batch-backpressure', ['erl', '-noshell', '-pa', str(classes), '-eval',
           'ok=test_causal:run_backpressure(),halt().'], env, 'CAUSAL-BACKPRESSURE-PASS')
+    for limit in (1, 4):
+        stage(f'batch-capacity-{limit}', ['erl', '-noshell', '-pa', str(classes), '-eval',
+              f'ok=test_causal:run_capacity({limit}),halt().'], env, f'CAUSAL-CAPACITY-PASS limit={limit} ')
+    stage('batch-modes', ['erl', '-noshell', '-pa', str(classes), '-eval',
+          'ok=test_causal:run_batch_modes(),halt().'], env, 'CAUSAL-BATCH-MODES-PASS')
     if args.rust:
         env.update(PARROT_ERLANG_CAUSAL_CLASSES=str(classes), PARROT_ERLANG_CAUSAL_EVIDENCE=str(out / 'rust-evidence'),
                    CARGO_BUILD_JOBS='2')

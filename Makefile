@@ -220,7 +220,7 @@ test-erl-delivery: ## Erlang outbound mTLS completion, cancellation and timeout 
 
 .PHONY: build-erl-otel test-erl-causal test-erl-causal-rust test-erl-mtls
 build-erl-otel: build-erl ## Optional batch receipts for hosts with the OpenTelemetry SDK on their Erlang code path
-	cd $(ERL_DIR) && erlc -Werror otel/parrot_trace_batch.erl
+	cd $(ERL_DIR) && erlc -Werror otel/*.erl
 
 test-erl-mtls: ## Real OTP gateway, Rust TLS peers, actor and admin authorization
 	$(CARGO) test --locked -p parrot-remote --test erlang_gateway_mtls -- --ignored --nocapture

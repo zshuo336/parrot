@@ -1835,7 +1835,7 @@ start_bound(Port, Bind, ServiceFun, Security) ->
     FamilyOptions = case Family of inet6 -> [inet6, {ipv6_v6only, true}]; inet -> [inet] end,
     %% A rejected bind must not acquire the shared gateway's lifetime.
     case gen_tcp:listen(Port, FamilyOptions ++ [{ip, Bind}, binary, {packet, raw},
-            {active, false}, {nodelay, true}, {reuseaddr, true},
+            {active, false}, {nodelay, true}, {reuseaddr, true}, {backlog, ?MAX_CONNECTIONS},
             {send_timeout, 5000}, {send_timeout_close, true}]) of
         {error, Reason} -> {error, Reason};
         {ok, LSock} ->
