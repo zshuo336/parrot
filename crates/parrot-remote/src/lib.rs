@@ -45,6 +45,7 @@ pub mod singleton;
 pub mod swim;
 pub mod system;
 pub mod tls;
+pub mod wire_protection;
 pub use security::{ControlPolicy, PeerAuthentication, RemoteSecurity};
 pub mod topology;
 mod trace_attachment;

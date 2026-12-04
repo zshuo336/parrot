@@ -350,19 +350,8 @@ impl ReplayLog {
                 && matches!(r.frame_type, frame_type::ASK | frame_type::TELL)
         }) {
             use parrot_remote::frame::{flags, Frame, PROTOCOL_VERSION};
-            let mut frame = Frame::tell(
-                &record.path,
-                &record.type_key,
-                record.payload_bytes_with_limits(options.limits)?.into(),
-            );
-            frame.header.frame_type = record.frame_type;
-            frame.header.correlation_id = record.cid;
+            let mut frame = record.frame(options.limits)?;
             if let Some(wire) = &record.wire {
-                frame.header.version = wire.version;
-                frame.header.flags = wire.flags;
-                frame.header.hop_count = wire.hop_count;
-                frame.header.hop_limit = wire.hop_limit;
-                frame.header.seq = wire.wire_seq;
                 if wire.version != PROTOCOL_VERSION {
                     return Err(failed(record.seq, 0, "unsupported wire version"));
                 }

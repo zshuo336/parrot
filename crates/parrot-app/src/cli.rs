@@ -29,6 +29,25 @@ fn next_path(
     Ok(path.into())
 }
 
+fn next_node(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    flag: &str,
+) -> Result<String, Error> {
+    let value = args
+        .next()
+        .ok_or_else(|| format!("{flag} requires a node"))?
+        .into_string()
+        .map_err(|_| format!("{flag} must be UTF-8"))?;
+    if value.is_empty()
+        || value.len() > 1024
+        || value.contains('/')
+        || value.chars().any(char::is_control)
+    {
+        return Err(format!("invalid {flag}").into());
+    }
+    Ok(value)
+}
+
 /// Run the shared application command line in an active Tokio runtime.
 /// Applications with inventory-registered Props/codecs can call this same entry
 /// point from their own binary. Keep the future and runtime alive through cleanup.
@@ -70,7 +89,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node>] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node>] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file>] (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
@@ -80,6 +99,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     let mut remote_node = None;
     let mut call_timeout = None;
     let mut allow_legacy = false;
+    let mut protection = None;
     let mut manifest = None;
     let mut bind = None;
     let mut record = None;
@@ -182,19 +202,15 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 if slot.is_some() {
                     return Err(format!("duplicate argument: {flag}").into());
                 }
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{flag} requires a node"))?
-                    .into_string()
-                    .map_err(|_| format!("{flag} must be UTF-8"))?;
-                if value.is_empty()
-                    || value.len() > 1024
-                    || value.contains('/')
-                    || value.chars().any(char::is_control)
-                {
-                    return Err(format!("invalid {flag}").into());
+                *slot = Some(next_node(&mut args, flag)?);
+            }
+            Some(flag @ "--protected-wire") if replay_mode && protection.is_none() => {
+                let local = next_node(&mut args, flag)?;
+                let peer = next_node(&mut args, flag)?;
+                if local == peer {
+                    return Err("protected Wire requires distinct node names".into());
                 }
-                *slot = Some(value);
+                protection = Some((local, peer, next_path(&mut args, flag)?));
             }
             Some("--call-timeout-ms") if replay_mode && call_timeout.is_none() => {
                 let value = args.next().ok_or("--call-timeout-ms requires a value")?;
@@ -276,6 +292,9 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         }
     }
     let manifest = manifest.ok_or("--manifest is required")?;
+    if protection.is_some() && (allow_legacy || remote_node.is_some()) {
+        return Err("--protected-wire requires a complete capture and local replay".into());
+    }
     if replay_mode
         && (trace_endpoint.is_some() || trace_allow_http || trace_capacity.is_some())
         && (remote_node.is_none() || trace_endpoint.is_none())
@@ -333,6 +352,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                 options,
                 allow_legacy,
                 remote_node,
+                protection,
             )
             .await?,
         )

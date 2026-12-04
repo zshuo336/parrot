@@ -263,10 +263,10 @@ impl Drop for Collector {
 }
 struct Empty;
 
-#[path = "app_trace_cli/configuration.rs"]
-mod configuration;
 #[path = "app_trace_cli/compression.rs"]
 mod compression;
+#[path = "app_trace_cli/configuration.rs"]
+mod configuration;
 #[path = "app_trace_cli/python_sampling.rs"]
 mod python_sampling;
 #[path = "app_trace_cli/remote_replay.rs"]

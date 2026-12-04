@@ -29,6 +29,7 @@ parrot = { path = "../parrot", optional = true }
 parrot-wasm = { path = "../parrot-wasm", features = ["runtime"], optional = true }
 parrot-abi = { path = "../parrot-abi", features = ["loader"], optional = true }
 sha2 = "0.10"
+zeroize = "1"
 url = { version = "2", optional = true }
 tempfile = { version = "3", optional = true }
 uuid = { version = "1", features = ["v4", "serde"], optional = true }

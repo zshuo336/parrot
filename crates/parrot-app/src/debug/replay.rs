@@ -4,6 +4,9 @@
 //! require an exclusive advisory lock and a complete existing JSONL boundary.
 //! This module is not a WAL: callers must explicitly sync for durable storage.
 
+#[path = "protected_replay.rs"]
+#[cfg(feature = "host")]
+mod protected;
 #[path = "recording.rs"]
 mod recording;
 #[path = "replay_runtime.rs"]
@@ -66,6 +69,24 @@ pub struct JsonlRecord {
     pub wire: Option<parrot_remote::capture::CapturedWire>,
 }
 impl JsonlRecord {
+    fn frame(&self, limits: ReplayLimits) -> Result<parrot_remote::frame::Frame, ReplayError> {
+        let mut frame = parrot_remote::frame::Frame::tell(
+            &self.path,
+            &self.type_key,
+            self.payload_bytes_with_limits(limits)?.into(),
+        );
+        frame.header.frame_type = self.frame_type;
+        frame.header.correlation_id = self.cid;
+        if let Some(wire) = &self.wire {
+            frame.header.version = wire.version;
+            frame.header.flags = wire.flags;
+            frame.header.hop_count = wire.hop_count;
+            frame.header.hop_limit = wire.hop_limit;
+            frame.header.seq = wire.wire_seq;
+        }
+        Ok(frame)
+    }
+
     pub fn payload_bytes(&self) -> Result<Vec<u8>, ReplayError> {
         self.payload_bytes_with_limits(ReplayLimits::default())
     }

@@ -617,6 +617,12 @@ jobs:
         run: cargo test --locked -p parrot-node --features wasm,dylib --test wasm_actor_tests --test admin_v2_executor --test admin_ownership --test artifact_channel --test wasm_admin --test wasm_policy --test native_admin --test native_ownership --test native_runtime --test native_configuration
       - name: Application capture, cross-node replay and OTLP export
         run: cargo test --locked -p parrot-app --features host --test app_trace_cli --test remote_trace_export --test replay_cli --test replay_contracts --test replay_runtime --test replay_unwind_contracts
+      - name: Authenticated replay of a Python TCP capture
+        run: |
+          python3 -m venv "$RUNNER_TEMP/replay-python"
+          "$RUNNER_TEMP/replay-python/bin/pip" install './interop/python[tls]'
+          cargo build --locked -p parrot-app --features host --example replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/protected_replay.py target/debug/examples/replay_cli
       - name: Directory release takeover after controller failure or quorum isolation
         shell: bash
         run: |
