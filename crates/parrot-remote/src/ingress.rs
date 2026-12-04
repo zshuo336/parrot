@@ -314,13 +314,20 @@ impl RelayTable {
         true
     }
 
+    /// Take a live mapping for a trusted local caller. An expired mapping
+    /// still owes its caller the timeout that the expiry worker would send.
     pub fn take(&self, forward_cid: u64) -> Option<(u64, FrameSender)> {
-        self.slots
-            .lock()
-            .unwrap()
-            .remove(&forward_cid)
-            .filter(|slot| slot.created.elapsed() < self.ttl)
-            .map(|slot| (slot.orig_cid, slot.back))
+        let slot = self.slots.lock().unwrap().remove(&forward_cid)?;
+        if slot.created.elapsed() < self.ttl {
+            return Some((slot.orig_cid, slot.back));
+        }
+        slot.back.send_reply(Frame::reply_err(
+            slot.orig_cid,
+            "",
+            ErrCode::Timeout,
+            "relay expired",
+        ));
+        None
     }
 
     /// Validate before consuming. Even an expired slot has a terminal reply;
@@ -5693,6 +5700,41 @@ mod tests {
         assert_eq!(expired[0].0, 101);
         assert!(table.is_empty());
         assert!(table.insert(2, 102, source, &destination));
+    }
+
+    #[test]
+    fn expired_public_take_notifies_once_and_releases_source_quota() {
+        let table = RelayTable {
+            per_source: 1,
+            ..RelayTable::new()
+        };
+        let (tx, mut replies) = tokio::sync::mpsc::channel(4);
+        let source = FrameSender::new(tx, "source");
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let dest = FrameSender::new(tx, "dest");
+        assert!(table.insert(1, 101, source.clone(), &dest));
+        assert!(!table.insert(2, 102, source.clone(), &dest));
+        table
+            .slots
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&1)
+            .unwrap()
+            .created -= table.ttl;
+        assert!(table.take(1).is_none());
+        let timeout = replies.try_recv().expect("missing relay timeout");
+        assert_eq!(timeout.header.frame_type, frame_type::REPLY_ERR);
+        assert_eq!(timeout.header.correlation_id, 101);
+        assert_eq!(
+            decode_err_payload(&timeout.payload).unwrap().0,
+            ErrCode::Timeout
+        );
+        assert!(table.expire().is_empty());
+        assert!(table.take(1).is_none());
+        assert!(table.insert(2, 102, source, &dest));
+        assert_eq!(table.take(2).unwrap().0, 102);
+        assert!(replies.try_recv().is_err());
     }
 
     #[test]
