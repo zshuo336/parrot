@@ -347,8 +347,9 @@ class RayAdminState:
     into the Ray worker; this lock never crosses the Ray process boundary.
     """
 
-    def __init__(self, security=None) -> None:
+    def __init__(self, security=None, wire_protection=None) -> None:
         self.security = security
+        self.wire_protection = wire_protection
         self.components: dict[str, dict] = {}
         self.lock = threading.RLock()
         self.ask_admission = _AskAdmission()
@@ -1227,7 +1228,7 @@ class _GatewayResources:
 
 def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
           parrot_addr: str | None = None, *, shutdown_timeout=10.0, trace_config=None,
-          owned_workers=False, reload_credentials_on_hup=False) -> None:
+          owned_workers=False, reload_credentials_on_hup=False, wire_protection=None) -> None:
     """启动网关（阻塞）。
 
     - ray.init 参数可注入（测试用 num_cpus=2 / include_dashboard=False）
@@ -1249,6 +1250,11 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
             raise TypeError('expected TraceConfig')
 
     from .ray_security import GatewaySecurity, reload_on_hup
+    from .wire_protection import WireProtection
+    if wire_protection is None:
+        wire_protection = WireProtection.from_environment()
+    elif not isinstance(wire_protection, WireProtection):
+        raise TypeError('expected WireProtection')
     security = GatewaySecurity.from_environment(outbound=bool(parrot_addr))
     from .ray_startup import initialize
     if ray.is_initialized():
@@ -1264,7 +1270,7 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
     dispatch = dispatcher or ParrotDispatcher()
 
     from .ray_hosts import IsolatedRuntime
-    admin_state = RayAdminState(security)
+    admin_state = RayAdminState(security, wire_protection)
     owner = _GatewayResources(ray, admin_state)
     try:
         factory = ray.remote(IsolatedRuntime).options(num_cpus=0)
@@ -1400,6 +1406,7 @@ class _ConnectionOutbox:
 
     def __init__(self, sock):
         self._sock = sock
+        self.channel = None
         self.max_frame_len = MAX_FRAME_LEN
         self._pending_frames = 0
         self._pending_bytes = 0
@@ -1416,6 +1423,14 @@ class _ConnectionOutbox:
         with self._lock:
             if self._closed:
                 return False
+            if self.channel is not None:
+                from .wire import _parse_body
+                try:
+                    frame = self.channel.seal(_parse_body(frame[4:]), self.max_frame_len)
+                except ValueError:
+                    self._retire_locked()
+                    self._shutdown_socket()
+                    return False
             if (self._pending_frames >= self.MAX_PENDING_FRAMES or
                     len(frame) > self.MAX_PENDING_BYTES - self._pending_bytes):
                 self._retire_locked()
@@ -1589,6 +1604,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         if admin_state is None:
             admin_state = RayAdminState()
         security = admin_state.security
+        protection = admin_state.wire_protection
+        channel = None
         node = security.node if security else os.environ.get("PARROT_NODE_ID", "ray-gw-1")
         out = _ConnectionOutbox(sock)
         connection.callback(out.close)
@@ -1642,8 +1659,10 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         completion_capable = False
         if initiator:
             sock.settimeout(max(0.001, deadline - time.monotonic()))
-            encoded = build_frame(FT_HANDSHAKE, 1, "", "__handshake__",
-                                  handshake_body(node, _GATEWAY_CAPABILITIES))
+            hello = handshake_body(node, _GATEWAY_CAPABILITIES)
+            if protection is not None:
+                hello = protection.sign(hello)
+            encoded = build_frame(FT_HANDSHAKE, 1, "", "__handshake__", hello)
             # Before handshake admission no business/admin task can enqueue a
             # frame; the outbox is idle, so there is exactly one socket writer.
             sock.sendall(encoded)
@@ -1668,6 +1687,9 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                 if security is not None and sock.generation.is_set():
                     raise ValueError("TLS credentials retired")
                 METRICS.received(frame)
+                wire_payload_size = len(frame.payload)
+                if channel is not None:
+                    frame = channel.open(frame)
                 if frame.ft == FT_ERROR:
                     # Retire outside the recoverable application-dispatch boundary.
                     raise ValueError("remote terminal ERROR")
@@ -1677,7 +1699,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                 if frame.flags & ~(2 | 8 | FLAG_TRACE_CONTEXT | FLAG_TELL_ACK) or frame.type_key == "parrot:durable#v1":
                     raise ValueError("unsupported execution envelope")
                 encoded_size = (4 + BODY_FIXED_OVERHEAD + len(frame.path.encode('utf-8')) +
-                                len(frame.type_key.encode('utf-8')) + len(frame.payload))
+                                len(frame.type_key.encode('utf-8')) + wire_payload_size)
                 if frame.flags & FLAG_TRACE_CONTEXT and not trace_capable:
                     raise ValueError("unnegotiated causal context")
                 trace_parent = frame.take_trace_parent()
@@ -1694,11 +1716,19 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                             raise ValueError("Wire identity or role disagrees with peer certificate")
                     if expected_node is not None and peer["node_id"] != expected_node:
                         raise ValueError("direct link peer identity mismatch")
+                    if protection is not None:
+                        protection.verify(frame.payload, peer["node_id"], hello if initiator else b'')
                     if not initiator:
-                        encoded = build_frame(FT_HANDSHAKE_ACK, frame.cid, "", "__handshake__",
-                            handshake_ack_body(node, _GATEWAY_CAPABILITIES, peer["chosen_codec"]))
+                        hello = frame.payload
+                        ack = handshake_ack_body(node, _GATEWAY_CAPABILITIES, peer["chosen_codec"])
+                        if protection is not None:
+                            ack = protection.sign(ack, hello)
+                        encoded = build_frame(FT_HANDSHAKE_ACK, frame.cid, "", "__handshake__", ack)
                         sock.sendall(encoded)
                         METRICS.transmitted(encoded)
+                    if protection is not None:
+                        channel = protection.channel(hello, frame.payload if initiator else ack, dialer=initiator)
+                        out.channel = channel
                     # Activate only after ACK has been fully written/validated,
                     # before decoding any pipelined established frame.
                     negotiated = min(peer["max_frame_len"], DEFAULT_HANDSHAKE_FRAME_LEN, MAX_FRAME_LEN)
