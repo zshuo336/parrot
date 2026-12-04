@@ -267,6 +267,8 @@ struct Empty;
 mod compression;
 #[path = "app_trace_cli/configuration.rs"]
 mod configuration;
+#[path = "app_trace_cli/python_cancellation.rs"]
+mod python_cancellation;
 #[path = "app_trace_cli/python_sampling.rs"]
 mod python_sampling;
 #[path = "app_trace_cli/remote_replay.rs"]

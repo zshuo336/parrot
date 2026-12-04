@@ -1,13 +1,46 @@
 """Saturation may omit a span, but cannot erase a live handler's owner."""
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import asyncio
 import pytest
 
 from parrot_protocol.trace import TraceParent, current_parent, parent_scope
+from parrot_protocol.ray_gw import ParrotDispatcher, _ComponentRuntime
+from parrot_protocol.ray_hosts import IsolatedRuntime
 from parrot_protocol.trace_recording import TraceConfig, TraceExportConfig, TraceRecorder
 from test_causal_context import PARENT
 from test_trace_export import collector, wait_for
+
+
+@pytest.mark.parametrize('runtime_type', [_ComponentRuntime, IsolatedRuntime])
+def test_process_trace_deadlines_while_dispatcher_is_running(runtime_type):
+    dispatcher = ParrotDispatcher()
+    entered, release = threading.Event(), threading.Event()
+
+    @dispatcher.handler('bin:hold')
+    def hold(key, payload):
+        entered.set()
+        assert release.wait(10)
+        return key, payload
+
+    with collector() as sink, ThreadPoolExecutor(max_workers=2) as pool:
+        runtime = runtime_type(dispatcher, trace_config=TraceConfig(export=TraceExportConfig(sink.endpoint)))
+        work = pool.submit(runtime.ask, '/user/probe', 'bin:hold', b'business')
+        try:
+            assert entered.wait(3)
+            status = pool.submit(runtime.trace_export_status).result(2)
+            assert status['active'] == 1
+            flushed = pool.submit(runtime.trace_flush, timeout=0.05).result(2)
+            assert not flushed['ok'] and flushed['active'] == 1 and not flushed['closed']
+            closing = pool.submit(runtime.trace_finish, 0.05).result(2)
+            assert not closing['ok'] and closing['active'] == 1 and closing['closed']
+            assert not work.done()
+        finally:
+            release.set()
+            finished = runtime.trace_finish(5)
+        assert work.result(2)['payload'] == b'business'
+        assert finished['complete'] and finished['exported'] == len(sink.spans()) == 1
 
 
 def test_finish_cannot_claim_completion_while_an_overflow_handler_is_running():

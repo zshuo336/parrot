@@ -217,8 +217,10 @@ class IsolatedRuntime(_ComponentRuntime):
             return self.ray.get(host.trace_acknowledge.remote(path, span_ids), timeout=10)
 
     def trace_export_status(self, path=None):
+        if path is None:
+            return super().trace_export_status()
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
+            entry = self._entries.get(_logical_path(path))
             if entry is None:
                 return super().trace_export_status(path)
             deployment = self._deployments[entry['owner']]
@@ -227,8 +229,10 @@ class IsolatedRuntime(_ComponentRuntime):
             return self.ray.get(deployment['host'].trace_export_status.remote(path), timeout=10)
 
     def trace_flush(self, path=None, timeout=5.0):
+        if path is None:
+            return super().trace_flush(timeout=timeout)
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
+            entry = self._entries.get(_logical_path(path))
             if entry is None:
                 return super().trace_flush(path, timeout)
             deployment = self._deployments[entry['owner']]

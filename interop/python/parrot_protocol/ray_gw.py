@@ -919,28 +919,35 @@ class _ComponentRuntime:
             return self._trace_recorder.acknowledge(span_ids, None if path is None else _logical_path(path))
 
     def trace_export_status(self, path=None):
+        if path is None:
+            recorder = self._trace_recorder
+            return dict(enabled=False) if recorder is None else recorder.export_status()
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
-            if path is not None and entry is None:
+            entry = self._entries.get(_logical_path(path))
+            if entry is None:
                 raise KeyError('trace owner not found: ' + path)
-            if entry is not None and not _is_dispatcher(entry['handle']):
+            if not _is_dispatcher(entry['handle']):
                 return self.ray.get(entry['handle'].parrot_trace_export_status.remote(), timeout=5)
             return dict(enabled=False) if self._trace_recorder is None else self._trace_recorder.export_status()
 
     def trace_finish(self, timeout=5.0):
-        with self._lock:
-            return (dict(ok=True, enabled=False) if self._trace_recorder is None else
-                    self._trace_recorder.finish_export(timeout))
+        # The process recorder is published once and owns its own admission
+        # lock. A dispatcher can hold the registry lock throughout user code.
+        recorder = self._trace_recorder
+        return dict(ok=True, enabled=False) if recorder is None else recorder.finish_export(timeout)
 
     def trace_flush(self, path=None, timeout=5.0):
+        if path is None:
+            recorder = self._trace_recorder
+            return dict(ok=True, enabled=False) if recorder is None else recorder.flush_export(timeout)
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
-            if path is not None and entry is None:
+            entry = self._entries.get(_logical_path(path))
+            if entry is None:
                 raise KeyError('trace owner not found: ' + path)
-            if entry is not None and not _is_dispatcher(entry['handle']):
+            if not _is_dispatcher(entry['handle']):
                 return self.ray.get(entry['handle'].parrot_trace_flush.remote(timeout), timeout=timeout)
             return (dict(ok=True, enabled=False) if self._trace_recorder is None else
-                    self._trace_recorder.flush_export(timeout, None if path is None else _logical_path(path)))
+                    self._trace_recorder.flush_export(timeout, _logical_path(path)))
 
     @property
     def ray(self):
