@@ -171,6 +171,17 @@ build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 .PHONY: test-app-host test-app-startup-shutdown test-app-polyglot build-crawler-components build-erl test-crawler-app check-crawler-launcher
 .PHONY: test-container
 .PHONY: test-app-examples-linux-release
+.PHONY: test-app-routed-replay
+test-app-routed-replay: ## 运行真实单 Hub 与双 Hub 的录制、回放及错误输入回归
+	@set -eu; \
+	export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$PWD/target}"; \
+	export PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}"; \
+	$(CARGO) build --locked -p parrot-app --features host --bin parrot-app --example replay_cli; \
+	stock="$$CARGO_TARGET_DIR/debug/parrot-app"; app="$$CARGO_TARGET_DIR/debug/examples/replay_cli"; \
+	python3 -B crates/parrot-app/tests/routed_replay_cli.py "$$app"; \
+	python3 -B crates/parrot-app/tests/routed_selection.py "$$stock" "$$app"; \
+	python3 -B crates/parrot-app/tests/multihub_capture.py "$$stock" "$$app"
+
 test-app-examples-linux-release: ## Linux Release 的八个应用示例业务回归
 	@set -eu; \
 	export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$PWD/target}"; \

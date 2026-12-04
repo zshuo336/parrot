@@ -15,11 +15,11 @@ from live_wire_protection import TYPE, application
 from routed_replay_cli import certificates
 
 
-def manifest(root, node, scheme, seed=None):
+def manifest(root, node, scheme, seed=None, *, hub=False):
     path = application(root / (node + "-app"), node, seed)
     path.write_text(path.read_text().replace("scheme='tcp'", f"scheme='{scheme}'"))
     with path.open("a") as stream:
-        if node == "hub.test":
+        if hub or node == "hub.test":
             stream.write("topology_role='hub'\n")
         stream.write("[config_overlay.topology]\nmode='hub'\n")
         stream.write("[config_overlay.remote.security]\nmode='mtls'\n")

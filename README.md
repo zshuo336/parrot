@@ -130,6 +130,25 @@ The [A5 registration performance contract](docs/A5_PERFORMANCE.md) distinguishes
 
 ## Observability
 
+For a route from a sender through two Hubs to a worker, run each Hub with
+`parrot-app run --manifest <hub-manifest> --record <new-capture>`. On the Hub
+connected to the worker, add `--publish-route-prefix parrot://target.test/user`.
+Prefix publication requires an mTLS Hub or Border with membership gossip enabled.
+The advertised route follows the worker connection.
+
+To replay the selected source and actor locally, supply each complete Hub capture
+in network order. The replay host must provide the actor used in the manifest.
+
+```sh
+parrot-app replay --manifest fresh.toml --input first.jsonl --report result.json \
+  --select-routed-wire hub.test source.test parrot://target.test/user/counter endpoint.key \
+  --next-routed-hub second.test second.jsonl --direction rx
+```
+
+`rx` reports the first Hub's inbound sequence and correlation ID. `tx` reports
+the last Hub's outbound observation. Run `make test-app-routed-replay` to exercise
+the CLI with an application-owned counter over TCP and QUIC.
+
 For running gateways, build the tools and pass explicit node endpoints:
 
 ```sh

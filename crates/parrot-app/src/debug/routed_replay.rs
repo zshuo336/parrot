@@ -11,7 +11,7 @@ use parrot_remote::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -37,6 +37,15 @@ pub(crate) struct RoutedInput {
     pub source: String,
     pub address: String,
     pub selective: bool,
+    pub next_hubs: Vec<(String, PathBuf)>,
+}
+
+struct Hub<'a> {
+    local: &'a str,
+    upstream: &'a str,
+    downstream: &'a str,
+    address: &'a str,
+    hop: u8,
 }
 
 fn expanded_frame(
@@ -58,30 +67,30 @@ fn expanded_frame(
     Ok(frame)
 }
 
-impl RoutedInput {
+impl Hub<'_> {
     fn select(
         &self,
         records: Vec<JsonlRecord>,
-        target: &str,
         limits: ReplayLimits,
+        expanded: &mut usize,
+        upstream_selected: impl Fn(&sha2::digest::Output<Sha256>) -> bool,
     ) -> Result<Vec<JsonlRecord>, ReplayError> {
         let mut origins = HashMap::new();
         let mut pending = HashMap::new();
         let mut selected = Vec::new();
-        let mut expanded = 0;
         for record in records {
             let seq = record.seq;
             let wire = record
                 .wire
                 .as_ref()
                 .ok_or_else(|| fail(seq, "missing routed Wire metadata"))?;
-            if wire.local_node != self.hub || wire.version != PROTOCOL_VERSION {
+            if wire.local_node != self.local || wire.version != PROTOCOL_VERSION {
                 return Err(fail(seq, "routed capture identity mismatch"));
             }
             let peer = wire.peer_node.as_deref();
             let incoming = record.dir == "rx";
-            let source_link = peer == Some(self.source.as_str());
-            let target_link = peer == Some(target);
+            let source_link = peer == Some(self.upstream);
+            let target_link = peer == Some(self.downstream);
             let id = (wire.connection, record.cid);
             let keep = match record.frame_type {
                 frame_type::ASK => {
@@ -91,7 +100,7 @@ impl RoutedInput {
                     let candidate = record.path == self.address && (incoming || target_link);
                     let mut keep = false;
                     if candidate {
-                        let frame = expanded_frame(&record, limits, &mut expanded)?;
+                        let frame = expanded_frame(&record, limits, expanded)?;
                         if frame.application_key() == CARRIER_KEY {
                             frame.validate_payload_flags().map_err(|e| fail(seq, e))?;
                             let (_, body) = frame.split_reply_to().map_err(|e| fail(seq, e))?;
@@ -100,10 +109,10 @@ impl RoutedInput {
                                 if peer.is_none() {
                                     return Err(fail(seq, "missing routed ingress peer"));
                                 }
-                                if origins.insert(digest, source_link).is_some() {
+                                keep = source_link && upstream_selected(&digest);
+                                if origins.insert(digest, keep).is_some() {
                                     return Err(fail(seq, "ambiguous routed ingress"));
                                 }
-                                keep = source_link;
                             } else {
                                 keep = origins.remove(&digest).ok_or_else(|| {
                                     fail(seq, "missing matching routed source request")
@@ -180,43 +189,22 @@ impl Leg {
     }
 }
 
-impl ReplayLog {
-    pub(crate) fn load_routed_capture(
-        path: &Path,
+impl Hub<'_> {
+    fn exchanges(
+        &self,
+        records: Vec<JsonlRecord>,
         limits: ReplayLimits,
-        route: &RoutedInput,
-        files: &[PathBuf],
-        direction: ReplayDirection,
-    ) -> Result<Self, ReplayError> {
-        let recorded = Self::load_capture_with_limits(path, limits)?;
-        let (hub, source, address) = (
-            route.hub.as_str(),
-            route.source.as_str(),
-            route.address.as_str(),
-        );
-        let keys = archive_keys(files, limits)?;
-        let mut archive = RoutedArchive::new(source, address, keys.iter().map(|key| &**key))
-            .map_err(|e| fail(0, e))?;
-        let target = parrot_remote::node::node_of_path(address)
-            .ok_or_else(|| fail(0, "invalid target address"))?;
-        if hub == source || hub == target {
-            return Err(fail(0, "expected distinct routed nodes"));
-        }
+        expanded: &mut usize,
+    ) -> Result<Vec<(Exchange, Exchange)>, ReplayError> {
         let mut incoming = Leg::default();
         let mut outgoing = Leg::default();
-        let mut expanded = 0;
-        let records = if route.selective {
-            route.select(recorded.records, target, limits)?
-        } else {
-            recorded.records
-        };
         for record in records {
             let seq = record.seq;
             let wire = record
                 .wire
                 .as_ref()
                 .ok_or_else(|| fail(seq, "missing routed Wire metadata"))?;
-            if wire.local_node != hub || wire.version != PROTOCOL_VERSION {
+            if wire.local_node != self.local || wire.version != PROTOCOL_VERSION {
                 return Err(fail(seq, "routed capture identity mismatch"));
             }
             match record.frame_type {
@@ -229,21 +217,21 @@ impl ReplayLog {
                 frame_type::ASK | frame_type::REPLY => {}
                 _ => return Err(fail(seq, "unexpected frame in routed actor capture")),
             }
-            let frame = expanded_frame(&record, limits, &mut expanded)?;
+            let frame = expanded_frame(&record, limits, expanded)?;
             let request = record.frame_type == frame_type::ASK;
             frame.validate_payload_flags().map_err(|e| fail(seq, e))?;
             if frame.application_key() != CARRIER_KEY
-                || (request && record.path != address)
+                || (request && record.path != self.address)
                 || frame.header.flags
                     & !(flags::TRACE_CONTEXT | flags::ACTOR_ORIGIN | flags::URGENT | flags::TRACING)
                     != 0
             {
                 return Err(fail(seq, "unexpected business frame in routed capture"));
             }
-            let from_source = wire.peer_node.as_deref() == Some(source);
-            if (!from_source && wire.peer_node.as_deref() != Some(target))
+            let from_source = wire.peer_node.as_deref() == Some(self.upstream);
+            if (!from_source && wire.peer_node.as_deref() != Some(self.downstream))
                 || request != ((record.dir == "rx") == from_source)
-                || (request && wire.hop_count != u8::from(!from_source))
+                || (request && wire.hop_count != self.hop + u8::from(!from_source))
             {
                 return Err(fail(seq, "routed carrier direction or peer mismatch"));
             }
@@ -279,7 +267,7 @@ impl ReplayLog {
             }
         }
         outgoing.complete.sort_unstable_by_key(|c| c.start);
-        let mut records = Vec::new();
+        let mut pairs = Vec::with_capacity(outgoing.complete.len());
         for call in outgoing.complete {
             let src = original
                 .remove(&Sha256::digest(&call.request))
@@ -291,6 +279,100 @@ impl ReplayLog {
             {
                 return Err(fail(call.end, "routed relay legs disagree"));
             }
+            pairs.push((src, call));
+        }
+        if let Some(seq) = original.values().map(|c| c.start).min() {
+            return Err(fail(seq, "missing forwarded routed request"));
+        }
+        Ok(pairs)
+    }
+}
+
+impl ReplayLog {
+    pub(crate) fn load_routed_capture(
+        path: &Path,
+        limits: ReplayLimits,
+        route: &RoutedInput,
+        files: &[PathBuf],
+        direction: ReplayDirection,
+    ) -> Result<Self, ReplayError> {
+        let target = parrot_remote::node::node_of_path(&route.address)
+            .ok_or_else(|| fail(0, "invalid target address"))?;
+        let hubs: Vec<_> = std::iter::once((route.hub.as_str(), path))
+            .chain(
+                route
+                    .next_hubs
+                    .iter()
+                    .map(|(node, p)| (node.as_str(), p.as_path())),
+            )
+            .collect();
+        let mut nodes = HashSet::from([route.source.as_str(), target]);
+        if route.source == target
+            || hubs.len() >= usize::from(u8::MAX)
+            || hubs.iter().any(|(id, _)| !nodes.insert(id))
+        {
+            return Err(fail(
+                0,
+                "expected distinct routed nodes within Wire hop limit",
+            ));
+        }
+        let keys = archive_keys(files, limits)?;
+        let mut archive =
+            RoutedArchive::new(&route.source, &route.address, keys.iter().map(|key| &**key))
+                .map_err(|e| fail(0, e))?;
+        let mut remaining = limits;
+        let mut expanded = 0;
+        let mut selection_bytes = 0;
+        let mut edges: Vec<(Exchange, Exchange)> = Vec::new();
+        for (index, &(local, input)) in hubs.iter().enumerate() {
+            let hub = Hub {
+                local,
+                upstream: index.checked_sub(1).map_or(&*route.source, |i| hubs[i].0),
+                downstream: hubs.get(index + 1).map_or(target, |h| h.0),
+                address: &route.address,
+                hop: index as u8,
+            };
+            let (log, bytes) = Self::load_counted(input, remaining, true)?;
+            remaining.max_file_bytes -= bytes;
+            remaining.max_records -= log.records.len();
+            let mut previous: HashMap<_, _> = edges
+                .drain(..)
+                .map(|(first, last)| (Sha256::digest(&last.request), (first, last)))
+                .collect();
+            let selected = if route.selective {
+                hub.select(log.records, limits, &mut selection_bytes, |digest| {
+                    index == 0 || previous.contains_key(digest)
+                })?
+            } else {
+                log.records
+            };
+            let pairs = hub.exchanges(selected, limits, &mut expanded)?;
+            if index == 0 {
+                edges = pairs;
+                continue;
+            }
+            // CIDs are link-local. Both observers on the same physical link must
+            // agree on its CID and bytes; connection IDs and clocks are local.
+            for (received, forwarded) in pairs {
+                let (first, sent) = previous
+                    .remove(&Sha256::digest(&received.request))
+                    .ok_or_else(|| fail(received.start, "missing adjacent Hub transmission"))?;
+                if sent.cid != received.cid
+                    || sent.wire.scheme != received.wire.scheme
+                    || sent.wire.hop_limit != received.wire.hop_limit
+                    || sent.request != received.request
+                    || sent.reply != received.reply
+                {
+                    return Err(fail(received.start, "adjacent Hub recordings disagree"));
+                }
+                edges.push((first, forwarded));
+            }
+            if !previous.is_empty() {
+                return Err(fail(0, "missing adjacent Hub reception"));
+            }
+        }
+        let mut records = Vec::new();
+        for (src, call) in edges {
             if let Some(inner) = archive
                 .exchange(&call.request, &call.reply)
                 .map_err(|e| fail(call.end, e))?
@@ -319,9 +401,6 @@ impl ReplayLog {
                     wire: Some(wire),
                 });
             }
-        }
-        if let Some(seq) = original.values().map(|c| c.start).min() {
-            return Err(fail(seq, "missing forwarded routed request"));
         }
         archive
             .finish()

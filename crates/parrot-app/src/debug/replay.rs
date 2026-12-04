@@ -592,6 +592,13 @@ impl ReplayLog {
         limits: ReplayLimits,
         require_capture: bool,
     ) -> Result<Self, ReplayError> {
+        Self::load_counted(path, limits, require_capture).map(|(log, _)| log)
+    }
+    fn load_counted(
+        path: &Path,
+        limits: ReplayLimits,
+        require_capture: bool,
+    ) -> Result<(Self, usize), ReplayError> {
         let file = open_regular(path, false, limits)?;
         file.try_lock_shared().map_err(io)?;
         let file = LockedFile(file);
@@ -600,7 +607,7 @@ impl ReplayLog {
         if require_capture && !history.capture {
             return Err(incomplete("capture header required"));
         }
-        Ok(Self { records })
+        Ok((Self { records }, history.bytes))
     }
     pub fn parse(text: &str) -> Result<Self, ReplayError> {
         Self::parse_with_limits(text, ReplayLimits::default())

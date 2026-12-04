@@ -90,7 +90,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--routed-component <manifest-component> <source-node> <binary-key-file>]... [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app routed-call <manifest> <hub-node> <actor-address> <binary-key-file> ask|tell <type-key> <payload-hex> [timeout-ms]; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | (--routed-wire|--select-routed-wire) <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--publish-route-prefix <qualified-actor-prefix>]... [--routed-component <manifest-component> <source-node> <binary-key-file>]... [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app routed-call <manifest> <hub-node> <actor-address> <binary-key-file> ask|tell <type-key> <payload-hex> [timeout-ms]; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | (--routed-wire|--select-routed-wire) <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--next-routed-hub <next-hub-node> <complete-capture>]... [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
@@ -102,8 +102,10 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     let mut allow_legacy = false;
     let mut protection = None;
     let mut archive_keys = Vec::new();
+    let mut next_hubs = Vec::new();
     let mut wire_pair = None;
     let mut routed_components = Vec::new();
+    let mut publish_prefixes = Vec::new();
     let mut manifest = None;
     let mut bind = None;
     let mut record = None;
@@ -234,6 +236,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                         source,
                         address,
                         selective: flag == "--select-routed-wire",
+                        next_hubs: Vec::new(),
                     }),
                     next_path(&mut args, flag)?,
                 ));
@@ -248,11 +251,21 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
                     next_path(&mut args, flag)?,
                 ));
             }
+            Some("--publish-route-prefix") if !replay_mode => {
+                publish_prefixes.push(
+                    args.next()
+                        .and_then(|value| value.into_string().ok())
+                        .ok_or("--publish-route-prefix requires a qualified actor prefix")?,
+                );
+            }
             Some(flag @ "--wire-archive-key") if replay_mode => {
                 if archive_keys.len() >= 7 {
                     return Err("at most seven additional Wire archive keys are allowed".into());
                 }
                 archive_keys.push(next_path(&mut args, flag)?);
+            }
+            Some(flag @ "--next-routed-hub") if replay_mode => {
+                next_hubs.push((next_node(&mut args, flag)?, next_path(&mut args, flag)?));
             }
             Some("--call-timeout-ms") if replay_mode && call_timeout.is_none() => {
                 let value = args.next().ok_or("--call-timeout-ms requires a value")?;
@@ -348,7 +361,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     if protection.is_some() && (allow_legacy || remote_node.is_some()) {
         return Err("protected Wire requires a complete capture and local replay".into());
     }
-    if let Some((replay_command::ProtectedInput::Routed(route), _)) = &protection {
+    if let Some((replay_command::ProtectedInput::Routed(route), _)) = &mut protection {
+        route.next_hubs = next_hubs;
         let target = parrot_remote::node::node_of_path(&route.address)
             .ok_or("expected a qualified routed actor address")?;
         if target_node
@@ -358,6 +372,8 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             return Err("--target-node conflicts with --routed-wire actor address".into());
         }
         target_node = Some(target.to_owned());
+    } else if !next_hubs.is_empty() {
+        return Err("--next-routed-hub requires a routed Wire capture".into());
     }
     if replay_mode
         && (trace_endpoint.is_some() || trace_allow_http || trace_capacity.is_some())
@@ -440,6 +456,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         RunHost {
             wire_pair,
             routed_components,
+            publish_prefixes,
             wasm_epoch_ticks,
             trusted_native: &trusted_native,
             #[cfg(feature = "dylib")]
@@ -490,6 +507,7 @@ struct RunTracing<'a> {
 struct RunHost<'a> {
     wire_pair: Option<(String, PathBuf)>,
     routed_components: Vec<(String, String, PathBuf)>,
+    publish_prefixes: Vec<String>,
     wasm_epoch_ticks: Option<u64>,
     trusted_native: &'a [String],
     #[cfg(feature = "dylib")]
@@ -513,6 +531,7 @@ async fn cmd_run(
     let RunHost {
         wire_pair,
         routed_components,
+        publish_prefixes,
         wasm_epoch_ticks,
         trusted_native,
         #[cfg(feature = "dylib")]
@@ -739,6 +758,9 @@ async fn cmd_run(
                 } => Err(error),
                 result = async {
             let startup = async {
+                for prefix in &publish_prefixes {
+                    remote.publish_route_prefix(prefix)?;
+                }
                 remote.start().await?;
                 if let Some(plan) = &local_plan {
                     context.assemble_with_admission(plan, &deployer, &manifest, &base, admission.clone()).await?;
