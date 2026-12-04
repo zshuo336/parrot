@@ -38,16 +38,7 @@ object RustCausalGatewayFixture {
     CausalTrace(system).setTracer(provider.get("parrot-rust-jvm-test"))
     val implementation = Behaviors.receiveMessage[Any] {
       case request: BridgeAsk =>
-        val receipt = json.createObjectNode()
-        request.traceParent match {
-          case Some(value) => receipt.put("parent_trace", value.traceId); receipt.put("parent_span", value.spanId)
-          case None => receipt.putNull("parent_trace"); receipt.putNull("parent_span")
-        }
-        CausalTrace.current match {
-          case Some(value) => receipt.put("trace", value.traceId); receipt.put("span", value.spanId)
-          case None => receipt.putNull("trace"); receipt.putNull("span")
-        }
-        receipt.put("payload", java.util.HexFormat.of().formatHex(request.payload))
+        val receipt = ReceiverExitProbe.requestReceipt(request)
         probe.foreach(_.handle(receipt))
         request.replyTo ! BridgeReplyOk("bin:jvm.context", json.writeValueAsBytes(receipt))
         Behaviors.same

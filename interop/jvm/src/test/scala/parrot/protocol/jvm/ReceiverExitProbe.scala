@@ -13,10 +13,26 @@ import java.util.Collection
 import scala.concurrent.{Await, Promise}
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
+import BridgeActor.BridgeAsk
+
+private[jvm] object ReceiverExitProbe {
+  def requestReceipt(request: BridgeAsk): ObjectNode = {
+    val receipt = new ObjectMapper().createObjectNode()
+    request.traceParent match {
+      case Some(value) => receipt.put("parent_trace", value.traceId); receipt.put("parent_span", value.spanId)
+      case None => receipt.putNull("parent_trace"); receipt.putNull("parent_span")
+    }
+    CausalTrace.current match {
+      case Some(value) => receipt.put("trace", value.traceId); receipt.put("span", value.spanId)
+      case None => receipt.putNull("trace"); receipt.putNull("span")
+    }
+    receipt.put("payload", java.util.HexFormat.of().formatHex(request.payload))
+  }
+}
 
 /** The external peer persists each SDK span before acknowledging it on the same stream. */
 private[jvm] final class ReceiverExitProbe(directory: Path, phase: String, port: Int) extends SpanExporter {
-  require(Set("reply", "kill-before", "kill-after").contains(phase))
+  require(Set("reply", "kill-before", "kill-after", "graceful").contains(phase))
   private val json = new ObjectMapper()
   private val socket = new Socket("127.0.0.1", port)
   socket.setSoTimeout(10000)
@@ -52,6 +68,14 @@ private[jvm] final class ReceiverExitProbe(directory: Path, phase: String, port:
     }
     val subject = receipt.get("payload").asText() == "07"
     journal("entered")
+    if (subject && phase == "graceful") {
+      Files.createFile(directory.resolve("barrier"))
+      val deadline = 15.seconds.fromNow
+      while (!Files.exists(directory.resolve("release"))) {
+        require(deadline.hasTimeLeft(), "caller never released business commit")
+        Thread.sleep(5)
+      }
+    }
     if (subject && phase == "kill-before") barrier()
     journal("committed")
     if (subject && phase == "kill-after") barrier()

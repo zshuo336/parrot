@@ -7,7 +7,20 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-async fn collect(listener: TcpListener, path: PathBuf, first: oneshot::Sender<()>) {
+#[path = "graceful.rs"]
+mod graceful;
+
+struct ConfirmationBarrier {
+    persisted: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+async fn collect(
+    listener: TcpListener,
+    path: PathBuf,
+    first: oneshot::Sender<()>,
+    mut confirmation: Option<ConfirmationBarrier>,
+) {
     let (socket, _) = listener.accept().await.unwrap();
     let (reader, mut writer) = socket.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -17,6 +30,12 @@ async fn collect(listener: TcpListener, path: PathBuf, first: oneshot::Sender<()
         let _: Value = serde_json::from_str(&line).unwrap();
         writeln!(file, "{line}").unwrap();
         file.sync_data().unwrap();
+        if first.is_none() {
+            if let Some(gate) = confirmation.take() {
+                gate.persisted.send(()).unwrap();
+                gate.release.await.unwrap();
+            }
+        }
         writer.write_all(&[1]).await.unwrap();
         if let Some(first) = first.take() {
             first.send(()).unwrap();
@@ -30,6 +49,37 @@ fn records(path: &Path) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+async fn connected_client(port: u16) -> Arc<RemoteActorSystem> {
+    let client = RemoteActorSystem::new(
+        RemoteConfig::tcp("rust-exit-caller", None),
+        Arc::new(NoLookup),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    client
+        .connect(&NodeAddr::tcp(
+            "jvm-causal-gw",
+            ([127, 0, 0, 1], port).into(),
+        ))
+        .await
+        .unwrap();
+    client
+}
+
+async fn ask_with_parent(
+    actor: parrot_remote::RemoteActorRef,
+    id: u8,
+) -> Result<Value, ActorError> {
+    TraceContext::remote_parent(TraceParent::new([id; 16], [id + 1; 8]).unwrap())
+        .scope(async {
+            actor
+                .send_with_timeout(Box::new(Payload(vec![id])), Some(Duration::from_secs(15)))
+                .await
+        })
+        .await
+        .map(|value| serde_json::from_slice(&value.downcast::<Payload>().unwrap().0).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -46,7 +96,7 @@ async fn exercise(phase: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let collector_port = listener.local_addr().unwrap().port();
     let (first, persisted) = oneshot::channel();
-    let collector = tokio::spawn(collect(listener, root.join("external.jsonl"), first));
+    let collector = tokio::spawn(collect(listener, root.join("external.jsonl"), first, None));
     let log = File::create(root.join("gateway.log")).unwrap();
     let mut child = tokio::process::Command::new("java")
         .arg("-cp")
@@ -63,41 +113,11 @@ async fn exercise(phase: &str) {
     let ready = receipt(&root.join("ready.json")).await;
     assert_eq!(ready["pid"], child.id().unwrap());
     let port = u16::try_from(ready["port"].as_u64().unwrap()).unwrap();
-    let client = RemoteActorSystem::new(
-        RemoteConfig::tcp("rust-exit-caller", None),
-        Arc::new(NoLookup),
-    )
-    .unwrap();
-    client.start().await.unwrap();
-    client
-        .connect(&NodeAddr::tcp(
-            "jvm-causal-gw",
-            ([127, 0, 0, 1], port).into(),
-        ))
-        .await
-        .unwrap();
+    let client = connected_client(port).await;
     let actor = client
         .remote_ref("parrot://jvm-causal-gw/jvm/user/context")
         .unwrap();
-    let ask = |id: u8| {
-        let actor = actor.clone();
-        tokio::spawn(async move {
-            TraceContext::remote_parent(TraceParent::new([id; 16], [id + 1; 8]).unwrap())
-                .scope(async {
-                    actor
-                        .send_with_timeout(
-                            Box::new(Payload(vec![id])),
-                            Some(Duration::from_secs(15)),
-                        )
-                        .await
-                })
-                .await
-                .map(|value| {
-                    serde_json::from_slice::<Value>(&value.downcast::<Payload>().unwrap().0)
-                        .unwrap()
-                })
-        })
-    };
+    let ask = |id| tokio::spawn(ask_with_parent(actor.clone(), id));
     let control = ask(1).await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(10), persisted)
         .await
