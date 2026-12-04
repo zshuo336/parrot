@@ -99,9 +99,9 @@ def wait_for(proc, predicate, detail):
 
 
 @contextlib.contextmanager
-def running(args, log, **kwargs):
+def running(args, log, *, stderr=subprocess.STDOUT, **kwargs):
     with log.open("wb") as out:
-        proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, **kwargs)
+        proc = subprocess.Popen(args, stdout=out, stderr=stderr, **kwargs)
         try:
             yield proc
         finally:
@@ -233,8 +233,10 @@ def exercise(args, root):
                 reject("foreign_serial", wrong_port, invite, b"different processes")
             (root / "invite").write_bytes(invite)
             witness_log = root / "external.log"
+            witness_stderr = root / "external.stderr"
             def witness():
                 return stack.enter_context(running(command, witness_log,
+                    stderr=stack.enter_context(witness_stderr.open("wb")),
                     stdin=stack.enter_context((root / "invite").open("rb"))))
             watcher = witness()
         marker(old, "original", "PARROT_ENROLLED")
@@ -308,13 +310,19 @@ def exercise(args, root):
         if args.external:
             require(watcher.wait(timeout=8) == 0 and not disk.exists(), "missing exterior release")
             require(witness_log.stat().st_size > 0, "first response was empty")
+            first_digest = hashlib.sha256(witness_log.read_bytes()).hexdigest()
+            require(witness_stderr.read_bytes().strip() == first_digest.encode(),
+                    "first response digest mismatch")
             # Lose the entire first response, then request another with both VM
             # sockets gone. Only restore the disk after successful app delivery.
             witness_log.unlink()
             replay = subprocess.run(command, input=invite, capture_output=True, check=True, timeout=8)
-            custody.update(disk_path_at_activation=disk.exists(), first_delivery_discarded=True)
+            require(hashlib.sha256(replay.stdout).hexdigest() == first_digest,
+                    "replayed seal differs from first delivery")
+            require(replay.stderr.strip() == first_digest.encode(), "replayed digest mismatch")
+            custody.update(disk_path_at_activation=disk.exists(), first_delivery_discarded=True,
+                           first_delivery_sha256=first_digest)
             digest = activate(replay.stdout)
-            require(replay.stderr.decode().strip() == digest, "replayed digest mismatch")
             with disk.open("xb") as recovered:
                 shutil.copyfileobj(retired_volume, recovered)
         reboot = stack.enter_context(guest("reboot", "file:" + str(proof)))
