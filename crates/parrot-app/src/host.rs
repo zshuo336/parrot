@@ -23,6 +23,7 @@ use crate::manifest::{ArtifactRef, ComponentSpec, EngineKind};
 mod cleanup;
 pub(crate) mod operator_policy;
 mod references;
+pub(crate) mod routed_components;
 use references::OwnedReferences;
 mod gateway_admission;
 mod gateway_artifacts;
@@ -629,6 +630,7 @@ impl LocalLookup for HostLookup {
 /// Exact application paths published by successfully deployed gateways.
 #[derive(Default)]
 pub struct GatewayRoutes {
+    pub(crate) routed: routed_components::RoutedComponents,
     // A standalone CLI owns its entire listener. Embedded hosts can share
     // routes across independent assemblies and gate each gateway separately.
     host_admission: Option<ApplicationAdmission>,
@@ -673,6 +675,9 @@ impl LocalLookup for ApplicationLookup {
         if !self.routes.host_open() {
             return None;
         }
+        if self.routes.routed.owns(path) {
+            return self.routes.routed.lookup(path);
+        }
         let (actor, tree) = self.ts.inbound_actor(path)?;
         tree.is_open().then(|| {
             Box::new(crate::wiring::WiredRef::inbound(
@@ -683,7 +688,7 @@ impl LocalLookup for ApplicationLookup {
         })
     }
     fn forwarding_target(&self, path: &str) -> Option<String> {
-        if !self.routes.host_open() {
+        if !self.routes.host_open() || self.routes.routed.owns(path) {
             return None;
         }
         self.routes
@@ -698,7 +703,7 @@ impl LocalLookup for ApplicationLookup {
         &self,
         path: &str,
     ) -> Option<Arc<dyn parrot_remote::durable::DurableReceiver>> {
-        if self.routes.host_open() {
+        if self.routes.host_open() && !self.routes.routed.owns(path) {
             self.routes.inboxes.get(path)
         } else {
             None

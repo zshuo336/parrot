@@ -128,7 +128,7 @@ fn validate_hex(hex: &str, limits: ReplayLimits) -> Result<(), ReplayError> {
     }
     Ok(())
 }
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {

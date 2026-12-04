@@ -54,6 +54,7 @@ fn next_node(
 pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Result<(), Error> {
     let mut args = arguments.into_iter();
     let replay_mode = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("routed-call") => return routed_call::execute(args).await,
             #[cfg(unix)]
             Some("trace") => return trace_query::execute(args).await,
             Some("deploy") => return remote_deploy::execute(args, remote_deploy::Command::Deploy).await,
@@ -89,7 +90,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             Some("inbox-authority") => return inbox_authority::execute(args).await,
             Some("run") => false,
             Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | --routed-wire <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
+            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--routed-component <manifest-component> <source-node> <binary-key-file>]... [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app routed-call <manifest> <hub-node> <actor-address> <binary-key-file> ask|tell <type-key> <payload-hex> [timeout-ms]; or parrot-app trace <app> --socket <path> [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | --routed-wire <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
         };
     let mut input = None;
     let mut report = None;
@@ -102,6 +103,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     let mut protection = None;
     let mut archive_keys = Vec::new();
     let mut wire_pair = None;
+    let mut routed_components = Vec::new();
     let mut manifest = None;
     let mut bind = None;
     let mut record = None;
@@ -235,6 +237,13 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
             }
             Some(flag @ "--wire-peer") if wire_pair.is_none() => {
                 wire_pair = Some((next_node(&mut args, flag)?, next_path(&mut args, flag)?));
+            }
+            Some(flag @ "--routed-component") if !replay_mode => {
+                routed_components.push((
+                    next_node(&mut args, flag)?,
+                    next_node(&mut args, flag)?,
+                    next_path(&mut args, flag)?,
+                ));
             }
             Some(flag @ "--wire-archive-key") if replay_mode => {
                 if archive_keys.len() >= 7 {
@@ -427,6 +436,7 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
         },
         RunHost {
             wire_pair,
+            routed_components,
             wasm_epoch_ticks,
             trusted_native: &trusted_native,
             #[cfg(feature = "dylib")]
@@ -461,6 +471,7 @@ mod migrate_inbox_set;
 mod mirror_upgrade;
 mod remote_deploy;
 mod replay_command;
+mod routed_call;
 #[cfg(unix)]
 mod trace_query;
 mod trace_session;
@@ -475,6 +486,7 @@ struct RunTracing<'a> {
 
 struct RunHost<'a> {
     wire_pair: Option<(String, PathBuf)>,
+    routed_components: Vec<(String, String, PathBuf)>,
     wasm_epoch_ticks: Option<u64>,
     trusted_native: &'a [String],
     #[cfg(feature = "dylib")]
@@ -497,6 +509,7 @@ async fn cmd_run(
 ) -> Result<(), Error> {
     let RunHost {
         wire_pair,
+        routed_components,
         wasm_epoch_ticks,
         trusted_native,
         #[cfg(feature = "dylib")]
@@ -566,8 +579,20 @@ async fn cmd_run(
             .await??,
         );
     }
+    let routed = crate::host::routed_components::RoutedComponents::prepare(
+        &manifest,
+        &remote_config.node_id,
+        routed_components,
+    )?;
     #[cfg(unix)]
-    let mut wire_reload = if replay.is_none() && remote_config.wire_protection.is_some() {
+    let reloadable: Vec<_> = remote_config
+        .wire_protection
+        .iter()
+        .chain(routed.pairs())
+        .cloned()
+        .collect();
+    #[cfg(unix)]
+    let mut wire_reload = if replay.is_none() && !reloadable.is_empty() {
         Some(tokio::signal::unix::signal(
             tokio::signal::unix::SignalKind::hangup(),
         )?)
@@ -596,7 +621,9 @@ async fn cmd_run(
     }
     let thread = ThreadActorSystem::shared(ThreadActorSystemConfig::from_resolved(&resolved));
     let admission = ApplicationAdmission::open();
-    let routes = Arc::new(GatewayRoutes::for_run(admission.clone()));
+    let mut routes = GatewayRoutes::for_run(admission.clone());
+    routes.routed = routed;
+    let routes = Arc::new(routes);
     let remote = match RemoteActorSystem::new(
         remote_config,
         Arc::new(ApplicationLookup {
@@ -630,7 +657,7 @@ async fn cmd_run(
         budget,
     );
     let spawner = ThreadPropsSpawner::with_remote(thread.clone(), remote.clone())
-        .with_application_routes(routes);
+        .with_application_routes(routes.clone());
     #[cfg(feature = "dylib")]
     let spawner = match native_messaging {
         Some(policy) => spawner.with_dylib_messaging(policy.grants().to_vec())?,
@@ -681,6 +708,7 @@ async fn cmd_run(
     };
     let mut context = AssemblingContext::new().with_mirror_host(&remote);
     let mut trace_session = None;
+    let mut published_routed = None;
     // Observe shutdown while startup owns partially deployed components, too.
     // Dropping assembly first cancels its pending operation; the same teardown
     // below then retires published components and unpublished gateway owners.
@@ -711,6 +739,7 @@ async fn cmd_run(
                 remote.start().await?;
                 if let Some(plan) = &local_plan {
                     context.assemble_with_admission(plan, &deployer, &manifest, &base, admission.clone()).await?;
+                    published_routed = Some(routes.routed.publish(&remote.config.node_id,&context)?);
                 }
                 if replay.is_none() {
                     let endpoint = if resolved.remote.node.scheme == "mem" {
@@ -743,13 +772,13 @@ async fn cmd_run(
             }
             // Readiness was published; serve until the outer signal branch wins.
             #[cfg(unix)]
-            if let (Some(hup), Some(pair)) = (&mut wire_reload, &remote.config.wire_protection) {
+            if let Some(hup) = &mut wire_reload {
                 while hup.recv().await.is_some() {
-                    match pair.reload().await {
+                    for pair in &reloadable {match pair.reload().await {
                         Ok(true) => eprintln!("[parrot-app] Wire key reloaded"),
                         Ok(false) => eprintln!("[parrot-app] Wire key unchanged"),
                         Err(error) => eprintln!("[parrot-app] Wire key reload rejected: {error}"),
-                    }
+                    }}
                 }
                 return Err("Wire key reload signal stream closed".into());
             }
@@ -759,6 +788,7 @@ async fn cmd_run(
         } => result,
     };
     admission.close();
+    drop(published_routed);
     let mut errors = Vec::new();
     if let Err(error) = result {
         errors.push(error.to_string());

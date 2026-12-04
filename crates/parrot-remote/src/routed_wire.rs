@@ -100,10 +100,15 @@ impl RemoteActorSystem {
     }
 }
 
+enum Request<'a> {
+    Typed(BoxedMessage),
+    Encoded(&'a str, Bytes),
+}
+
 impl RoutedWireRef {
     /// The deadline covers both trips. Cancellation after dispatch can leave a processed request.
     pub async fn ask(&self, message: BoxedMessage, timeout: Duration) -> ActorResult<BoxedMessage> {
-        let reply = self.call(message, timeout, false).await?;
+        let reply = self.call(Request::Typed(message), timeout, false).await?;
         CodecRegistry::global()
             .decode_incoming(&reply.type_key, &reply.payload)
             .map_err(|e| invalid(e.name()))
@@ -115,13 +120,38 @@ impl RoutedWireRef {
         message: BoxedMessage,
         timeout: Duration,
     ) -> ActorResult<()> {
-        self.call(message, timeout, true).await?;
+        self.call(Request::Typed(message), timeout, true).await?;
+        Ok(())
+    }
+
+    /// Send an already encoded application message and return the authenticated reply.
+    pub async fn ask_encoded(
+        &self,
+        key: &str,
+        payload: Bytes,
+        timeout: Duration,
+    ) -> ActorResult<(String, Bytes)> {
+        let reply = self
+            .call(Request::Encoded(key, payload), timeout, false)
+            .await?;
+        Ok((reply.type_key, reply.payload))
+    }
+
+    /// Send encoded bytes and wait until the destination handler has completed.
+    pub async fn deliver_encoded_with_ack(
+        &self,
+        key: &str,
+        payload: Bytes,
+        timeout: Duration,
+    ) -> ActorResult<()> {
+        self.call(Request::Encoded(key, payload), timeout, true)
+            .await?;
         Ok(())
     }
 
     async fn call(
         &self,
-        message: BoxedMessage,
+        request: Request<'_>,
         timeout: Duration,
         completion: bool,
     ) -> ActorResult<Frame> {
@@ -130,7 +160,7 @@ impl RoutedWireRef {
         tokio::select! {
             biased;
             _ = generation.retired.cancelled() => Err(invalid("Wire key retired")),
-            result = tokio::time::timeout(timeout, self.exchange(&path, &generation, message, completion)) =>
+            result = tokio::time::timeout(timeout, self.exchange(&path, &generation, request, completion)) =>
                 result.map_err(|_| ActorError::Timeout)?,
         }
     }
@@ -139,13 +169,18 @@ impl RoutedWireRef {
         &self,
         path: &str,
         generation: &KeyGeneration,
-        message: BoxedMessage,
+        request: Request<'_>,
         completion: bool,
     ) -> ActorResult<Frame> {
-        let registry = CodecRegistry::global();
-        let (kind, payload) = registry
-            .encode_outgoing(&message)
-            .map_err(|e| invalid(e.name()))?;
+        let (kind, payload) = match request {
+            Request::Typed(message) => {
+                let (key, bytes) = CodecRegistry::global()
+                    .encode_outgoing(&message)
+                    .map_err(|e| invalid(e.name()))?;
+                (std::borrow::Cow::Owned(key), Bytes::from(bytes))
+            }
+            Request::Encoded(key, bytes) => (std::borrow::Cow::Borrowed(key), bytes),
+        };
         let mut hello = BytesMut::new();
         HandshakeBody {
             node_id: self.local.clone(),
@@ -166,9 +201,9 @@ impl RoutedWireRef {
                     "protected destination does not support TELL completion",
                 ));
             }
-            Frame::tell_with_ack(1, path, &kind, Bytes::from(payload))
+            Frame::tell_with_ack(1, path, &kind, payload)
         } else {
-            Frame::ask(1, path, &kind, Bytes::from(payload), None)
+            Frame::ask(1, path, &kind, payload, None)
         };
         let data = sealed(request, &mut tx)?;
         let request = [&[RECORD][..], &Sha256::digest(&hello)[..], &data].concat();
