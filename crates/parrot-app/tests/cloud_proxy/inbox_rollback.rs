@@ -208,12 +208,13 @@ pub(super) async fn send(out: &DurableOutbox, delta: u64, sequence: u64) {
 }
 
 #[tokio::test]
-#[ignore = "requires VERSIONED_INBOX_EXAMPLE; build the versioned_inbox example with host"]
+#[ignore = "requires VERSIONED_INBOX_EXAMPLE and PARROT_TEST_LEGACY_COUNTER_RUNNER"]
 async fn previous_executable_recovers_latest_state_after_manifest_rollback() {
     let new_bin = PathBuf::from(std::env::var_os("VERSIONED_INBOX_EXAMPLE").unwrap());
     let old_bin = PathBuf::from(
-        std::env::var_os("PARROT_TEST_LEGACY_COUNTER_RUNNER")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_parrot-app").into()),
+        std::env::var_os("PARROT_TEST_LEGACY_COUNTER_RUNNER").expect(
+            "set PARROT_TEST_LEGACY_COUNTER_RUNNER to a separately built previous parrot-app",
+        ),
     );
     let dir = Scratch::new();
     let wal = Scratch::new();

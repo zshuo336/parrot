@@ -582,6 +582,45 @@ jobs:
           path: ${{ runner.temp }}/native-consumer-contracts
           if-no-files-found: error
 
+  inbox-rollback-compatibility:
+    name: Durable inbox rollback with the previous application
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@v4
+        with:
+          ref: 13b9bb9840dad523b03fa8a8636a2fc9734b1ae6
+          path: .compat/inbox-v1
+          persist-credentials: false
+      - name: Build both applications and run rollback against the old executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path .compat/inbox-v1/Cargo.toml --target-dir "$RUNNER_TEMP/inbox-v1-build" -p parrot-app --features host --bin parrot-app
+          cargo build --locked -p parrot-app --features host --example versioned_inbox
+          target_dir=$(cargo metadata --locked --no-deps --format-version=1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          export VERSIONED_INBOX_EXAMPLE="$target_dir/debug/examples/versioned_inbox"
+          export PARROT_TEST_LEGACY_COUNTER_RUNNER="$RUNNER_TEMP/inbox-v1-build/debug/parrot-app"
+          export PARROT_TEST_INBOX_SECOND_VOLUME=/dev/shm
+          cases=(
+            application_inbox::rollback::previous_executable_recovers_latest_state_after_manifest_rollback
+            application_inbox::rollback::sealed_state_moves_to_new_storage_and_back_to_the_previous_binary
+            application_inbox::inbox_set::two_inboxes_publish_and_roll_back_together_after_a_partial_transfer
+          )
+          log="$RUNNER_TEMP/inbox-rollback.log"
+          cargo test --locked -p parrot-app --features host --test cloud_proxy -- --exact --include-ignored --test-threads=2 "${cases[@]}" | tee "$log"
+          for name in "${cases[@]}"; do grep -Fxq "test $name ... ok" "$log"; done
+          awk '/^test result:/ {last=$0} END {print last}' "$log" |
+            grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;'
+
   mirror-playback-compatibility:
     name: Mirror playback retry and previous source (Linux)
     runs-on: ubuntu-24.04
