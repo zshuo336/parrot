@@ -8,7 +8,7 @@ use super::{
     context::ActixContext,
     lifecycle::{ActorControl, ActorExit, Outcome},
     reference::ActixActorRef,
-    system::{ActixActorSystem, Creation, Registration, remove_registration},
+    system::{ActixActorSystem, Creation, Registration, creation_reply, remove_registration},
 };
 use crate::{
     children::ChildLifetime,
@@ -484,12 +484,6 @@ where
     result
 }
 
-type SpawnReply = Arc<Mutex<Option<oneshot::Sender<ActorResult<BoxedActorRef>>>>>;
-fn reply(send: &SpawnReply, result: ActorResult<BoxedActorRef>) {
-    if let Some(send) = send.lock().unwrap().take() {
-        let _ = send.send(result);
-    }
-}
 struct Ticket {
     logical: Arc<Logical>,
     activate: Option<oneshot::Sender<()>>,
@@ -882,7 +876,7 @@ impl ActixActorSystem {
                         _ = owner.control.channel.closed() => { token.cancel(); construction.await },
                         _ = tokio::time::sleep_until(deadline) => {
                             owner.control.request_stop(deadline);
-                            reply(&send, Err(ActorError::TimeoutDetail("Actix factory creation deadline elapsed".into())));
+                            creation_reply(&send, Err(ActorError::TimeoutDetail("Actix factory creation deadline elapsed".into())));
                             construction.await
                         },
                     };
@@ -914,7 +908,7 @@ impl ActixActorSystem {
                     owner.control.death_watch.resume().ok();
                     if first {
                         first = false;
-                        reply(&send, Ok(owner.reference()));
+                        creation_reply(&send, Ok(owner.reference()));
                     }
                     let Generation { control, finished, result } = generation;
                     let exit = result.await;
@@ -1048,14 +1042,14 @@ impl ActixActorSystem {
                 _ = owner.control.expired() => {
                     let timeout = Outcome::Timeout(format!("Actix factory {} exceeded configured deadline", owner.path));
                     crate::owned_payload::publish_watch(&finished, timeout.clone());
-                    reply(&send, Err(timeout.result().unwrap_err()));
+                    creation_reply(&send, Err(timeout.result().unwrap_err()));
                     work.await
                 }
             };
             if finished.borrow().is_none() {
                 crate::owned_payload::publish_watch(&finished, status.clone());
             }
-            reply(&send, Err(status.clone().result().err().unwrap_or(ActorError::Stopped)));
+            creation_reply(&send, Err(status.clone().result().err().unwrap_or(ActorError::Stopped)));
             let observed = owner.control.death_watch.clone();
             let event = ActorTerminated { generation: observed.id(), path: owner.path.clone(), reason: reason.unwrap_or_else(|| super::lifecycle::death_reason_from_result(&status.result(), false)) };
             let _ = tokio::join!(notification, observed.terminated(event, owner.control.timeout));

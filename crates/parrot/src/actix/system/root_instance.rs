@@ -38,9 +38,15 @@ impl ActixActorSystem {
         &self,
         deadline: Instant,
         work: F,
-    ) -> tokio::time::Timeout<F> {
-        let _runtime = self.runtime.enter();
-        tokio::time::timeout_at(deadline, work)
+    ) -> impl std::future::Future<Output = Result<F::Output, tokio::time::error::Elapsed>> + use<F>
+    {
+        let timeout = {
+            let _runtime = self.runtime.enter();
+            tokio::time::timeout_at(deadline, work)
+        };
+        // Both the deadline and the inner operation can wake the caller on the
+        // shared lifecycle runtime. Keep its driver alive if that waker unwinds.
+        crate::owned_payload::notification::observe(timeout)
     }
 
     pub(super) fn spawn_root_instance<'a, A>(

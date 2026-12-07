@@ -201,10 +201,12 @@ impl Default for ActixSystemSettings {
     }
 }
 
-type CreationReply = Arc<Mutex<Option<tokio::sync::oneshot::Sender<ActorResult<BoxedActorRef>>>>>;
-fn creation_reply(reply: &CreationReply, result: ActorResult<BoxedActorRef>) {
-    if let Some(reply) = reply.lock().unwrap().take() {
-        let _ = reply.send(result);
+pub(super) type CreationReply =
+    Arc<Mutex<Option<tokio::sync::oneshot::Sender<ActorResult<BoxedActorRef>>>>>;
+pub(super) fn creation_reply(reply: &CreationReply, result: ActorResult<BoxedActorRef>) {
+    let sender = reply.lock().unwrap().take();
+    if let Some(sender) = sender {
+        crate::constructor::deliver_creation_reply(sender, result);
     }
 }
 pub(super) struct InstanceTicket {

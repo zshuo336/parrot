@@ -423,6 +423,68 @@ fn contract(mode: Mode, facade: bool, deadline: bool, last_owner: bool) {
         });
     }
 }
+fn factory_wake_failure(mode: Mode) {
+    struct FailingWake(AtomicUsize);
+    impl std::task::Wake for FailingWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("injected factory creation wake failure");
+        }
+    }
+    actix::System::new().block_on(async {
+        let engine = Engine::new(mode, false, true).await;
+        let state = Arc::new(State::default());
+        let _release = Release(state.construct.clone());
+        state.output.release();
+        state.capture.release();
+        let wake = Arc::new(FailingWake(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(wake.clone());
+        let mut pending = engine.create(&state, 1);
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        until("factory did not enter", || {
+            state.construct.entered.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let old = engine.runtime().get_actor(PATH).await.unwrap();
+        until("timeout did not notify caller", || {
+            wake.0.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        assert_timeout(mode, tokio::time::timeout(WAIT, pending).await.unwrap());
+        state.construct.release();
+        retired(old.as_ref()).await;
+        assert!(engine.runtime().get_actor(PATH).await.is_none());
+        assert_eq!(state.outputs.load(Ordering::SeqCst), 1);
+        assert_eq!(state.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(state.initialized.load(Ordering::SeqCst), 0);
+        engine.runtime().shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn thread_factory_wake_failure_still_retires_timed_out_inputs() {
+    isolated(
+        "thread_factory_wake_failure_still_retires_timed_out_inputs",
+        || factory_wake_failure(Mode::Dedicated),
+    );
+}
+
+#[test]
+fn actix_factory_wake_failure_still_retires_timed_out_inputs() {
+    isolated(
+        "actix_factory_wake_failure_still_retires_timed_out_inputs",
+        || factory_wake_failure(Mode::Actix),
+    );
+}
+
 struct Child(std::process::Child);
 impl Drop for Child {
     fn drop(&mut self) {

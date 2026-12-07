@@ -463,7 +463,7 @@ impl ThreadActorSystem {
                     pending.control.cancel();
                     if let Some(system) = cancel_system.upgrade() { let _ = system.request_stop_ref(&path, &pending.supervision.mailbox); }
                     crate::owned_payload::publish_watch(&pending.finished, StopOutcome::TimedOut(format!("factory {path} exceeded creation deadline")));
-                    if let Some(send) = send.take() { let _ = send.send(Err(SpawnError::Timeout(format!("factory {path} exceeded creation deadline")))); }
+                    if let Some(send) = send.take() { crate::constructor::deliver_creation_reply(send, Err(SpawnError::Timeout(format!("factory {path} exceeded creation deadline")))); }
                     work.await
                 }
             };
@@ -471,7 +471,7 @@ impl ThreadActorSystem {
                 if pending.finished.borrow().is_none() { crate::owned_payload::publish_watch(&pending.finished, StopOutcome::Stopped); }
                 crate::owned_payload::publish_watch(&pending.retired, StopOutcome::Stopped);
             }
-            if let Some(send) = send { let _ = send.send(result); }
+            if let Some(send) = send { crate::constructor::deliver_creation_reply(send, result); }
             if let Some(notification) = notification { notification.await; }
             pending.creation_reservation.lock().unwrap().take();
         }));
