@@ -708,8 +708,4 @@ check-a5-stretch: ## Original A5 target: >300000 registrations/s; failures are p
 check-m4-perf: ## M4双向交替采样release门禁（跨线程echo，配对延迟中位比值<=1.15）
 	$(CARGO) test --locked --release -p parrot --test bench_m4_actix_parity -- \
 	  --include-ignored --test-threads=1 --format=pretty --color=never --show-output | \
-	  awk '{ print } /^(successes:|failures:|test result:)/ { finished=1 } \
-	    !finished && $$0 == "test m4_echo_semantics_in_every_profile ... ok" { semantic++ } \
-	    !finished && $$0 == "test m4_static_track_matches_pure_actix ... ok" { threshold++ } \
-	    /^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;/ { complete++ } \
-	    END { if (semantic != 1 || threshold != 1 || complete != 1) { print "M4 requires one passing semantic test and one passing performance gate" > "/dev/stderr"; exit 1 } }'
+	  python3 scripts/require_libtest_cases.py m4_echo_semantics_in_every_profile m4_static_track_matches_pure_actix

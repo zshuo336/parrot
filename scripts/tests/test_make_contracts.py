@@ -399,25 +399,47 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.assertTrue(any('--release' in e for e in events), events)
 
     def test_m4_gate_requires_both_results_from_the_same_run(self):
-        semantic = 'test m4_echo_semantics_in_every_profile ... ok'
-        threshold = 'test m4_static_track_matches_pure_actix ... ok'
-        for rows, status, accepted in [
-            ([semantic, threshold], 0, True),
-            ([semantic], 0, False),
-            ([threshold], 0, False),
-            ([], 0, False),
-            ([semantic, threshold, threshold], 0, False),
-            ([semantic, 'successes:', threshold], 0, False),
-            ([semantic, threshold], 23, False),
+        semantic = 'm4_echo_semantics_in_every_profile'
+        threshold = 'm4_static_track_matches_pure_actix'
+        self.prepare_cargo_fixture()
+        # Keep the real result parser. Inject only the Cargo process output.
+        cargo = self.bin / 'cargo'
+        cargo.unlink()
+        for progress, names, count, status, accepted in [
+            ([semantic, threshold], [semantic, threshold], 2, 0, True),
+            ([semantic], [semantic], 1, 0, False),
+            ([threshold], [threshold], 1, 0, False),
+            ([], [], 0, 0, False),
+            ([semantic, threshold], [semantic, threshold, threshold], 3, 0, False),
+            ([semantic, threshold], [semantic], 1, 0, False),
+            ([semantic, threshold], [semantic, threshold], 0, 0, False),
+            ([semantic, threshold], [semantic, threshold], 2, 23, False),
         ]:
-            with self.subTest(rows=rows, status=status):
-                summary = f'test result: ok. {len(rows)} passed; 0 failed; 0 ignored;'
-                output = '\n'.join([*rows, summary])
-                (self.bin / 'cargo').write_text(
-                    '#!/bin/sh\n' + 'printf "%s\\n" ' + shlex.quote(output) + f'\nexit {status}\n'
-                )
+            with self.subTest(progress=progress, names=names, count=count, status=status):
+                rows = [f'test {name} ... ok' for name in progress]
+                summary = f'test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+                output = '\n'.join([*rows, 'successes:', *('    ' + name for name in names), '', summary])
+                cargo.write_text('#!/bin/sh\n' + 'printf "%s\\n" ' + shlex.quote(output) + f'\nexit {status}\n')
+                cargo.chmod(0o755)
                 result, _ = self.run_make('check-m4-perf')
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
+    def test_m4_gate_accepts_real_ignored_and_ordinary_cases(self):
+        tests = self.prepare_cargo_fixture()
+        source = tests / 'bench_m4_actix_parity.rs'
+        semantic = '#[test] fn m4_echo_semantics_in_every_profile() {}'
+        threshold = '#[test] #[ignore] fn m4_static_track_matches_pure_actix() {}'
+        source.write_text(semantic + '\n' + threshold)
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        result, _ = self.run_make('check-m4-perf')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('2 passed; 0 failed; 0 ignored;', result.stdout)
+        source.write_text(semantic)
+        result, _ = self.run_make('check-m4-perf')
+        self.failed(result)
+        self.assertIn('m4_static_track_matches_pure_actix', result.stderr)
 
     def prepare_cargo_fixture(self, *additional_scripts):
         scripts = self.directory / 'scripts'
