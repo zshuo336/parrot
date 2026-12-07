@@ -213,8 +213,8 @@ def test_connection_setup_failure_joins_writer(monkeypatch, fails_at):
     import concurrent.futures
     writers = []
     original = gateway._ConnectionOutbox
-    def outbox(sock):
-        out = original(sock)
+    def outbox(sock, max_pending_frames):
+        out = original(sock, max_pending_frames)
         writers.append(out)
         return out
     monkeypatch.setattr(gateway, '_ConnectionOutbox', outbox)
@@ -229,7 +229,8 @@ def test_connection_setup_failure_joins_writer(monkeypatch, fails_at):
         with pytest.raises(DriverStopped) as error:
             gateway._serve_connection_guarded(local, gateway.ParrotDispatcher(), None, None)
         assert error.traceback is not None
-        assert all(not out._thread.is_alive() for out in writers), 'setup failure leaked writer'
+        assert len(writers) == 1
+        assert not writers[0]._thread.is_alive(), 'setup failure leaked writer'
         assert local.fileno() == -1
         peer.settimeout(3)
         assert peer.recv(1) == b''

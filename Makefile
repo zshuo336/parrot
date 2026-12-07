@@ -674,7 +674,12 @@ check-akka-bench: ## Akka Typed 正确性、失败传播及20个小规模场景
 	python3 bench/akka-bench/tests/test_launcher.py
 	bench/akka-bench/run.sh --check
 
-.PHONY: check-ray-bench
+.PHONY: check-ray-protobuf check-ray-protobuf-business check-ray-bench
+check-ray-protobuf-business: ## 两条路径各校验 1000 个 protobuf 回复
+check-ray-protobuf check-ray-protobuf-business: ## 真实 Parrot actor 经 TCP 网关发起 1000 项 protobuf ASK，与同集群纯 Ray 比较
+	$(CARGO) build --locked --release -p parrot --example ray_proto_batch --target-dir "$${CARGO_TARGET_DIR:-target}"
+	PARROT_RAY_GW_MAX_PENDING_ASKS="$${PARROT_RAY_GW_MAX_PENDING_ASKS:-1024}" PARROT_RAY_GW_MAX_REPLY_FRAMES="$${PARROT_RAY_GW_MAX_REPLY_FRAMES:-1024}" PYTHONPATH=interop/python "$${PYTHON:-python3}" interop/python/tests/run_ray_proto_batch.py $(if $(filter check-ray-protobuf-business,$@),--check-business) --driver "$${CARGO_TARGET_DIR:-target}/release/examples/ray_proto_batch"
+
 check-ray-bench: ## Ray 结果/生命周期/双集群隔离契约及20个小规模场景
 	"$${PYTHON:-python3}" bench/ray-bench/tests/test_launcher.py
 	"$${PYTHON:-python3}" bench/ray-bench/tests/test_ownership.py

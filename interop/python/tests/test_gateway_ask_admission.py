@@ -122,6 +122,26 @@ def test_ask_count_budget_is_shared_across_connections_and_heartbeats_progress(m
         first.barrier(); second.barrier()
 
 
+def test_configured_gateway_count_applies_across_connections(monkeypatch):
+    monkeypatch.setenv('PARROT_RAY_GW_MAX_PENDING_ASKS', '2')
+    with clients(monkeypatch, 2) as (first, second):
+        for conn in (first, second):
+            conn.ask(1)
+            assert conn.entered.wait(2)
+        second.ask(2)
+        overloaded(second, 2)
+        first.barrier()
+        second.barrier()
+
+
+@pytest.mark.parametrize('name', ['PARROT_RAY_GW_MAX_PENDING_ASKS', 'PARROT_RAY_GW_MAX_REPLY_FRAMES'])
+@pytest.mark.parametrize('value', ['0', '-1', '4097', 'garbage'])
+def test_invalid_gateway_count_rejected(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError):
+        gateway.RayAdminState()
+
+
 def test_ask_encoded_byte_budget_includes_queued_and_running_requests(monkeypatch):
     with clients(monkeypatch) as (conn,):
         conn.ask(1, wire_size=512 * 1024)

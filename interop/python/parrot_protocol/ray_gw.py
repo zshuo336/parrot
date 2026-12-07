@@ -213,18 +213,29 @@ class _AskPermit:
                 self._owner.changed.notify_all()
 
 
+def _frame_count_limit(name):
+    try:
+        limit = int(os.environ.get(name, '256'))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer between 1 and 4096") from None
+    if not 1 <= limit <= 4096:
+        raise ValueError(f"{name} must be between 1 and 4096")
+    return limit
+
+
 class _AskAdmission:
     """One gateway-wide ledger, including running work on retired connections."""
     def __init__(self):
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
         self._closed = False
+        self.max_pending = _frame_count_limit("PARROT_RAY_GW_MAX_PENDING_ASKS")
         self.pending = 0
         self.bytes = 0
 
     def acquire(self, size):
         with self.lock:
-            if self._closed or self.pending >= 256 or size > 16 * 1024 * 1024 - self.bytes:
+            if self._closed or self.pending >= self.max_pending or size > 16 * 1024 * 1024 - self.bytes:
                 return None
             self.pending += 1
             self.bytes += size
@@ -354,6 +365,7 @@ class RayAdminState:
         self.components: dict[str, dict] = {}
         self.lock = threading.RLock()
         self.ask_admission = _AskAdmission()
+        self.max_reply_frames = _frame_count_limit("PARROT_RAY_GW_MAX_REPLY_FRAMES")
         self.management = _ManagementQueue()
         self.local_runtime = None
         # Immutable snapshots let connection admission reject uncertain/retiring
@@ -1264,6 +1276,7 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
     elif not isinstance(wire_protection, WireProtection):
         raise TypeError('expected WireProtection')
     security = GatewaySecurity.from_environment(outbound=bool(parrot_addr))
+    admin_state = RayAdminState(security, wire_protection)
     from .ray_startup import initialize
     if ray.is_initialized():
         if ray_kwargs:
@@ -1278,7 +1291,6 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
     dispatch = dispatcher or ParrotDispatcher()
 
     from .ray_hosts import IsolatedRuntime
-    admin_state = RayAdminState(security, wire_protection)
     owner = _GatewayResources(ray, admin_state)
     try:
         factory = ray.remote(IsolatedRuntime).options(num_cpus=0)
@@ -1409,10 +1421,10 @@ class _ConnectionDrivers:
 class _ConnectionOutbox:
     """Bound queued plus in-flight wire bytes; overload retires the connection."""
 
-    MAX_PENDING_FRAMES = 256
     MAX_PENDING_BYTES = 16 * 1024 * 1024
 
-    def __init__(self, sock):
+    def __init__(self, sock, max_pending_frames=256):
+        self._max_pending_frames = max_pending_frames
         self._sock = sock
         self.channel = None
         self.max_frame_len = MAX_FRAME_LEN
@@ -1439,7 +1451,7 @@ class _ConnectionOutbox:
                     self._retire_locked()
                     self._shutdown_socket()
                     return False
-            if (self._pending_frames >= self.MAX_PENDING_FRAMES or
+            if (self._pending_frames >= self._max_pending_frames or
                     len(frame) > self.MAX_PENDING_BYTES - self._pending_bytes):
                 self._retire_locked()
             else:
@@ -1616,7 +1628,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                                if admin_state.wire_keys is not None else (None, None))
         channel = None
         node = security.node if security else os.environ.get("PARROT_NODE_ID", "ray-gw-1")
-        out = _ConnectionOutbox(sock)
+        out = _ConnectionOutbox(sock, admin_state.max_reply_frames)
         connection.callback(out.close)
         pool = ThreadPoolExecutor(max_workers=RAY_GW_ASK_WORKERS)
         connection.callback(pool.shutdown, wait=False, cancel_futures=True)

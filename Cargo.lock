@@ -2004,6 +2004,7 @@ dependencies = [
  "parrot-config",
  "parrot-cpp-tls",
  "parrot-remote",
+ "prost",
  "rcgen",
  "ringbuf",
  "rumqttc",

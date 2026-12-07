@@ -66,12 +66,11 @@ def test_dispatcher_as_ray_actor(ray_ctx):
 
 
 def test_ray_1000_tasks(ray_ctx):
-    """06 §3.4.3 门禁：1000 并行 raw bin 任务派发，总耗时 vs 纯 ray 损耗 <15%。
+    """1000 次 raw bin actor 调用的 dispatcher 开销，中位数须小于 15%。
 
     公平基线：等形态 actor 调用（网关即 actor——dispatch 层才是被测增量）。
     """
     ray = ray_ctx
-    import time
     import statistics
 
     d = ParrotDispatcher()
@@ -116,6 +115,10 @@ def test_ray_1000_tasks(ray_ctx):
             else:
                 dispatch, pure = run(w.ask), run(w.ask_pure)
             ratios.append(dispatch / pure - 1)
+            print(
+                f"pair={pair + 1} first={'pure' if pair % 2 else 'dispatch'} "
+                f"pure_s={pure:.9f} dispatch_s={dispatch:.9f}"
+            )
         overhead = statistics.median(ratios)
         print(f"\npaired overheads={ratios}, median={overhead:.1%}")
         assert overhead < 0.15, f"dispatch overhead {overhead:.1%} exceeds 15% gate"

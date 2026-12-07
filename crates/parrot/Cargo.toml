@@ -31,6 +31,7 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "jso
 downcast-rs = "2.0.0"
 
 [dev-dependencies]
+prost = { version = "0.14.4", features = ["derive"] }
 rcgen = "0.14.10"
 tempfile = "3"
 libloading = "0.8.9"

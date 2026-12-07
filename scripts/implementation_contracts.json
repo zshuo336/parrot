@@ -4,11 +4,11 @@
     "DEV_00": {"path": "docs/DEV_00_总体测试与验收计划.md", "sha256": "007d8b4f9c0014cc49b2ac5d0298ff817b8e389fb40066d2fc4656466b07bd3c", "supplemental": ["TOPOLOGY", "FAULTS", "REGRESSION", "PROCESS", "METRICS"]},
     "DEV_01": {"path": "docs/DEV_01_P1_远程实现开发文档.md", "sha256": "253fddb856c6cb0a1871c00c5271ae2d21481e8186b76bc24ed4b0403803aecb", "supplemental": ["EXIT"]},
     "DEV_02": {"path": "docs/DEV_02_P2_集群核心开发文档.md", "sha256": "8350837351d004a1185a7b5bea8ceeff2321b1d89c608fec21ae0d74b5b4c392", "supplemental": ["EXIT"]},
-    "DEV_03": {"path": "docs/DEV_03_P3_边缘与桥开发文档.md", "sha256": "34afe834ef3672ff388312aa5e3ad4dcb723946fda14af739959d94c66123473", "supplemental": ["EXIT"]},
-    "DEV_04": {"path": "docs/DEV_04_P4_集群深化开发文档.md", "sha256": "60d83ed8dc6bf455ee18bbe5759d7f53abd924da40e212596324d9d8528a0011", "supplemental": ["EXIT"]},
-    "DEV_05": {"path": "docs/DEV_05_P5_联邦控制面开发文档.md", "sha256": "c997d39ade4e602adade278e6b6ba19b3727372ab10b6a94d6a24a3f907ce6f8", "supplemental": ["EXIT"]},
+    "DEV_03": {"path": "docs/DEV_03_P3_边缘与桥开发文档.md", "sha256": "9b29436886646fcf71de918c0741014963237cf03320bbc43a0eb8fbd1dfcdcf", "supplemental": ["EXIT"]},
+    "DEV_04": {"path": "docs/DEV_04_P4_集群深化开发文档.md", "sha256": "ed86c3878e235d44f9cba17c27098c4906553740cb0bc778ccf167afdeeb054c", "supplemental": ["EXIT"]},
+    "DEV_05": {"path": "docs/DEV_05_P5_联邦控制面开发文档.md", "sha256": "1eb50ca08c13949880ae09f5eb964fe7d62bf50c577eb782346a67e5892f5fca", "supplemental": ["EXIT"]},
     "DEV_06": {"path": "docs/DEV_06_P6_规模化开发文档.md", "sha256": "ef3c7dbb7e9cbe47bee5862b33a7feec26a751bea96184823229022ea53d978c", "supplemental": ["EXIT"]},
-    "DEV_09": {"path": "docs/DEV_09_应用体系与多引擎统一编排开发文档.md", "sha256": "4f038b7e3ea510ddf740f7e6fd94c2b3373acd5966294c08ca5ae45ba0aaa2ce", "supplemental": ["MG", "CHAOS", "COVERAGE", "PERFORMANCE", "EXIT"]}
+    "DEV_09": {"path": "docs/DEV_09_应用体系与多引擎统一编排开发文档.md", "sha256": "21f69773426fce64ca9df0d3cbfbe7b7ac825b11d4f2056f1614d937c673ca0c", "supplemental": ["MG", "CHAOS", "COVERAGE", "PERFORMANCE", "EXIT"]}
   },
   "contracts": {
     "DEV_00/L0": {
@@ -177,7 +177,7 @@
       "anchor": "## 2. E1 ·", "owners": ["K12", "K13", "K19", "K26"],
       "implementation": ["interop/typescript-lite/src/lite.ts", "interop/typescript-lite/src/wire.ts"], "tests": ["interop/typescript-lite/tests/connection_contracts.test.mjs", "interop/typescript-lite/scripts/package-gate.mjs"],
       "acceptance": ["受限协议真实TCP/WS/WSS及严格协商、超时/重拨代次/handler所有权、打包通信与gzip<50,000字节（原DoD <50KB）；原WebTransport/QUIC、客户端证书、durable与迁移目标单独实现。"],
-      "remaining": ["当前API明确拒绝quic及自定义TLS；Node验证不等于真实浏览器，原传输/持久性能力仍需实现与认证。"]
+      "remaining": ["Node.js 的 TCP、双向 TLS 和 Rust actor ACL 已有实测。继续核对浏览器、QUIC 及各持久路径的发布配置。"]
     },
     "DEV_03/E2": {
       "anchor": "## 3. E2 ·", "owners": ["K14", "K19", "K22", "K23"],
@@ -193,9 +193,9 @@
     },
     "DEV_03/E4": {
       "anchor": "## 5. E4 ·", "owners": ["K19", "K22", "K26"],
-      "implementation": ["interop/python/parrot_protocol/ray_gw.py"], "tests": ["interop/python/tests/test_ray_adapter.py", "bench/ray-bench/tests/test_ownership.py"],
+      "implementation": ["interop/python/parrot_protocol/ray_gw.py"], "tests": ["interop/python/tests/test_ray_adapter.py", "interop/python/tests/run_ray_proto_batch.py", "crates/parrot/examples/ray_proto_batch.rs", "bench/ray-bench/tests/test_ownership.py"],
       "acceptance": ["真实Ray dispatcher双向消息与错误/剩余期限，1000并行pb任务结果正确；对比纯Ray总耗时损耗<15%。"],
-      "remaining": ["mock Ray/本地Python不能抵扣真实集群、后代退休或开销门禁；采样需相同负载/集群并验证结果。"]
+      "remaining": ["真实编排 actor 和 Ray worker 已逐项校验 1000 条 protobuf 回复。继续优化并复核六对完整网关与同集群纯 Ray 的总耗时开销，原门槛 <15%。"]
     },
     "DEV_03/E5": {
       "anchor": "## 6. E5 ·", "owners": ["K13", "K18", "K19"],
@@ -225,19 +225,19 @@
       "anchor": "## 2. D1 ·", "owners": ["K11", "K12", "K14", "K16", "K23"],
       "implementation": ["crates/parrot-remote/src/sharding.rs", "crates/parrot-node/src/sharding.rs"], "tests": ["crates/parrot-remote/tests/sharding_contracts.rs", "crates/parrot-node/tests/shard_router.rs"],
       "acceptance": ["真实3节点kill1≤5s重建；分区/并发接管/重启无重叠执行权威，消息效果与旧主退休可核对；节点及实际线程两级亲和。"],
-      "remaining": ["Node已有真实路由/共识授权/子actor/正常退休与状态接续；崩溃持有代次不自动夺取，放置稳定测试不证明线程亲和或故障接管。"]
+      "remaining": ["PostgreSQL 围栏宿主已有三宿主强杀、5 秒内恢复、分区回迁及候选竞争的记录。普通宿主不夺取未释放代次，两级线程亲和及完整拓扑矩阵继续验收。"]
     },
     "DEV_04/D2": {
       "anchor": "## 3. D2 ·", "owners": ["K13", "K14", "K15", "K16", "K23"],
       "implementation": ["crates/parrot-remote/src/singleton.rs", "crates/parrot-remote/src/roles/directory/ownership.rs"], "tests": ["crates/parrot-remote/tests/singleton_lease_contracts.rs", "crates/parrot-remote/tests/ownership_authority.rs"],
       "acceptance": ["固定配置真实互斥多数授予/共识、持久任期、10s租约/3s续租与执行端围栏；实际kill后≤13s接管，覆盖分区/竞选/迟到/重启。"],
-      "remaining": ["singleton模块是宿主确认的本地状态机；布尔quorum和SWIM Alive均不能替代授予/执行围栏，须接通Node/facade/Orchestrator。"]
+      "remaining": ["RunningNode 已提供 Directory 多数派授权、命令回执与换端口恢复。外部业务的事务围栏和各拓扑下 13 秒故障切换须按应用复核。"]
     },
     "DEV_04/D3": {
       "anchor": "## 4. D3 ·", "owners": ["K12", "K13", "K22"],
       "implementation": ["crates/parrot-remote/src/frame.rs", "crates/parrot-remote/src/ref_.rs"], "tests": ["crates/parrot-remote/tests/batch_contracts.rs", "crates/parrot/tests/test_message_batch.rs"],
       "acceptance": ["兼容现有batch布局与真实入站；实现出站worker按5ms或64帧触发，在1000msg/s负载核对顺序/反压/取消/退休；带宽收益>60%。"],
-      "remaining": ["生产ref仍逐条发送，自动聚合未实现；10k条16B离线字节比较不证明窗口、吞吐或长期资源有界。"]
+      "remaining": ["原生 TELL 和协商的有序 DATA、ADMIT 已接入写侧批处理。mTLS TCP 在固定 16 字节负载下已实测传输字节，继续核对完整工作量、故障与资源上限。"]
     },
     "DEV_04/D4": {
       "anchor": "## 5. D4 ·", "owners": ["K18", "K19", "K22", "K25", "K26"],
@@ -249,7 +249,7 @@
       "anchor": "## 6. DoD", "owners": ["K16", "K19", "K21", "K22", "K23", "K25", "K26"],
       "implementation": ["Makefile", "interop/cpp-lite/parrot_lite.h"], "tests": ["crates/parrot/tests/test_sharding_integration.rs", "crates/parrot-remote/tests/singleton_lease_contracts.rs"],
       "acceptance": ["workspace/C++全绿，真实sharding≤5s、singleton≤13s、batch>60%，C ABI semver冻结及P4签收。"],
-      "remaining": ["本地同名测试不是网络故障数值门禁，当前不关闭D1/D2/D3或P4。"]
+      "remaining": ["已取得三宿主分片强杀、singleton 持有者切换和真实 mTLS TELL 聚合回执，仍需按各节条件核对完整 P4。"]
     },
     "DEV_05/F1": {
       "anchor": "F1 拓扑配置/降级链", "owners": ["K12", "K16", "K17", "K23"],
@@ -453,7 +453,7 @@
       "anchor": "\n| F3 |", "owners": ["K12", "K17", "K20", "K21"],
       "implementation": ["crates/parrot-app/src/debug/replay.rs", "crates/parrot-api/src/trace/recording.rs"], "tests": ["crates/parrot-app/tests/replay_cli.rs", "crates/parrot-api/tests/trace_recording.rs"],
       "acceptance": ["受限JSONL实际帧/终态记录、顺序/方向/完整性、URI明确映射、真实新actor经codec回放及清理后结果；确定性hash需要独立基线。"],
-      "remaining": ["当前单方向本地回放不证明跨节点调度/外部效果通用确定性；持久历史及损失/截断恢复需继续覆盖。"]
+      "remaining": ["本地新实例及显式远端目标已取得业务轨迹。跨节点并发调度、任意外部业务状态与持久历史截断恢复仍需逐项验证。"]
     },
     "DEV_09/F4": {
       "anchor": "\n| F4 |", "owners": ["K17", "K21", "K23", "K27"],
