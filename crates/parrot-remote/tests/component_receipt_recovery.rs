@@ -211,7 +211,7 @@ async fn component_wire_preserves_target_rejection_for_ask_and_tell() {
         via.tell(Box::new(Command::Work), WAIT)
     );
     for error in [
-        ask.err().expect("forwarded ASK rejection"),
+        ask.expect_err("forwarded ASK rejection"),
         tell.expect_err("forwarded TELL rejection"),
     ] {
         assert!(

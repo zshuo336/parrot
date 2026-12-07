@@ -90,7 +90,7 @@ async fn rust_waits_for_deployed_erlang_handler() {
         assert!(first.await.unwrap_err().is_cancelled());
         assert_eq!(client.callbacks.len(), 0);
         let mut second = gated(3);
-        while client.callbacks.len() == 0 {
+        while client.callbacks.is_empty() {
             tokio::task::yield_now().await;
         }
         std::fs::write(dir.path().join("release-11"), []).unwrap();
