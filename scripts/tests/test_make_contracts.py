@@ -463,6 +463,30 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.failed(result)
         self.assertIn('delivery failed', result.stdout)
 
+    def test_named_gate_requires_each_summary_to_have_its_own_case_list(self):
+        def report(*cases):
+            return ('successes:\n' + ''.join(f'    {name}\n' for name in cases)
+                    + f'\ntest result: ok. {len(cases)} passed; 0 failed; 0 ignored; '
+                    + '0 measured; 3 filtered out; finished in 0.01s\n')
+
+        child = report('child')
+        parent = report('parent')
+        for log, names, accepted in [
+            (child + parent, ['--exact', 'parent'], True),
+            (child + parent, ['child'], False),
+            (child + parent.splitlines(keepends=True)[-1], ['child'], False),
+            (child + '\nrunning 1 test\n', ['child'], False),
+            (report('parent', 'other'), ['--exact', 'parent'], False),
+            (report('parent', 'other'), ['parent'], True),
+            (report('parent', 'parent'), ['--exact', 'parent'], False),
+            (report('other'), ['--exact', 'parent'], False),
+        ]:
+            with self.subTest(log=log, names=names):
+                result = subprocess.run([sys.executable, ROOT / 'scripts/require_libtest_cases.py', *names],
+                                        input=log, text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                self.assertEqual(result.stdout, log)
+
     def test_full_stress_preserves_requested_crate_and_feature_scope(self):
         self.performance_failure('no-performance-failure')
         result, events = self.run_make('test-full', 'CRATE=parrot', 'FEATURE=parrot_envelope_legacy')

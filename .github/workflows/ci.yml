@@ -617,11 +617,9 @@ jobs:
             application_inbox::rollback::sealed_state_moves_to_new_storage_and_back_to_the_previous_binary
             application_inbox::inbox_set::two_inboxes_publish_and_roll_back_together_after_a_partial_transfer
           )
-          log="$RUNNER_TEMP/inbox-rollback.log"
-          cargo test --locked -p parrot-app --features host --test cloud_proxy -- --exact --include-ignored --test-threads=2 "${cases[@]}" | tee "$log"
-          for name in "${cases[@]}"; do grep -Fxq "test $name ... ok" "$log"; done
-          awk '/^test result:/ {last=$0} END {print last}' "$log" |
-            grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;'
+          cargo test --locked -p parrot-app --features host --test cloud_proxy -- \
+            --exact --include-ignored --test-threads=2 --show-output --format=pretty --color=never "${cases[@]}" |
+            python3 scripts/require_libtest_cases.py --exact "${cases[@]}"
 
   mirror-playback-compatibility:
     name: Mirror playback retry and previous source (Linux)
@@ -651,8 +649,11 @@ jobs:
           set -euo pipefail
           export PARROT_TEST_PRE_PLAYBACK_NODE="$RUNNER_TEMP/old-build/debug/parrot-node"
           export PARROT_TEST_APP_BINARY="$PWD/target/debug/parrot-app"
-          cargo test --locked -p parrot-node --features wasm --test wasm_admin mirror_ledger::playback:: -- --include-ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/playback.log"
-          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/playback.log"
+          cases=(mirror_ledger::playback::controls_only_the_selected_source_revision
+                 mirror_ledger::playback::pre_playback_source_keeps_serving_primary_and_shadow)
+          cargo test --locked -p parrot-node --features wasm --test wasm_admin -- \
+            --exact --include-ignored --test-threads=1 --show-output --format=pretty --color=never "${cases[@]}" |
+            python3 scripts/require_libtest_cases.py --exact "${cases[@]}"
 
   wasm-linux:
     name: Wasm sandbox and actor contracts (Linux)
@@ -709,25 +710,20 @@ jobs:
           export PARROT_TEST_APP_BINARY="$target_dir/debug/parrot-app"
           export PARROT_COHORT_RUNNER="$PARROT_TEST_APP_BINARY"
           run_cases() {
-            local target=$1 log="$RUNNER_TEMP/$2.log" case_name
-            shift 2
+            local target=$1
+            shift
             cargo test --locked -p parrot-node --features wasm --test "$target" -- \
-              --ignored --exact --test-threads=2 "$@" | tee "$log"
-            for case_name in "$@"; do
-              grep -Fxq "test $case_name ... ok" "$log" || return 1
-            done
-            # Child libtest processes can print their own successful summaries.
-            awk '/^test result:/ {last=$0} END {print last}' "$log" |
-              grep -Eq "^test result: ok\. $# passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;"
+              --ignored --exact --test-threads=2 --show-output --format=pretty --color=never "$@" |
+              python3 scripts/require_libtest_cases.py --exact "$@"
           }
-          run_cases wasm_admin cli-business-recovery cli_recovery::entry_crash_after_business_commit
-          run_cases directory_cluster_process release-takeover \
+          run_cases wasm_admin cli_recovery::entry_crash_after_business_commit
+          run_cases directory_cluster_process \
             release_controller::delayed_publish_expires_before_host_observes_successor \
             release_controller::live_minority_controller_cannot_replay_after_takeover \
             release_controller::resume_recovers_native_route_without_original_target_files \
             release_controller::retirement_preserves_forwarded_call_and_resumes_after_controller_exit \
             release_controller::second_controller_finishes_partially_published_release_from_quorum
-          PYTHONOPTIMIZE=1 run_cases directory_cluster_process inbox-takeover \
+          PYTHONOPTIMIZE=1 run_cases directory_cluster_process \
             inbox_controller::elected_publish_survives_lost_authority_and_fences_late_delivery \
             inbox_controller::large_managed_cohort_recovers_from_committed_receipt_digests
       - name: Node default feature rejection and ownership
@@ -947,10 +943,9 @@ jobs:
         run: |
           set -eo pipefail
           case_name=cloud_proxy_offline_five_minutes_reconnects_without_loss_or_duplicate_state
-          log="$RUNNER_TEMP/cloud-five-minute.log"
-          cargo test --locked -p parrot-app --features host --test cloud_proxy -- --ignored --exact "$case_name" | tee "$log"
-          grep -Fxq "test $case_name ... ok" "$log"
-          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+          cargo test --locked -p parrot-app --features host --test cloud_proxy -- \
+            --ignored --exact --show-output --format=pretty --color=never "$case_name" |
+            python3 scripts/require_libtest_cases.py --exact "$case_name"
 
   test:
     name: Test (debug)
