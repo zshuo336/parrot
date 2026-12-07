@@ -68,3 +68,16 @@ These measurements do not establish cross-runtime superiority, wrapper overhead,
 repeatability, equal resource budgets, or release performance certification. Earlier
 Erlang numbers used a wrong addend and weak result/lifecycle checks and cannot be
 reused for those claims. Repeated controlled, equal-work comparisons remain separate.
+
+## Frontier over loopback Wire
+
+On Linux with Python 3.10+ and OTP 27, run a matched pair from the repository root. Each process writes a new result file.
+
+```sh
+ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1' python3 bench/erlang-bench/frontier.py websearch /tmp/ws-0.json --pair 0
+ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1' python3 bench/erlang-bench/frontier.py crawler-lab /tmp/crawl-0.json --pair 0
+```
+
+Each trial compiles the application's production component, deploys it on its own BEAM VM, warms up with 256 unique URLs, and submits 8,192 more across eight depths. One Push contains 16 new entries and two duplicates with changed depths. A second connection reads the queue in batches of 16. Every response is compared byte for byte with the expected FIFO prefix of the shallowest layer. A third connection retries delivered entries and checks that the queue stays empty.
+
+Rates count unique entries per second within each phase. P50 and P99 describe a complete batch ASK. Timing includes encoding the Wire frame and checking the reply. Connection setup, deployment, retry checks and retirement are outside those windows. The result records raw request latencies, process RSS and high-water marks for the client and each VM, and checks the Stop receipt, missing actor, guest process and snapshot removal, gateway exit and closed TCP port. Use the same CPU affinity for each trial and alternate pair order.

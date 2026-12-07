@@ -119,7 +119,7 @@ def wait_listening(child, logfile):
     raise RuntimeError(f"gateway startup failed; see {logfile}")
 
 
-def trial(directory, mode, pair, cpus, writers=1):
+def trial(directory, mode, pair, cpus, writers=1, shared_connection=False):
     client_cpus = ",".join(map(str, cpus[2:]))
     server_cpus = ",".join(map(str, cpus[:2]))
     target = ROOT / "interop/jvm/target"
@@ -148,9 +148,14 @@ def trial(directory, mode, pair, cpus, writers=1):
                   "typescript": ["node", str(HERE/"client.mjs")],
                   "cpp": [str(directory.parent.resolve()/"ledger-cpp")]}[mode]
         command = ["taskset", "-c", client_cpus, *driver, str(port), str(source), str(WARMUP), str(writers)]
+        if shared_connection and mode == "typescript":
+            command.append("shared")
         output = subprocess.run(command, env=env, check=True, capture_output=True, timeout=70)
         (directory / "client.json").write_bytes(output.stdout)
         raw = json.loads(output.stdout)
+        connections = 1 if shared_connection else writers
+        if mode in ("cpp", "typescript") and raw["connections"] != connections:
+            raise ValueError("client used the wrong number of Wire connections")
         values = metrics(raw, writers)
         digest = asyncio.run(asyncio.wait_for(
             inspect_ledger(port, expected, directory / "history.bin", raw["windows_ns"]), 15))
@@ -177,7 +182,8 @@ def trial(directory, mode, pair, cpus, writers=1):
         probe.settimeout(1)
         if probe.connect_ex(("127.0.0.1", port)) == 0:
             raise RuntimeError("gateway still accepting connections")
-    record = dict(pair=pair, client=mode, writers=writers, client_cpus=client_cpus, server_cpus=server_cpus,
+    record = dict(pair=pair, client=mode, writers=writers, connections=connections,
+                  client_cpus=client_cpus, server_cpus=server_cpus,
                   warmup=WARMUP, measured=COUNT, history_bytes=WARMUP + COUNT,
                   history_sha256=digest, invalid_write_rejected=True, stopped_lookup_rejected=True,
                   gateway_exit=gateway.returncode, port_closed=True, gateway_peak_kib=hwm,
@@ -193,15 +199,19 @@ def main():
     parser.add_argument("--clients", nargs=2, choices=("python", "typescript", "cpp"),
                         default=("python", "typescript"), help="two clients to run in alternating order")
     parser.add_argument("--writers", type=int, choices=(1, 2, 4, 8), default=1,
-                        help="independent connections sharing one client process and one JVM ledger")
+                        help="concurrent writers sharing one client process and one JVM ledger")
+    parser.add_argument("--shared-connection", action="store_true",
+                        help="multiplex C++ and TypeScript writers over one persistent TCP connection")
     args = parser.parse_args()
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) < 4 or args.pairs < 1:
         parser.error("requires four available logical CPUs and at least one pair")
     if len(set(args.clients)) != 2:
         parser.error("select two different clients")
-    if "cpp" in args.clients and args.writers != 1:
-        parser.error("C++ Lite supports one process-local connection; choose --writers 1")
+    if args.shared_connection and "python" in args.clients:
+        parser.error("--shared-connection requires the C++ and TypeScript drivers")
+    if "cpp" in args.clients and args.writers != 1 and not args.shared_connection:
+        parser.error("select --shared-connection to issue concurrent C++ calls")
     args.out.mkdir()
     if "cpp" in args.clients:
         cpp = ROOT / "interop/cpp-lite"
@@ -211,7 +221,7 @@ def main():
     for pair in range(args.pairs):
         modes = args.clients if pair % 2 == 0 else args.clients[::-1]
         for mode in modes:
-            row = trial(args.out/f"{pair}-{mode}", mode, pair, cpus[:4], args.writers)
+            row = trial(args.out/f"{pair}-{mode}", mode, pair, cpus[:4], args.writers, args.shared_connection)
             print(f"{pair} {mode} {row['throughput_per_s']:.1f} ASK/s, p99 {row['p99_us']:.1f} us", flush=True)
 
 
