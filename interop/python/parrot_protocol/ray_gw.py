@@ -1147,13 +1147,16 @@ class _ComponentRuntime:
             with transferred_scope(parent):
                 return self._deliver_result(path, key, payload)
         except BaseException as error:
-            # Capture the handler's reason at its owner, before another Ray RPC
-            # wraps it in a traceback. A native actor already crossed one RPC.
-            ray_task_error = getattr(getattr(self._ray, 'exceptions', None), 'RayTaskError', ())
-            if isinstance(error, ray_task_error) and isinstance(error.cause, BaseException):
-                error = error.cause
-            code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
-            return dict(ok=False, code=code, detail=_detail(error))
+            return self._handler_error(error)
+
+    def _handler_error(self, error):
+        # Keep the handler's reason before an outer Ray RPC wraps it again.
+        # A native actor's exception has already crossed one RPC.
+        ray_task_error = getattr(getattr(self._ray, 'exceptions', None), 'RayTaskError', ())
+        if isinstance(error, ray_task_error) and isinstance(error.cause, BaseException):
+            error = error.cause
+        code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
+        return dict(ok=False, code=code, detail=_detail(error))
 
     def _deliver_result(self, path, key, payload):
         with self._lock:
