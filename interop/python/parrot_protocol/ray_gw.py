@@ -9,9 +9,9 @@ CLI: python3 -m parrot_protocol.ray_gw [port] [parrot=host:port] [--trace-export
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import ExitStack, nullcontext
 import os
-import queue
 import socket
 import struct
 import sys
@@ -213,13 +213,13 @@ class _AskPermit:
                 self._owner.changed.notify_all()
 
 
-def _frame_count_limit(name):
+def _frame_count_limit(name, default=256, maximum=4096):
     try:
-        limit = int(os.environ.get(name, '256'))
+        limit = int(os.environ.get(name, str(default)))
     except ValueError:
-        raise ValueError(f"{name} must be an integer between 1 and 4096") from None
-    if not 1 <= limit <= 4096:
-        raise ValueError(f"{name} must be between 1 and 4096")
+        raise ValueError(f"{name} must be an integer between 1 and {maximum}") from None
+    if not 1 <= limit <= maximum:
+        raise ValueError(f"{name} must be between 1 and {maximum}")
     return limit
 
 
@@ -262,7 +262,6 @@ class _ManagementQueue:
     a blocked factory cannot hold this lock or stall connection heartbeats.
     """
     def __init__(self):
-        from collections import deque
         self._queue = deque()
         self._lock = threading.Lock()
         self._count = 0
@@ -366,6 +365,7 @@ class RayAdminState:
         self.lock = threading.RLock()
         self.ask_admission = _AskAdmission()
         self.max_reply_frames = _frame_count_limit("PARROT_RAY_GW_MAX_REPLY_FRAMES")
+        self.ask_batch_size = _frame_count_limit("PARROT_RAY_GW_ASK_BATCH_SIZE", default=1, maximum=64)
         self.management = _ManagementQueue()
         self.local_runtime = None
         # Immutable snapshots let connection admission reject uncertain/retiring
@@ -1422,6 +1422,8 @@ class _ConnectionOutbox:
     """Bound queued plus in-flight wire bytes; overload retires the connection."""
 
     MAX_PENDING_BYTES = 16 * 1024 * 1024
+    MAX_WRITE_BYTES = 64 * 1024
+    MAX_WRITE_FRAMES = 16
 
     def __init__(self, sock, max_pending_frames=256):
         self._max_pending_frames = max_pending_frames
@@ -1430,8 +1432,9 @@ class _ConnectionOutbox:
         self.max_frame_len = MAX_FRAME_LEN
         self._pending_frames = 0
         self._pending_bytes = 0
-        self._queue = queue.Queue()
-        self._lock = threading.Lock()
+        self._queue = deque()
+        self._ready = threading.Condition(threading.Lock())
+        self._sendmsg = getattr(sock, 'sendmsg', None)
         self._closed = False
         self._thread = threading.Thread(target=self._write, name="parrot-gateway-writer", daemon=True)
         self._thread.start()
@@ -1440,7 +1443,7 @@ class _ConnectionOutbox:
         if len(frame) >= 4 and int.from_bytes(frame[:4], "little") == len(frame) - 4 and len(frame) - 4 > self.max_frame_len:
             self._finish()
             return False
-        with self._lock:
+        with self._ready:
             if self._closed:
                 return False
             if self.channel is not None:
@@ -1457,7 +1460,9 @@ class _ConnectionOutbox:
             else:
                 self._pending_frames += 1
                 self._pending_bytes += len(frame)
-                self._queue.put(frame)
+                self._queue.append(frame)
+                if len(self._queue) == 1:
+                    self._ready.notify()
                 return True
         # Closing on overload must also unblock the in-flight socket write and
         # reader; never enqueue an error response into the full outbox.
@@ -1466,15 +1471,10 @@ class _ConnectionOutbox:
 
     def _retire_locked(self):
         self._closed = True
-        while True:
-            try:
-                frame = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if frame is not None:
-                self._pending_frames -= 1
-                self._pending_bytes -= len(frame)
-        self._queue.put(None)
+        self._pending_frames -= len(self._queue)
+        self._pending_bytes -= sum(map(len, self._queue))
+        self._queue.clear()
+        self._ready.notify()
 
     def _shutdown_socket(self):
         try:
@@ -1483,27 +1483,54 @@ class _ConnectionOutbox:
             pass
 
     def _finish(self):
-        with self._lock:
+        with self._ready:
             if self._closed:
                 return
             self._retire_locked()
         self._shutdown_socket()
 
+    def _take_frames(self):
+        with self._ready:
+            while not self._queue and not self._closed:
+                self._ready.wait()
+            if self._closed:
+                return []
+            frames = [self._queue.popleft()]
+            size = len(frames[0])
+            while (self._sendmsg and self._queue and len(frames) < self.MAX_WRITE_FRAMES
+                   and size + len(self._queue[0]) <= self.MAX_WRITE_BYTES):
+                frames.append(self._queue.popleft())
+                size += len(frames[-1])
+            return frames
+
     def _write(self):
         try:
-            while True:
-                frame = self._queue.get()
-                if frame is None:
-                    return
+            while frames := self._take_frames():
+                completed = 0
                 try:
-                    self._sock.sendall(frame)
-                    METRICS.transmitted(frame)
+                    # Gather only frames already available. TLS streams and
+                    # platforms without scatter/gather keep the sendall path.
+                    sent = 0
+                    if len(frames) > 1:
+                        try:
+                            sent = self._sendmsg(frames)
+                        except NotImplementedError:
+                            # SSLSocket exposes sendmsg but explicitly disallows it.
+                            self._sendmsg = None
+                    for frame in frames:
+                        if sent < len(frame):
+                            self._sock.sendall(memoryview(frame)[sent:] if sent else frame)
+                        sent = max(0, sent - len(frame))
+                        METRICS.transmitted(frame)
+                        with self._ready:
+                            self._pending_frames -= 1
+                            self._pending_bytes -= len(frame)
+                        completed += 1
                 finally:
-                    # The writer owns this frame after dequeue, including when
-                    # shutdown concurrently discards the remaining queue.
-                    with self._lock:
-                        self._pending_frames -= 1
-                        self._pending_bytes -= len(frame)
+                    if completed < len(frames):
+                        with self._ready:
+                            self._pending_frames -= len(frames) - completed
+                            self._pending_bytes -= sum(map(len, frames[completed:]))
         except OSError:
             # Also wake the reader so a failed writer cannot leave a live session.
             pass
@@ -1633,6 +1660,27 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
         pool = ThreadPoolExecutor(max_workers=RAY_GW_ASK_WORKERS)
         connection.callback(pool.shutdown, wait=False, cancel_futures=True)
 
+        def reply(cid, reply_to, result, receipt=False):
+            if result['ok'] and receipt:
+                out.put(build_frame(FT_REPLY, cid, "", TELL_COMPLETION_KEY, b""))
+            elif result['ok']:
+                out.put(build_frame(FT_REPLY, cid, reply_to, result['key'], result['payload']))
+            else:
+                out.put(build_frame(FT_REPLY_ERR, cid, reply_to, '',
+                                    encode_err_payload(result['code'], result['detail'])))
+
+        def fail(cid, reply_to, error):
+            # This is an owned background task, not the driver's main thread.
+            # User SystemExit/KeyboardInterrupt must not disappear in a Future.
+            try:
+                code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
+                out.put(build_frame(FT_REPLY_ERR, cid, reply_to, "",
+                                    encode_err_payload(code, _detail(error))))
+            except BaseException:
+                # Even diagnostic construction can fail. Retire only this
+                # connection so callers observe failure instead of waiting.
+                out._finish()
+
         def run_request(cid, reply_to, path, type_key, payload, parent, receipt):
             try:
                 result = admin_state.route_error(path)
@@ -1648,29 +1696,22 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                             result = ray.get(worker.ask.remote(path, type_key, payload))
                         else:
                             result = ray.get(worker.ask_traced.remote(path, type_key, payload, parent))
-                if result['ok'] and receipt:
-                    out.put(build_frame(FT_REPLY, cid, "", TELL_COMPLETION_KEY, b""))
-                elif result['ok']:
-                    out.put(build_frame(FT_REPLY, cid, reply_to, result['key'], result['payload']))
-                else:
-                    out.put(build_frame(FT_REPLY_ERR, cid, reply_to, '',
-                                        encode_err_payload(result['code'], result['detail'])))
+                reply(cid, reply_to, result, receipt)
             except BaseException as error:
-                # This is an owned background task, not the driver's main thread.
-                # User SystemExit/KeyboardInterrupt must not disappear in a Future.
-                try:
-                    code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
-                    out.put(build_frame(FT_REPLY_ERR, cid, reply_to, "",
-                                        encode_err_payload(code, _detail(error))))
-                except BaseException:
-                    # Even diagnostic construction can fail. Retire only this
-                    # connection so callers observe failure instead of waiting.
-                    out._finish()
+                fail(cid, reply_to, error)
+
+        batches = None
+        if worker is not None and admin_state.ask_batch_size > 1:
+            from .ray_ask_batch import RayAskBatch
+            batches = RayAskBatch(admin_state.ask_batch_size, pool, worker, ray,
+                                  admin_state.route_error, reply, fail)
 
         admin = RayAdminExecutor(out, ray_module=ray, gateway_dispatcher=dispatch,
                                 worker_ref=worker, state=admin_state,
                                 on_reply_failure=out._finish)
         connection.callback(admin.close_connection)
+        if batches is not None:
+            connection.callback(batches.close)
         # Both handshake frames use the global bound, before negotiation.
         decoder = FrameDecoder()
         deadline = time.monotonic() + handshake_timeout
@@ -1716,6 +1757,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                 if frame.ft == FT_ERROR:
                     # Retire outside the recoverable application-dispatch boundary.
                     raise ValueError("remote terminal ERROR")
+                if batches is not None and (frame.ft != FT_ASK or frame.flags & FLAG_TRACE_CONTEXT):
+                    batches.flush()
                 receipt = bool(frame.flags & FLAG_TELL_ACK)
                 if receipt and (not completion_capable or frame.ft != FT_TELL or not frame.cid or frame.sequence):
                     raise ValueError("invalid or unnegotiated TELL completion")
@@ -1789,6 +1832,9 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                             out.put(build_frame(FT_REPLY_ERR, frame.cid, reply_to, "",
                                 encode_err_payload(ERR_OVERLOADED, "gateway ASK capacity exhausted")))
                             continue
+                        if batches is not None and frame.ft == FT_ASK and parent is None:
+                            batches.add(frame.cid, reply_to, frame.path, frame.type_key, payload, permit)
+                            continue
                         try:
                             pending = pool.submit(run_request, frame.cid, reply_to, frame.path, frame.type_key,
                                                   payload, parent, receipt)
@@ -1828,6 +1874,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                                          len(frame.type_key.encode('utf-8')) + len(frame.payload))
                 except Exception as error:  # noqa: BLE001
                     print(f"[ray-gw] frame dispatch error: {error!r}", file=sys.stderr, flush=True)
+            if batches is not None:
+                batches.flush()
 
 
 def main(argv: list[str], *, ray_kwargs: dict | None = None, owned_workers=False) -> None:

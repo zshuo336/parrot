@@ -144,8 +144,10 @@ if __name__ == "__main__":
     else:
         directory = Path(tempfile.mkdtemp(prefix="parrot-ray-proto-"))
         print(f"gateway_log={directory / 'gateway.log'}", flush=True)
-        for name in ("PARROT_RAY_GW_MAX_PENDING_ASKS", "PARROT_RAY_GW_MAX_REPLY_FRAMES"):
-            print(f"{name}={os.environ.get(name, '256')}", flush=True)
+        for name, default in (("PARROT_RAY_GW_MAX_PENDING_ASKS", "256"),
+                              ("PARROT_RAY_GW_MAX_REPLY_FRAMES", "256"),
+                              ("PARROT_RAY_GW_ASK_BATCH_SIZE", "1")):
+            print(f"{name}={os.environ.get(name, default)}", flush=True)
         try:
             measure(args.driver.resolve(strict=True), directory, args.check_business)
         except BaseException:

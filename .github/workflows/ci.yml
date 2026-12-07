@@ -286,8 +286,8 @@ jobs:
         run: python3 -m pip install -r bench/ray-bench/requirements.txt
       - name: Failure, isolation and twenty small scenario contracts
         run: make check-ray-bench
-      - name: Verify 1,000 protobuf replies through a Rust actor and the Ray gateway
-        run: make check-ray-protobuf-business
+      - name: Check 1,000 protobuf replies and paired end-to-end overhead against direct Ray
+        run: make check-ray-protobuf
 
   akka-benchmark-contracts:
     name: Akka benchmark correctness and resource ownership

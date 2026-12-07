@@ -193,9 +193,9 @@
     },
     "DEV_03/E4": {
       "anchor": "## 5. E4 ·", "owners": ["K19", "K22", "K26"],
-      "implementation": ["interop/python/parrot_protocol/ray_gw.py"], "tests": ["interop/python/tests/test_ray_adapter.py", "interop/python/tests/run_ray_proto_batch.py", "crates/parrot/examples/ray_proto_batch.rs", "bench/ray-bench/tests/test_ownership.py"],
+      "implementation": ["interop/python/parrot_protocol/ray_gw.py", "interop/python/parrot_protocol/ray_ask_batch.py"], "tests": ["interop/python/tests/test_ray_adapter.py", "interop/python/tests/test_ray_ask_batch.py", "interop/python/tests/run_ray_proto_batch.py", "crates/parrot/examples/ray_proto_batch.rs", "bench/ray-bench/tests/test_ownership.py"],
       "acceptance": ["真实Ray dispatcher双向消息与错误/剩余期限，1000并行pb任务结果正确；对比纯Ray总耗时损耗<15%。"],
-      "remaining": ["真实编排 actor 和 Ray worker 已逐项校验 1000 条 protobuf 回复。继续优化并复核六对完整网关与同集群纯 Ray 的总耗时开销，原门槛 <15%。"]
+      "remaining": ["Linux 的 32 项分组配置已通过 1000 个独立 protobuf ASK 的六对 <15% 门禁。默认单项配置的高并发开销及其他平台仍单独跟踪。"]
     },
     "DEV_03/E5": {
       "anchor": "## 6. E5 ·", "owners": ["K13", "K18", "K19"],
