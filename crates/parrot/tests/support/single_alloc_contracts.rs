@@ -85,19 +85,22 @@ impl Drop for Payload {
         assert!(!self.panic, "payload disposal failed");
     }
 }
-struct PanicWake;
+struct PanicWake(Arc<AtomicUsize>);
 impl Wake for PanicWake {
     fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
         panic!("reply wake failed");
     }
 }
-fn install_panicking_waker(receiver: &mut (impl Future + Unpin)) {
-    let waker = Waker::from(Arc::new(PanicWake));
+fn install_panicking_waker(receiver: &mut (impl Future + Unpin)) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(PanicWake(calls.clone())));
     assert!(
         Pin::new(receiver)
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
+    calls
 }
 fn panics(operation: impl FnOnce()) {
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).is_err());
@@ -148,6 +151,64 @@ fn wake_panic_during_downcast_retires_moved_payload_and_storage() {
         reply.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     ));
+}
+
+#[test]
+fn combined_retirement_preserves_first_failure_and_retires_each_owner() {
+    #[derive(Clone, Copy, Debug)]
+    enum Action {
+        Drop,
+        Downcast,
+        CallerUnwind,
+    }
+    for action in [Action::Drop, Action::Downcast, Action::CallerUnwind] {
+        for fail_payload in [false, true] {
+            for fail_reply in [false, true] {
+                let drops = Arc::new(AtomicUsize::new(0));
+                let (envelope, mut reply) =
+                    allocate(|| SingleAllocEnvelope::new_ask(Payload::new(&drops, fail_payload)));
+                check_block(&envelope);
+                let wakes = fail_reply.then(|| install_panicking_waker(&mut reply));
+                let expected = match action {
+                    Action::CallerUnwind => Some("caller unwind"),
+                    Action::Downcast if fail_reply => Some("reply wake failed"),
+                    _ if fail_payload => Some("payload disposal failed"),
+                    _ if fail_reply => Some("reply wake failed"),
+                    _ => None,
+                };
+                let observed =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
+                        Action::Drop => drop(envelope),
+                        Action::Downcast => {
+                            let payload = envelope.downcast::<Payload>().ok().unwrap();
+                            assert!(was_freed());
+                            assert_eq!(drops.load(Ordering::SeqCst), 0);
+                            drop(payload);
+                        }
+                        Action::CallerUnwind => {
+                            let _owner = envelope;
+                            panic!("caller unwind");
+                        }
+                    }));
+                let observed = observed
+                    .err()
+                    .map(|p| *p.downcast::<&'static str>().unwrap());
+                assert_eq!(
+                    observed, expected,
+                    "{action:?}, payload={fail_payload}, reply={fail_reply}"
+                );
+                assert!(was_freed());
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+                if let Some(wakes) = wakes {
+                    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+                }
+                assert!(matches!(
+                    reply.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ));
+            }
+        }
+    }
 }
 #[test]
 fn transfer_preserves_payload_and_independent_reply_ownership() {

@@ -21,9 +21,11 @@ This checks the standalone public envelope API. Thread mailboxes currently use
 is their active path, nor does it replace engine, scheduler or end-to-end tests.
 `new` allocates one message block; `new_ask` also allocates a oneshot state. Payload-
 owned resources and complete actor exchanges have additional independent costs.
-The shared contracts check exact allocation retirement even when payload Drop
-or a reply waker panics, independent reply ownership after transfer, mismatched
-downcasts and over-aligned zero-sized payloads. Passing these selected operations
-does not prove every unsafe API, arbitrary user destructor, or the full runtime
-memory model. Production integration, coverage and performance remain separate
-acceptance work under K11/K21/K22/K26.
+The shared contracts check independent reply ownership after transfer, mismatched
+downcasts and over-aligned zero-sized payloads. The combined retirement test runs
+all 12 combinations of three operations (drop, successful downcast, caller unwind)
+and two independently failing callbacks (payload disposal and reply wake). It checks
+which failure reaches the caller, how often each callback runs, whether the receiver
+observes closure and whether the allocator frees the original message block.
+Production integration, coverage and performance remain separate acceptance work
+under K11/K21/K22/K26.
