@@ -24,9 +24,9 @@ use crate::typed::{ParrotMsgVariant, ParrotTypedDispatch};
 use crate::types::{ActorResult, BoxedFuture, BoxedMessage};
 
 /// 类型化通道上流转的信封：枚举消息 + 可选回复通道。
-pub struct TypedEnvelope<A: ParrotTypedDispatch> {
+pub struct TypedEnvelope<A: ParrotTypedDispatch, R = ReplyTx<A>> {
     pub msg: A::Msg,
-    pub reply: Option<ReplyTx<A>>,
+    pub reply: Option<R>,
     /// Caller identity captured before mailbox admission, not a handler span.
     pub trace_context: Option<crate::trace::TraceContext>,
 }
@@ -37,6 +37,16 @@ impl<A: ParrotTypedDispatch> TypedEnvelope<A> {
             msg,
             reply,
             trace_context: crate::trace::TraceContext::current(),
+        }
+    }
+}
+
+impl<A: ParrotTypedDispatch, R> TypedEnvelope<A, R> {
+    fn tell(msg: A::Msg, trace_context: Option<crate::trace::TraceContext>) -> Self {
+        Self {
+            msg,
+            reply: None,
+            trace_context,
         }
     }
 }
@@ -110,6 +120,56 @@ pub type ReplyRx<A> = flume::Receiver<ActorResult<<A as ParrotTypedDispatch>::Re
 /// 建立回复通道（容量 1：每问一答恰好一个回复）。
 pub fn reply_channel<A: ParrotTypedDispatch>() -> (ReplyTx<A>, ReplyRx<A>) {
     flume::bounded::<ActorResult<A::Reply>>(1)
+}
+
+/// Reply endpoint used only by the built-in engine runners.
+#[doc(hidden)]
+pub type ManagedEnvelope<A> = TypedEnvelope<A, ManagedReply<<A as ParrotTypedDispatch>::Reply>>;
+
+/// Engine-owned send half of one static ASK.
+#[doc(hidden)]
+pub struct ManagedReply<T>(Option<tokio::sync::oneshot::Sender<ActorResult<T>>>);
+
+impl<T> ManagedReply<T> {
+    #[doc(hidden)]
+    pub fn channel() -> (Self, tokio::sync::oneshot::Receiver<ActorResult<T>>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self(Some(tx)), rx)
+    }
+
+    #[doc(hidden)]
+    pub fn send(mut self, reply: ActorResult<T>) -> Result<(), ActorResult<T>> {
+        self.0.take().expect("unpublished typed reply").send(reply)
+    }
+}
+
+impl<T> Drop for ManagedReply<T> {
+    fn drop(&mut self) {
+        // Dropping a queued message may already be unwinding. Closing its
+        // sender runs a caller waker, so isolate that secondary callback.
+        if std::thread::panicking() {
+            let _ = crate::owned_input::call(|| drop(self.0.take()));
+        }
+    }
+}
+
+enum TypedMailbox<A: ParrotTypedDispatch> {
+    Raw(flume::Sender<TypedEnvelope<A>>),
+    Managed(flume::Sender<ManagedEnvelope<A>>),
+}
+
+impl<A: ParrotTypedDispatch> TypedMailbox<A> {
+    async fn tell(
+        &self,
+        state: Option<&TypedChannelState>,
+        msg: A::Msg,
+        trace_context: Option<crate::trace::TraceContext>,
+    ) -> ActorResult<()> {
+        match self {
+            Self::Raw(tx) => enqueue(state, tx, TypedEnvelope::tell(msg, trace_context)).await,
+            Self::Managed(tx) => enqueue(state, tx, TypedEnvelope::tell(msg, trace_context)).await,
+        }
+    }
 }
 
 /// Admission and wake state shared by all protocol views of a managed actor.
@@ -188,6 +248,32 @@ impl TypedChannelState {
     }
 }
 
+async fn enqueue<T: Send>(
+    state: Option<&TypedChannelState>,
+    tx: &flume::Sender<T>,
+    envelope: T,
+) -> ActorResult<()> {
+    match state {
+        Some(state) => state.enqueue(tx, envelope).await,
+        None => {
+            // flume owns an unadmitted envelope while its send future waits.
+            // Give cancellation an independent destructor boundary as well.
+            let mut pending = crate::owned_input::Input::new(tx.send_async(envelope));
+            let result = std::future::poll_fn(|cx| {
+                std::future::Future::poll(std::pin::Pin::new(pending.value_mut()), cx)
+            })
+            .await;
+            let result = match result {
+                Ok(()) => Ok(()),
+                Err(flume::SendError(envelope)) => {
+                    crate::owned_input::Input::new(envelope).finish(Err(ActorError::Stopped))
+                }
+            };
+            pending.finish(result)
+        }
+    }
+}
+
 /// Engine-owned lifecycle of a managed typed channel. The callback must join
 /// owned cleanup; dropping a stop caller must not cancel the operation.
 pub trait TypedActorLifecycle: Send + Sync {
@@ -212,7 +298,7 @@ where
     A: ParrotTypedDispatch,
     M: ParrotMsgVariant<A>,
 {
-    tx: std::sync::Arc<flume::Sender<TypedEnvelope<A>>>,
+    tx: std::sync::Arc<TypedMailbox<A>>,
     path: String,
     lifecycle: Option<std::sync::Arc<dyn TypedActorLifecycle>>,
     default_timeout: Duration,
@@ -243,12 +329,33 @@ where
     /// 引擎 spawn 侧构造（通道由引擎建立后传入）。
     pub fn new(tx: flume::Sender<TypedEnvelope<A>>, path: String) -> Self {
         Self {
-            tx: std::sync::Arc::new(tx),
+            tx: std::sync::Arc::new(TypedMailbox::Raw(tx)),
             path,
             lifecycle: None,
             default_timeout: DEFAULT_ASK_TIMEOUT,
             _marker: PhantomData,
         }
+    }
+
+    /// Construct the built-in engine inbox and its first protocol view.
+    #[doc(hidden)]
+    pub fn managed_channel(
+        capacity: usize,
+        path: String,
+        lifecycle: std::sync::Arc<dyn TypedActorLifecycle>,
+        default_timeout: Duration,
+    ) -> (Self, flume::Receiver<ManagedEnvelope<A>>) {
+        let (tx, rx) = flume::bounded(capacity.max(1));
+        (
+            Self {
+                tx: std::sync::Arc::new(TypedMailbox::Managed(tx)),
+                path,
+                lifecycle: Some(lifecycle),
+                default_timeout,
+                _marker: PhantomData,
+            },
+            rx,
+        )
     }
 
     /// Bind a channel to its engine's registered lifecycle.
@@ -306,28 +413,6 @@ where
             })
     }
 
-    async fn enqueue(&self, envelope: TypedEnvelope<A>) -> ActorResult<()> {
-        match &self.lifecycle {
-            Some(lifecycle) => lifecycle.channel().enqueue(&self.tx, envelope).await,
-            None => {
-                // flume owns an unadmitted envelope while its send future waits.
-                // Give cancellation an independent destructor boundary as well.
-                let mut pending = crate::owned_input::Input::new(self.tx.send_async(envelope));
-                let result = std::future::poll_fn(|cx| {
-                    std::future::Future::poll(std::pin::Pin::new(pending.value_mut()), cx)
-                })
-                .await;
-                let result = match result {
-                    Ok(()) => Ok(()),
-                    Err(flume::SendError(envelope)) => {
-                        crate::owned_input::Input::new(envelope).finish(Err(ActorError::Stopped))
-                    }
-                };
-                pending.finish(result)
-            }
-        }
-    }
-
     /// actor 路径。
     pub fn path(&self) -> &str {
         &self.path
@@ -335,11 +420,13 @@ where
 
     /// actor 是否仍在接收（接收端未被 drop）。
     pub fn is_alive(&self) -> bool {
-        !self.tx.is_disconnected()
-            && self
-                .lifecycle
-                .as_ref()
-                .is_none_or(|lifecycle| !lifecycle.channel().is_sealed())
+        (match &*self.tx {
+            TypedMailbox::Raw(tx) => !tx.is_disconnected(),
+            TypedMailbox::Managed(tx) => !tx.is_disconnected(),
+        }) && self
+            .lifecycle
+            .as_ref()
+            .is_none_or(|lifecycle| !lifecycle.channel().is_sealed())
     }
 
     /// 同一 actor 的另一协议视图：零成本类型改写（共享通道与路径）。
@@ -369,7 +456,7 @@ where
 }
 
 struct TypedTerminationRecipient<A: ParrotTypedDispatch> {
-    sender: std::sync::Weak<flume::Sender<TypedEnvelope<A>>>,
+    sender: std::sync::Weak<TypedMailbox<A>>,
     lifecycle: std::sync::Weak<dyn TypedActorLifecycle>,
     protocol: crate::typed::TerminationProtocol<A::Msg>,
 }
@@ -381,18 +468,8 @@ impl<A: ParrotTypedDispatch> crate::death_watch::TerminationRecipient
         Box::pin(async move {
             let lifecycle = self.lifecycle.upgrade().ok_or(ActorError::Stopped)?;
             let sender = self.sender.upgrade().ok_or(ActorError::Stopped)?;
-            lifecycle
-                .channel()
-                .enqueue(
-                    &sender,
-                    TypedEnvelope::<A> {
-                        msg: (self.protocol)(event)?,
-                        reply: None,
-                        // A lifecycle notification is not a child of whichever
-                        // operation happened to publish the termination event.
-                        trace_context: None,
-                    },
-                )
+            sender
+                .tell(Some(lifecycle.channel()), (self.protocol)(event)?, None)
                 .await
         })
     }
@@ -464,19 +541,51 @@ where
         msg: M,
         timeout: Option<Duration>,
     ) -> ActorResult<M::Result> {
-        let (rtx, rrx) = reply_channel::<A>();
-        let rrx = crate::owned_input::Input::new(rrx);
-        let env = TypedEnvelope {
-            msg: crate::owned_input::call(|| M::inject(msg))?,
-            reply: Some(rtx),
-            trace_context: crate::trace::TraceContext::current(),
-        };
-        // A single deadline covers capacity backpressure and the reply.
-        // Dropping this future also cancels a send that has not entered the queue.
+        let msg = crate::owned_input::call(|| M::inject(msg))?;
+        let trace_context = crate::trace::TraceContext::current();
+        let state = self.lifecycle.as_ref().map(|owner| owner.channel());
+        let reply = match &*self.tx {
+            TypedMailbox::Raw(tx) => {
+                let (send, recv) = reply_channel::<A>();
+                let recv = crate::owned_input::Input::new(recv);
+                let env = TypedEnvelope {
+                    msg,
+                    reply: Some(send),
+                    trace_context,
+                };
+                let result = self
+                    .exchange(enqueue(state, tx, env), recv.value().recv_async(), timeout)
+                    .await;
+                recv.finish(result)
+            }
+            TypedMailbox::Managed(tx) => {
+                let (send, recv) = ManagedReply::channel();
+                let mut recv = crate::owned_input::Input::new(recv.into_retained_receive());
+                let env = ManagedEnvelope {
+                    msg,
+                    reply: Some(send),
+                    trace_context,
+                };
+                let result = self
+                    .exchange(enqueue(state, tx, env), recv.value_mut(), timeout)
+                    .await;
+                recv.finish(result)
+            }
+        }?;
+        crate::owned_input::call(|| M::extract(reply))?
+    }
+
+    async fn exchange<E>(
+        &self,
+        admission: impl std::future::Future<Output = ActorResult<()>>,
+        receive: impl std::future::Future<Output = Result<ActorResult<A::Reply>, E>>,
+        timeout: Option<Duration>,
+    ) -> ActorResult<A::Reply> {
+        // The same deadline covers mailbox admission and the reply.
         let exchange = async {
-            self.enqueue(env).await?;
+            admission.await?;
             let response = async {
-                rrx.value().recv_async().await.map_err(|e| {
+                receive.await.map_err(|_| {
                     if self
                         .lifecycle
                         .as_ref()
@@ -484,7 +593,10 @@ where
                     {
                         ActorError::Stopped
                     } else {
-                        ActorError::ReplyChannelError(format!("typed reply: {}", e))
+                        ActorError::ReplyChannelError(format!(
+                            "typed reply: {}",
+                            flume::RecvError::Disconnected
+                        ))
                     }
                 })?
             };
@@ -498,7 +610,7 @@ where
                 response.await
             }
         };
-        let reply = match timeout {
+        match timeout {
             Some(d) => tokio::time::timeout(d, exchange)
                 .await
                 .map_err(|_| {
@@ -506,9 +618,7 @@ where
                 })
                 .and_then(|result| result),
             None => exchange.await,
-        };
-        let reply = rrx.finish(reply)?;
-        crate::owned_input::call(|| M::extract(reply))?
+        }
     }
 
     /// 静态 tell：fire-and-forget（入队失败返回 Err，与动态轨 deliver 对齐）。
@@ -534,12 +644,14 @@ where
     }
 
     async fn tell_inner(&self, msg: M) -> ActorResult<()> {
-        let env = TypedEnvelope {
-            msg: crate::owned_input::call(|| M::inject(msg))?,
-            reply: None,
-            trace_context: crate::trace::TraceContext::current(),
-        };
-        self.enqueue(env).await
+        let msg = crate::owned_input::call(|| M::inject(msg))?;
+        self.tx
+            .tell(
+                self.lifecycle.as_ref().map(|owner| owner.channel()),
+                msg,
+                crate::trace::TraceContext::current(),
+            )
+            .await
     }
 }
 
@@ -1195,6 +1307,134 @@ mod tests {
                 assert!(matches!(result, Ok(BenchReply::Echo(7))));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn managed_ready_reply_wins_over_shutdown_with_exhausted_caller_budget() {
+        tokio::spawn(async {
+            let lifecycle = std::sync::Arc::new(EventLifecycle {
+                watch: crate::death_watch::DeathWatch::new(2),
+                channel: TypedChannelState::default(),
+            });
+            let (actor, inbox) = TypedActorRef::<BenchActor, BenchMsg>::managed_channel(
+                1,
+                "/ready".into(),
+                lifecycle.clone(),
+                DEFAULT_ASK_TIMEOUT,
+            );
+            let ask = actor.ask_unbounded(BenchMsg::Echo(7));
+            tokio::pin!(ask);
+            assert!(futures::poll!(&mut ask).is_pending());
+            let reply = inbox.try_recv().unwrap().reply.unwrap();
+            reply
+                .send(Err(ActorError::MessageHandlingError("original".into())))
+                .unwrap();
+            lifecycle.channel.seal();
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+            // select! can yield before polling either branch when out of budget.
+            // The committed result must still win once the executor resumes us.
+            assert!(matches!(ask.await,
+                Err(ActorError::MessageHandlingError(text)) if text == "original"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_reply_retirement_keeps_business_error_and_vetoes_success() {
+        use std::future::Future;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::task::{Context, Wake, Waker};
+        struct LastWaker(Arc<AtomicUsize>);
+        impl Wake for LastWaker {
+            fn wake(self: Arc<Self>) {}
+            fn wake_by_ref(self: &Arc<Self>) {}
+        }
+        impl Drop for LastWaker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("reply registration retirement");
+            }
+        }
+
+        for business_failed in [true, false] {
+            let lifecycle = Arc::new(EventLifecycle {
+                watch: crate::death_watch::DeathWatch::new(2),
+                channel: TypedChannelState::default(),
+            });
+            let (actor, inbox) = TypedActorRef::<BenchActor, BenchMsg>::managed_channel(
+                1,
+                "/retire".into(),
+                lifecycle.clone(),
+                DEFAULT_ASK_TIMEOUT,
+            );
+            let count = Arc::new(AtomicUsize::new(0));
+            let waker = Waker::from(Arc::new(LastWaker(count.clone())));
+            let mut ask = Box::pin(actor.ask_unbounded(BenchMsg::Echo(7)));
+            assert!(ask
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending());
+            let sender = inbox.try_recv().unwrap().reply.unwrap();
+            let value = if business_failed {
+                Err(ActorError::MessageHandlingError("business".into()))
+            } else {
+                Ok(BenchReply::Echo(7))
+            };
+            sender.send(value).unwrap();
+            lifecycle.channel.seal();
+            drop(waker);
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            let result = ask.await;
+            if business_failed {
+                assert!(
+                    matches!(result, Err(ActorError::MessageHandlingError(text)) if text == "business")
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ActorError::Panic(text)) if text == "reply registration retirement")
+                );
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_reply_rejects_late_publication_after_timeout_or_cancellation() {
+        let lifecycle = std::sync::Arc::new(EventLifecycle {
+            watch: crate::death_watch::DeathWatch::new(2),
+            channel: TypedChannelState::default(),
+        });
+        let (actor, inbox) = TypedActorRef::<BenchActor, BenchMsg>::managed_channel(
+            1,
+            "/late".into(),
+            lifecycle,
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let mut cancelled = Box::pin(actor.ask_unbounded(BenchMsg::Echo(1)));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        let first = inbox.try_recv().unwrap().reply.unwrap();
+        drop(cancelled);
+        assert!(matches!(
+            first.send(Ok(BenchReply::Echo(1))),
+            Err(Ok(BenchReply::Echo(1)))
+        ));
+
+        let result = actor
+            .ask_with_timeout(BenchMsg::Echo(2), Duration::from_millis(5))
+            .await;
+        assert!(matches!(result, Err(ActorError::TimeoutDetail(_))));
+        let second = inbox.try_recv().unwrap().reply.unwrap();
+        assert!(matches!(
+            second.send(Ok(BenchReply::Echo(2))),
+            Err(Ok(BenchReply::Echo(2)))
+        ));
+        assert!(inbox.try_recv().is_err());
     }
 
     // ---- 测试辅助：建 actor + 消费循环 ----

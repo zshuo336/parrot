@@ -160,7 +160,8 @@ native loading. The core crate uses `tokio/parrot-blocking-context` to identify
 current-thread and LocalSet callers before synchronous shared-pool shutdown.
 Such callers can await `ThreadScheduler::shutdown_async` while their executor
 continues to progress. The API crate requires `tokio/parrot-worker-startup` for fallible
-scheduler worker launch. Pure ABI without the loader requires neither marker nor Tokio.
+scheduler worker launch and `tokio/parrot-oneshot-retirement` for independently
+retiring a managed ASK receiver after observing its reply. Pure ABI without the loader requires neither marker nor Tokio.
 
 If a consumer already locks a newer registry version, merely adding the patch
 may still fail resolution. Select the patched version explicitly and retain the
@@ -249,7 +250,7 @@ the underlying wake and permit-distribution paths change.
 Keep the upstream source and license intact. When upgrading, verify the new
 archive checksum, review the five native runtime changes, three deferred-channel
 changes, three documentation corrections, blocking task ownership, notification
-fanout, blocking-context detection, fallible scheduler worker launch and all five
+fanout, blocking-context detection, fallible scheduler worker launch and all six
 capability requirements, and
 run `native_runtime_progress` and `dylib_assembly` with the real workspace
 feature union on Linux GNU. The former must detect both cold-thread defects in
@@ -266,3 +267,11 @@ acquired. Remove this local patch only after an upstream replacement passes
 those contracts; merely upgrading to 1.53.2 did not fix the independent probes.
 Update the capability and external consumer gate together with any replacement;
 do not remove the guard while native consumers still require this repair.
+
+## Typed ASK reply retirement
+
+The `parrot-oneshot-retirement` feature provides
+`Receiver::into_retained_receive`. Its future uses the normal oneshot polling
+and cancellation logic. After a successful poll it holds the receiver until the
+future is dropped. Parrot uses separate unwind boundaries for the business
+reply and for retirement of the registered waker.

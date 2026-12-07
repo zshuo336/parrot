@@ -666,8 +666,8 @@ async fn handler_error_and_reply_notification_failure_retain_separate_causes() {
         }
     }
 
-    let (sender, receiver) = flume::bounded(1);
-    let mut reply = Box::pin(receiver.recv_async());
+    let (sender, receiver) = parrot_api::typed_channel::ManagedReply::channel();
+    let mut reply = Box::pin(receiver);
     let waker = Waker::from(Arc::new(FailedNotification));
     assert!(
         std::future::Future::poll(reply.as_mut(), &mut Context::from_waker(&waker)).is_pending()

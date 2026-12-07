@@ -21,7 +21,7 @@ MARKER = 'parrot-native-progress'
 REMOTE_MARKER = 'parrot-deferred-mpsc'
 BLOCKING_MARKER = 'parrot-blocking-ownership'
 BLOCKING_CONTEXT_MARKER = 'parrot-blocking-context'
-STARTUP_MARKER = 'parrot-worker-startup'
+API_MARKERS = {'parrot-worker-startup', 'parrot-oneshot-retirement'}
 CASES = [
     ('parrot-api', [], False),
     ('parrot', [], False),
@@ -149,7 +149,7 @@ class Check:
                  blocking=False, startup=False):
         required = (({MARKER} if native else set()) | ({REMOTE_MARKER} if remote else set())
                     | ({BLOCKING_MARKER, BLOCKING_CONTEXT_MARKER} if blocking else set())
-                    | ({STARTUP_MARKER} if startup else set()))
+                    | (API_MARKERS if startup else set()))
         stdout, stderr = self.run(name, consumer, ['metadata', '--format-version', '1']
                                   + (['--locked'] if locked else []),
                                   expected=101 if required and not patch else 0)
@@ -224,7 +224,7 @@ class Check:
         # the failure and then perform the documented explicit selection.
         _, stderr = self.run('newer-lock-patched-not-selected', consumer,
                              ['metadata', '--format-version', '1', '--locked'], expected=101)
-        missing_capability = missing_tokio_capability(stderr, (MARKER, STARTUP_MARKER))
+        missing_capability = missing_tokio_capability(stderr, {MARKER} | API_MARKERS)
         locked_change = '--locked' in stderr and ('lock file' in stderr or 'lockfile' in stderr)
         require(missing_capability or locked_change,
                 'locked migration must fail on capability or required lock update, not an unrelated error')

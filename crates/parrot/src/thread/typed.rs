@@ -19,6 +19,7 @@ mod admission_lifecycle_contracts;
 mod factory;
 mod scheduler;
 
+use parrot_api::typed_channel::ManagedEnvelope;
 pub use parrot_api::typed_channel::{DEFAULT_ASK_TIMEOUT, TypedActorRef, TypedEnvelope};
 
 use parrot_api::message::Message;
@@ -400,7 +401,7 @@ impl TypedActorLifecycle for TypedControl {
 struct TypedInputs<A: ParrotTypedDispatch> {
     actor: Option<A>,
     creation_context: Option<parrot_api::trace::TraceContext>,
-    receiver: Option<flume::Receiver<TypedEnvelope<A>>>,
+    receiver: Option<flume::Receiver<ManagedEnvelope<A>>>,
     factory: Option<Arc<crate::constructor::Factory<A>>>,
     cleanup_error: Option<crate::error_receipt::ActorReceipt>,
     dispatch_cancel_failed: bool,
@@ -944,9 +945,6 @@ impl ThreadActorSystem {
         let mut factory = factory;
         let mut policy = Some(policy);
         let mut admit = |lifetime: Option<Arc<crate::children::ChildLifetime>>| {
-            let (sender, receiver) = parrot_api::typed_channel::typed_channel::<A>(
-                self.config().default_mailbox_capacity,
-            );
             let (finished, completion) = tokio::sync::watch::channel(None);
             let (retired, retirement) = tokio::sync::watch::channel(None);
             let own = Arc::new(std::sync::OnceLock::new());
@@ -1043,8 +1041,12 @@ impl ThreadActorSystem {
                     }
                 }));
             }
-            let actor_ref = TypedActorRef::new(sender, path.to_owned())
-                .with_lifecycle(control.clone(), self.config().default_ask_timeout);
+            let (actor_ref, receiver) = TypedActorRef::managed_channel(
+                self.config().default_mailbox_capacity,
+                path.to_owned(),
+                control.clone(),
+                self.config().default_ask_timeout,
+            );
             actor_ref.install_termination_recipient()?;
             {
                 let mut registry = self.registry.write().unwrap();

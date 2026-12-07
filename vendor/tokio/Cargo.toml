@@ -77,6 +77,8 @@ parrot-blocking-ownership = []
 parrot-blocking-context = []
 # Owned API executors require every scheduler worker OS spawn to succeed.
 parrot-worker-startup = []
+# Managed ASK commits the business reply before retiring registered wakers.
+parrot-oneshot-retirement = []
 default = []
 fs = []
 full = [

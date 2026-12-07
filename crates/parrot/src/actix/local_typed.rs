@@ -45,7 +45,7 @@ use parrot_api::local_typed::{
     LocalProtocol, LocalStreamContext, LocalStreamEvent, LocalStreamEventKind, LocalStreamRegistry,
     LocalTypedActorRef, LocalTypedDispatch,
 };
-use parrot_api::typed_channel::{TypedActorRef, TypedEnvelope};
+use parrot_api::typed_channel::{ManagedEnvelope, TypedActorRef};
 use parrot_api::{errors::ActorError, typed::ParrotMsgVariant, types::ActorResult};
 use std::sync::Arc;
 
@@ -55,7 +55,7 @@ use std::sync::Arc;
 struct TypedInputs<A: LocalTypedDispatch> {
     actor: Option<A>,
     creation_context: Option<parrot_api::trace::TraceContext>,
-    receiver: Option<flume::Receiver<TypedEnvelope<LocalProtocol<A>>>>,
+    receiver: Option<flume::Receiver<ManagedEnvelope<LocalProtocol<A>>>>,
     local_streams: LocalStreamRegistry,
     cleanup_error: Option<crate::error_receipt::ActorReceipt>,
     dispatch_cancel_failed: bool,
@@ -410,7 +410,7 @@ async fn run_actor<A: LocalTypedDispatch>(
 }
 
 enum LocalWork<A: LocalTypedDispatch> {
-    Message(Result<TypedEnvelope<LocalProtocol<A>>, flume::RecvError>),
+    Message(Result<ManagedEnvelope<LocalProtocol<A>>, flume::RecvError>),
     Stream(Option<LocalStreamEvent>),
 }
 
@@ -600,14 +600,14 @@ fn dispatch_local_event<A: LocalTypedDispatch>(
 
 async fn dispatch<A: LocalTypedDispatch>(
     actor: &mut A,
-    envelope: TypedEnvelope<LocalProtocol<A>>,
+    envelope: ManagedEnvelope<LocalProtocol<A>>,
     lifetime: &Arc<crate::children::ChildLifetime>,
     runtime: &tokio::runtime::Handle,
     timeout: std::time::Duration,
     context: &parrot_api::typed_context::TypedContext,
     cleanup: crate::typed_supervision::DispatchCleanup<'_>,
 ) -> Result<(), crate::error_receipt::ActorReceipt> {
-    let TypedEnvelope {
+    let ManagedEnvelope {
         msg,
         reply,
         trace_context,
@@ -630,7 +630,7 @@ async fn dispatch<A: LocalTypedDispatch>(
 // This owner crosses to the arbiter before an A exists. Only Send protocol
 // values are captured; no actor or local future is smuggled across a thread.
 struct Queued<A: LocalTypedDispatch> {
-    receiver: Option<flume::Receiver<TypedEnvelope<LocalProtocol<A>>>>,
+    receiver: Option<flume::Receiver<ManagedEnvelope<LocalProtocol<A>>>>,
     creation_context: Option<parrot_api::trace::TraceContext>,
     control: Arc<ActorControl>,
     constructor_slots: Arc<tokio::sync::Semaphore>,
@@ -961,9 +961,6 @@ impl ActixActorSystem {
             parrot_api::engine::SpawnOptions::at(path)
                 .validate()
                 .map_err(|error| ActorError::InternalError(error.to_string()))?;
-            let (sender, receiver) = parrot_api::typed_channel::typed_channel::<LocalProtocol<A>>(
-                self.settings.mailbox_capacity,
-            );
             let (mut control, finished) = ActorControl::with_lifetime(
                 self.settings.shutdown_timeout,
                 self.settings.max_context_tasks,
@@ -1035,8 +1032,12 @@ impl ActixActorSystem {
                     }
                 }));
             }
-            let actor_ref = TypedActorRef::new(sender, path.to_owned())
-                .with_lifecycle(control.clone(), self.settings.ask_timeout);
+            let (actor_ref, receiver) = TypedActorRef::managed_channel(
+                self.settings.mailbox_capacity,
+                path.to_owned(),
+                control.clone(),
+                self.settings.ask_timeout,
+            );
             actor_ref.install_termination_recipient()?;
             let erased: Arc<dyn parrot_api::address::ActorRef> =
                 Arc::from(erase(actor_ref.clone()));

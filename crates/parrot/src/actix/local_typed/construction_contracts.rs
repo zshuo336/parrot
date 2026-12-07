@@ -120,7 +120,7 @@ async fn one_shot_capture_retirement_keeps_original_deadline_and_prevents_late_i
         &tokio::runtime::Handle::current(),
         &system.cleanup_slots,
     );
-    let (_, receiver) = parrot_api::typed_channel::typed_channel::<LocalProtocol<Probe>>(1);
+    let (_, receiver) = flume::bounded::<ManagedEnvelope<LocalProtocol<Probe>>>(1);
     let (finished, retirement) = tokio::sync::oneshot::channel();
     let queued = Queued {
         receiver: Some(receiver),

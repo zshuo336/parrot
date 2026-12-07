@@ -172,12 +172,14 @@ class ConsumerGateContracts(unittest.TestCase):
                 arguments = self.migrate(itertools.repeat(version))
                 self.assertEqual(arguments, ['update', '-p', 'tokio', '--precise', version])
 
-    def test_api_consumer_requires_worker_startup_capability(self):
+    def test_api_consumer_requires_worker_startup_and_reply_retirement(self):
         gate = gate_module()
-        expected, resolutions = self.check_metadata(
-            '', missing_feature(gate.STARTUP_MARKER),
-            patch=False, remote=False, startup=True)
-        self.assertEqual((expected, resolutions), (101, []))
+        api_features = {'parrot-worker-startup', 'parrot-oneshot-retirement'}
+        for feature in api_features:
+            with self.subTest(missing_registry_capability=feature):
+                expected, resolutions = self.check_metadata(
+                    '', missing_feature(feature), patch=False, remote=False, startup=True)
+                self.assertEqual((expected, resolutions), (101, []))
         for stderr in ['network unavailable', missing_feature(gate.BLOCKING_MARKER)]:
             with self.subTest(stderr=stderr), self.assertRaisesRegex(RuntimeError, 'missing capability'):
                 self.check_metadata('', stderr, patch=False, remote=False, startup=True)
@@ -186,7 +188,11 @@ class ConsumerGateContracts(unittest.TestCase):
                     resolve=dict(nodes=[dict(id='patched', features=[])]))
         with self.assertRaisesRegex(RuntimeError, 'capabilities missing'):
             self.check_metadata(json.dumps(data), '', patch=True, remote=False, startup=True)
-        data['resolve']['nodes'][0]['features'] = [gate.STARTUP_MARKER]
+        for feature in api_features:
+            data['resolve']['nodes'][0]['features'] = [feature]
+            with self.subTest(only_patched_capability=feature), self.assertRaisesRegex(RuntimeError, 'capabilities missing'):
+                self.check_metadata(json.dumps(data), '', patch=True, remote=False, startup=True)
+        data['resolve']['nodes'][0]['features'] = sorted(api_features)
         self.check_metadata(json.dumps(data), '', patch=True, remote=False, startup=True)
 
     def test_missing_patched_identity_cannot_select_a_version(self):
