@@ -27,12 +27,35 @@ WARMUP = 256
 COUNT = 2048
 
 
-def workload(pair):
-    # SHAKE gives a reproducible stream. Zero is reserved for the refusal check.
-    return bytes(1 + b % 255 for b in hashlib.shake_256(f"ledger/{pair}".encode()).digest(WARMUP + COUNT))
+def workload(pair, writers=1):
+    stream = hashlib.shake_256(f"ledger/{pair}".encode()).digest(WARMUP + COUNT)
+    # Disjoint nonzero alphabets identify each writer in the one-byte ledger.
+    return bytes(1 + i % writers + writers * (b % (255 // writers)) for i, b in enumerate(stream))
 
 
-async def inspect_ledger(port, expected, destination):
+def verify_history(history, expected, windows):
+    writers = len(windows)
+    if len(history) != len(expected):
+        raise ValueError("acknowledged ledger history has the wrong length")
+    for lane, intervals in enumerate(windows):
+        projected = bytes(b for b in history if b and (b - 1) % writers == lane)
+        if projected != expected[lane::writers]:
+            raise ValueError("acknowledged ledger history differs from submitted bytes")
+        if sum((b - 1) % writers == lane for b in history[:WARMUP]) != WARMUP // writers:
+            raise ValueError("measured writes preceded the warmup barrier")
+    positions = [0] * writers
+    latest_begin = 0
+    for value in history[WARMUP:]:
+        lane = (value - 1) % writers
+        begin, end = windows[lane][positions[lane]]
+        positions[lane] += 1
+        # Any write earlier in the stored order must have begun before this reply.
+        latest_begin = max(latest_begin, begin)
+        if latest_begin > end:
+            raise ValueError("ledger history violates observed request order")
+
+
+async def inspect_ledger(port, expected, destination, windows):
     async def request(cid, key, value=b""):
         frame = wire.Frame(wire.FT_ASK, cid, TARGET, key, wire.with_reply_to_prefix("", value))
         return await exchange(port, frame, node_id="ledger-inspector")
@@ -44,8 +67,7 @@ async def inspect_ledger(port, expected, destination):
     if history.ft != wire.FT_REPLY or history.type_key != "bin:history":
         raise ValueError("unexpected history reply")
     destination.write_bytes(history.payload)
-    if history.payload != expected:
-        raise ValueError("acknowledged ledger history differs from submitted bytes")
+    verify_history(history.payload, expected, windows)
     stop = admin_v2.encode_admin_cmd_v2(dict(kind="stop", req_id=42, path_prefix="/user/version-ledger"))
     reply = await exchange(port, wire.Frame(wire.FT_SYSTEM_EVENT, 42, "", "", stop), node_id="ledger-admin")
     if reply.ft != wire.FT_SYSTEM_EVENT or admin_v2.decode_admin_reply_v2(reply.payload) != dict(kind="stopped",req_id=42):
@@ -56,15 +78,34 @@ async def inspect_ledger(port, expected, destination):
     return hashlib.sha256(history.payload).hexdigest()
 
 
-def metrics(raw):
+def metrics(raw, writers):
     samples = raw["samples_ns"]
     elapsed = raw["elapsed_ns"]
-    if len(samples) != COUNT or any(type(n) is not int or n <= 0 for n in samples):
-        raise ValueError("incomplete or invalid latency samples")
-    if type(elapsed) is not int or elapsed < sum(samples) or raw["client_peak_kib"] <= 0:
+    windows = raw["windows_ns"]
+    if type(elapsed) is not int or elapsed <= 0 or raw["client_peak_kib"] <= 0:
         raise ValueError("invalid elapsed time or RSS measurement")
+    if len(windows) != writers or any(len(lane) != COUNT // writers for lane in windows):
+        raise ValueError("incomplete per-writer request intervals")
+    durations = []
+    events = []
+    for lane in windows:
+        previous = 0
+        for begin, end in lane:
+            if type(begin) is not int or type(end) is not int or not previous <= begin < end <= elapsed:
+                raise ValueError("invalid per-writer request interval")
+            durations.append(end - begin)
+            events.extend(((begin, 1), (end, -1)))
+            previous = end
+    if samples != durations:
+        raise ValueError("latency samples differ from request intervals")
+    active = peak = 0
+    for _, change in sorted(events):
+        active += change
+        peak = max(active, peak)
+    if peak != writers:
+        raise ValueError("requested concurrency was not observed")
     ordered = sorted(samples)
-    return dict(throughput_per_s=COUNT * 1e9 / elapsed, p50_us=statistics.median(samples) / 1000,
+    return dict(peak_in_flight=peak, throughput_per_s=COUNT * 1e9 / elapsed, p50_us=statistics.median(samples) / 1000,
                 p99_us=ordered[math.ceil(COUNT * .99) - 1] / 1000)
 
 
@@ -78,7 +119,7 @@ def wait_listening(child, logfile):
     raise RuntimeError(f"gateway startup failed; see {logfile}")
 
 
-def trial(directory, mode, pair, cpus):
+def trial(directory, mode, pair, cpus, writers=1):
     client_cpus = ",".join(map(str, cpus[2:]))
     server_cpus = ",".join(map(str, cpus[:2]))
     target = ROOT / "interop/jvm/target"
@@ -93,7 +134,7 @@ def trial(directory, mode, pair, cpus):
            "-cp", cp, "parrot.protocol.jvm.ParrotGatewayMain", "0", "120"]
     env = {**os.environ, "PYTHONPATH": str(PY_LIB), "UV_THREADPOOL_SIZE": "2"}
     directory.mkdir()
-    expected = workload(pair)
+    expected = workload(pair, writers)
     source = directory / "entries.bin"
     source.write_bytes(expected)
     gateway_log = directory / "gateway.log"
@@ -104,12 +145,13 @@ def trial(directory, mode, pair, cpus):
         deploy = ROOT / "interop/typescript-lite/tests/integration/deploy_order_ledger.py"
         subprocess.run([sys.executable, str(deploy), str(port)], env=env, check=True, timeout=20)
         driver = [sys.executable, str(HERE/"client.py")] if mode == "python" else ["node", str(HERE/"client.mjs")]
-        command = ["taskset", "-c", client_cpus, *driver, str(port), str(source), str(WARMUP)]
+        command = ["taskset", "-c", client_cpus, *driver, str(port), str(source), str(WARMUP), str(writers)]
         output = subprocess.run(command, env=env, check=True, capture_output=True, timeout=70)
         (directory / "client.json").write_bytes(output.stdout)
         raw = json.loads(output.stdout)
-        values = metrics(raw)
-        digest = asyncio.run(asyncio.wait_for(inspect_ledger(port, expected, directory / "history.bin"), 15))
+        values = metrics(raw, writers)
+        digest = asyncio.run(asyncio.wait_for(
+            inspect_ledger(port, expected, directory / "history.bin", raw["windows_ns"]), 15))
         status = Path(f"/proc/{gateway.pid}/status").read_text()
         hwm = int(re.search(r"^VmHWM:\s+(\d+) kB$", status, re.M)[1])
         if gateway.poll() is not None or hwm <= 0:
@@ -133,7 +175,7 @@ def trial(directory, mode, pair, cpus):
         probe.settimeout(1)
         if probe.connect_ex(("127.0.0.1", port)) == 0:
             raise RuntimeError("gateway still accepting connections")
-    record = dict(pair=pair, client=mode, client_cpus=client_cpus, server_cpus=server_cpus,
+    record = dict(pair=pair, client=mode, writers=writers, client_cpus=client_cpus, server_cpus=server_cpus,
                   warmup=WARMUP, measured=COUNT, history_bytes=WARMUP + COUNT,
                   history_sha256=digest, invalid_write_rejected=True, stopped_lookup_rejected=True,
                   gateway_exit=gateway.returncode, port_closed=True, gateway_peak_kib=hwm,
@@ -146,6 +188,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--writers", type=int, choices=(1, 2, 4, 8), default=1,
+                        help="independent connections sharing one client process and one JVM ledger")
     args = parser.parse_args()
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) < 4 or args.pairs < 1:
@@ -154,7 +198,7 @@ def main():
     for pair in range(args.pairs):
         modes = ("python", "typescript") if pair % 2 == 0 else ("typescript", "python")
         for mode in modes:
-            row = trial(args.out/f"{pair}-{mode}", mode, pair, cpus[:4])
+            row = trial(args.out/f"{pair}-{mode}", mode, pair, cpus[:4], args.writers)
             print(f"{pair} {mode} {row['throughput_per_s']:.1f} ASK/s, p99 {row['p99_us']:.1f} us", flush=True)
 
 

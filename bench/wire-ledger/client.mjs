@@ -2,30 +2,46 @@
 import { readFile } from 'node:fs/promises';
 import { ParrotLite } from '../../interop/typescript-lite/dist/index.js';
 
-const [port, inputFile, warmupArg] = process.argv.slice(2);
+const [port, inputFile, warmupArg, writersArg = '1'] = process.argv.slice(2);
 const inputs = await readFile(inputFile);
 const warmup = Number(warmupArg);
-const client = await ParrotLite.connect({
-  url: `tcp://127.0.0.1:${port}`, nodeId: 'ledger-writer', codec: 'bin',
-});
-const samples = [];
-let elapsed;
-try {
-  let start;
-  for (const [index, byte] of inputs.entries()) {
+const writers = Number(writersArg);
+const clients = [];
+
+async function writeEntries(client, lane, first, limit, origin) {
+  const windows = [];
+  for (let index = first + lane; index < limit; index += writers) {
+    const byte = inputs[index];
     const payload = Uint8Array.of(byte);
-    if (index === warmup) start = process.hrtime.bigint();
     const before = process.hrtime.bigint();
     const reply = await client.ask('/jvm/user/version-ledger', 'bin:append', payload);
     if (reply.length !== 1 || reply[0] !== byte) {
-      throw new Error(`wrong acknowledged byte at request ${index}`);
+      throw new Error(`wrong acknowledged byte at writer ${lane}, entry ${index}`);
     }
-    if (index >= warmup) samples.push(Number(process.hrtime.bigint() - before));
+    if (origin !== undefined) {
+      windows.push([Number(before - origin), Number(process.hrtime.bigint() - origin)]);
+    }
   }
+  return windows;
+}
+
+let elapsed, windows;
+try {
+  for (let lane = 0; lane < writers; lane++) {
+    clients.push(await ParrotLite.connect({
+      url: `tcp://127.0.0.1:${port}`, nodeId: `ledger-writer-${lane}`, codec: 'bin',
+    }));
+  }
+  await Promise.all(clients.map((client, lane) => writeEntries(client, lane, 0, warmup)));
+  const start = process.hrtime.bigint();
+  windows = await Promise.all(clients.map((client, lane) =>
+    writeEntries(client, lane, warmup, inputs.length, start)));
   elapsed = Number(process.hrtime.bigint() - start);
 } finally {
-  client.close();
+  for (const client of clients) client.close();
 }
 console.log(JSON.stringify({
-  elapsed_ns: elapsed, samples_ns: samples, client_peak_kib: process.resourceUsage().maxRSS,
+  elapsed_ns: elapsed, windows_ns: windows,
+  samples_ns: windows.flatMap(lane => lane.map(([begin, end]) => end - begin)),
+  client_peak_kib: process.resourceUsage().maxRSS,
 }));
