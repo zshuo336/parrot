@@ -22,3 +22,14 @@ Choose a new output directory for each run. The first four logical CPUs in the l
 Writers use disjoint sets of nonzero byte values. An independent reader can therefore reconstruct each writer's exact sequence from the stored ledger and check the warmup boundary. The stored order must also respect replies observed before another invocation. Concurrent writes with overlapping request intervals may appear in either order. The runner saves the inputs, stored history, monotonic intervals, and per-request durations.
 
 Throughput includes reply checks and loop overhead. P50 is the median of the individual durations and P99 is the nearest-rank percentile. After the connections close, each client reads Linux VmHWM from /proc/self/status. This measures the current executable's resident-memory high-water mark through the workload. The runner reads the JVM's VmHWM after ledger retirement. Memory includes runtime startup. The ledger lives in the JVM process. Disk durability and crash recovery require separate workloads.
+
+## Erlang and JVM on the same workload
+
+Install Erlang/OTP with `erlc` and `escript` in addition to the JVM build dependencies. Run the following on Linux for serial and concurrent measurements.
+
+```sh
+python3 bench/wire-ledger/engines.py /tmp/parrot-engines-serial --pairs 6
+python3 bench/wire-ledger/engines.py /tmp/parrot-engines-four --pairs 6 --writers 4
+```
+
+The Python client uses the admin-published path `/user/version-ledger` on both gateways. The runner records each gateway’s resident set immediately after the measured writes, along with the separate deployment VM on Erlang. Each pair uses identical input, CPU affinity, warmup, client and history checks. After Stop the runner checks refusal on the old path, redeploys at the same path, reads an empty history and stops the replacement. On Erlang it also verifies that each guest PID and snapshot disappeared. The JVM ledger runs inside the gateway.

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Compare Wire clients on an admin-deployed JVM ledger (Linux)."""
 import argparse
+import errno
 import asyncio
 import hashlib
 import json
@@ -21,6 +22,8 @@ PY_LIB = ROOT / "interop/python"
 sys.path.insert(0, str(PY_LIB))
 from parrot_protocol import admin_v2, wire
 from parrot_protocol.loopback_client import exchange
+sys.path.insert(0, str(ROOT / "bench/erlang-bench"))
+from beam_process import guest_process, memory
 
 TARGET = "/jvm/user/version-ledger"
 WARMUP = 256
@@ -55,9 +58,9 @@ def verify_history(history, expected, windows):
             raise ValueError("ledger history violates observed request order")
 
 
-async def inspect_ledger(port, expected, destination, windows):
+async def inspect_ledger(port, expected, destination, windows, target=TARGET):
     async def request(cid, key, value=b""):
-        frame = wire.Frame(wire.FT_ASK, cid, TARGET, key, wire.with_reply_to_prefix("", value))
+        frame = wire.Frame(wire.FT_ASK, cid, target, key, wire.with_reply_to_prefix("", value))
         return await exchange(port, frame, node_id="ledger-inspector")
 
     refused = await request(40, "bin:append", b"\x00")
@@ -68,14 +71,27 @@ async def inspect_ledger(port, expected, destination, windows):
         raise ValueError("unexpected history reply")
     destination.write_bytes(history.payload)
     verify_history(history.payload, expected, windows)
+    await stop_ledger(port, target)
+    return hashlib.sha256(history.payload).hexdigest()
+
+
+async def stop_ledger(port, target):
     stop = admin_v2.encode_admin_cmd_v2(dict(kind="stop", req_id=42, path_prefix="/user/version-ledger"))
     reply = await exchange(port, wire.Frame(wire.FT_SYSTEM_EVENT, 42, "", "", stop), node_id="ledger-admin")
     if reply.ft != wire.FT_SYSTEM_EVENT or admin_v2.decode_admin_reply_v2(reply.payload) != dict(kind="stopped",req_id=42):
         raise ValueError("component stop receipt missing")
-    after = await request(43, "bin:history")
+    probe = wire.Frame(wire.FT_ASK, 43, target, "bin:history", wire.with_reply_to_prefix("", b""))
+    after = await exchange(port, probe, node_id="ledger-retirement")
     if after.ft != wire.FT_REPLY_ERR or wire.decode_err_payload(after.payload)[0] != 1:
         raise ValueError("ledger still resolved after stop")
-    return hashlib.sha256(history.payload).hexdigest()
+
+
+async def verify_empty_redeployment(port, target):
+    probe = wire.Frame(wire.FT_ASK, 44, target, "bin:history", wire.with_reply_to_prefix("", b""))
+    reply = await exchange(port, probe, node_id="ledger-new-instance")
+    if (reply.ft, reply.type_key, reply.payload) != (wire.FT_REPLY, "bin:history", b""):
+        raise ValueError("recreated ledger retained old history")
+    await stop_ledger(port, target)
 
 
 def metrics(raw, writers):
@@ -109,19 +125,17 @@ def metrics(raw, writers):
                 p99_us=ordered[math.ceil(COUNT * .99) - 1] / 1000)
 
 
-def wait_listening(child, logfile):
+def wait_listening(child, logfile, marker="PARROT_JVM_PORT"):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline and child.poll() is None:
-        match = re.search(r"^PARROT_JVM_PORT=(\d+)$", logfile.read_text(errors="replace"), re.M)
+        match = re.search(rf"^{marker}=(\d+)$", logfile.read_text(errors="replace"), re.M)
         if match:
             return int(match[1])
         time.sleep(.03)
     raise RuntimeError(f"gateway startup failed; see {logfile}")
 
 
-def trial(directory, mode, pair, cpus, writers=1, shared_connection=False):
-    client_cpus = ",".join(map(str, cpus[2:]))
-    server_cpus = ",".join(map(str, cpus[:2]))
+def jvm_command():
     target = ROOT / "interop/jvm/target"
     cp = os.environ.get("PARROT_JVM_CP")
     if not cp:
@@ -130,8 +144,23 @@ def trial(directory, mode, pair, cpus, writers=1, shared_connection=False):
                         else str(target / "dependencies/*"))
         cp = os.pathsep.join([str(target / "test-classes"), str(target / "parrot-protocol-jvm-0.1.0.jar"),
                               dependencies])
-    cmd = ["taskset", "-c", server_cpus, "java", "-XX:ActiveProcessorCount=2", "-Xms64m", "-Xmx512m",
+    return ["java", "-XX:ActiveProcessorCount=2", "-Xms64m", "-Xmx512m",
            "-cp", cp, "parrot.protocol.jvm.ParrotGatewayMain", "0", "120"]
+
+
+def trial(directory, mode, pair, cpus, writers=1, shared_connection=False, *,
+          beam_artifact=None, target=TARGET, check_redeployment=False):
+    client_cpus = ",".join(map(str, cpus[2:]))
+    server_cpus = ",".join(map(str, cpus[:2]))
+    if beam_artifact is None:
+        engine = "jvm"
+        marker = "PARROT_JVM_PORT"
+        server = jvm_command()
+    else:
+        engine = "erlang"
+        marker = "PARROT_ERL_PORT"
+        server = ["escript", str(ROOT/"interop/erlang/parrot_gw.es"), "0", "listen=127.0.0.1"]
+    cmd = ["taskset", "-c", server_cpus, *server]
     env = {**os.environ, "PYTHONPATH": str(PY_LIB), "UV_THREADPOOL_SIZE": "2"}
     directory.mkdir()
     expected = workload(pair, writers)
@@ -141,26 +170,46 @@ def trial(directory, mode, pair, cpus, writers=1, shared_connection=False):
     with gateway_log.open("wb") as stream:
         gateway = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, env=env)
     try:
-        port = wait_listening(gateway, gateway_log)
+        port = wait_listening(gateway, gateway_log, marker)
         deploy = ROOT / "interop/typescript-lite/tests/integration/deploy_order_ledger.py"
-        subprocess.run([sys.executable, str(deploy), str(port)], env=env, check=True, timeout=20)
+        deployment = [sys.executable, str(deploy), str(port)]
+        if beam_artifact is not None:
+            deployment.append(str(beam_artifact))
+        subprocess.run(deployment, env=env, check=True, timeout=20)
+        if beam_artifact is not None:
+            snapshot, = Path("/tmp").glob(f"parrot-beam-host-{gateway.pid}-*")
+            guest = guest_process(snapshot)
         driver = {"python": [sys.executable, str(HERE/"client.py")],
                   "typescript": ["node", str(HERE/"client.mjs")],
                   "cpp": [str(directory.parent.resolve()/"ledger-cpp")]}[mode]
         command = ["taskset", "-c", client_cpus, *driver, str(port), str(source), str(WARMUP), str(writers)]
+        if mode == "python":
+            command.append(target)
         if shared_connection and mode == "typescript":
             command.append("shared")
         output = subprocess.run(command, env=env, check=True, capture_output=True, timeout=70)
         (directory / "client.json").write_bytes(output.stdout)
         raw = json.loads(output.stdout)
         connections = 1 if shared_connection else writers
-        if mode in ("cpp", "typescript") and raw["connections"] != connections:
+        if raw["connections"] != connections:
             raise ValueError("client used the wrong number of Wire connections")
         values = metrics(raw, writers)
+        resident = {"gateway_kib": memory(gateway.pid)}
+        if beam_artifact is not None:
+            resident.update(guest_pid=guest, guest_kib=memory(guest), snapshot=snapshot.name)
         digest = asyncio.run(asyncio.wait_for(
-            inspect_ledger(port, expected, directory / "history.bin", raw["windows_ns"]), 15))
-        status = Path(f"/proc/{gateway.pid}/status").read_text()
-        hwm = int(re.search(r"^VmHWM:\s+(\d+) kB$", status, re.M)[1])
+            inspect_ledger(port, expected, directory / "history.bin", raw["windows_ns"], target), 15))
+        if beam_artifact is not None and (Path(f"/proc/{guest}").exists() or snapshot.exists()):
+            raise RuntimeError("Stop retained the measured BEAM guest or snapshot")
+        if check_redeployment:
+            subprocess.run(deployment, env=env, check=True, timeout=20)
+            if beam_artifact is not None:
+                fresh_snapshot, = Path("/tmp").glob(f"parrot-beam-host-{gateway.pid}-*")
+                fresh_guest = guest_process(fresh_snapshot)
+            asyncio.run(asyncio.wait_for(verify_empty_redeployment(port, target), 15))
+            if beam_artifact is not None and (Path(f"/proc/{fresh_guest}").exists() or fresh_snapshot.exists()):
+                raise RuntimeError("Stop retained the replacement BEAM guest or snapshot")
+        hwm = memory(gateway.pid)["VmHWM"]
         if gateway.poll() is not None or hwm <= 0:
             raise RuntimeError("gateway did not survive business verification")
     except subprocess.CalledProcessError as exc:
@@ -180,9 +229,10 @@ def trial(directory, mode, pair, cpus, writers=1, shared_connection=False):
         raise RuntimeError(f"gateway exit {gateway.returncode}")
     with socket.socket() as probe:
         probe.settimeout(1)
-        if probe.connect_ex(("127.0.0.1", port)) == 0:
+        if probe.connect_ex(("127.0.0.1", port)) != errno.ECONNREFUSED:
             raise RuntimeError("gateway still accepting connections")
-    record = dict(pair=pair, client=mode, writers=writers, connections=connections,
+    record = dict(pair=pair, engine=engine, target=target, fresh_instance_verified=check_redeployment,
+                  measured_residency=resident, client=mode, writers=writers, connections=connections,
                   client_cpus=client_cpus, server_cpus=server_cpus,
                   warmup=WARMUP, measured=COUNT, history_bytes=WARMUP + COUNT,
                   history_sha256=digest, invalid_write_rejected=True, stopped_lookup_rejected=True,

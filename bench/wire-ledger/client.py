@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Persistent Python Wire sessions for the JVM ledger benchmark."""
+"""Persistent Python Wire sessions for the ledger benchmark."""
 import asyncio
 import json
 import re
@@ -14,7 +14,7 @@ from parrot_protocol.loopback_client import session
 TARGET = "/jvm/user/version-ledger"
 
 
-async def write_entries(connection, node, entries, first_index, origin):
+async def write_entries(connection, node, entries, first_index, origin, target):
     writer, receive = connection
     windows = []
     for index, value in enumerate(entries, first_index):
@@ -22,7 +22,7 @@ async def write_entries(connection, node, entries, first_index, origin):
         payload = bytes([value])
         before = time.perf_counter_ns()
         body = wire.with_reply_to_prefix(node + "/lite", payload)
-        writer.write(wire.build_frame(wire.FT_ASK, cid, TARGET, "bin:append", body))
+        writer.write(wire.build_frame(wire.FT_ASK, cid, target, "bin:append", body))
         await writer.drain()
         reply = await receive()
         if (reply.ft != wire.FT_REPLY or reply.cid != cid or
@@ -33,21 +33,21 @@ async def write_entries(connection, node, entries, first_index, origin):
     return windows
 
 
-async def measure(port, inputs, warmup, writers):
+async def measure(port, inputs, warmup, writers, target=TARGET):
     async with AsyncExitStack() as stack:
         streams = []
         for lane in range(writers):
             node = f"ledger-writer-{lane}"
             conn = await stack.enter_async_context(session(port, node_id=node))
             streams.append((conn, node))
-        await asyncio.gather(*(write_entries(conn, node, inputs[lane:warmup:writers], 0, None)
+        await asyncio.gather(*(write_entries(conn, node, inputs[lane:warmup:writers], 0, None, target)
                                for lane, (conn, node) in enumerate(streams)))
         start = time.perf_counter_ns()
         windows = await asyncio.gather(*(
-            write_entries(conn, node, inputs[warmup + lane::writers], warmup // writers, start)
+            write_entries(conn, node, inputs[warmup + lane::writers], warmup // writers, start, target)
             for lane, (conn, node) in enumerate(streams)))
         elapsed = time.perf_counter_ns() - start
-    return dict(elapsed_ns=elapsed, windows_ns=windows,
+    return dict(elapsed_ns=elapsed, windows_ns=windows, connections=len(streams),
                 samples_ns=[end - begin for lane in windows for begin, end in lane],
                 client_peak_kib=int(re.search(r"^VmHWM:\s+(\d+) kB$", Path("/proc/self/status").read_text(), re.M)[1]))
 
@@ -55,5 +55,6 @@ async def measure(port, inputs, warmup, writers):
 if __name__ == "__main__":
     port, source, warmup, *lanes = sys.argv[1:]
     result = asyncio.run(asyncio.wait_for(
-        measure(int(port), Path(source).read_bytes(), int(warmup), int(lanes[0]) if lanes else 1), 60))
+        measure(int(port), Path(source).read_bytes(), int(warmup), int(lanes[0]) if lanes else 1,
+                lanes[1] if len(lanes) > 1 else TARGET), 60))
     print(json.dumps(result))

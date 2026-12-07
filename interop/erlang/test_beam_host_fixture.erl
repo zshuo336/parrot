@@ -1,6 +1,6 @@
 %% SPDX-License-Identifier: AGPL-3.0-only
 -module(test_beam_host_fixture).
--export([parrot_init/1,parrot_service/3]).
+-export([parrot_init/1,parrot_service/3,start/2,stop/1]).
 -define(MAGIC, 1).
 parrot_init(C) ->
     <<N:32/big,Control:N/binary,Mode/binary>>=maps:get(config,C),
@@ -9,10 +9,17 @@ parrot_init(C) ->
     case {Mode,binary:longest_common_suffix([maps:get(path,C),<<"-1">>])} of
         {<<"fail-second">>,2} -> error(intentional_second_initialization_failure);
         {<<"block-init">>,_} -> process_flag(trap_exit,true),receive never -> ok end;
+        {<<"fail-vm-shutdown">>,_} ->
+            ok=application:load({application,parrot_shutdown_fixture,
+                [{vsn,"1"},{modules,[?MODULE]},{applications,[kernel,stdlib]},{mod,{?MODULE,[]}}]}),
+            ok=application:start(parrot_shutdown_fixture);
         _ -> ok
     end,
     T=ets:new(private_counter,[private,set]),ets:insert(T,{count,0}),
     {ok,#{table=>T,prefix=>Prefix,context=>C}}.
+%% OTP invokes this callback after the component has acknowledged retirement.
+start(_Type,[]) -> {ok,spawn_link(fun() -> receive stop -> ok end end)}.
+stop(_) -> erlang:halt(23).
 parrot_service(<<"inc">>,_,#{table:=T}=S) -> reply(ets:update_counter(T,count,1),S);
 parrot_service(<<"bin:erl_contract::Add#v1">>,<<0>>,_) -> error(zero_rejected);
 parrot_service(<<"bin:erl_contract::Add#v1">>,<<N>>,#{context:=C}=S) ->

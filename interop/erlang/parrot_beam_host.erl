@@ -126,14 +126,20 @@ handle_call({retire,Path},_,#{peer:=P,paths:=Paths}=S) ->
             case maps:get(paths,Next) of [] -> retire_vm(Next); _ -> {reply,ok,Next} end;
         _ -> {reply,{error,guest_retirement_unconfirmed},S}
     end.
-retire_vm(#{peer:=Peer,os_pid:=Pid}=S) ->
+retire_vm(#{peer:=Peer}=S) ->
     Outcome = try peer:call(Peer,parrot_beam_guest,close_sdk,[],6500) of
         <<Rejected:64,Failed:64,Pending:64>> ->
             peer:cast(Peer,init,stop,[]),
-            case await_os_exit(Pid,erlang:monotonic_time(millisecond)+6000) of
-                ok when Rejected+Failed+Pending =:= 0 -> ok;
-                ok -> {retired_with_error,{guest_export_incomplete,Rejected,Failed,Pending}};
-                _ -> {retired_with_error,{guest_shutdown_unconfirmed,Rejected,Failed,Pending}}
+            %% The linked stdio peer forwards the VM's exit status. The janitor
+            %% independently confirms OS exit before releasing the snapshot.
+            receive
+                {'EXIT',Peer,{exit_status,0}} when Rejected+Failed+Pending =:= 0 -> ok;
+                {'EXIT',Peer,{exit_status,0}} ->
+                    {retired_with_error,{guest_export_incomplete,Rejected,Failed,Pending}};
+                {'EXIT',Peer,{exit_status,Status}} -> {retired_with_error,{guest_exit_status,Status}};
+                {'EXIT',Peer,_} -> {retired_with_error,{guest_shutdown_unconfirmed,Rejected,Failed,Pending}}
+            after 6000 ->
+                {retired_with_error,{guest_shutdown_unconfirmed,Rejected,Failed,Pending}}
             end;
         _ -> {retired_with_error,guest_sdk_shutdown_unconfirmed}
     catch _:_ -> {retired_with_error,guest_sdk_shutdown_unconfirmed} end,

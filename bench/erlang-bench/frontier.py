@@ -9,7 +9,6 @@ import json
 import math
 import os
 import random
-import re
 import socket
 import statistics
 import struct
@@ -21,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "interop/erlang"))
+from beam_process import guest_process, memory
 from test_connection import admin_v2, gateway_process, wire
 from parrot_protocol.loopback_client import exchange, session
 
@@ -109,25 +109,6 @@ async def process_corpus(port, entries, crawler):
         phase["p50_us"] = statistics.median(latencies) / 1000
         phase["p99_us"] = latencies[math.ceil(len(latencies) * .99) - 1] / 1000
     return {"push": push, "next": take, "readback_sha256": history.hexdigest()}
-
-
-def memory(pid):
-    fields = Path(f"/proc/{pid}/status").read_text()
-    return {name: int(re.search(rf"^{name}:\s+(\d+) kB$", fields, re.M)[1]) for name in ("VmHWM", "VmRSS")}
-
-
-def guest_process(snapshot):
-    matches = []
-    boot_path = os.fsencode(snapshot / "boot")
-    for proc in Path("/proc").glob("[0-9]*"):
-        try:
-            if proc.joinpath("comm").read_text().strip() == "beam.smp" and boot_path in proc.joinpath("cmdline").read_bytes().split(b"\0"):
-                matches.append(int(proc.name))
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
-    if len(matches) != 1:
-        raise RuntimeError(f"expected one BEAM guest for {snapshot.name}, found {matches}")
-    return matches[0]
 
 
 async def trial(port, gateway, artifact, app, pair):
