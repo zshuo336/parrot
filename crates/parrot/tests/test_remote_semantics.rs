@@ -505,8 +505,8 @@ async fn rc8_local_block_resumes_and_preserves_order() {
     ts.shutdown_internal().await.unwrap();
 }
 
-/// Remote overload is bounded rejection, not guaranteed end-to-end Block.
-/// The flood future stays owned by the test and is dropped at its deadline.
+/// Confirmed admission reports capacity to the caller. An unconfirmed TELL
+/// at the same limit reports refusal by closing its physical connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc8_remote_overload_closes_only_its_connection() {
     let facade_b = Arc::new(
@@ -521,27 +521,31 @@ async fn rc8_remote_overload_closes_only_its_connection() {
         .unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Semaphore::new(0));
-    ts_b.spawn_at(
-        AdmissionActor {
-            entered: entered.clone(),
-            release: release.clone(),
-            seen: Arc::default(),
-        },
-        "/user/slow",
-        None,
-        ThreadActorConfig {
-            mailbox_capacity: Some(1),
-            backpressure_strategy: Some(BackpressureStrategy::Block),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let local = ts_b
+        .spawn_at(
+            AdmissionActor {
+                entered: entered.clone(),
+                release: release.clone(),
+                seen: Arc::default(),
+            },
+            "/user/slow",
+            None,
+            ThreadActorConfig {
+                mailbox_capacity: Some(1),
+                backpressure_strategy: Some(BackpressureStrategy::Block),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     ts_b.spawn_at(EchoActor, "/user/echo", None, ThreadActorConfig::default())
         .await
         .unwrap();
     let rb = RemoteActorSystem::new(
-        RCfg::mem("overload-target"),
+        RCfg::mem("overload-target").with_knobs(parrot_remote::transport::RuntimeKnobs {
+            reorder_frame_capacity: 1,
+            ..Default::default()
+        }),
         Arc::new(FacadeLookup {
             facade: facade_b.clone(),
         }),
@@ -565,18 +569,39 @@ async fn rc8_remote_overload_closes_only_its_connection() {
         .remote_ref("parrot://overload-target/user/slow")
         .unwrap();
     let link = clients[0].links_snapshot().await[0].1.clone();
-    slow.deliver(Box::new(RPing(0))).await.unwrap();
+    // Occupy the actor and its one mailbox slot locally. The first confirmed
+    // remote delivery now holds the target's one reorder permit until release.
+    local.deliver(Box::new(RPing(0))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
-    let overload = tokio::time::timeout(Duration::from_secs(3), async {
-        for i in 1..=4096u64 {
-            slow.deliver(Box::new(RPing(i))).await?;
-        }
-        Ok::<(), parrot_api::errors::ActorError>(())
-    })
-    .await;
-    let closed = tokio::time::timeout(Duration::from_secs(2), link.closed()).await;
+    local.deliver(Box::new(RPing(1))).await.unwrap();
+    let options = parrot_api::message::MessageOptions {
+        timeout: Some(Duration::from_secs(3)),
+        ..Default::default()
+    };
+    slow.deliver_ordered(Box::new(RPing(2)), options.clone())
+        .await
+        .unwrap();
+    let refusal = slow
+        .deliver_ordered(Box::new(RPing(3)), options)
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("remote overloaded"),
+        "{refusal}"
+    );
+    assert!(
+        !link.is_closed(),
+        "a correlated refusal must preserve the link"
+    );
+
+    // The ordinary direct TELL completes on local publication. Observe its
+    // remote disposition on this exact link, then check the public reference.
+    slow.deliver(Box::new(RPing(4))).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(3), link.closed()).await;
+    let following =
+        tokio::time::timeout(Duration::from_secs(3), slow.deliver(Box::new(RPing(5)))).await;
     let echo = clients[1]
         .remote_ref("parrot://overload-target/user/echo")
         .unwrap();
@@ -588,11 +613,11 @@ async fn rc8_remote_overload_closes_only_its_connection() {
     }
     rb.shutdown().await.unwrap();
     ts_b.shutdown_internal().await.unwrap();
-    assert!(
-        matches!(overload, Ok(Err(_))),
-        "overload must report refusal rather than hang or accept everything: {overload:?}"
-    );
     assert!(closed.is_ok(), "overloaded connection remained open");
+    assert!(
+        matches!(following, Ok(Err(_))),
+        "delivery after closure: {following:?}"
+    );
     let reply = healthy.expect("healthy connection stalled").unwrap();
     assert_eq!(reply.downcast_ref::<RPong>().unwrap().0, 42);
 }

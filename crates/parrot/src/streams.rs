@@ -9,7 +9,7 @@ use parrot_api::{
 };
 use std::{
     any::TypeId,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use tokio::sync::oneshot;
 
@@ -22,9 +22,17 @@ pub(crate) trait StreamRecipient: Send + Sync {
 }
 pub(crate) struct StreamEvent {
     parent: Option<parrot_api::trace::TraceContext>,
+    pending: Weak<Mutex<Option<CallbackInputs>>>,
+    completion: oneshot::Sender<StreamReply>,
+}
+struct CallbackInputs {
     callback: StreamInput<StreamCallback>,
     handler: StreamInput<Option<StreamHandlerRegistration>>,
-    completion: oneshot::Sender<StreamReply>,
+}
+impl StreamEvent {
+    fn take_inputs(&self) -> Option<CallbackInputs> {
+        self.pending.upgrade()?.lock().unwrap().take()
+    }
 }
 struct StreamReply {
     handler: StreamInput<Option<StreamHandlerRegistration>>,
@@ -428,14 +436,20 @@ async fn callback(
 ) -> ActorResult<StreamInput<Option<StreamHandlerRegistration>>> {
     let failures = handler.failures.clone();
     let (completion, finished) = oneshot::channel();
-    let event = StreamEvent {
-        parent: parrot_api::trace::TraceContext::current(),
+    // A cancelled admission can leave the mailbox envelope awaiting disposal.
+    // Keep the inputs with the generation until actor dispatch takes ownership.
+    let pending = Arc::new(Mutex::new(Some(CallbackInputs {
         callback: StreamInput::new(event, &failures),
         handler,
+    })));
+    let event = StreamEvent {
+        parent: parrot_api::trace::TraceContext::current(),
+        pending: Arc::downgrade(&pending),
         completion,
     };
     stage(&failures, || recipient.deliver(event)).await?;
     let reply = finished.await.map_err(|_| ActorError::Stopped)?;
+    drop(pending);
     reply
         .result
         .take()
@@ -546,13 +560,20 @@ where
         if event.completion.is_closed() {
             return Ok(Box::new(()) as BoxedMessage);
         }
-        let failures = event.handler.failures.clone();
+        let Some(CallbackInputs {
+            callback,
+            mut handler,
+        }) = event.take_inputs()
+        else {
+            return Ok(Box::new(()) as BoxedMessage);
+        };
+        let failures = handler.failures.clone();
         // Each input retains the context at its own ownership boundary;
         // a handler can cross several callback identities before final disposal.
         let work = async {
-            if let Some(handler) = event.handler.value_mut().as_mut() {
+            if let Some(handler) = handler.value_mut().as_mut() {
                 let recording = parrot_api::trace::SpanGuard::current(
-                    callback_kind(event.callback.value()),
+                    callback_kind(callback.value()),
                     parrot_api::context::ActorContext::path(ctx).path(),
                 );
                 let mut view = StreamContextView(ctx);
@@ -564,7 +585,7 @@ where
                     completed: false,
                 };
                 let result = actor_stage(&failures, timeout, cleanup.engine.reborrow(), || {
-                    handler.call_with_cleanup(event.callback.take(), &mut view, &mut cleanup.first)
+                    handler.call_with_cleanup(callback.take(), &mut view, &mut cleanup.first)
                 })
                 .await;
                 cleanup.finish(&result);
@@ -573,7 +594,7 @@ where
                 default_callback(
                     actor,
                     ctx,
-                    event.callback,
+                    callback,
                     &failures,
                     parent,
                     timeout,
@@ -593,7 +614,7 @@ where
             event
                 .completion
                 .send(StreamReply {
-                    handler: event.handler,
+                    handler,
                     result: StreamInput::new(result, &failures),
                 })
                 .is_ok()
@@ -779,8 +800,9 @@ mod panic_contracts {
     impl StreamRecipient for Recipient {
         fn deliver(&self, event: StreamEvent) -> BoxedFuture<'_, ActorResult<()>> {
             Box::pin(async move {
-                let error = matches!(event.callback.value(), StreamCallback::Error(_));
-                let label = match event.callback.value() {
+                let CallbackInputs { callback, handler } = event.take_inputs().unwrap();
+                let error = matches!(callback.value(), StreamCallback::Error(_));
+                let label = match callback.value() {
                     StreamCallback::Started => "started".to_owned(),
                     StreamCallback::Finished => "finished".to_owned(),
                     StreamCallback::Item(_) => "item".to_owned(),
@@ -798,8 +820,8 @@ mod panic_contracts {
                     }
                 }
                 let _ = event.completion.send(StreamReply {
-                    result: StreamInput::new(Ok(()), &event.handler.failures),
-                    handler: event.handler,
+                    result: StreamInput::new(Ok(()), &handler.failures),
+                    handler,
                 });
                 Ok(())
             })
@@ -1098,7 +1120,7 @@ mod accepted_input_contracts {
             Box::pin(async { Ok(()) })
         }
     }
-    async fn abandoned(poll: bool, late_handler: bool) {
+    async fn abandoned(poll: bool) {
         let tasks = ContextTasks::new(1);
         let failures = InputFailures::new();
         let sources = Arc::new(AtomicUsize::new(0));
@@ -1124,30 +1146,23 @@ mod accepted_input_contracts {
         tasks.close();
         assert!(futures::poll!(&mut task).is_ready());
         drop(task);
-        if late_handler {
-            assert_eq!(handlers.load(Ordering::SeqCst), 0);
-            assert!(
-                tasks
-                    .join()
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("accepted source drop")
-            );
-        }
-        drop(recipient.0.lock().unwrap().take());
+        // The mailbox can retain an unprocessed event after the generation joins.
+        // Both user inputs must already be retired before the envelope is released.
+        assert_eq!(recipient.0.lock().unwrap().is_some(), poll);
         assert_eq!(sources.load(Ordering::SeqCst), 1);
         assert_eq!(handlers.load(Ordering::SeqCst), 1);
         let error = tasks.join().await.unwrap_err().to_string();
         assert!(error.contains("accepted source drop") || error.contains("accepted handler drop"));
+        drop(recipient.0.lock().unwrap().take());
+        assert_eq!(handlers.load(Ordering::SeqCst), 1);
     }
     #[tokio::test]
     async fn accepted_unpolled_stream_retires_independent_inputs() {
-        abandoned(false, false).await;
+        abandoned(false).await;
     }
     #[tokio::test]
     async fn accepted_waiter_cancellation_retires_source_and_transferred_handler() {
-        abandoned(true, true).await;
+        abandoned(true).await;
     }
     #[tokio::test]
     async fn successful_admission_cannot_steal_concurrent_worker_cleanup_error() {
