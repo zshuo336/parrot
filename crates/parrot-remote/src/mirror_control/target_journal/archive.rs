@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::durable::WalLimits;
-use crate::mirror_control::receipt_archive::{checked_bytes, error, head, install, Head};
+use crate::mirror_control::receipt_archive::{
+    checked_bytes, error, head, install, visit_chain, Head,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,11 +22,9 @@ pub(super) fn history(
     mut visit: impl FnMut(&Scope, TargetInspection),
 ) -> Result<(BTreeSet<Scope>, u64), String> {
     let mut scopes = BTreeSet::new();
-    let mut current = head(root)?;
     let mut minimum = None;
-    while let Some(h) = current {
-        let snapshot: Snapshot =
-            serde_json::from_slice(&checked_bytes(root, &h)?).map_err(error)?;
+    visit_chain(root, |h| {
+        let snapshot: Snapshot = serde_json::from_slice(&checked_bytes(root, h)?).map_err(error)?;
         if snapshot.node != node
             || snapshot.side != side
             || snapshot.slots.is_empty()
@@ -53,8 +53,8 @@ pub(super) fn history(
             }
             visit(&scope, info);
         }
-        current = snapshot.previous;
-    }
+        Ok(snapshot.previous)
+    })?;
     Ok((scopes, minimum.unwrap_or(0)))
 }
 

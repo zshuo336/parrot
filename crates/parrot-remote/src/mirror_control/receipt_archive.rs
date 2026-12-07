@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+mod recovery;
+pub(super) use recovery::visit_chain;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,7 +96,15 @@ pub(super) fn sync(dir: &Path) -> Result<(), String> {
         .map_err(error)
 }
 fn synced_temp_file(parent: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+    write_synced(
+        tempfile::NamedTempFile::new_in(parent).map_err(error)?,
+        bytes,
+    )
+}
+fn write_synced(
+    mut file: tempfile::NamedTempFile,
+    bytes: &[u8],
+) -> Result<tempfile::NamedTempFile, String> {
     file.write_all(bytes)
         .and_then(|_| file.as_file().sync_all())
         .map_err(error)?;
@@ -135,21 +146,28 @@ pub(super) fn install(
             .ok_or("mirror archive height exhausted")?,
         sha256: Sha256::digest(bytes).into(),
     };
-    let pointer = synced_temp_file(root, &serde_json::to_vec(&h).map_err(error)?)?;
+    let pointer = recovery::pointer(root, &serde_json::to_vec(&h).map_err(error)?)?;
+    // Persist the recovery record before its candidate can become visible.
+    sync(root)?;
+    let pointer = pointer.into_temp_path().keep().map_err(error)?;
     let generation = h.directory(root);
-    fs::rename(staged.path(), &generation).map_err(error)?;
+    if let Err(e) = fs::rename(staged.path(), &generation) {
+        fs::remove_file(&pointer).map_err(error)?;
+        return Err(error(e));
+    }
     let switch = || -> Result<(), String> {
         sync(root)?;
         checked_bytes(root, &h)?;
         before_switch()?;
-        pointer.persist(root.join(POINTER)).map_err(error)?;
+        fs::rename(&pointer, root.join(POINTER)).map_err(error)?;
         Ok(())
     };
     if let Err(cause) = switch() {
         // The old pointer is still authoritative. Only discard this attempt.
-        fs::remove_dir_all(&generation)
+        recovery::discard_candidate(root, &h)
             .map_err(|e| format!("{cause}; removing {}: {e}", generation.display()))?;
-        sync(root).map_err(|e| format!("{cause}; syncing archive cleanup: {e}"))?;
+        fs::remove_file(pointer).map_err(error)?;
+        sync(root).map_err(error)?;
         return Err(cause);
     }
     // Once the pointer rename succeeds, recovery can select the new directory

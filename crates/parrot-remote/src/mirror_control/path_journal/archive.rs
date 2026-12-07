@@ -36,14 +36,13 @@ pub(super) fn visit(
     mut apply: impl FnMut(Histories) -> Result<(), String>,
 ) -> Result<usize, String> {
     let root = parent.join("mirror-path-v1");
-    let mut next = head(&root)?;
     let mut required = None;
-    while let Some(h) = next {
-        let s = snapshot(&root, node, &h)?;
+    visit_chain(&root, |h| {
+        let s = snapshot(&root, node, h)?;
         required.get_or_insert(s.retained_facts);
-        next = s.previous;
         apply(s.groups)?;
-    }
+        Ok(s.previous)
+    })?;
     Ok(required.unwrap_or(0))
 }
 #[derive(Serialize, Debug)]
@@ -120,6 +119,9 @@ fn archive(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod crash_recovery;
+
     use super::*;
     fn scope() -> PathScope {
         PathScope {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::durable::WalLimits;
-use crate::mirror_control::receipt_archive::{checked_bytes, error, head, install, Head};
+use crate::mirror_control::receipt_archive::{
+    checked_bytes, error, head, install, visit_chain, Head,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,10 +20,9 @@ pub(super) fn history(
     mut visit: impl FnMut(&Identity, Deliveries) -> Result<(), String>,
 ) -> Result<(Retired, u64), String> {
     let mut retired = Retired::new();
-    let mut current = head(root)?;
     let mut retained = None;
-    while let Some(h) = current {
-        let s: Snapshot = serde_json::from_slice(&checked_bytes(root, &h)?).map_err(error)?;
+    visit_chain(root, |h| {
+        let s: Snapshot = serde_json::from_slice(&checked_bytes(root, h)?).map_err(error)?;
         if s.node != node
             || s.groups.is_empty()
             || s.previous.as_ref().map_or(0, |p| p.height).checked_add(1) != Some(h.height)
@@ -46,8 +47,8 @@ pub(super) fn history(
             }
             visit(&id, rows)?;
         }
-        current = s.previous;
-    }
+        Ok(s.previous)
+    })?;
     Ok((retired, retained.unwrap_or(0)))
 }
 
