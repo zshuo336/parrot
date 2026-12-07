@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Actual SDK, TCP, serial worker and isolated BEAM causal-context contracts."""
 import argparse
 import hashlib
@@ -25,12 +26,12 @@ def main():
     args = parser.parse_args()
     erlang = ROOT / 'interop/erlang'
     target = erlang / 'target'
-    target.mkdir(exist_ok=True)
     explicit = os.environ.get('PARROT_ERLANG_CAUSAL_OUTPUT')
     if explicit:
         out = Path(explicit).resolve()
         out.mkdir(parents=True)
     else:
+        target.mkdir(exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix='causal-run-', dir=target))
     rows = []
     print('CAUSAL_EVIDENCE=' + str(out), flush=True)
@@ -66,8 +67,9 @@ def main():
         shutil.copy2(path, source / path.name)
     sources = {str(path.relative_to(ROOT)): sha(path) for path in [*files, *controllers]}
     (out / 'source-inputs.json').write_text(json.dumps(sources, indent=2))
-    stage('sdk-dependencies', [sys.executable, '-B', str(erlang / 'trace_test_deps.py')])
-    sdk = target / 'trace-deps'
+    sdk = out / 'trace-deps'
+    stage('sdk-dependencies', [sys.executable, '-B', str(erlang / 'trace_test_deps.py'),
+                               '--output', str(sdk)])
     shutil.copy2(sdk / 'built.json', out / 'sdk-built.json')
     env = dict(os.environ, ERL_LIBS=str(sdk))
     classes = out / 'classes'
