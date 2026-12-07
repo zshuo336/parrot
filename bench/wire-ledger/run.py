@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Compare persistent Python and TypeScript sessions on a fresh JVM ledger (Linux)."""
+"""Compare Wire clients on an admin-deployed JVM ledger (Linux)."""
 import argparse
 import asyncio
 import hashlib
@@ -144,7 +144,9 @@ def trial(directory, mode, pair, cpus, writers=1):
         port = wait_listening(gateway, gateway_log)
         deploy = ROOT / "interop/typescript-lite/tests/integration/deploy_order_ledger.py"
         subprocess.run([sys.executable, str(deploy), str(port)], env=env, check=True, timeout=20)
-        driver = [sys.executable, str(HERE/"client.py")] if mode == "python" else ["node", str(HERE/"client.mjs")]
+        driver = {"python": [sys.executable, str(HERE/"client.py")],
+                  "typescript": ["node", str(HERE/"client.mjs")],
+                  "cpp": [str(directory.parent.resolve()/"ledger-cpp")]}[mode]
         command = ["taskset", "-c", client_cpus, *driver, str(port), str(source), str(WARMUP), str(writers)]
         output = subprocess.run(command, env=env, check=True, capture_output=True, timeout=70)
         (directory / "client.json").write_bytes(output.stdout)
@@ -188,15 +190,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--clients", nargs=2, choices=("python", "typescript", "cpp"),
+                        default=("python", "typescript"), help="two clients to run in alternating order")
     parser.add_argument("--writers", type=int, choices=(1, 2, 4, 8), default=1,
                         help="independent connections sharing one client process and one JVM ledger")
     args = parser.parse_args()
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) < 4 or args.pairs < 1:
         parser.error("requires four available logical CPUs and at least one pair")
+    if len(set(args.clients)) != 2:
+        parser.error("select two different clients")
+    if "cpp" in args.clients and args.writers != 1:
+        parser.error("C++ Lite supports one process-local connection; choose --writers 1")
     args.out.mkdir()
+    if "cpp" in args.clients:
+        cpp = ROOT / "interop/cpp-lite"
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-pthread", "-O2",
+                        "-I", str(cpp), "-I", str(cpp/"test_vendor"), str(cpp/"parrot_lite.cpp"),
+                        str(HERE/"client.cpp"), "-o", str(args.out/"ledger-cpp")], check=True)
     for pair in range(args.pairs):
-        modes = ("python", "typescript") if pair % 2 == 0 else ("typescript", "python")
+        modes = args.clients if pair % 2 == 0 else args.clients[::-1]
         for mode in modes:
             row = trial(args.out/f"{pair}-{mode}", mode, pair, cpus[:4], args.writers)
             print(f"{pair} {mode} {row['throughput_per_s']:.1f} ASK/s, p99 {row['p99_us']:.1f} us", flush=True)

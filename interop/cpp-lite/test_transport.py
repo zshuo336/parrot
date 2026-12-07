@@ -552,6 +552,9 @@ class TransportContracts(unittest.TestCase):
                     if mode == 'tls':
                         raise AssertionError('TLS request sent a plaintext HELLO')
                     self.assertEqual(hello[1], 1)
+                    if mode.startswith('codec-bin'):
+                        # The offer carries only BIN and TELL_COMPLETION.
+                        self.assertIn(tlv(4, struct.pack('<I', 1 | 256)), hello[28:])
                     sock.sendall(frame(ft, ack_payload() if handshake is None else handshake) + (payload if mode == 'coalesced' or mode.startswith('negotiated-coalesced-') else b''))
                     if mode.startswith('completion-'):
                         ask = receive(sock)
@@ -588,7 +591,11 @@ class TransportContracts(unittest.TestCase):
                         sock.sendall(frame(0x11, b'\x63', cid=struct.unpack_from('<Q', second, 4)[0]))
                         while sock.recv(4096): pass
                         return
-                    if mode == 'reject-handshake':
+                    if mode == 'codec-bin':
+                        msg = receive(sock)
+                        self.assertEqual(msg[1], 0x13)
+                        self.assertEqual(msg[24:], b'/ledger' + struct.pack('<I', 5) + b'bin:k')
+                    if mode in ('reject-handshake', 'codec-bin', 'codec-bin-refused'):
                         while sock.recv(4096): pass
                         return
                     if mode in ('disconnect', 'background-disconnect'):
@@ -839,6 +846,14 @@ class TransportContracts(unittest.TestCase):
 
     def test_unexpected_pre_handshake_frame_is_rejected(self):
         self.peer('reject-handshake',handshake=b'',ft=0x13)
+
+    def test_explicit_bin_negotiation(self):
+        chosen = tlv(9, b'pb')
+        for caps, selection, accept in [(1, b'bin', True), (3, b'bin', True), (1, None, True),
+                                        (2, b'bin', False), (3, b'pb', False)]:
+            with self.subTest(caps=caps, selection=selection):
+                acknowledgement = ack_payload(caps).replace(chosen, tlv(9, selection) if selection else b'')
+                self.peer('codec-bin' if accept else 'codec-bin-refused', handshake=acknowledgement)
 
     def test_malformed_ask_never_dispatches(self):
         for payload in [b'', b'\x01', struct.pack('<I',1), struct.pack('<I',0xffffffff),

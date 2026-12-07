@@ -243,6 +243,12 @@ class MutualTls(unittest.TestCase):
             large_kv(LIB, self.url, self.reader, lanes=1, seconds=1, report=True)
         self.assertEqual(completed, [0.0, 1.0])
 
+    def test_explicit_bin_uses_authenticated_peer(self):
+        credentials = os.fsencode(self.reader)
+        self.assertNotEqual(LIB.pl_connect_with_codec(self.url, b"reader.test", b"other.test", credentials, 1), 0)
+        self.assertEqual(LIB.pl_connect_with_codec(self.url, b"reader.test", b"server.test", credentials, 1), 0)
+        self.ask(37)
+
     def test_echo_permissions_and_replacement(self):
         self.assertEqual(self.connect(), 0)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -422,6 +428,7 @@ if __name__ == "__main__":
     LIB = c.CDLL(str(args.library.resolve(strict=True)))
     LIB.pl_connect.argtypes = [c.c_char_p] * 3
     LIB.pl_connect_mtls.argtypes = [c.c_char_p] * 4
+    LIB.pl_connect_with_codec.argtypes = [c.c_char_p] * 4 + [c.c_uint32]
     LIB.pl_ask.argtypes = [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t,
                            c.POINTER(c.c_void_p), c.POINTER(c.c_size_t), c.c_int]
     LIB.pl_free.argtypes = [c.c_void_p]

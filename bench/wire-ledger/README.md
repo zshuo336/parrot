@@ -1,6 +1,6 @@
 # Linux Wire ledger benchmark
 
-Python and TypeScript write to the same JVM test component through the public Wire gateway. Each trial starts a fresh JVM, deploys the singleton through its admin interface, warms up with 256 one-byte appends, then measures 2,048 appends over loopback TCP. Each pair uses the same generated input and alternates client order. An independent connection checks refusal of a zero byte and reads the entire history. A successful trial also requires a stop receipt, rejection of a subsequent lookup, gateway exit and port release.
+C++, Python and TypeScript write to the same JVM test component through the public Wire gateway. Each trial starts a fresh JVM, deploys the singleton through its admin interface, warms up with 256 one-byte appends, then measures 2,048 appends over loopback TCP. Each pair uses the same generated input and alternates client order. An independent connection checks refusal of a zero byte and reads the entire history. A successful trial also requires a stop receipt, rejection of a subsequent lookup, gateway exit and port release.
 
 On Linux with JDK 21, Maven, Node.js, npm, Python 3.11+, and util-linux taskset, run the following from the repository root.
 
@@ -9,7 +9,10 @@ On Linux with JDK 21, Maven, Node.js, npm, Python 3.11+, and util-linux taskset,
 make build-ts build-jvm
 python3 bench/wire-ledger/run.py /tmp/parrot-ledger-serial --pairs 6
 python3 bench/wire-ledger/run.py /tmp/parrot-ledger-four --pairs 6 --writers 4
+python3 bench/wire-ledger/run.py /tmp/parrot-ledger-cpp --pairs 6 --clients cpp typescript
 ```
+
+`--clients` selects two clients and defaults to Python and TypeScript. For C++, the runner compiles the driver and production Lite transport with a C++17 compiler (`CXX` or `c++`). The driver uses the public C ABI with `PL_CODEC_BIN`. Select one writer for this client, which owns one process-local connection.
 
 Choose a new output directory for each run. The first four logical CPUs in the launching process's affinity mask are used. The JVM runs on the first two, the client process on the next two. Use `taskset -c` on the runner to choose the CPUs. JVM dependencies come from the normal Maven classpath file. `PARROT_JVM_CP` can select other built artifacts and must include the version ledger test class.
 

@@ -73,6 +73,18 @@ int main(int argc, char **argv) {
   if (argc != 3) return 2;
   const std::string mode = argv[1];
   current_mode = mode;
+  if (mode == "codec-bin" || mode == "codec-bin-refused") {
+    const int rc = pl_connect_with_codec(argv[2], "cpp-contract", nullptr, nullptr, PL_CODEC_BIN);
+    if (mode == "codec-bin-refused")
+      return rc == -4 && pl_tell("/ledger", "bin:k", nullptr, 0) == -2 ? 0 : fail("codec disagreement", rc);
+    if (rc != 0) return fail("bin handshake", rc);
+    if (pl_connect_with_codec(argv[2], "cpp-contract", nullptr, nullptr, 3) != -1 ||
+        pl_connect_with_codec(argv[2], "cpp-contract", "peer", nullptr, PL_CODEC_BIN) != -1)
+      return fail("invalid codec or plaintext peer accepted");
+    const int written = pl_tell("/ledger", "bin:k", nullptr, 0);
+    pl_close();
+    return written == 0 ? 0 : fail("original bin connection lost", written);
+  }
   if (mode == "close-handshake") {
     int rc = 0;
     std::thread connecting([&] { rc = pl_connect(argv[2], "cpp-contract", nullptr); });

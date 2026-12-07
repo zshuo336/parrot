@@ -200,7 +200,7 @@ size_t payload_budget(const std::string &path, const std::string &key, size_t li
   return remaining - key.size();
 }
 
-bool handshake_ack(const parrot::lite::Frame &frame, uint32_t *peer_limit,
+bool handshake_ack(const parrot::lite::Frame &frame, uint32_t codec, uint32_t *peer_limit,
                    const std::string &expected_peer, uint8_t *role, uint32_t *peer_caps) {
   if (frame.ft != PL_FT_HANDSHAKE_ACK || frame.flags != 0 || !frame.path.empty()) return false;
   const auto &body = frame.payload;
@@ -235,7 +235,8 @@ bool handshake_ack(const parrot::lite::Frame &frame, uint32_t *peer_limit,
     }
     offset += length;
   }
-  if (!seen[1] || !seen[4] || !seen[5] || !seen[6] || limit < 28 || !(caps & 2) || chosen != "pb") return false;
+  if (!seen[1] || !seen[4] || !seen[5] || !seen[6] || limit < 28 ||
+      !(caps & codec) || chosen != (codec == PL_CODEC_BIN ? "bin" : "pb")) return false;
   *peer_limit = std::min(limit, uint32_t(PL_MAX_FRAME_LEN));
   *peer_caps = caps;
   return true;
@@ -294,11 +295,11 @@ void tlv_append(std::vector<uint8_t> *out, uint8_t tag, const uint8_t *v, size_t
 
 constexpr uint32_t LOCAL_MAX_FRAME_LEN = 1u << 20;
 
-// 握手 TLV（TS handshakeBody 同构：NODE_ID/CAPS=PB/MFL=1MiB/ROLE=0/HOP=8）
-std::vector<uint8_t> handshake_body(const std::string &node_id, bool ack) {
+std::vector<uint8_t> handshake_body(const std::string &node_id, uint32_t codec) {
   std::vector<uint8_t> out;
   tlv_append(&out, 1, reinterpret_cast<const uint8_t *>(node_id.data()), node_id.size());
-  const uint8_t caps[] = {0x02, uint8_t(TELL_COMPLETION >> 8), 0x00, 0x00};
+  uint8_t caps[4];
+  put_u32le(caps, codec | TELL_COMPLETION);
   tlv_append(&out, 4, caps, sizeof(caps));
   uint8_t mfl[4];
   for (unsigned i = 0; i < 4; ++i) mfl[i] = (LOCAL_MAX_FRAME_LEN >> (8 * i)) & 0xff;
@@ -307,10 +308,6 @@ std::vector<uint8_t> handshake_body(const std::string &node_id, bool ack) {
   tlv_append(&out, 6, role, sizeof(role));
   const uint8_t hop[] = {8};
   tlv_append(&out, 7, hop, sizeof(hop));
-  if (ack) {
-    static const char cc[] = "pb";
-    tlv_append(&out, 9, reinterpret_cast<const uint8_t *>(cc), 2);
-  }
   return out;
 }
 
@@ -767,7 +764,9 @@ const char *pl_backend_name(void) {
 #endif
 }
 
-static int connect_client(const char *url, const char *node_id, const char *tls_dir, const char *peer) try {
+int pl_connect_with_codec(const char *url, const char *node_id, const char *peer,
+                          const char *tls_dir, uint32_t codec) try {
+  if ((codec != PL_CODEC_BIN && codec != PL_CODEC_PB) || (peer && (!*peer || !tls_dir))) return -1;
   if (!url || !node_id || !*node_id || !pl::identity(node_id) || std::strlen(node_id) > 65535) return -1;
   if (tls_dir && !*tls_dir) return -1;
 #ifndef PL_WITH_MTLS
@@ -841,7 +840,7 @@ static int connect_client(const char *url, const char *node_id, const char *tls_
       c->fd = local;
     }
 #endif
-    const auto body = pl::handshake_body(node_id, false);
+    const auto body = pl::handshake_body(node_id, codec);
     const auto hello = pl::encode_frame(PL_FT_HANDSHAKE, pl::mix64(++pl::g_cid_seed), 0,
                                         "", "", body.data(), body.size());
     const int sent = pl::send_frame(c, hello, deadline);
@@ -857,7 +856,7 @@ static int connect_client(const char *url, const char *node_id, const char *tls_
       parrot::lite::Frame frame; int error = 0;
       if (c->decoder.next(&frame, &error)) {
         uint8_t role = 0;
-        if (!pl::handshake_ack(frame, &c->peer_max_frame_len, expected_peer, &role, &c->peer_caps)) return -4;
+        if (!pl::handshake_ack(frame, codec, &c->peer_max_frame_len, expected_peer, &role, &c->peer_caps)) return -4;
 #ifdef PL_WITH_MTLS
         if (c->tls && !pl_tls_permits_role(c->tls, role)) return -4;
 #endif
@@ -877,12 +876,12 @@ static int connect_client(const char *url, const char *node_id, const char *tls_
 catch (const std::exception &) { return -1; }
 
 int pl_connect(const char *url, const char *node_id, const char *tls_dir) {
-  return connect_client(url, node_id, tls_dir, nullptr);
+  return pl_connect_with_codec(url, node_id, nullptr, tls_dir, PL_CODEC_PB);
 }
 
 int pl_connect_mtls(const char *url, const char *node_id, const char *peer, const char *tls_dir) {
   if (!peer || !*peer || !tls_dir) return -1;
-  return connect_client(url, node_id, tls_dir, peer);
+  return pl_connect_with_codec(url, node_id, peer, tls_dir, PL_CODEC_PB);
 }
 
 int pl_register(const char *key, const char *path, const char *caps_json) try {

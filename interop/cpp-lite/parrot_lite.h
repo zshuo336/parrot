@@ -78,6 +78,13 @@ extern "C" {
 int pl_connect(const char *url, const char *node_id, const char *tls_dir);
 /// 以显式节点名验证证书和 Wire ACK，适用于地址和节点名不同的部署。
 int pl_connect_mtls(const char *url, const char *node_id, const char *peer, const char *tls_dir);
+/// Select exactly one Wire payload codec. The caller supplies encoded payload bytes.
+/// Both older connect functions select PL_CODEC_PB. For TLS, peer may be NULL
+/// to verify the URL host. A non-NULL peer requires a certificate directory.
+#define PL_CODEC_BIN 1u
+#define PL_CODEC_PB 2u
+int pl_connect_with_codec(const char *url, const char *node_id, const char *peer,
+                          const char *tls_dir, uint32_t codec);
 
 /// receptionist 注册（key/path 幂等；caps_json 当前未发送）。
 /// 本客户端不自动重连；显式 pl_connect 后调用方须重新注册。
