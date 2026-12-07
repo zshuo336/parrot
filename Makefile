@@ -335,9 +335,11 @@ endif
 
 # ---- 全模式：debug 全量 + release 阈值 + ignored 压测 + lint ---------------
 test-full: test-fast lint
+ifeq ($(strip $(filter-out parrot,$(CRATE))),)
 	@echo ""
 	@echo "==> release 当前阈值测试（A5 stretch 另行执行）"
 	@$(MAKE) --no-print-directory check-thread-perf
+endif
 	@echo ""
 	@echo "==> release 压测（包含 ignored 用例，A5 stretch 另行执行）"
 	$(CARGO) test --release $(CARGO_SCOPE) $(CARGO_FEAT) --lib --bins --tests -- --include-ignored --skip thread_exhaustion_ $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS)
@@ -694,4 +696,10 @@ check-a5-stretch: ## Original A5 target: >300000 registrations/s; failures are p
 
 .PHONY: check-m4-perf
 check-m4-perf: ## M4双向交替采样release门禁（跨线程echo，配对延迟中位比值<=1.15）
-	$(CARGO) test --locked --release -p parrot --test bench_m4_actix_parity -- --include-ignored --nocapture --test-threads=1
+	$(CARGO) test --locked --release -p parrot --test bench_m4_actix_parity -- \
+	  --include-ignored --test-threads=1 --format=pretty --color=never --show-output | \
+	  awk '{ print } /^(successes:|failures:|test result:)/ { finished=1 } \
+	    !finished && $$0 == "test m4_echo_semantics_in_every_profile ... ok" { semantic++ } \
+	    !finished && $$0 == "test m4_static_track_matches_pure_actix ... ok" { threshold++ } \
+	    /^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;/ { complete++ } \
+	    END { if (semantic != 1 || threshold != 1 || complete != 1) { print "M4 requires one passing semantic test and one passing performance gate" > "/dev/stderr"; exit 1 } }'

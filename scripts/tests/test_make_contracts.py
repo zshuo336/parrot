@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise actual Make recipes and failure propagation on the selected GNU Make.
 
 PARROT_MAKE selects another make executable; PARROT_MAKEFILE selects a frozen
@@ -397,6 +398,27 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.failed(result)
         self.assertTrue(any('--release' in e for e in events), events)
 
+    def test_m4_gate_requires_both_results_from_the_same_run(self):
+        semantic = 'test m4_echo_semantics_in_every_profile ... ok'
+        threshold = 'test m4_static_track_matches_pure_actix ... ok'
+        for rows, status, accepted in [
+            ([semantic, threshold], 0, True),
+            ([semantic], 0, False),
+            ([threshold], 0, False),
+            ([], 0, False),
+            ([semantic, threshold, threshold], 0, False),
+            ([semantic, 'successes:', threshold], 0, False),
+            ([semantic, threshold], 23, False),
+        ]:
+            with self.subTest(rows=rows, status=status):
+                summary = f'test result: ok. {len(rows)} passed; 0 failed; 0 ignored;'
+                output = '\n'.join([*rows, summary])
+                (self.bin / 'cargo').write_text(
+                    '#!/bin/sh\n' + 'printf "%s\\n" ' + shlex.quote(output) + f'\nexit {status}\n'
+                )
+                result, _ = self.run_make('check-m4-perf')
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
     def test_full_stress_preserves_requested_crate_and_feature_scope(self):
         self.performance_failure('no-performance-failure')
         result, events = self.run_make('test-full', 'CRATE=parrot', 'FEATURE=parrot_envelope_legacy')
@@ -408,6 +430,17 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.assertEqual(args[args.index('-p') + 1], 'parrot')
         self.assertIn('--features', args)
         self.assertEqual(args[args.index('--features') + 1], 'parrot_envelope_legacy')
+
+    def test_full_for_another_crate_runs_its_own_release_tests(self):
+        self.performance_failure('no-performance-failure')
+        result, events = self.run_make('test-full', 'CRATE=parrot-api')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        release = [shlex.split(line[len('cargo:'):]) for line in events
+                   if line.startswith('cargo:test ') and '--release' in line]
+        self.assertTrue(release, events)
+        self.assertTrue(any('--tests' in args for args in release), events)
+        for args in release:
+            self.assertEqual(args[args.index('-p') + 1], 'parrot-api')
 
     def test_named_a5_gates_reject_an_empty_test_selection(self):
         for target in ['check-a5-perf', 'check-a5-stretch', 'check-thread-perf']:
