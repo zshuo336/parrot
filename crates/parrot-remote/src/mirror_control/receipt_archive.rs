@@ -92,13 +92,19 @@ pub(super) fn sync(dir: &Path) -> Result<(), String> {
         .and_then(|f| f.sync_all())
         .map_err(error)
 }
-pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or("missing mirror archive parent")?;
+fn synced_temp_file(parent: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
     file.write_all(bytes)
         .and_then(|_| file.as_file().sync_all())
         .map_err(error)?;
-    file.persist(path).map_err(error)?;
+    Ok(file)
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("missing mirror archive parent")?;
+    synced_temp_file(parent, bytes)?
+        .persist(path)
+        .map_err(error)?;
     sync(parent)
 }
 
@@ -129,10 +135,100 @@ pub(super) fn install(
             .ok_or("mirror archive height exhausted")?,
         sha256: Sha256::digest(bytes).into(),
     };
-    fs::rename(staged.path(), h.directory(root)).map_err(error)?;
+    let pointer = synced_temp_file(root, &serde_json::to_vec(&h).map_err(error)?)?;
+    let generation = h.directory(root);
+    fs::rename(staged.path(), &generation).map_err(error)?;
+    let switch = || -> Result<(), String> {
+        sync(root)?;
+        checked_bytes(root, &h)?;
+        before_switch()?;
+        pointer.persist(root.join(POINTER)).map_err(error)?;
+        Ok(())
+    };
+    if let Err(cause) = switch() {
+        // The old pointer is still authoritative. Only discard this attempt.
+        fs::remove_dir_all(&generation)
+            .map_err(|e| format!("{cause}; removing {}: {e}", generation.display()))?;
+        sync(root).map_err(|e| format!("{cause}; syncing archive cleanup: {e}"))?;
+        return Err(cause);
+    }
+    // Once the pointer rename succeeds, recovery can select the new directory
+    // even if a later sync or required-marker write reports an error.
     sync(root)?;
-    checked_bytes(root, &h)?;
-    before_switch()?;
-    publish(&root.join(POINTER), &serde_json::to_vec(&h).map_err(error)?)?;
     publish(&root.join(REQUIRED), b"mirror-path-archive-v1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(root: &Path) -> tempfile::TempDir {
+        let staged = tempfile::tempdir_in(root).unwrap();
+        fs::write(staged.path().join("seg-00000001.log"), b"pending").unwrap();
+        staged
+    }
+
+    fn generations(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("generation-")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rejected_switch_keeps_only_the_active_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        install(root, stage(root), None, b"first", || Ok(())).unwrap();
+        let first = head(root).unwrap().unwrap();
+        for _ in 0..2 {
+            let error = install(root, stage(root), Some(&first), b"second", || {
+                Err("stop".into())
+            });
+            assert_eq!(error.unwrap_err(), "stop");
+            assert_eq!(
+                checked_bytes(root, &head(root).unwrap().unwrap()).unwrap(),
+                b"first"
+            );
+            assert_eq!(generations(root), [first.directory(root)]);
+        }
+        install(root, stage(root), Some(&first), b"second", || Ok(())).unwrap();
+        assert_eq!(generations(root).len(), 2);
+        assert_eq!(
+            checked_bytes(root, &head(root).unwrap().unwrap()).unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn pointer_rename_failure_removes_the_unpublished_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join(POINTER)).unwrap();
+        assert!(install(root, stage(root), None, b"first", || Ok(())).is_err());
+        assert!(generations(root).is_empty());
+        fs::remove_dir(root.join(POINTER)).unwrap();
+        install(root, stage(root), None, b"first", || Ok(())).unwrap();
+        assert_eq!(generations(root).len(), 1);
+    }
+
+    #[test]
+    fn failure_after_pointer_publication_keeps_the_selected_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join(REQUIRED)).unwrap();
+        assert!(install(root, stage(root), None, b"first", || Ok(())).is_err());
+        let committed = head(root).unwrap().unwrap();
+        assert_eq!(checked_bytes(root, &committed).unwrap(), b"first");
+        assert_eq!(
+            fs::read(active(root).unwrap().join("seg-00000001.log")).unwrap(),
+            b"pending"
+        );
+    }
 }
