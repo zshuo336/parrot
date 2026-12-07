@@ -388,10 +388,13 @@ pub(crate) async fn dispatch_stage<T, F: Future<Output = ActorResult<T>> + Unpin
         // caller returns the value to this generation; retire it explicitly.
         // The sender may itself own the last channel reference after a racing
         // receiver cancellation, so its Drop needs an independent boundary too.
-        let sent = reply.try_send(reply_value);
+        let (sent, wakes) = reply.try_send_deferred(reply_value);
+        // A registered caller can panic from wake after publication. Retain
+        // that failure and continue retiring the sender and any unsent value.
+        let notified = dispose(wakes, &mut cleanup);
         let sender_disposed = dispose(reply, &mut cleanup);
         let value_disposed = dispose(sent, &mut cleanup);
-        sender_disposed.and(value_disposed)
+        notified.and(sender_disposed).and(value_disposed)
     } else {
         // TELL still constructs the handler's result. The runtime owns that
         // discarded value, including its physical cleanup failure.
