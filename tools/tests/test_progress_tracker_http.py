@@ -110,7 +110,7 @@ class LiveDocumentsTest(unittest.TestCase):
             }), encoding='utf-8')
             (root / 'docs/progress/current.json').write_text(json.dumps({
                 'schema_version': 1, 'updated': '2026-11-21', 'scope_change': 'HTTP test',
-                'headline': 'HTTP test', 'current_task_id': 'T00-01', 'current_detail': 'HTTP test',
+                'headline': '当前任务标题', 'current_task_id': 'T00-01', 'current_detail': '当前任务详情',
                 'boundary': 'HTTP only', 'queue': ['T00-01'], 'delivery_groups': [], 'batches': [], 'limits': [],
             }), encoding='utf-8')
             (root / 'docs/late.md').write_text('first document', encoding='utf-8')
@@ -120,6 +120,17 @@ class LiveDocumentsTest(unittest.TestCase):
                 thread.start()
                 url = 'http://127.0.0.1:' + str(server.server_port) + '/documents/late'
                 try:
+                    status_url = f'http://127.0.0.1:{server.server_port}/api/status'
+                    with urlopen(status_url, timeout=5) as response:
+                        status = json.load(response)
+                    self.assertEqual((status['current_title'], status['current_text']),
+                                     ('当前任务标题', '当前任务详情'))
+                    (root / 'docs/TASKS.md').write_text('## 当前：手工标题\n手工详情\n## 任务\n' + task,
+                                                      encoding='utf-8')
+                    with urlopen(status_url, timeout=5) as response:
+                        status = json.load(response)
+                    self.assertEqual((status['current_title'], status['current_text']),
+                                     ('手工标题', '手工详情'))
                     self.assert_not_found(url)
                     config['documents']['late'] = {'name': 'late', 'repository': 'main', 'path': 'docs/late.md'}
                     save_config()

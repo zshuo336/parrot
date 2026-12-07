@@ -274,8 +274,8 @@ def load_state(root):
                 effort_is_uncalibrated=True, completed_scope_receipts=len(receipts), optional_enhancements=len(optional),
                 scope_revision=scope["revision"], removed_tasks=removed, generated_at=now, notes=notes,
                 source_updated_at=datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).isoformat(),
-                current_title=current[1].strip() if current else "以总任务清单为准",
-                current_text=current[2].strip() if current else "", warnings=warnings,
+                current_title=current[1].strip() if current else notes["headline"],
+                current_text=current[2].strip() if current else notes["current_detail"], warnings=warnings,
                 documents=[dict(id=key, name=config["documents"][key]["name"], available=path.is_file()) for key, path in documents.items()])
 
 
