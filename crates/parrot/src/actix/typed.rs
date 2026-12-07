@@ -129,9 +129,10 @@ async fn run_actor<A: ParrotTypedDispatch>(
         }
         control.finish_initialization();
         let mut budget = ready_budget::ReadyBudget::default();
+        let mut interrupts = std::pin::pin!(control.typed_interrupts());
         loop {
             let envelope = match budget
-                .wait(control.wait_typed_stage(receiver.recv_async(), &runtime))
+                .wait(control.wait_typed_stage_with(receiver.recv_async(), &runtime, interrupts.as_mut()))
                 .await
             {
                 Step::Stopped => break,
@@ -150,7 +151,7 @@ async fn run_actor<A: ParrotTypedDispatch>(
             };
             control.channel.notify_capacity();
             match budget
-                .wait(control.wait_typed_stage(
+                .wait(control.wait_typed_stage_with(
                     crate::typed_supervision::dispatch(
                         actor,
                         envelope,
@@ -164,6 +165,7 @@ async fn run_actor<A: ParrotTypedDispatch>(
                         ).with_timeout(control.message_timeout),
                     ),
                     &runtime,
+                    interrupts.as_mut(),
                 ))
                 .await
             {

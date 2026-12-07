@@ -217,9 +217,10 @@ async fn run_actor<A: LocalTypedDispatch>(
         drop(initialization_context);
         let mut reductions = 0;
         let mut prefer_stream = true;
+        let mut interrupts = std::pin::pin!(control.typed_interrupts());
         loop {
             let work = match control
-                .wait_typed_stage(
+                .wait_typed_stage_with(
                     async {
                         if inputs.local_streams.is_empty() {
                             LocalWork::Message(receiver.recv_async().await)
@@ -253,6 +254,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                         }
                     },
                     &runtime,
+                    interrupts.as_mut(),
                 )
                 .await
             {
@@ -270,7 +272,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                 Step::Ready(work) => work,
             };
             if let LocalWork::Stream(Some(event)) = work {
-                match control.wait_typed_stage(
+                match control.wait_typed_stage_with(
                     dispatch_local_event(
                         actor,
                         &mut inputs.local_streams,
@@ -281,6 +283,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                         control.message_timeout,
                     ),
                     &runtime,
+                    interrupts.as_mut(),
                 ).await {
                     Step::Stopped => break,
                     Step::Escalated(error) => {
@@ -306,7 +309,7 @@ async fn run_actor<A: LocalTypedDispatch>(
             };
             control.channel.notify_capacity();
             match control
-                .wait_typed_stage(
+                .wait_typed_stage_with(
                     dispatch(
                         actor,
                         envelope,
@@ -320,6 +323,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                         ).with_timeout(control.message_timeout),
                     ),
                     &runtime,
+                    interrupts.as_mut(),
                 )
                 .await
             {

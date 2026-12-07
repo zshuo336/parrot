@@ -385,8 +385,9 @@ pub(super) async fn run<A: ParrotTypedDispatch>(
             control.finish_initialization();
             inputs.factory.as_ref().expect("repeatable source").release_creation();
             drop(initialization_context);
+            let mut interrupts = std::pin::pin!(control.typed_interrupts());
             loop {
-                let message=match budget.wait(control.wait_typed_stage(inputs.receiver.as_ref().expect("typed mailbox").recv_async(), &runtime)).await {
+                let message=match budget.wait(control.wait_typed_stage_with(inputs.receiver.as_ref().expect("typed mailbox").recv_async(), &runtime, interrupts.as_mut())).await {
                     Step::Stopped=>break 'generation,
                     Step::Recovery(group)=>{if rebuild_group(&mut inputs,group,&runtime).await? {continue 'generation;} return Ok(());},
                     Step::Escalated(error)=>{let deadline=control.cleanup_deadline().unwrap_or_else(||tokio::time::Instant::now()+control.timeout);match restart(&mut inputs,error.clone(),deadline,&runtime).await? { Restart::Ready=>continue 'generation, Restart::Stopped=>return Ok(()), Restart::Declined=>return Err(crate::supervision_policy::reply_error(error)), }},
@@ -394,7 +395,7 @@ pub(super) async fn run<A: ParrotTypedDispatch>(
                     Step::Ready(Err(_))=>break 'generation,
                 };
                 control.channel.notify_capacity();
-                let dispatched=match budget.wait(control.wait_typed_stage(crate::typed_supervision::dispatch(inputs.actor.as_mut().expect("live actor"),message,&control.lifetime,&runtime,control.timeout,Some(&context), crate::typed_supervision::DispatchCleanup::new(&mut inputs.cleanup_error, &mut inputs.dispatch_cancel_failed).with_timeout(control.message_timeout)), &runtime)).await {
+                let dispatched=match budget.wait(control.wait_typed_stage_with(crate::typed_supervision::dispatch(inputs.actor.as_mut().expect("live actor"),message,&control.lifetime,&runtime,control.timeout,Some(&context), crate::typed_supervision::DispatchCleanup::new(&mut inputs.cleanup_error, &mut inputs.dispatch_cancel_failed).with_timeout(control.message_timeout)), &runtime, interrupts.as_mut())).await {
                     Step::Stopped=>break 'generation,
                     Step::Recovery(group)=>{if rebuild_group(&mut inputs,group,&runtime).await? {continue 'generation;} return Ok(());},
                     Step::Escalated(error)=>Err(error),
