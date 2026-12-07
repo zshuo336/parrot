@@ -569,6 +569,7 @@ async fn rc8_remote_overload_closes_only_its_connection() {
         .remote_ref("parrot://overload-target/user/slow")
         .unwrap();
     let link = clients[0].links_snapshot().await[0].1.clone();
+    let healthy_link = clients[1].links_snapshot().await[0].1.clone();
     // Occupy the actor and its one mailbox slot locally. The first confirmed
     // remote delivery now holds the target's one reorder permit until release.
     local.deliver(Box::new(RPing(0))).await.unwrap();
@@ -596,30 +597,43 @@ async fn rc8_remote_overload_closes_only_its_connection() {
         "a correlated refusal must preserve the link"
     );
 
-    // The ordinary direct TELL completes on local publication. Observe its
-    // remote disposition on this exact link, then check the public reference.
+    // An ordinary TELL completes on local publication. Its overload signal
+    // belongs to this physical writer. Actor references resolve a route per call.
     slow.deliver(Box::new(RPing(4))).await.unwrap();
-    let closed = tokio::time::timeout(Duration::from_secs(3), link.closed()).await;
-    let following =
-        tokio::time::timeout(Duration::from_secs(3), slow.deliver(Box::new(RPing(5)))).await;
+    let wait = Duration::from_secs(3);
+    tokio::time::timeout(wait, link.closed())
+        .await
+        .expect("overloaded connection remained open");
+    let refused = tokio::time::timeout(wait, link.send(parrot_remote::frame::Frame::heartbeat()))
+        .await
+        .expect("closed writer stalled");
+    assert!(refused.is_err(), "closed writer accepted a frame");
     let echo = clients[1]
         .remote_ref("parrot://overload-target/user/echo")
         .unwrap();
-    let healthy =
-        tokio::time::timeout(Duration::from_secs(2), echo.send(Box::new(RPing(42)))).await;
+    let reply = echo
+        .send_with_timeout(Box::new(RPing(42)), Some(wait))
+        .await
+        .unwrap();
+    assert_eq!(reply.downcast_ref::<RPong>().unwrap().0, 42);
+    assert!(
+        !healthy_link.is_closed(),
+        "overload retired the other client's writer"
+    );
+
     release.add_permits(1);
+    // Install a replacement explicitly so recovery is independent of gossip timing.
+    clients[0].connect_mem_pair(&rb).await.unwrap();
+    let reply = slow
+        .send_with_timeout(Box::new(RPing(5)), Some(wait))
+        .await
+        .unwrap();
+    assert_eq!(reply.downcast_ref::<RPong>().unwrap().0, 5);
     for client in clients {
         client.shutdown().await.unwrap();
     }
     rb.shutdown().await.unwrap();
     ts_b.shutdown_internal().await.unwrap();
-    assert!(closed.is_ok(), "overloaded connection remained open");
-    assert!(
-        matches!(following, Ok(Err(_))),
-        "delivery after closure: {following:?}"
-    );
-    let reply = healthy.expect("healthy connection stalled").unwrap();
-    assert_eq!(reply.downcast_ref::<RPong>().unwrap().0, 42);
 }
 
 // ===========================================================================
