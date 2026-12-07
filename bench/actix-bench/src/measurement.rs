@@ -60,19 +60,19 @@ impl BenchResult {
     }
     fn throughput_text(&self) -> String {
         self.msg_per_sec()
-            .map(|value| format!("{value:.2}"))
+            .map(|value| value.to_string())
             .unwrap_or_else(|| "n/a".into())
     }
     fn latency_text(&self, micros: u128) -> String {
         if self.latencies.count == 0 {
             "n/a".into()
         } else {
-            format!("{:.2}", micros as f64 / 1000.0)
+            format!("{:.3}", micros as f64 / 1000.0)
         }
     }
     pub fn print(&self) {
         println!(
-            "[{}] {} | msgs={} | wall={:.3}s | tput={}/s | samples={} | lat(ms) p50={} p90={} p99={} max={} | mean(ms)={} | correct={}",
+            "[{}] {} | msgs={} | wall={}s | tput={}/s | samples={} | lat(ms) p50={} p90={} p99={} max={} | mean(ms)={} | correct={}",
             self.engine,
             self.name,
             self.total_messages,
@@ -83,7 +83,7 @@ impl BenchResult {
             self.latency_text(self.latencies.p90_us),
             self.latency_text(self.latencies.p99_us),
             self.latency_text(self.latencies.max_us),
-            if self.latencies.count == 0 { "n/a".into() } else { format!("{:.2}", self.latencies.mean_us / 1000.0) },
+            if self.latencies.count == 0 { "n/a".into() } else { (self.latencies.mean_us / 1000.0).to_string() },
             self.correctness
         );
         if !self.note.is_empty() {
@@ -138,7 +138,7 @@ impl Report {
         rows.sort_by(|a, b| (&a.name, a.engine).cmp(&(&b.name, b.engine)));
         for r in rows {
             out.push_str(&format!(
-                "| {} | {} | {} | {:.3} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 r.name,
                 r.engine,
                 r.total_messages,

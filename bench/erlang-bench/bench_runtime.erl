@@ -3,7 +3,7 @@
 -export([scope/1, actor/0, retire/1, work/1, join/2, parallel/2,
          ask/3, begin_ask/2, await/2, gate/2, release/2, check_state/3,
          burn_cpu/2, now_us/0, deadline/1, remaining/1, expect/2,
-         lat_stats/1, window/3, row/6, start_probes/3, stop_probes/2]).
+         lat_stats/1, window/3, row/6, format_row/6, start_probes/3, stop_probes/2]).
 -define(MASK, 16#ffffffffffffffff).
 
 scope(F) ->
@@ -129,7 +129,7 @@ remaining(D) -> max(0, D - erlang:monotonic_time(millisecond)).
 expect(V, V) -> ok;
 expect(Actual, Expected) -> error({unexpected_result, Actual, Expected}).
 
-lat_stats([]) -> #{n => 0, p50 => 0, p90 => 0, p99 => 0, max => 0, mean => 0.0};
+lat_stats([]) -> #{n => 0, p50 => undefined, p90 => undefined, p99 => undefined, max => undefined, mean => undefined};
 lat_stats(Samples) ->
     true = lists:all(fun(V) -> is_integer(V) andalso V >= 0 end, Samples),
     Sorted = lists:sort(Samples), N = length(Sorted),
@@ -140,13 +140,18 @@ window(Samples, Start, End) ->
     true = Start =< End,
     [E-S || {S,E} <- Samples, S < End, E > Start, E > S].
 row(Name, Messages, Seconds, Samples, Correct, Note) ->
+    io:put_chars(format_row(Name, Messages, Seconds, Samples, Correct, Note)).
+format_row(Name, Messages, Seconds, Samples, Correct, Note) ->
     case Correct of true -> ok; _ -> error({benchmark_failed, Name}) end,
     true = is_integer(Messages) andalso Messages >= 0,
     true = is_number(Seconds) andalso Seconds >= 0,
     Stats = lat_stats(Samples),
-    Tput = case Seconds > 0 of true -> Messages / Seconds; false -> 0.0 end,
-    io:format("[erlang] ~s | msgs=~b | wall=~.6fs | tput=~.1f/s | stats_us=~w | correct=true~n  note: ~s~n",
-              [Name, Messages, Seconds * 1.0, Tput, Stats, Note]), ok.
+    Tput = case Seconds > 0 of
+        true -> io_lib:format("~.6g/s", [Messages / Seconds]);
+        false -> "n/a"
+    end,
+    io_lib:format("[erlang] ~s | msgs=~b | wall=~.6fs | tput=~s | stats_us=~w | correct=true~n  note: ~s~n",
+              [Name, Messages, Seconds * 1.0, Tput, Stats, Note]).
 
 start_probes(Actor, Job, Expected) ->
     Parent = self(), Token = make_ref(),

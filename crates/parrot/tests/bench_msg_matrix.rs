@@ -250,7 +250,7 @@ fn timing_line(name: &str, count: u64, elapsed: Duration, details: &str) -> Stri
     let throughput = count as f64 / elapsed.as_secs_f64();
     assert!(throughput.is_finite());
     format!(
-        "[matrix] {name} | msgs={count} | wall={:.6}s | tput={throughput:.0}/s | {details}",
+        "[matrix] {name} | msgs={count} | wall={}s | tput={throughput}/s | {details}",
         elapsed.as_secs_f64()
     )
 }
@@ -829,6 +829,13 @@ async fn failed_measurement_waits_for_other_participants() {
 #[test]
 fn timing_rejects_zero_duration() {
     assert!(std::panic::catch_unwind(|| timing_line("invalid", 1, Duration::ZERO, "")).is_err());
+}
+#[test]
+fn timing_preserves_positive_rate_and_submicrosecond_duration() {
+    let slow = timing_line("slow", 1, Duration::from_secs(4000), "");
+    assert!(slow.contains("tput=0.00025/s"), "{slow}");
+    let fast = timing_line("fast", 1, Duration::from_nanos(1), "");
+    assert!(fast.contains("wall=0.000000001s"), "{fast}");
 }
 #[test]
 fn allocation_output_has_no_fake_throughput() {

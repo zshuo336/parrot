@@ -78,6 +78,17 @@ public final class BenchContracts {
             reject(() -> AkkaBench.row("bad", 1, w, List.of(), true, ""));
         });
     check(
+        "slow-rate-and-missing-latency",
+        () -> {
+          var empty = new AkkaBench.Row("slow", 1, 4000, AkkaBench.Lat.of(List.of()), "");
+          String line = empty.line();
+          String rate = line.split("tput=")[1].split("/s")[0];
+          BenchRuntime.require(Double.parseDouble(rate) == 0.00025, line);
+          BenchRuntime.require(line.contains("samples=0 | p99=n/a"), line);
+          var zero = new AkkaBench.Row("zero", 1, 1, AkkaBench.Lat.of(List.of(0L)), "");
+          BenchRuntime.require(zero.line().contains("samples=1 | p99=0.000ms"), zero.line());
+        });
+    check(
         "nearest-rank",
         () -> {
           AkkaBench.Lat lat = AkkaBench.Lat.of(List.of(10L, 20L));

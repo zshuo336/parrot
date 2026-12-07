@@ -21,7 +21,7 @@ def equal(got, expected):
 
 def lat_stats(samples):
     if not samples:
-        return dict(n=0, p50=0, p90=0, p99=0, max=0)
+        return dict(n=0, p50=None, p90=None, p99=None, max=None)
     s = sorted(samples)
     rt.require(all(math.isfinite(x) and x >= 0 for x in s), "invalid latency")
     n = len(s)
@@ -38,9 +38,10 @@ def row(name, messages, wall, samples, correct, note=""):
     rt.require(correct is True, f"incorrect benchmark row: {name}")
     rt.require(messages > 0 and math.isfinite(wall) and wall > 0, "invalid measurement")
     lat = lat_stats(samples)
+    p99 = "n/a" if lat["n"] == 0 else f'{lat["p99"]/1000:.6g}ms'
     print(
-        f"[ray] {name} | msgs={messages} | wall={wall:.6f}s | tput={messages/wall:.3f}/s | "
-        f'p99={lat["p99"]/1000:.3f}ms | correct=true | {note}',
+        f"[ray] {name} | msgs={messages} | wall={wall:.6g}s | tput={messages/wall:.6g}/s | "
+        f'samples={lat["n"]} | p99={p99} | correct=true | {note}',
         flush=True,
     )
     return dict(name=name, messages=messages, seconds=wall, latency_us=lat, note=note)

@@ -179,6 +179,21 @@ mod tests {
         report.verify().unwrap();
     }
     #[test]
+    fn printed_rates_and_measured_microseconds_survive_rounding() {
+        let mut measured = row(true);
+        measured.total_messages = 1;
+        measured.elapsed = Duration::from_secs(4000);
+        measured.latencies = latency_stats(vec![1]);
+        let report = Report::new();
+        report.push(measured);
+        let markdown = report.dump_markdown();
+        assert!(
+            markdown.contains("| 0.00025 | 0.001 | 0.001 | 0.001 | 0.001 | 1 |"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn percentiles_use_only_actual_samples_and_keep_tails() {
         let mut v = vec![1; 98];
         v.extend([500, 1000]);

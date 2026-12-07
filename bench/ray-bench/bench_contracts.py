@@ -1,6 +1,8 @@
 """Actual Ray failure/ordering/lifetime contracts, never assert-dependent."""
 
 import concurrent.futures as cf
+from contextlib import redirect_stdout
+from io import StringIO
 from dataclasses import replace
 import threading
 import time
@@ -62,6 +64,22 @@ def run_contracts(benchmark):
             expect_error(RuntimeError, lambda: row("bad", 1, value, [], True))
 
     check("invalid-wall-rejected", walls)
+
+    def report_values():
+        output = StringIO()
+        with redirect_stdout(output):
+            empty = row("slow", 1, 4000, [], True)
+            zero = row("zero", 1, 1, [0], True)
+            row("one-nanosecond", 1, 1, [0.001], True)
+        slow_line, zero_line, tiny_line = output.getvalue().splitlines()
+        equal(float(slow_line.split("tput=")[1].split("/s")[0]), 0.00025)
+        rt.require("samples=0 | p99=n/a" in slow_line, slow_line)
+        equal(empty["latency_us"]["p99"], None)
+        rt.require("samples=1 | p99=0ms" in zero_line, zero_line)
+        equal(zero["latency_us"]["p99"], 0)
+        equal(float(tiny_line.split("p99=")[1].split("ms")[0]), 0.000001)
+
+    check("slow-rate-and-missing-latency", report_values)
 
     def ranks():
         s = lat_stats([20, 10])
