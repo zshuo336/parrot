@@ -40,8 +40,11 @@ try {
 } finally {
   for (const client of clients) client.close();
 }
+const status = await readFile('/proc/self/status', 'utf8');
+const peak = /^VmHWM:\s+(\d+) kB$/m.exec(status);
+if (!peak) throw new Error('missing Linux VmHWM for ledger client');
 console.log(JSON.stringify({
   elapsed_ns: elapsed, windows_ns: windows,
   samples_ns: windows.flatMap(lane => lane.map(([begin, end]) => end - begin)),
-  client_peak_kib: process.resourceUsage().maxRSS,
+  client_peak_kib: Number(peak[1]),
 }));

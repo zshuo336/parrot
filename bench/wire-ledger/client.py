@@ -2,7 +2,7 @@
 """Persistent Python Wire sessions for the JVM ledger benchmark."""
 import asyncio
 import json
-import resource
+import re
 import sys
 import time
 from contextlib import AsyncExitStack
@@ -49,7 +49,7 @@ async def measure(port, inputs, warmup, writers):
         elapsed = time.perf_counter_ns() - start
     return dict(elapsed_ns=elapsed, windows_ns=windows,
                 samples_ns=[end - begin for lane in windows for begin, end in lane],
-                client_peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+                client_peak_kib=int(re.search(r"^VmHWM:\s+(\d+) kB$", Path("/proc/self/status").read_text(), re.M)[1]))
 
 
 if __name__ == "__main__":

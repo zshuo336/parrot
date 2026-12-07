@@ -3,12 +3,12 @@
 #include <nlohmann/json.hpp>
 #include <array>
 #include <charconv>
+#include <cstdio>
 #include <chrono>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <string>
-#include <sys/resource.h>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
@@ -58,9 +58,12 @@ int main(int argc, char **argv) {
   }
   const auto elapsed = std::chrono::duration_cast<Ns>(Clock::now() - start).count();
   pl_close();
-  struct rusage usage{};
-  if (getrusage(RUSAGE_SELF, &usage) != 0) return 1;
-  nlohmann::json result = {{"elapsed_ns", elapsed}, {"client_peak_kib", usage.ru_maxrss},
+  std::ifstream status("/proc/self/status");
+  long peak_kib = 0;
+  for (std::string line; std::getline(status, line);)
+    if (std::sscanf(line.c_str(), "VmHWM: %ld kB", &peak_kib) == 1) break;
+  if (peak_kib <= 0) return 1;
+  nlohmann::json result = {{"elapsed_ns", elapsed}, {"client_peak_kib", peak_kib},
                            {"windows_ns", nlohmann::json::array({windows})}, {"samples_ns", samples}};
   std::cout << result.dump() << '\n';
 }
