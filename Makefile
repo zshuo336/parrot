@@ -691,15 +691,18 @@ check-ray-bench: ## Ray 结果/生命周期/双集群隔离契约及20个小规�
 .PHONY: check-thread-perf check-a5-perf check-a5-stretch
 check-thread-perf: ## Thread acceptance thresholds; original A5 stretch is explicit
 	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { a++ } $$0 == "a1_dedicated_thread_isolation: test" { b++ } END { if (a != 1 || b != 1) { print "ERROR: expected exactly one current A5 and one A1 isolation test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --nocapture
+	$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py a1_dedicated_thread_isolation a5_herd_spawn_throughput_thread
 
 check-a5-perf: ## Current A5 reference-host gate: >50000 registrations/s
 	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --nocapture
+	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact a5_herd_spawn_throughput_thread
 
 check-a5-stretch: ## Original A5 target: >300000 registrations/s; failures are preserved
 	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread_stretch: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread_stretch test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --nocapture
+	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact a5_herd_spawn_throughput_thread_stretch
 
 .PHONY: check-m4-perf
 check-m4-perf: ## M4双向交替采样release门禁（跨线程echo，配对延迟中位比值<=1.15）

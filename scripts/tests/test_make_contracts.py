@@ -419,10 +419,10 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
                 result, _ = self.run_make('check-m4-perf')
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
 
-    def test_interop_delivery_requires_actual_parent_results(self):
+    def prepare_cargo_fixture(self, *additional_scripts):
         scripts = self.directory / 'scripts'
         scripts.mkdir()
-        for source in ('require_libtest_cases.py', 'run_durable_interop.sh'):
+        for source in ('require_libtest_cases.py', *additional_scripts):
             shutil.copyfile(ROOT / 'scripts' / source, scripts / source)
         for name, program in [('python3', sys.executable), ('cargo', shutil.which('cargo'))]:
             self.assertIsNotNone(program)
@@ -434,6 +434,10 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         )
         tests = self.directory / 'tests'
         tests.mkdir()
+        return tests
+
+    def test_interop_delivery_requires_actual_parent_results(self):
+        tests = self.prepare_cargo_fixture('run_durable_interop.sh')
         sender = tests / 'test_lite_interop.rs'
         sender.write_text('#[test] fn unrelated() {}')
         outbox = tests / 'test_cpp_outbox.rs'
@@ -509,6 +513,37 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.assertTrue(any('--tests' in args for args in release), events)
         for args in release:
             self.assertEqual(args[args.index('-p') + 1], 'parrot-api')
+
+    def test_thread_gates_require_execution_after_successful_discovery(self):
+        tests = self.prepare_cargo_fixture()
+        a1 = 'a1_dedicated_thread_isolation'
+        a5 = 'a5_herd_spawn_throughput_thread'
+        stretch = a5 + '_stretch'
+        (tests / 'test_thread_advantages.rs').write_text(
+            '#[test] fn ordinary_case() {}\n' +
+            ''.join(f'#[test] #[ignore] fn {case}() {{}}\n' for case in (a1, a5, stretch))
+        )
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        # A real libtest lists all names. The target runner can filter execution
+        # independently, producing a genuine success summary with missing cases.
+        runner = self.bin / 'filter-runner'
+        runner.write_text('#!/bin/sh\nfor arg in "$@"; do\n'
+                          '    if [ "$arg" = --list ]; then exec "$@"; fi\ndone\n'
+                          'exec "$@" --skip "$PARROT_TEST_SKIP"\n')
+        runner.chmod(0o755)
+        version = subprocess.check_output(['rustc', '-vV'], text=True, cwd=self.directory)
+        host = next(line.split()[1] for line in version.splitlines() if line.startswith('host:'))
+        self.environment['CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER'] = str(runner)
+        for target, cases in [('check-thread-perf', (a1, a5)), ('check-a5-perf', (a5,)),
+                              ('check-a5-stretch', (stretch,))]:
+            for skipped in ('absent_case', *cases):
+                with self.subTest(target=target, skipped=skipped):
+                    self.environment['PARROT_TEST_SKIP'] = skipped
+                    result, _ = self.run_make(target)
+                    self.assertIn('test result: ok.', result.stdout)
+                    self.assertEqual(result.returncode == 0, skipped == 'absent_case',
+                                     result.stdout + result.stderr)
 
     def test_named_a5_gates_reject_an_empty_test_selection(self):
         for target in ['check-a5-perf', 'check-a5-stretch', 'check-thread-perf']:
