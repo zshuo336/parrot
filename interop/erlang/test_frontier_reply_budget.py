@@ -120,6 +120,21 @@ class GatewayBudget:
         return [(i if self.app == 'crawler-lab' else None, u, d) for i, u, d in entries]
 
 class FrontierBudget(GatewayBudget):
+    def test_codec_error_preserves_pending_work_and_retry(self):
+        first, second = (71, b'https://frontier.test/a', 1), (72, b'https://frontier.test/b', 1)
+        self.push([first])
+        for body, diagnostic in ((b'', b'malformed_frontier_push'),
+                                 (self.encode([second]) + b'!', b'malformed_frontier_push'),
+                                 (self.encode([(72, b'\xff', 1)]), b'invalid_frontier_url_utf8')):
+            with self.subTest(diagnostic=diagnostic, body=body):
+                self.assertEqual(self.ask('Push', body, error=5).payload[4:], diagnostic)
+        self.assertEqual(self.ask('Next', b'', error=5).payload[4:], b'malformed_frontier_next')
+        if self.app == 'websearch':
+            self.assertEqual(self.ask('Size', b'x', error=5).payload[4:], b'malformed_frontier_size')
+        self.push([second])
+        self.assertEqual(self.next(), self.expected([first, second]))
+        self.assertEqual(self.next(), [])
+
     def test_accumulated_pushes_are_delivered_in_bounded_fifo_batches(self):
         entries = [(i, f'http://local/{i}/'.encode() + b'x' * 400000, 0) for i in range(3)]
         for item in entries:

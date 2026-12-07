@@ -28,6 +28,7 @@ invoke(Path,Key,Body,ReplyBytes,Parent,Operation) ->
         error:{unknown_service,Key} -> <<1>>;
         error:component_overloaded -> <<2>>;
         error:component_stopped -> <<3>>;
+        error:{component_codec_error,Text} when is_binary(Text),byte_size(Text)=<4096 -> <<5,Text/binary>>;
         C:R -> diagnostic(C,R)
     end.
 retire(Path) ->

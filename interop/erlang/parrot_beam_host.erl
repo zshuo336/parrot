@@ -84,6 +84,7 @@ invoke(Host,Path,Key,Body,ReplyBytes) ->
         <<1>> -> erlang:error({unknown_service,Key});
         <<2>> -> erlang:error(component_overloaded);
         <<3>> -> erlang:error(component_stopped);
+        <<5,Text/binary>> when byte_size(Text)=<4096 -> erlang:error({component_codec_error,Text});
         <<4,Error/binary>> when byte_size(Error)=<8192 -> erlang:error({component_error,Error});
         _ -> erlang:error(invalid_guest_reply)
     end.

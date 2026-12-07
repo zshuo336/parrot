@@ -47,7 +47,7 @@ frontier_service(<<"bin:ws/Push">>,Payload,Tab,Seen,ReplyBytes) ->
 frontier_service(<<"bin:ws/Next">>,Payload,Tab,Seen,ReplyBytes) -> ws_next(Payload,Tab,Seen,ReplyBytes);
 frontier_service(<<"bin:ws/Size">>,<<>>,Tab,Seen,_ReplyBytes) ->
     N=ets:info(Tab,size),S=ets:info(Seen,size)-1,{<<"bin:ws/SizeR">>,<<N:32/little,S:32/little>>};
-frontier_service(<<"bin:ws/Size">>,_,_,_,_) -> erlang:error(malformed_frontier_size);
+frontier_service(<<"bin:ws/Size">>,_,_,_,_) -> erlang:error({component_codec_error,<<"malformed_frontier_size">>});
 frontier_service(Key,_,_,_,_) -> erlang:error({unknown_service,Key}).
 
 %% ---- Push：[{len u32 | url | depth u16}...]（去重后入队）----
@@ -71,7 +71,7 @@ ws_push(<<Count:32/little, Entries/binary>>,Tab,Seen) when Count=<65536,byte_siz
      end||{Url,Depth}<-Copies],
     length(Copies);
 ws_push(<<_:32/little,_/binary>>,_,_) -> erlang:error(component_overloaded);
-ws_push(_,_,_) -> erlang:error(malformed_frontier_push).
+ws_push(_,_,_) -> erlang:error({component_codec_error,<<"malformed_frontier_push">>}).
 ws_fresh([],_,_,Acc) -> lists:reverse(Acc);
 ws_fresh([{Url,_}=Entry|Rest],Seen,Local,Acc) ->
     case maps:is_key(Url,Local) orelse ets:member(Seen,Url) of
@@ -83,9 +83,9 @@ ws_decode(0,<<>>,Acc) -> lists:reverse(Acc);
 ws_decode(N,<<UrlLen:32/little,Url:UrlLen/binary,Depth:16/little,Rest/binary>>,Acc) when N > 0 ->
     case unicode:characters_to_binary(Url,utf8,utf8) of
         B when is_binary(B) -> ws_decode(N-1,Rest,[{Url,Depth}|Acc]);
-        _ -> erlang:error(invalid_frontier_url_utf8)
+        _ -> erlang:error({component_codec_error,<<"invalid_frontier_url_utf8">>})
     end;
-ws_decode(_,_,_) -> erlang:error(malformed_frontier_push).
+ws_decode(_,_,_) -> erlang:error({component_codec_error,<<"malformed_frontier_push">>}).
 
 
 %% Depth is the primary queue key; a monotonic sequence preserves FIFO ties.
@@ -98,7 +98,7 @@ ws_next(<<N:32/little>>,Tab,Seen,ReplyBytes) ->
         [[<<(byte_size(Url)):32/little>>,Url,<<Depth:16/little>>]
          || {Url,Depth} <- Batch]]),
     {<<"bin:ws/Batch">>, Enc};
-ws_next(_,_,_,_) -> erlang:error(malformed_frontier_next).
+ws_next(_,_,_,_) -> erlang:error({component_codec_error,<<"malformed_frontier_next">>}).
 
 %% Inspect the head before destructive transfer; a partial reply is a FIFO
 %% prefix and never skips a larger head to expose later work or deeper layers.

@@ -2101,6 +2101,8 @@ dispatch_business(Sock, Mode, Cid, Path, Key, Payload,Parent) ->
         catch
             error:component_overloaded -> {error, 10, component_capacity_exceeded};
             error:component_stopped -> {error, 3, component_stopped};
+            error:{component_codec_error,Text} when is_binary(Text),byte_size(Text)=<4096 ->
+                {error, 5, {error,{component_error,Text}}};
             error:{actor_not_found, Missing} -> {error, 1, {actor_not_found, Missing}};
             error:{route_unreachable, Node} -> {error, 7, {route_unreachable, Node}};
             error:{unknown_service, Key} -> {error, 6, {unknown_service, Key}};
