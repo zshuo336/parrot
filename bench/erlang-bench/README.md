@@ -43,7 +43,9 @@ digits. Percentiles use nearest-rank integer indices. A row with no samples
 reports `n => 0` and `undefined` latency statistics.
 
 The timeout and FIFO probes are enqueued while a known handler is held by a gate,
-then computation is released. Requests use reply aliases so a timeout cannot leave
+then computation is released. Gate entry monitors the actor. A deadline cancels
+the queued job, releases its monitor and discards late entry notifications so
+later mailbox requests can complete. Requests use reply aliases so a timeout cannot leave
 late replies in the caller's mailbox. Producer send durations end when the producer
 actually finishes sending; each producer performs its own FIFO drain fence.
 Medium jobs are drained as well as long jobs. Probe errors fail the run. Probes

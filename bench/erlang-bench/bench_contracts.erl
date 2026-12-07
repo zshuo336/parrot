@@ -6,7 +6,8 @@ main() ->
       {false_row_fails,fun false_row/0},{latency_statistics,fun stats/0},{reported_measurements,fun reported_measurements/0},
       {timestamp_windows,fun windows/0},{monotonic_clock,fun monotonic/0},{exact_state,fun exact_state/0},
       {wrong_state_is_rejected,fun wrong_state/0},{fifo_gate,fun fifo/0},{timeout_no_late_reply,fun timeout/0},
-      {dead_actor_fails_promptly,fun dead/0},{worker_failure_propagates,fun worker_failure/0},
+      {dead_actor_fails_promptly,fun dead/0},{dead_gate_reports_exit,fun dead_gate/0},
+      {cancelled_gate_drains_mailbox,fun cancelled_gate/0},{worker_failure_propagates,fun worker_failure/0},
       {later_worker_failure_is_prompt,fun later_worker_failure/0},{worker_deadline,fun worker_deadline/0},{scope_failure_reaps_children,fun scope_failure/0},
       {owner_death_reaps_children,fun owner_death/0},{all_actors_retired,fun all_retired/0},
       {probe_failure_propagates,fun probe_failure/0},{io_exact_completion,fun io_completion/0},
@@ -67,6 +68,27 @@ dead() ->
     {ok,1}=bench_runtime:scope(fun()->A=bench_runtime:actor(),bench_runtime:retire([A]),
         try bench_runtime:ask(A,{echo,1},5000) of _->error(dead_reply)
         catch error:{actor_down,noproc}->ok end end).
+dead_gate() ->
+    {ok,1} = bench_runtime:scope(fun() ->
+        Actor = bench_runtime:actor(),
+        bench_runtime:retire([Actor]),
+        try bench_runtime:gate(Actor, {echo,1}) of _ -> error(dead_gate_entered)
+        catch error:{actor_down,noproc} -> ok end
+    end).
+cancelled_gate() ->
+    {ok,1} = bench_runtime:scope(fun() ->
+        Actor = bench_runtime:actor(),
+        {Token, First} = bench_runtime:gate(Actor, {echo,3}),
+        Before = process_info(self(), monitors),
+        try bench_runtime:gate(Actor, {echo,99}, 5) of _ -> error(second_gate_entered)
+        catch error:gate_not_entered -> ok end,
+        After = process_info(self(), monitors),
+        bench_runtime:release(Actor, Token),
+        {completed,3,_,_} = bench_runtime:await(First, 1000),
+        expect(bench_runtime:ask(Actor, state, 1000), {1,3}),
+        expect(After, Before),
+        receive {entered,_,Actor} -> error(late_gate_entry) after 0 -> ok end
+    end).
 worker_failure() ->
     try bench_runtime:scope(fun()->bench_runtime:parallel([fun()->error(injected) end,
         fun()->receive never->ok end end],1000) end) of _->error(hidden_worker_failure)
