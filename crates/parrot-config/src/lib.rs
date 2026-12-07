@@ -1801,6 +1801,7 @@ enabled = true
 otlp_endpoint = "https://collector.example/v1/traces"
 allow_insecure_http = false
 capacity = 512
+sample_per_million = 125000
 socket = "/private/parrot/trace.sock"
 interval_ms = 200
 request_timeout_ms = 1500
@@ -1961,6 +1962,7 @@ rpc_timeout_ms = 2400
         );
         assert!(!r.tracing.allow_insecure_http);
         assert_eq!(r.tracing.capacity, 512);
+        assert_eq!(r.tracing.sample_per_million, 125_000);
         assert_eq!(
             r.tracing.socket.as_deref(),
             Some(Path::new("/private/parrot/trace.sock"))

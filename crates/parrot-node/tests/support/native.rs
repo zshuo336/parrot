@@ -3,22 +3,14 @@ use parrot_remote::admin_v2::{AdminArtifactRef, AdminInstancePolicy, ComponentDe
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
+#[path = "../../../parrot-abi/tests/common/build.rs"]
+mod build;
+
 pub fn fixture() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../parrot-abi/tests/fixtures");
-        let output = std::process::Command::new("cargo")
-            .args(["build", "--locked", "--release", "--target-dir"])
-            .arg(root.join("target"))
-            .current_dir(&root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "fixture build: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        root.join("target/release")
+        build::build_fixtures(&root)
             .join(format!(
                 "libparrot_abi_hostcomp.{}",
                 std::env::consts::DLL_EXTENSION

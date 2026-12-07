@@ -18,33 +18,18 @@ async fn bounded<F: Future>(future: F) -> F::Output {
         .expect("Node native lifecycle deadline")
 }
 
-fn fixture() -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../parrot-abi/tests/fixtures");
-    let output = std::process::Command::new("cargo")
-        .args(["build", "--locked", "--release", "--target-dir"])
-        .arg(root.join("target"))
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    root.join("target/release")
-        .join(format!(
-            "libparrot_abi_hostcomp.{}",
-            std::env::consts::DLL_EXTENSION
-        ))
-        .canonicalize()
-        .unwrap()
-}
+#[path = "support/native.rs"]
+mod native;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_deploy_stop_and_drain_keep_exact_native_worker_lifecycle_parents() {
-    exercise(fixture(), false).await;
+    exercise(native::fixture().clone(), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_deploy_stop_and_drain_keep_exact_native_guest_lifecycle_parents() {
     exercise(
-        fixture().with_file_name(format!(
+        native::fixture().with_file_name(format!(
             "libparrot_abi_recordingcomp.{}",
             std::env::consts::DLL_EXTENSION,
         )),
