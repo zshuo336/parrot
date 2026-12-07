@@ -195,3 +195,85 @@ async fn actix_retains_reply_wake_failure_at_retirement() {
     verify_reply_wake_retirement(actor, rx).await;
     system.as_ref().clone().shutdown().await.unwrap();
 }
+
+async fn verify_capacity_wake(
+    actor: parrot_api::typed_channel::TypedActorRef<CleanupQueue, CleanupCommand>,
+) {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (release, gate) = tokio::sync::oneshot::channel();
+    actor.tell(CleanupCommand::ReplyAfter(gate)).await.unwrap();
+    // With one mailbox slot, this completes only after the worker took the gate.
+    actor
+        .tell(CleanupCommand::Tracked(Payload(drops.clone())))
+        .await
+        .unwrap();
+    let mut waiting = std::pin::pin!(actor.tell(CleanupCommand::Tracked(Payload(drops.clone()))));
+    let observer = Arc::new(FailingReplyWake(false.into()));
+    let waker = Waker::from(observer.clone());
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !observer.0.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        waiting
+            .await
+            .expect("sender can finish after its notification");
+        let (ready, gate) = tokio::sync::oneshot::channel();
+        ready.send(()).unwrap();
+        actor
+            .ask(CleanupCommand::ReplyAfter(gate))
+            .await
+            .expect("worker still answers after dequeue");
+    })
+    .await
+    .expect("mailbox did not make progress");
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    actor
+        .stop()
+        .await
+        .expect("worker and buffered inputs retire");
+}
+
+#[tokio::test]
+async fn thread_capacity_wake_does_not_retire_actor() {
+    let system = ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+        default_mailbox_capacity: 1,
+        ..Default::default()
+    });
+    let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let actor = system
+        .spawn_typed(CleanupQueue(events), "/thread-capacity")
+        .await
+        .unwrap();
+    verify_capacity_wake(actor).await;
+    system.shutdown_internal().await.unwrap();
+}
+
+#[actix::test]
+async fn actix_capacity_wake_does_not_retire_actor() {
+    let system = Arc::new(
+        parrot::actix::ActixActorSystem::with_settings(parrot::actix::ActixSystemSettings {
+            arbiter_count: 1,
+            mailbox_capacity: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let actor = system
+        .spawn_typed(CleanupQueue(events), "/actix-capacity")
+        .await
+        .unwrap();
+    verify_capacity_wake(actor).await;
+    system.as_ref().clone().shutdown().await.unwrap();
+}

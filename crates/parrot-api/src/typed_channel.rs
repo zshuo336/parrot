@@ -183,11 +183,21 @@ pub struct TypedChannelState {
     closed: tokio::sync::Notify,
 }
 impl TypedChannelState {
+    // Admission, dequeue and closure are already committed when callbacks run.
+    // A failing observer cannot undo them or interrupt the next notification.
+    fn notify(callback: impl FnOnce()) {
+        if let Err(error) = crate::owned_input::call(callback) {
+            let _ = crate::owned_input::call(|| {
+                tracing::warn!(%error, "Typed mailbox notification failed");
+            });
+        }
+    }
+
     /// Reject new sends and wake senders blocked on capacity, keeping the
     /// receiver alive to finish work already admitted under this same lock.
     pub fn seal_business(&self) {
         *self.admission.lock().unwrap() = true;
-        self.available.notify_waiters();
+        self.notify_capacity();
     }
     pub fn is_sealed(&self) -> bool {
         // Lifecycle observation remains independent of the admission mutex.
@@ -199,11 +209,11 @@ impl TypedChannelState {
             let _admission = self.admission.lock().unwrap();
             self.sealed.store(true, Ordering::Release);
         }
-        self.available.notify_waiters();
-        self.closed.notify_waiters();
+        self.notify_capacity();
+        Self::notify(|| self.closed.notify_waiters());
     }
     pub fn notify_capacity(&self) {
-        self.available.notify_waiters();
+        Self::notify(|| self.available.notify_waiters());
     }
     pub async fn closed(&self) {
         let closed = self.closed.notified();
@@ -231,7 +241,7 @@ impl TypedChannelState {
                 // may seal this channel or inspect the queue from wake(), so
                 // deliver callbacks only after both channel locks are released.
                 drop(admission);
-                drop(wakes);
+                Self::notify(|| drop(wakes));
                 match result {
                     Ok(()) => return Ok(()),
                     Err(flume::TrySendError::Disconnected(returned)) => {
@@ -781,6 +791,9 @@ where
 // ===========================================================================
 // 单元测试（引擎中立层全路径：通道/ask 超时/tell/断连/桥接/协议切换）
 // ===========================================================================
+#[cfg(test)]
+mod wake_contracts;
+
 #[cfg(test)]
 mod tests {
     use super::*;
