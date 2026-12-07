@@ -55,3 +55,17 @@ docker compose -f deploy/wasm-host/compose.yaml down
 ```
 
 回归程序 `verify.py` 使用独立 Compose 项目、随机回环端口和临时应用包。在 Linux 上向它传入镜像及以 `--features wasm` 编译的 `wasm_assembly` 测试可执行文件，即可复验正常请求、进程强杀后重启、6 MiB 启动 OOM，以及修正预算后的业务恢复。
+
+在同一构建环境中运行以下命令。从 Cargo 输出的 `Executable` 行取本次生成的测试程序路径，传给 `--probe`。
+
+```sh
+cargo test --locked --release -p parrot-app --features wasm --test wasm_assembly --no-run
+python3 deploy/wasm-host/verify.py --image parrot-wasm-host:local --probe "$PROBE_BINARY"
+```
+
+首次启动、重启和恢复分别记录原始 `probe_output`。每次都要求具名用例成功，并从实际应答读取计数器的两个值 0、7 和字节求和结果 32640。用以下命令可单独复验回执解析，包括缺失、重复和数值错误的回执。
+
+```sh
+python3 deploy/wasm-host/test_verify.py
+python3 -O deploy/wasm-host/test_verify.py
+```

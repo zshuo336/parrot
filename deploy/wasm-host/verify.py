@@ -17,6 +17,29 @@ def run(*args, env=None, timeout=90):
     return subprocess.check_output(args, text=True, env=env, timeout=timeout).strip()
 
 
+PROBE = "enabled::probe_supervised_host_after_start"
+
+
+def require(condition, detail):
+    if not condition:
+        raise RuntimeError(str(detail))
+
+
+def read_observation(result):
+    lines = result.splitlines()
+    summaries = [line for line in lines if line.startswith("test result:")]
+    require(lines.count(f"test {PROBE} ... ok") == 1 and len(summaries) == 1
+            and summaries[0].startswith("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            f"missing named Wasm probe result: {result}")
+    samples = [line.removeprefix("WASM_PROBE ") for line in lines if line.startswith("WASM_PROBE ")]
+    require(len(samples) == 1, f"expected one business observation: {result}")
+    observation = json.loads(samples[0])
+    require(observation == {"counter": [0, 7], "sum": 32640}, observation)
+    require(all(type(value) is int for value in [*observation["counter"], observation["sum"]]),
+            observation)
+    return observation
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="local image with /usr/local/bin/app")
@@ -62,24 +85,25 @@ def main():
 
         def sample(cid):
             record = inspect(cid)
-            assert record["State"]["Health"]["Status"] == "healthy"
+            require(record["State"]["Health"]["Status"] == "healthy", record["State"])
             result = run("docker", "run", "--rm", "--network", "host",
                          "-e", "PARROT_TEST_WASM_HOST=" + address,
                          "-v", f"{args.probe.resolve(strict=True)}:/probe:ro",
                          "--entrypoint", "/probe", args.image, "--exact",
-                         "enabled::probe_supervised_host_after_start", "--ignored")
-            assert "test result: ok. 1 passed;" in result, result
+                         PROBE, "--ignored", "--nocapture", "--test-threads=2")
+            observation = read_observation(result)
             values = run("docker", "exec", cid, "cat", "/sys/fs/cgroup/memory.max",
                          "/sys/fs/cgroup/memory.swap.max", "/sys/fs/cgroup/memory.peak").splitlines()
             limit, swap, peak = map(int, values)
-            assert limit == 512 * 1024**2 and swap == 0 and 0 < peak <= limit
+            require(limit == 512 * 1024**2 and swap == 0 and 0 < peak <= limit, values)
             return dict(start=record["State"]["StartedAt"], restarts=record["RestartCount"],
-                        limit=limit, swap=swap, peak=peak, counter=[0, 7], sum=32640)
+                        limit=limit, swap=swap, peak=peak, probe_output=result, **observation)
 
         try:
             compose("up", "-d", "--wait", "--wait-timeout", "60")
             cid = compose("ps", "-q", "wasm-host")
             before = sample(cid)
+            require(before["restarts"] == 0, before)
             # Signal the app child in *this* test container. Docker's init
             # forwards its exit status to the supervisor.
             run("docker", "exec", cid, "sh", "-ec",
@@ -87,7 +111,7 @@ def main():
                 'pid=${f%/comm}; kill -KILL "${pid#/proc/}"; exit 0; fi; done; exit 1')
             wait(cid, lambda r: r["RestartCount"] == 1 and r["State"].get("Health", {}).get("Status") == "healthy")
             restarted = sample(cid)
-            assert restarted["start"] != before["start"]
+            require(restarted["start"] != before["start"], restarted)
 
             # The same valid bundle under a deliberately insufficient
             # cold-start budget. Verify the kernel outcome and retry ceiling.
@@ -95,15 +119,16 @@ def main():
             compose("up", "-d", "--force-recreate")
             small = compose("ps", "-aq", "wasm-host")
             last = wait(small, lambda r: r["State"]["Status"] == "exited" and r["RestartCount"] == 3)
-            assert last["State"]["OOMKilled"] and last["State"]["ExitCode"] == 137, last["State"]
-            assert last["HostConfig"]["Memory"] == 6 * 1024**2
+            require(last["State"]["OOMKilled"] and last["State"]["ExitCode"] == 137, last["State"])
+            require(last["HostConfig"]["Memory"] == 6 * 1024**2, last["HostConfig"]["Memory"])
             ip, port = address.split(":")
             with socket.socket() as probe:
                 probe.settimeout(2)
-                assert probe.connect_ex((ip, int(port))) != 0
+                require(probe.connect_ex((ip, int(port))) != 0, "OOM endpoint is still listening")
             env["PARROT_WASM_HOST_MEMORY"] = "512m"
             compose("up", "-d", "--wait", "--wait-timeout", "60")
             restored = sample(compose("ps", "-q", "wasm-host"))
+            require(restored["restarts"] == 0, restored)
             print(json.dumps(dict(initial=before, restarted=restarted, restored=restored,
                                   oom=dict(bytes=last["HostConfig"]["Memory"], restarts=last["RestartCount"],
                                            exit=last["State"]["ExitCode"], killed=last["State"]["OOMKilled"]))))

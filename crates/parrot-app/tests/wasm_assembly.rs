@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(feature = "host")]
 
 use parrot::thread::system::ThreadActorSystem;
@@ -248,14 +249,16 @@ mod enabled {
         )
         .unwrap();
         client.start().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let observation = tokio::time::timeout(Duration::from_secs(10), async {
             client
                 .connect(&parrot_remote::NodeAddr::tcp("app-host", endpoint))
                 .await
                 .unwrap();
             let counter: BoxedActorRef =
                 Box::new(client.remote_ref("parrot://app-host/user/counter").unwrap());
-            assert_eq!(ask(&counter, "counter", &[]).await, 0u64.to_le_bytes());
+            let before =
+                u64::from_le_bytes(ask(&counter, "counter", &[]).await.try_into().unwrap());
+            assert_eq!(before, 0);
             counter
                 .ask(WasmTell {
                     type_key: "bump".into(),
@@ -263,16 +266,20 @@ mod enabled {
                 })
                 .await
                 .unwrap();
-            assert_eq!(ask(&counter, "counter", &[]).await, 7u64.to_le_bytes());
+            let after = u64::from_le_bytes(ask(&counter, "counter", &[]).await.try_into().unwrap());
+            assert_eq!(after, 7);
             let gc: BoxedActorRef =
                 Box::new(client.remote_ref("parrot://app-host/user/sum").unwrap());
             let input: Vec<u8> = (0..=255).collect();
-            assert_eq!(ask(&gc, "sum", &input).await, 32640u32.to_le_bytes());
+            let sum = u32::from_le_bytes(ask(&gc, "sum", &input).await.try_into().unwrap());
+            assert_eq!(sum, 32640);
+            serde_json::json!({"counter": [before, after], "sum": sum})
         })
         .await
         .expect("supervised host did not serve both guests");
         client.shutdown().await.unwrap();
         engine.shutdown_internal().await.unwrap();
+        println!("WASM_PROBE {observation}");
     }
 
     fn traced_artifact() -> ArtifactRef {
