@@ -515,11 +515,10 @@ public final class AkkaBench {
     solid.retire();
     BenchRuntime.Handle ch = rt.spawn();
     CompletableFuture<Long> done = ch.track(new CompletableFuture<>());
-    BenchRuntime.Gate afterFirst =
-        new BenchRuntime.Gate(new CompletableFuture<>(), new CountDownLatch(1));
+    BenchRuntime.Gate afterFirst = new BenchRuntime.Gate(ch);
     long chunkStart = System.nanoTime();
     ch.ref.tell(new BenchRuntime.Chunk(total, size, 3, done, afterFirst));
-    BenchRuntime.get(afterFirst.entered());
+    afterFirst.awaitEntry();
     long probeStart = System.nanoTime();
     CompletableFuture<Long> probe = ch.ask(1000, 2);
     // Callback runs on completion inside the actor, before it can process a subsequent

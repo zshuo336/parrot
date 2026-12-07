@@ -74,7 +74,7 @@ pub(super) async fn compare_chunked(pool: &ArbiterPool, total: u64, chunk: u64) 
     let life = pool.lifetime();
     let chunked: Addr<RawChunkActor> =
         actix::Actor::start_in_arbiter(&pool.next_arbiter(), move |_| RawChunkActor {
-            _life: life,
+            _life: life.constructed(),
         });
     let (gate, entered, release) = start_gate();
     let solid_request = solid.send(GatedCpu {
@@ -235,7 +235,7 @@ mod tests {
         let life = pool.lifetime();
         let actor: Addr<RawIoActor> =
             actix::Actor::start_in_arbiter(&pool.next_arbiter(), move |_| RawIoActor {
-                _life: life,
+                _life: life.constructed(),
                 done: done_actor,
             });
         let first = actor.send(Echo { v: 1 });
@@ -384,6 +384,24 @@ mod tests {
         ));
         pool.drain().await;
         assert!(pool.shutdown());
+    }
+    #[actix::test]
+    async fn shutdown_rejects_factory_discarded_by_stopped_arbiter() {
+        let mut pool = ArbiterPool::new(1);
+        assert!(pool.shutdown());
+        let addr = spawn_in_pool(
+            &pool,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        assert!(matches!(
+            addr.send(Echo { v: 1 }).await,
+            Err(MailboxError::Closed)
+        ));
+        assert!(
+            !pool.shutdown(),
+            "discarded factory was counted as a retired actor"
+        );
     }
     #[actix::test]
     async fn dropped_startup_and_active_addresses_leave_no_actor_or_worker() {

@@ -160,6 +160,63 @@ public final class BenchContracts {
           }
         });
     check(
+        "gate-after-retirement-fails-promptly",
+        () -> {
+          try (BenchRuntime r = new BenchRuntime()) {
+            var h = r.spawn();
+            h.retire();
+            FutureTask<BenchRuntime.Gate> attempt = new FutureTask<>(h::gate);
+            Thread caller = new Thread(attempt);
+            caller.start();
+            try {
+              attempt.get(2, TimeUnit.SECONDS);
+              throw new AssertionError("retired actor admitted gate");
+            } catch (ExecutionException expected) {
+              BenchRuntime.require(
+                  expected.getCause() instanceof CancellationException, "wrong gate failure");
+            } finally {
+              attempt.cancel(true);
+              caller.join(2000);
+            }
+          }
+        });
+    check(
+        "interrupted-gate-leaves-actor-responsive",
+        () -> {
+          try (BenchRuntime r = new BenchRuntime()) {
+            var h = r.spawn(60000);
+            var active = h.ask(-1, 7);
+            FutureTask<BenchRuntime.Gate> attempt = new FutureTask<>(h::gate);
+            Thread caller = new Thread(attempt);
+            caller.start();
+            try {
+              long start = System.nanoTime();
+              while (h.state().queued() == 0) {
+                BenchRuntime.require(
+                    System.nanoTime() - start < TimeUnit.SECONDS.toNanos(2), "gate never queued");
+              }
+              caller.interrupt();
+              try {
+                attempt.get(2, TimeUnit.SECONDS);
+                throw new AssertionError("queued gate entered while IO was active");
+              } catch (ExecutionException expected) {
+                BenchRuntime.require(
+                    expected.getCause() instanceof InterruptedException, "wrong interruption");
+              }
+              h.ref.tell(BenchRuntime.Done.INSTANCE);
+              eq(active.get(2, TimeUnit.SECONDS), 7);
+              var fence = h.track(new CompletableFuture<BenchRuntime.Snapshot>());
+              h.ref.tell(new BenchRuntime.Fence(fence));
+              var state = fence.get(2, TimeUnit.SECONDS);
+              eq(state.count(), 1);
+              eq(state.checksum(), 7);
+            } finally {
+              attempt.cancel(true);
+              caller.join(2000);
+            }
+          }
+        });
+    check(
         "io-queue-is-serialized",
         () -> {
           try (BenchRuntime r = new BenchRuntime()) {
@@ -232,10 +289,10 @@ public final class BenchContracts {
         () -> {
           try (BenchRuntime r = new BenchRuntime()) {
             var h = r.spawn();
-            var g = new BenchRuntime.Gate(new CompletableFuture<>(), new CountDownLatch(1));
+            var g = new BenchRuntime.Gate(h);
             CompletableFuture<Long> job = h.track(new CompletableFuture<>());
             h.ref.tell(new BenchRuntime.Chunk(10, 2, 7, job, g));
-            BenchRuntime.get(g.entered());
+            g.awaitEntry();
             var p = h.ask(-1, 71);
             var before = p.thenApply(v -> !job.isDone());
             g.release().countDown();
@@ -330,13 +387,30 @@ public final class BenchContracts {
           BenchRuntime.Handle h;
           try (BenchRuntime r = new BenchRuntime()) {
             h = r.spawn();
-            var gate = new BenchRuntime.Gate(new CompletableFuture<>(), new CountDownLatch(1));
+            var gate = new BenchRuntime.Gate(h);
             job = h.track(new CompletableFuture<>());
             h.ref.tell(new BenchRuntime.Chunk(10, 2, 7, job, gate));
-            BenchRuntime.get(gate.entered());
+            gate.awaitEntry();
           }
           failed(job);
           BenchRuntime.require(h.retired.isDone(), "chunk actor leaked");
+        });
+    check(
+        "crash-before-first-chunk-releases-both-waiters",
+        () -> {
+          try (BenchRuntime r = new BenchRuntime()) {
+            var h = r.spawn();
+            var blocked = h.gate();
+            var firstChunk = new BenchRuntime.Gate(h);
+            var job = h.track(new CompletableFuture<Long>());
+            h.ref.tell(BenchRuntime.Crash.INSTANCE);
+            h.ref.tell(new BenchRuntime.Chunk(10, 2, 7, job, firstChunk));
+            blocked.release().countDown();
+            failed(job);
+            failed(firstChunk.entered());
+            h.retired.get(2, TimeUnit.SECONDS);
+            eq(r.live.get(), 0);
+          }
         });
     System.out.println("CONTRACTS=" + passed);
   }
