@@ -359,13 +359,14 @@ fn main() {
     let mut filters = Vec::new();
     let mut skips = Vec::new();
     let (mut exact, mut list, mut ignored, mut quiet) = (false, false, false, false);
+    let mut include_ignored = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--exact" => exact = true,
             "--list" => list = true,
             "--ignored" => ignored = true,
-            "--include-ignored" => ignored = false,
+            "--include-ignored" => include_ignored = true,
             "--quiet" | "-q" => quiet = true,
             "--nocapture" | "--show-output" => {}
             "--skip" => skips.push(args.next().expect("--skip needs a filter")),
@@ -386,19 +387,23 @@ fn main() {
             _ => filters.push(arg),
         }
     }
+    if ignored && include_ignored {
+        eprintln!("error: the options --include-ignored and --ignored are mutually exclusive");
+        std::process::exit(101);
+    }
     let selected: Vec<_> = CASES
         .into_iter()
         .filter(|case| {
+            let matches = |pattern: &String| {
+                if exact {
+                    *case == pattern.as_str()
+                } else {
+                    case.contains(pattern.as_str())
+                }
+            };
             (!ignored || !cfg!(unix))
-                && (filters.is_empty()
-                    || filters.iter().any(|filter| {
-                        if exact {
-                            *case == filter.as_str()
-                        } else {
-                            case.contains(filter.as_str())
-                        }
-                    }))
-                && !skips.iter().any(|filter| case.contains(filter.as_str()))
+                && (filters.is_empty() || filters.iter().any(matches))
+                && !skips.iter().any(matches)
         })
         .collect();
     if list {

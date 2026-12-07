@@ -936,6 +936,8 @@ jobs:
           python3 tools/parrot-obs/tests/run_owner_retirement.py
       - name: Full workspace with real gateway artifacts and native/Wasm hosts
         run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
+      - name: Raft fork harness filter semantics
+        run: python3 -B scripts/check_raft_fork_filters.py
       - name: Rust/JVM scalar boundaries and release RTT gate
         run: make matrix
       - name: Measured metrics over a real owned transport
