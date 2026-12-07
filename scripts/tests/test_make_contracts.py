@@ -436,6 +436,30 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         tests.mkdir()
         return tests
 
+    def test_erlang_cpp_delivery_requires_the_callback_case(self):
+        tests = self.prepare_cargo_fixture()
+        callback = tests / 'test_lite_interop.rs'
+        callback.write_text('#[test] fn unrelated() {}')
+        with (self.directory / 'Cargo.toml').open('a') as manifest:
+            manifest.write('[workspace]\nmembers=["cpp-tls"]\n')
+        tls = self.directory / 'cpp-tls'
+        (tls / 'src').mkdir(parents=True)
+        (tls / 'src/lib.rs').touch()
+        (tls / 'Cargo.toml').write_text('[package]\nname="parrot-cpp-tls"\nversion="0.1.0"\nedition="2021"\n')
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        # The recipe still runs Cargo and libtest. Language fixture compilation
+        # is covered by the Linux integration run.
+        args = ('CXX=true', 'test-erl-cpp-delivery')
+        result, _ = self.run_make(*args)
+        self.failed(result)
+        self.assertIn('running 0 tests', result.stdout)
+
+        callback.write_text('mod erlang_cpp_delivery { #[test] #[ignore] fn sender_to_callback() {} }')
+        result, _ = self.run_make(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('    erlang_cpp_delivery::sender_to_callback', result.stdout)
+
     def test_interop_delivery_requires_actual_parent_results(self):
         tests = self.prepare_cargo_fixture('run_durable_interop.sh')
         sender = tests / 'test_lite_interop.rs'

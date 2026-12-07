@@ -164,8 +164,8 @@ test-erl-cpp-delivery: build-cpp-mtls ## Erlang completion sender through Rust t
 	erlc -o "$$out" $(ERL_DIR)/parrot_*.erl $(ERL_DIR)/tests/cpp_version_sender.erl; \
 	$(CXX) -std=c++17 -O2 -I$(CPP_DIR) $(CPP_DIR)/version_ledger.cpp -L"$(CPP_TLS_OUT)" -lparrot_lite \
 	  -Wl,-rpath,"$(CPP_TLS_OUT)" -o "$$out/receiver"; \
-	PARROT_ERLANG_EBIN="$$out" PARROT_CPP_RECEIVER="$$out/receiver" $(CARGO) test --locked -p parrot \
-	  --test test_lite_interop erlang_cpp_delivery::sender_to_callback -- --exact --ignored --nocapture
+	PARROT_ERLANG_EBIN="$$out" PARROT_CPP_RECEIVER="$$out/receiver" \
+	  $(call run_lite_case,erlang_cpp_delivery::sender_to_callback)
 
 build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml package -DskipTests
