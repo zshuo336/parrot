@@ -16,28 +16,14 @@ case "$language" in
     cpp_inbox::jvm_traced_inbox_reconciles_callback_spans_with_reopened_state
     cpp_inbox::jvm_traced_inbox_resumes_admitted_transaction_during_open
   ) ;;
+  python) required=(
+    python_outbox_replays_after_both_processes_exit
+    cpp_inbox::python_inbox_keeps_business_state_and_sequence_after_lost_receipt
+    cpp_inbox::python_inbox_replays_admitted_transaction_before_open_returns
+  ) ;;
   *) printf 'Unknown durable interop suite: %s\n' "$language" >&2; exit 2 ;;
 esac
 
-log=$(mktemp "${TMPDIR:-/tmp}/parrot-durable.XXXXXXXX")
-trap 'rm -f "$log"' EXIT
 "$@" test --locked -p parrot --test test_cpp_outbox "${language}_" -- \
-  --include-ignored --nocapture --test-threads=2 --format=pretty --color=never | tee "$log"
-for name in "${required[@]}"; do
-  if ! grep -Fxq "test $name ... ok" "$log"; then
-    printf 'Missing durable interop test result: %s\n' "$name" >&2
-    exit 1
-  fi
-done
-
-# Nested peer processes also use libtest. The last summary belongs to the parent.
-awk -v minimum="${#required[@]}" '
-  /^test result:/ { last=$0 }
-  END {
-    split(last, fields, " ")
-    if (last !~ /^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;/ || fields[4]+0 < minimum) {
-      print "Incomplete durable interop suite: " last > "/dev/stderr"
-      exit 1
-    }
-  }
-' "$log"
+  --include-ignored --test-threads=2 --format=pretty --color=never --show-output | \
+  python3 "$(dirname "$0")/require_libtest_cases.py" "${required[@]}"

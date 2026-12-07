@@ -106,6 +106,9 @@ help: ## 显示本帮助
 	@echo "  make test MODE=stress CRATE=parrot"
 	@echo "  make build-all && make test MODE=full-polyglot"
 
+# libtest exits successfully when a filter selects zero tests.
+run_lite_case = $(CARGO) test --locked -p parrot --test test_lite_interop $(1) -- --exact --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py $(1)
+
 # ══════════════════════════════════════════════════════════════════════════
 # 编译
 # ══════════════════════════════════════════════════════════════════════════
@@ -221,7 +224,7 @@ test-erl-durable-sdk: ## Check actual OpenTelemetry context inside recovered BEA
 
 .PHONY: test-erl-delivery
 test-erl-delivery: ## Erlang outbound mTLS completion, cancellation and timeout against a Rust actor
-	$(CARGO) test --locked -p parrot --test test_lite_interop python_delivery::erlang_sender_waits_for_rust_handler -- --exact --ignored --nocapture
+	$(call run_lite_case,python_delivery::erlang_sender_waits_for_rust_handler)
 
 .PHONY: build-erl-otel test-erl-causal test-erl-causal-rust test-erl-mtls
 build-erl-otel: build-erl ## Optional batch receipts for hosts with the OpenTelemetry SDK on their Erlang code path
@@ -269,7 +272,7 @@ test-ts-jvm: build-jvm build-ts ## TS bin 编码栈与真实 JVM 网关互通（
 .PHONY: test-jvm-ts-delivery
 test-jvm-ts-delivery: build-jvm build-ts ## JVM delivery through a Rust relay to an asynchronous TypeScript handler
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
-	$(CARGO) test --locked -p parrot --test test_lite_interop jvm_to_typescript_callback -- --exact --ignored --nocapture
+	$(call run_lite_case,jvm_to_typescript_callback)
 
 test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖缺失即失败）
 	$(CARGO) test --locked -p parrot-node --test jvm_gateway_admin -- --include-ignored --nocapture
@@ -282,7 +285,7 @@ test-jvm-durable: build-jvm ## JVM transactional WAL and mTLS recovery after bot
 
 test-jvm-delivery: build-jvm ## JVM outbound mTLS completion, cancellation and timeout against a Rust actor
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/classes):$$(cat $(JVM_DIR)/target/cp.txt)" \
-	$(CARGO) test --locked -p parrot --test test_lite_interop python_delivery::jvm_sender_waits_for_rust_handler -- --ignored --exact --nocapture
+	$(call run_lite_case,python_delivery::jvm_sender_waits_for_rust_handler)
 
 .PHONY: test-jvm-causal
 test-jvm-causal: build-jvm ## Production Rust sender, JVM handler spans, panic recovery and process retirement
@@ -527,7 +530,7 @@ check-ts:
 .PHONY: check-ts-inbox
 check-ts-inbox:
 	cd $(TS_DIR) && npm run test:inbox
-	$(CARGO) test --locked -p parrot --test test_lite_interop sqlite_inbox_restarts_with_rust_outbox -- --exact --ignored --nocapture
+	$(call run_lite_case,sqlite_inbox_restarts_with_rust_outbox)
 
 check-py:
 	@if command -v python3 >/dev/null 2>&1; then \
@@ -539,9 +542,8 @@ check-py:
 
 .PHONY: test-ray-mtls test-python-delivery
 test-python-delivery: ## Python mTLS receipts and bidirectional transactional crash recovery against Rust
-	$(CARGO) test --locked -p parrot --test test_lite_interop python_delivery::python_sender_waits_for_rust_handler -- --exact --ignored --nocapture
-	$(CARGO) test --locked -p parrot --test test_cpp_outbox python_outbox_replays_after_both_processes_exit -- --exact --nocapture
-	$(CARGO) test --locked -p parrot --test test_cpp_outbox cpp_inbox::python_inbox_ -- --nocapture
+	$(call run_lite_case,python_delivery::python_sender_waits_for_rust_handler)
+	bash scripts/run_durable_interop.sh python $(CARGO)
 
 test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorization
 	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1

@@ -419,6 +419,50 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
                 result, _ = self.run_make('check-m4-perf')
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
 
+    def test_interop_delivery_requires_actual_parent_results(self):
+        scripts = self.directory / 'scripts'
+        scripts.mkdir()
+        for source in ('require_libtest_cases.py', 'run_durable_interop.sh'):
+            shutil.copyfile(ROOT / 'scripts' / source, scripts / source)
+        for name, program in [('python3', sys.executable), ('cargo', shutil.which('cargo'))]:
+            self.assertIsNotNone(program)
+            (self.bin / name).unlink()
+            (self.bin / name).symlink_to(program)
+
+        (self.directory / 'Cargo.toml').write_text(
+            '[package]\nname="parrot"\nversion="0.1.0"\nedition="2021"\n'
+        )
+        tests = self.directory / 'tests'
+        tests.mkdir()
+        sender = tests / 'test_lite_interop.rs'
+        sender.write_text('#[test] fn unrelated() {}')
+        outbox = tests / 'test_cpp_outbox.rs'
+        first = 'python_inbox_keeps_business_state_and_sequence_after_lost_receipt'
+        second = 'python_inbox_replays_admitted_transaction_before_open_returns'
+        partial = ('#[test] fn python_outbox_replays_after_both_processes_exit() {}\n'
+                   f'mod cpp_inbox {{ #[test] fn {first}() {{ println!("    cpp_inbox::{second}"); }}')
+        outbox.write_text(partial + '}')
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        result, _ = self.run_make('test-python-delivery')
+        self.failed(result)
+        self.assertIn('running 0 tests', result.stdout)
+
+        sender.write_text('mod python_delivery { #[test] #[ignore] '
+                          'fn python_sender_waits_for_rust_handler() {} }')
+        result, _ = self.run_make('test-python-delivery')
+        self.failed(result)
+        self.assertIn('Missing required libtest cases: cpp_inbox::' + second, result.stderr)
+
+        outbox.write_text(partial + f' #[test] fn {second}() {{}} }}')
+        result, _ = self.run_make('test-python-delivery')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sender.write_text(sender.read_text().replace('() {}', '() { panic!("delivery failed"); }'))
+        result, _ = self.run_make('test-python-delivery')
+        self.failed(result)
+        self.assertIn('delivery failed', result.stdout)
+
     def test_full_stress_preserves_requested_crate_and_feature_scope(self):
         self.performance_failure('no-performance-failure')
         result, events = self.run_make('test-full', 'CRATE=parrot', 'FEATURE=parrot_envelope_legacy')
