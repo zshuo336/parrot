@@ -3,8 +3,8 @@
 """Exercise release switching between a local native node and a Linux Wasm node.
 
 Build parrot-node locally. On Linux, supply a source tree and its release build
-(parrot-app/host, parrot-node/wasm and wasm_admin) compiled at /workspace and
-/build respectively. SSH must permit loopback reverse forwarding.
+(parrot-app/host, parrot-node/wasm and wasm_admin). Mount the source at its
+compile-time path and the build at /build. SSH must permit loopback reverse forwarding.
 """
 
 import argparse
@@ -112,7 +112,7 @@ def exercise(args, root):
         until_ready((root / "mux").is_socket, master)
         run(remote("docker", "run", "-d", "--rm", "--name", container, "--network", "host",
                    "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--tmpfs", "/exchange:mode=0700",
-                   "-v", f"{args.source}:/workspace:ro", "-v", f"{args.build}:/build:ro",
+                   "-v", f"{args.source}:{args.source_mount}:ro", "-v", f"{args.build}:/build:ro",
                    "--entrypoint", "sleep", args.image, "300"))
         stack.callback(run, remote("docker", "rm", "-f", container))
         binaries = "/build/" + args.profile
@@ -127,7 +127,7 @@ def exercise(args, root):
                                        *(["PARROT_MIRROR_OPERATOR_EXCHANGE=/exchange"] if args.scenario == "mirror-state" else []),
                                        "PARROT_TEST_APP_BINARY=" + cli, fixture, test_name,
                                        *(["--ignored"] if args.scenario in ("retirement", "typed-retirement", "switch") else []),
-                                       "--exact", "--nocapture"), stdout=log, stderr=log)
+                                       "--exact", "--show-output", "--color=never"), stdout=log, stderr=log)
         stack.callback(terminate, test)
         try:
             def remote_ready():
@@ -180,7 +180,9 @@ def exercise(args, root):
             "typed-retirement": [b"typed child returned 37; queued message returned 41; retry retired all roots",
                                  b"custom worker outlived timed out caller; queued tell returned 43; both hosts retired"],
         }[args.scenario]
-        for marker in [b"test result: ok. 1 passed; 0 failed", *markers]:
+        subprocess.run([sys.executable, Path(__file__).with_name("require_libtest_cases.py"),
+                        "--exact", test_name], input=output, stdout=subprocess.DEVNULL, check=True)
+        for marker in markers:
             require(marker in output, marker)
         return dict(passed=True, **report, transport="mTLS/TCP over SSH", test=test_name)
 
@@ -193,6 +195,8 @@ if __name__ == "__main__":
     parser.add_argument("--local-node", required=True, type=Path)
     parser.add_argument("--local-cli", type=Path)
     parser.add_argument("--source", required=True)
+    parser.add_argument("--source-mount", default="/workspace",
+                        help="source directory inside the container when compiling the Linux fixture (default: /workspace)")
     parser.add_argument("--build", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--fixture", required=True)
