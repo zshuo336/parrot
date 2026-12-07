@@ -2055,11 +2055,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-api-consumer-tests"
+version = "0.1.0"
+dependencies = [
+ "parrot-api",
+ "parrot-api-derive",
+ "prost",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "parrot-api-derive"
 version = "0.1.0"
 dependencies = [
  "darling",
  "parrot-api",
+ "proc-macro-crate",
  "proc-macro2",
  "prost",
  "quote",
@@ -2350,6 +2362,15 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "proc-macro-crate"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edce586971a4dfaa28950c6f18ed55e0406c1ab88bbce2c6f6293a7aaba73d35"
+dependencies = [
+ "toml_edit",
 ]
 
 [[package]]

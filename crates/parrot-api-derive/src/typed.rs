@@ -108,6 +108,7 @@ fn parse_options(attrs: &[syn::Attribute]) -> Result<(Vec<Ident>, bool, bool), s
 pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let actor = &input.ident;
+    let api = crate::api_path();
 
     let (msgs, lifecycle, local) = match parse_options(&input.attrs) {
         Ok(m) => m,
@@ -119,15 +120,15 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
     let msg_enum = Ident::new(&format!("{}Msg", actor.unraw()), actor.span());
     let reply_enum = Ident::new(&format!("{}Reply", actor.unraw()), actor.span());
     let receiver = if local {
-        quote! { ::parrot_api::local_typed::LocalTypedReceive }
+        quote! { #api::local_typed::LocalTypedReceive }
     } else {
-        quote! { ::parrot_api::typed::TypedReceive }
+        quote! { #api::typed::TypedReceive }
     };
 
     // 枚举变体：Msg::Add(Add)、Reply::Add(<Add as Message>::Result)
     let msg_variants = msgs.iter().map(|m| quote! { #m(#m) });
     let reply_variants = msgs.iter().map(|m| {
-        quote! { #m(<#m as ::parrot_api::message::Message>::Result) }
+        quote! { #m(<#m as #api::message::Message>::Result) }
     });
 
     // dispatch 分派臂：Msg::Add(m) => self.receive_typed(m).map(Reply::Add)
@@ -148,10 +149,10 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
     let termination_protocols = msgs.iter().map(|m| {
         quote! {
             if ::std::any::TypeId::of::<#m>()
-                == ::std::any::TypeId::of::<::parrot_api::context::ActorTerminated>()
+                == ::std::any::TypeId::of::<#api::context::ActorTerminated>()
             {
                 return ::std::option::Option::Some(|event| {
-                    ::parrot_api::typed::cast_termination::<#m>(event).map(#msg_enum::#m)
+                    #api::typed::cast_termination::<#m>(event).map(#msg_enum::#m)
                 });
             }
         }
@@ -160,26 +161,26 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
     // Explicit opt-in avoids breaking existing receivers or guessing inherent
     // methods. UFCS preserves trait hygiene even when callers shadow names.
     let lifecycle_hooks = lifecycle.then(|| quote! {
-        fn init(&mut self) -> ::parrot_api::types::BoxedFuture<'_, ::parrot_api::types::ActorResult<()>> {
-            <Self as ::parrot_api::typed::TypedLifecycle>::init(self)
+        fn init(&mut self) -> #api::types::BoxedFuture<'_, #api::types::ActorResult<()>> {
+            <Self as #api::typed::TypedLifecycle>::init(self)
         }
-        fn before_stop(&mut self) -> ::parrot_api::types::BoxedFuture<'_, ::parrot_api::types::ActorResult<()>> {
-            <Self as ::parrot_api::typed::TypedLifecycle>::before_stop(self)
+        fn before_stop(&mut self) -> #api::types::BoxedFuture<'_, #api::types::ActorResult<()>> {
+            <Self as #api::typed::TypedLifecycle>::before_stop(self)
         }
-        fn init_with_context<'a>(&'a mut self, context: &'a ::parrot_api::typed_context::TypedContext) -> ::parrot_api::types::BoxedFuture<'a, ::parrot_api::types::ActorResult<()>> {
-            <Self as ::parrot_api::typed::TypedLifecycle>::init_with_context(self, context)
+        fn init_with_context<'a>(&'a mut self, context: &'a #api::typed_context::TypedContext) -> #api::types::BoxedFuture<'a, #api::types::ActorResult<()>> {
+            <Self as #api::typed::TypedLifecycle>::init_with_context(self, context)
         }
-        fn before_stop_with_context<'a>(&'a mut self, context: &'a ::parrot_api::typed_context::TypedContext) -> ::parrot_api::types::BoxedFuture<'a, ::parrot_api::types::ActorResult<()>> {
-            <Self as ::parrot_api::typed::TypedLifecycle>::before_stop_with_context(self, context)
+        fn before_stop_with_context<'a>(&'a mut self, context: &'a #api::typed_context::TypedContext) -> #api::types::BoxedFuture<'a, #api::types::ActorResult<()>> {
+            <Self as #api::typed::TypedLifecycle>::before_stop_with_context(self, context)
         }
     });
 
     // ParrotMsgVariant impl（每消息一份）
     let variant_impls = msgs.iter().map(|m| {
         let mapping = if local {
-            quote! { ::parrot_api::local_typed::LocalMsgVariant<#m> for #actor #ty_generics }
+            quote! { #api::local_typed::LocalMsgVariant<#m> for #actor #ty_generics }
         } else {
-            quote! { ::parrot_api::typed::ParrotMsgVariant<#actor #ty_generics> for #m }
+            quote! { #api::typed::ParrotMsgVariant<#actor #ty_generics> for #m }
         };
         quote! {
             impl #impl_generics #mapping
@@ -189,10 +190,10 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
                     #msg_enum::#m(msg)
                 }
 
-                fn extract(reply: #reply_enum) -> ::parrot_api::types::ActorResult<<#m as ::parrot_api::message::Message>::Result> {
+                fn extract(reply: #reply_enum) -> #api::types::ActorResult<<#m as #api::message::Message>::Result> {
                     match reply {
                         #reply_enum::#m(r) => ::std::result::Result::Ok(r),
-                        _ => ::std::result::Result::Err(::parrot_api::typed::variant_mismatch_internal()),
+                        _ => ::std::result::Result::Err(#api::typed::variant_mismatch_internal()),
                     }
                 }
             }
@@ -201,50 +202,50 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
 
     let dispatch = if local {
         let hooks = lifecycle.then(|| quote! {
-            fn init<'a>(&'a mut self, context: &'a ::parrot_api::typed_context::TypedContext) -> ::parrot_api::local_typed::LocalBoxedFuture<'a, ::parrot_api::types::ActorResult<()>> {
-                <Self as ::parrot_api::local_typed::LocalTypedLifecycle>::init_with_context(self, context)
+            fn init<'a>(&'a mut self, context: &'a #api::typed_context::TypedContext) -> #api::local_typed::LocalBoxedFuture<'a, #api::types::ActorResult<()>> {
+                <Self as #api::local_typed::LocalTypedLifecycle>::init_with_context(self, context)
             }
-            fn before_stop<'a>(&'a mut self, context: &'a ::parrot_api::typed_context::TypedContext) -> ::parrot_api::local_typed::LocalBoxedFuture<'a, ::parrot_api::types::ActorResult<()>> {
-                <Self as ::parrot_api::local_typed::LocalTypedLifecycle>::before_stop_with_context(self, context)
+            fn before_stop<'a>(&'a mut self, context: &'a #api::typed_context::TypedContext) -> #api::local_typed::LocalBoxedFuture<'a, #api::types::ActorResult<()>> {
+                <Self as #api::local_typed::LocalTypedLifecycle>::before_stop_with_context(self, context)
             }
         });
         quote! {
-            impl #impl_generics ::parrot_api::local_typed::LocalTypedDispatch for #actor #ty_generics #where_clause {
+            impl #impl_generics #api::local_typed::LocalTypedDispatch for #actor #ty_generics #where_clause {
                 type Msg = #msg_enum;
                 type Reply = #reply_enum;
                 #hooks
-                fn termination_protocol() -> ::std::option::Option<::parrot_api::typed::TerminationProtocol<Self::Msg>> {
+                fn termination_protocol() -> ::std::option::Option<#api::typed::TerminationProtocol<Self::Msg>> {
                     #(#termination_protocols)*
                     ::std::option::Option::None
                 }
-                fn dispatch<'a>(&'a mut self, msg: Self::Msg, context: &'a ::parrot_api::typed_context::TypedContext) -> ::parrot_api::local_typed::LocalBoxedFuture<'a, ::parrot_api::types::ActorResult<Self::Reply>> {
+                fn dispatch<'a>(&'a mut self, msg: Self::Msg, context: &'a #api::typed_context::TypedContext) -> #api::local_typed::LocalBoxedFuture<'a, #api::types::ActorResult<Self::Reply>> {
                     ::std::boxed::Box::pin(async move { match msg { #(#context_arms,)* } })
                 }
             }
         }
     } else {
         quote! {
-        impl #impl_generics ::parrot_api::typed::ParrotTypedDispatch for #actor #ty_generics #where_clause {
+        impl #impl_generics #api::typed::ParrotTypedDispatch for #actor #ty_generics #where_clause {
             type Msg = #msg_enum;
             type Reply = #reply_enum;
 
             #lifecycle_hooks
 
             fn termination_protocol() -> ::std::option::Option<
-                ::parrot_api::typed::TerminationProtocol<Self::Msg>
+                #api::typed::TerminationProtocol<Self::Msg>
             > {
                 #(#termination_protocols)*
                 ::std::option::Option::None
             }
 
-            fn dispatch_with_context<'a>(&'a mut self, msg: Self::Msg, context: &'a ::parrot_api::typed_context::TypedContext) -> ::parrot_api::types::BoxedFuture<'a, ::parrot_api::types::ActorResult<Self::Reply>> {
+            fn dispatch_with_context<'a>(&'a mut self, msg: Self::Msg, context: &'a #api::typed_context::TypedContext) -> #api::types::BoxedFuture<'a, #api::types::ActorResult<Self::Reply>> {
                 ::std::boxed::Box::pin(async move { match msg { #(#context_arms,)* } })
             }
 
             fn dispatch<'a>(
                 &'a mut self,
                 msg: Self::Msg,
-            ) -> ::parrot_api::types::BoxedFuture<'a, ::parrot_api::types::ActorResult<Self::Reply>> {
+            ) -> #api::types::BoxedFuture<'a, #api::types::ActorResult<Self::Reply>> {
                 ::std::boxed::Box::pin(async move {
                     match msg {
                         #(#dispatch_arms)*

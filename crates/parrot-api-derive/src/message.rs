@@ -213,6 +213,7 @@ pub fn derive_message_impl(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
+    let api = crate::api_path();
     if !matches!(input.data, syn::Data::Struct(_)) {
         return Err(
             darling::Error::custom("Message can only be derived for structs")
@@ -232,21 +233,21 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
     };
 
     let priority = match &options.priority {
-        None => quote! { ::parrot_api::MessagePriority::NORMAL },
+        None => quote! { #api::MessagePriority::NORMAL },
         Some(PriorityValue::Numeric(value)) => {
-            quote! { ::parrot_api::MessagePriority::new_unchecked(#value) }
+            quote! { #api::MessagePriority::new_unchecked(#value) }
         }
         Some(PriorityValue::Named(value) | PriorityValue::Ident(value)) => {
             match value.to_uppercase().as_str() {
-                "BACKGROUND" => quote! { ::parrot_api::MessagePriority::BACKGROUND },
-                "LOW" => quote! { ::parrot_api::MessagePriority::LOW },
-                "NORMAL" => quote! { ::parrot_api::MessagePriority::NORMAL },
-                "HIGH" => quote! { ::parrot_api::MessagePriority::HIGH },
-                "CRITICAL" => quote! { ::parrot_api::MessagePriority::CRITICAL },
+                "BACKGROUND" => quote! { #api::MessagePriority::BACKGROUND },
+                "LOW" => quote! { #api::MessagePriority::LOW },
+                "NORMAL" => quote! { #api::MessagePriority::NORMAL },
+                "HIGH" => quote! { #api::MessagePriority::HIGH },
+                "CRITICAL" => quote! { #api::MessagePriority::CRITICAL },
                 _ if matches!(&options.priority, Some(PriorityValue::Ident(_))) => {
                     let ident = syn::parse_str::<syn::Ident>(value)?;
                     quote! {
-                        ::parrot_api::MessagePriority::new_unchecked(const {
+                        #api::MessagePriority::new_unchecked(const {
                             ::std::assert!(#ident <= 100, "priority must be in 0..=100");
                             #ident
                         })
@@ -272,7 +273,7 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
             if #expr {
                 ::std::result::Result::Ok(())
             } else {
-                ::std::result::Result::Err(::parrot_api::errors::ActorError::MessageHandlingError(
+                ::std::result::Result::Err(#api::errors::ActorError::MessageHandlingError(
                     ::std::format!("Validation failed for {}: {}", ::std::any::type_name::<Self>(), #text)
                 ))
             }
@@ -297,10 +298,10 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
     let retry_policy_opt = if let Some(max_attempts) = options.retry_max_attempts {
         let interval = options.retry_interval.unwrap_or(1);
         let strategy = match options.retry_strategy.as_deref() {
-            None | Some("Fixed") => quote! { ::parrot_api::message::BackoffStrategy::Fixed },
-            Some("Linear") => quote! { ::parrot_api::message::BackoffStrategy::Linear },
+            None | Some("Fixed") => quote! { #api::message::BackoffStrategy::Fixed },
+            Some("Linear") => quote! { #api::message::BackoffStrategy::Linear },
             Some("Exponential") => quote! {
-                ::parrot_api::message::BackoffStrategy::Exponential {
+                #api::message::BackoffStrategy::Exponential {
                     base: 2.0,
                     max_interval: ::std::time::Duration::from_secs(60),
                 }
@@ -313,7 +314,7 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
             }
         };
         quote! {
-            ::std::option::Option::Some(::parrot_api::message::RetryPolicy {
+            ::std::option::Option::Some(#api::message::RetryPolicy {
                 max_attempts: #max_attempts,
                 retry_interval: ::std::time::Duration::from_secs(#interval),
                 backoff_strategy: #strategy,
@@ -324,12 +325,12 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
     };
 
     Ok(quote! {
-        impl #impl_generics ::parrot_api::Message for #name #ty_generics #where_clause {
+        impl #impl_generics #api::Message for #name #ty_generics #where_clause {
             type Result = #result_type;
 
-            fn extract_result(result: ::parrot_api::types::BoxedMessage) -> ::parrot_api::types::ActorResult<Self::Result> {
+            fn extract_result(result: #api::types::BoxedMessage) -> #api::types::ActorResult<Self::Result> {
                 result.downcast::<Self::Result>().map(|b| *b).map_err(|_| {
-                    ::parrot_api::errors::ActorError::MessageHandlingError(
+                    #api::errors::ActorError::MessageHandlingError(
                         ::std::format!("Failed to downcast message result for {}", ::std::any::type_name::<Self>())
                     )
                 })
@@ -339,32 +340,32 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
                 ::std::any::type_name::<Self>()
             }
 
-            fn priority(&self) -> ::parrot_api::MessagePriority {
+            fn priority(&self) -> #api::MessagePriority {
                 #priority
             }
 
-            fn validate(&self) -> ::parrot_api::types::ActorResult<()> {
+            fn validate(&self) -> #api::types::ActorResult<()> {
                 #validate_impl
             }
 
-            fn message_options(&self) -> ::std::option::Option<::parrot_api::MessageOptions> {
-                ::std::option::Option::Some(::parrot_api::MessageOptions {
+            fn message_options(&self) -> ::std::option::Option<#api::MessageOptions> {
+                ::std::option::Option::Some(#api::MessageOptions {
                     timeout: #timeout_opt,
                     retry_policy: #retry_policy_opt,
-                    priority: <Self as ::parrot_api::Message>::priority(self),
+                    priority: <Self as #api::Message>::priority(self),
                 })
             }
         }
 
         impl #impl_generics #name #ty_generics #where_clause {
-            pub fn new(msg: Self) -> ::parrot_api::types::ActorResult<Self> {
-                <Self as ::parrot_api::Message>::validate(&msg)?;
+            pub fn new(msg: Self) -> #api::types::ActorResult<Self> {
+                <Self as #api::Message>::validate(&msg)?;
                 ::std::result::Result::Ok(msg)
             }
 
-            pub fn into_envelope(self) -> ::parrot_api::MessageEnvelope {
-                let options = <Self as ::parrot_api::Message>::message_options(&self);
-                ::parrot_api::MessageEnvelope::new(self, ::std::option::Option::None, options)
+            pub fn into_envelope(self) -> #api::MessageEnvelope {
+                let options = <Self as #api::Message>::message_options(&self);
+                #api::MessageEnvelope::new(self, ::std::option::Option::None, options)
             }
         }
     })

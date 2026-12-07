@@ -2,7 +2,7 @@ use darling::{FromAttributes, FromMeta};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{parse_macro_input, Attribute, DeriveInput, Ident, Type};
+use syn::{parse_macro_input, Attribute, DeriveInput, Type};
 
 /// Actor attribute options for customizing actor behavior
 #[derive(Debug, Default, FromMeta)]
@@ -157,9 +157,7 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
         }
     }
 
-    // Extract actor name
-    let actor_name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let api = crate::api_path();
 
     // Determine the engine kind (codegen shaping only, not symbol selection)
     let engine = match options.engine {
@@ -188,17 +186,15 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
         })?
     } else {
         // If configuration type is not specified, use EmptyConfig instead of ()
-        syn::parse_quote!(::parrot_api::actor::EmptyConfig)
+        syn::parse_quote!(#api::actor::EmptyConfig)
     };
 
     // Whether the generated impl opts into the async dispatch path.
     let async_handler = options.async_handler.unwrap_or(false);
 
     let implementation = generate_engine_neutral_implementation(
-        actor_name,
-        &impl_generics,
-        &ty_generics,
-        where_clause,
+        &input,
+        &api,
         &config_type,
         async_handler,
         engine_kind,
@@ -228,14 +224,14 @@ fn expand(input: DeriveInput) -> darling::Result<TokenStream2> {
 ///   `handle_message` / `handle_message_engine` signatures must use the
 ///   same alias (see docs/examples).
 fn generate_engine_neutral_implementation(
-    actor_name: &Ident,
-    impl_generics: &syn::ImplGenerics,
-    ty_generics: &syn::TypeGenerics,
-    where_clause: Option<&syn::WhereClause>,
+    input: &DeriveInput,
+    api: &TokenStream2,
     config_type: &Type,
     async_handler: bool,
     engine_kind: EngineKind,
 ) -> TokenStream2 {
+    let actor_name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     // Only emit the `use_async_handler` override when opted in; otherwise
     // the trait default (`false`) applies and manual overrides still win.
     let use_async_handler_override = if async_handler {
@@ -257,11 +253,11 @@ fn generate_engine_neutral_implementation(
     // `receive_message_with_engine` 已从规范 Actor trait 移出。
     let engine_ext_impl = match engine_kind {
         EngineKind::Actix => quote! {
-            impl #impl_generics ::parrot_api::actor::ActixEngineExt for #actor_name #ty_generics #where_clause {
+            impl #impl_generics #api::actor::ActixEngineExt for #actor_name #ty_generics #where_clause {
                 // Actix sync fast path: forward to the user's
                 // `handle_message_engine`.
-                fn receive_message_with_engine<'a>(&'a mut self, msg: ::parrot_api::types::BoxedMessage, ctx: &'a mut __parrot_engine::EngineContext<Self>, engine_ctx: ::parrot_api::actor::EngineContextHandle)
-                    -> ::std::option::Option<::parrot_api::types::ActorResult<::parrot_api::types::BoxedMessage>> {
+                fn receive_message_with_engine<'a>(&'a mut self, msg: #api::types::BoxedMessage, ctx: &'a mut __parrot_engine::EngineContext<Self>, engine_ctx: #api::actor::EngineContextHandle)
+                    -> ::std::option::Option<#api::types::ActorResult<#api::types::BoxedMessage>> {
                     self.handle_message_engine(msg, ctx, engine_ctx)
                 }
             }
@@ -272,12 +268,12 @@ fn generate_engine_neutral_implementation(
     };
 
     quote! {
-        impl #impl_generics ::parrot_api::actor::Actor for #actor_name #ty_generics #where_clause {
+        impl #impl_generics #api::actor::Actor for #actor_name #ty_generics #where_clause {
             type Context = __parrot_engine::EngineContext<Self>;
             type Config = #config_type;
 
-            fn receive_message<'a>(&'a mut self, msg: ::parrot_api::types::BoxedMessage, ctx: &'a mut Self::Context)
-                -> ::parrot_api::types::BoxedFuture<'a, ::parrot_api::types::ActorResult<::parrot_api::types::BoxedMessage>> {
+            fn receive_message<'a>(&'a mut self, msg: #api::types::BoxedMessage, ctx: &'a mut Self::Context)
+                -> #api::types::BoxedFuture<'a, #api::types::ActorResult<#api::types::BoxedMessage>> {
                 ::std::boxed::Box::pin(async move {
                     self.handle_message(msg, ctx).await
                 })
@@ -285,9 +281,9 @@ fn generate_engine_neutral_implementation(
 
             #use_async_handler_override
 
-            fn state(&self) -> ::parrot_api::actor::ActorState {
+            fn state(&self) -> #api::actor::ActorState {
                 // Default implementation returns Running
-                ::parrot_api::actor::ActorState::Running
+                #api::actor::ActorState::Running
             }
         }
 

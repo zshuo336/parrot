@@ -6,6 +6,7 @@ members = [
     "crates/parrot-api",
     "crates/parrot-api-derive",
     "crates/parrot-api-derive-tests",
+    "crates/parrot-api-consumer-tests",
     "crates/parrot-config",
     "crates/parrot-remote",
     "crates/parrot-cpp-tls",

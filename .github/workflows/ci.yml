@@ -1025,9 +1025,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: API codec feature boundaries
         run: |
-          cargo check --locked -p parrot-api --no-default-features
-          cargo check --locked -p parrot-api --no-default-features --features remote
-          cargo check --locked -p parrot-api --no-default-features --features remote-protobuf
+          python3 scripts/check_api_consumer_features.py
           cargo check --locked -p parrot-wasm --lib --no-default-features
       - name: Check derive source for literal engine paths
         run: bash scripts/macro_lint.sh

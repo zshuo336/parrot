@@ -72,6 +72,8 @@
 //! - [`types`]: Common type definitions
 //! - [`priority`]: Priority constants
 
+extern crate self as parrot_api;
+
 pub mod actor;
 pub mod address;
 #[doc(hidden)]
