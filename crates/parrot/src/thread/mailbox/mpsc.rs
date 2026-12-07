@@ -158,6 +158,10 @@ impl MpscMailbox {
         high_priority: bool,
         drain_probe: bool,
     ) -> Result<(), MailboxError> {
+        // All MPSC ingress, including admission adapters and drain barriers,
+        // commits to the same representation before entering either lane.
+        #[cfg(feature = "parrot_envelope_legacy")]
+        let item = MailboxItem::Plain(item.into_queued_box());
         let mut item = Some(super::Input::unbound(item));
         loop {
             // Keep removed values outside the lock scope: Drop is user code
@@ -302,34 +306,12 @@ impl Mailbox for MpscMailbox {
         self.push_item(MailboxItem::Plain(msg), strategy).await
     }
 
-    /// M5 single-block path: push an ask envelope **by value**.
-    ///
-    /// flume's bounded ring buffer stores the item inline — zero envelope
-    /// boxing on this path.
-    ///
-    /// `parrot_envelope_legacy` feature：回退历史双装箱路径（信封先
-    /// `Box::new` 再 `push`），供 M5 灰度期回退（首个稳定版移除）。
-    #[cfg(not(feature = "parrot_envelope_legacy"))]
     async fn push_ask(
         &self,
         envelope: crate::thread::envelope::AskEnvelope,
         strategy: BackpressureStrategy,
     ) -> Result<(), MailboxError> {
         self.push_item(MailboxItem::Ask(envelope), strategy).await
-    }
-
-    /// Legacy escape hatch（见上）。
-    #[cfg(feature = "parrot_envelope_legacy")]
-    async fn push_ask(
-        &self,
-        envelope: crate::thread::envelope::AskEnvelope,
-        strategy: BackpressureStrategy,
-    ) -> Result<(), MailboxError> {
-        self.push_item(
-            MailboxItem::Plain(Box::new(envelope) as BoxedMessage),
-            strategy,
-        )
-        .await
     }
 
     async fn push_item(
@@ -837,6 +819,14 @@ mod tests {
                 .downcast::<AskEnvelope>()
                 .expect("legacy item contains the original ask envelope"),
         };
+        assert_eq!(
+            matches!(
+                envelope.payload,
+                crate::thread::envelope::AskPayload::Boxed(_)
+            ),
+            cfg!(feature = "parrot_envelope_legacy"),
+            "legacy queues the payload and the envelope in separate boxes"
+        );
         let (payload, reply) = envelope.into_parts_layered();
         assert_eq!(*payload.into_boxed().downcast::<u64>().unwrap(), 42);
         reply.send(Ok(Box::new("done") as BoxedMessage)).unwrap();

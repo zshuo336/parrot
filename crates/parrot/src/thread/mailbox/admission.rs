@@ -128,7 +128,7 @@ impl Mailbox for AdmissionMailbox {
     ) -> Result<bool, MailboxError> {
         let item = self.prepare_item(MailboxItem::Plain(message)).await?;
         self.inner
-            .push_with_priority(item.into_boxed_message(), strategy, high)
+            .push_with_priority(item.into_queued_box(), strategy, high)
             .await
     }
     fn supports_high_priority(&self) -> bool {
@@ -324,6 +324,39 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn mpsc_admission_preserves_selected_ask_representation_and_original_reply() {
+        let held = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(super::super::mpsc::MpscMailbox::new(
+            2,
+            ActorPath::for_test("/legacy-admission"),
+        ));
+        let mailbox = AdmissionMailbox::new(inner.clone(), Arc::new(Policy(held.clone())));
+        inner
+            .push(Box::new(false), BackpressureStrategy::Error)
+            .await
+            .unwrap();
+        let (mut ask, rx) = AskEnvelope::new_inline(7u64);
+        ask.options.priority = parrot_api::MessagePriority::HIGH;
+        mailbox
+            .push_ask(ask, BackpressureStrategy::Error)
+            .await
+            .unwrap();
+        let item = inner.pop_item().await.unwrap();
+        assert_eq!(
+            matches!(&item, MailboxItem::Plain(_)),
+            cfg!(feature = "parrot_envelope_legacy"),
+            "admission must respect the MPSC queue representation"
+        );
+        let envelope = item.into_boxed_message().downcast::<AskEnvelope>().unwrap();
+        assert!(matches!(&envelope.payload, AskPayload::Boxed(p) if p.is::<Charge>()));
+        assert_eq!(envelope.options.priority, parrot_api::MessagePriority::HIGH);
+        envelope.reply_sync(Ok(Box::new(42u64)));
+        assert_eq!(*rx.await.unwrap().unwrap().downcast::<u64>().unwrap(), 42);
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+        assert!(!*inner.pop().await.unwrap().downcast::<bool>().unwrap());
+    }
+
+    #[tokio::test]
     async fn asks_inline_legacy_controls_and_panics_preserve_delivery_contracts() {
         for inner in fixtures() {
             let held = Arc::new(AtomicUsize::new(0));
@@ -338,9 +371,7 @@ mod tests {
                     m.push_ask(ask, BackpressureStrategy::Block).await.unwrap();
                 }
                 assert_eq!(held.load(Ordering::SeqCst), 1);
-                let MailboxItem::Ask(mut envelope) = m.pop_item().await.unwrap() else {
-                    panic!("lost ask");
-                };
+                let mut envelope = m.pop().await.unwrap().downcast::<AskEnvelope>().unwrap();
                 assert!(rx.try_recv().is_err());
                 envelope
                     .take_reply()

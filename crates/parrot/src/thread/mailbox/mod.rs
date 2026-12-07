@@ -204,6 +204,18 @@ pub enum MailboxItem {
 }
 
 impl MailboxItem {
+    /// Prepare the boxed queue representation while retaining the original reply sender.
+    fn into_queued_box(self) -> BoxedMessage {
+        let mut message = self.into_boxed_message();
+        if cfg!(feature = "parrot_envelope_legacy")
+            && let Some(envelope) = message.downcast_mut::<crate::thread::envelope::AskEnvelope>()
+            && let crate::thread::envelope::AskPayload::Inline(value) = envelope.payload
+        {
+            envelope.payload = crate::thread::envelope::AskPayload::Boxed(value.into_boxed());
+        }
+        message
+    }
+
     /// 兼容还原：把条目转回 `BoxedMessage`（AskEnvelope 装箱一次）。
     /// 供旧消费路径（`pop` + `downcast::<AskEnvelope>`）使用。
     pub fn into_boxed_message(self) -> BoxedMessage {
@@ -460,7 +472,7 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
         envelope: crate::thread::envelope::AskEnvelope,
         strategy: BackpressureStrategy,
     ) -> Result<(), MailboxError> {
-        self.push(Box::new(envelope) as BoxedMessage, strategy)
+        self.push(MailboxItem::Ask(envelope).into_queued_box(), strategy)
             .await
     }
 
