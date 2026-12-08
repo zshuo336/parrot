@@ -872,11 +872,50 @@ async fn echo(actor: &dyn ActorRef, value: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
+    let mut settings = NodeSettings::from_environment(|key| match key {
+        "PARROT_NODE_ID" => Some("router-local".into()),
+        "PARROT_SCHEME" => Some("mem".into()),
+        "PARROT_ACTORS" => Some("".into()),
+        _ => None,
+    })
+    .unwrap();
+    settings.resolved.thread.shutdown_timeout_ms = 1000;
+    settings.resolved.thread.default_mailbox_capacity = 1;
+    let node = RunningNode::start(&settings).await.unwrap();
+    let routes = vec![NodeAddr::mem("router-authority")];
+    let members = vec![NodeAddr::mem("router-local")];
+    let authority =
+        OwnershipClusterClient::new(node.remote.clone(), "router-test", routes.clone()).unwrap();
+    let config = |name| ShardConfig::new(name, members.clone(), "router-test", routes.clone());
+    let recovery_events = new_events();
+    let mut offline = config("activation-recovery");
+    offline.authority_timeout = Duration::from_secs(2);
+    let recovering = node
+        .install_shards(offline, factory(&recovery_events))
+        .await
+        .unwrap();
+    let resource = recovering.path("late-directory").unwrap();
+    let actor = reference(&node, &recovering, "late-directory").await;
+    let first = actor
+        .send_with_timeout(Box::new(NGetTotal), Some(WAIT))
+        .await
+        .err()
+        .expect("activation succeeded without its Directory");
+    assert!(
+        matches!(first, ActorError::MessageHandlingError(ref text)
+        if text.contains(&format!("shard pre-claim observation for {resource}"))
+            && text.contains("Directory deadline elapsed")),
+        "{first:?}"
+    );
+    assert!(recovery_events.created.lock().unwrap().is_empty());
+
+    use parrot_remote::capture::{CaptureDirection, FrameCapture};
+    let (capture, mut frames) = FrameCapture::channel(Default::default()).unwrap();
     let data = tempfile::tempdir().unwrap();
     let mut directory = NetworkDirectory::start_with_timing(
         data.path(),
         "router-test",
-        RemoteConfig::mem("router-authority"),
+        RemoteConfig::mem("router-authority").with_capture(capture.clone()),
         vec![],
         Arc::new(Empty),
         DirectoryTiming {
@@ -894,21 +933,46 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
     })
     .await
     .unwrap();
-    let mut settings = NodeSettings::from_environment(|key| match key {
-        "PARROT_NODE_ID" => Some("router-local".into()),
-        "PARROT_SCHEME" => Some("mem".into()),
-        "PARROT_ACTORS" => Some("".into()),
-        _ => None,
-    })
-    .unwrap();
-    settings.resolved.thread.shutdown_timeout_ms = 1000;
-    settings.resolved.thread.default_mailbox_capacity = 1;
-    let node = RunningNode::start(&settings).await.unwrap();
-    let routes = vec![NodeAddr::mem("router-authority")];
-    let members = vec![NodeAddr::mem("router-local")];
-    let authority =
-        OwnershipClusterClient::new(node.remote.clone(), "router-test", routes.clone()).unwrap();
-    let config = |name| ShardConfig::new(name, members.clone(), "router-test", routes.clone());
+    // The public observe call supplies the expected wire request for this resource.
+    assert!(owner(&authority, &resource).await.is_none());
+    let activation_start = capture.stats().queued;
+    let activated = generation(actor.as_ref()).await;
+    capture.close();
+    let (reference_reads, activation_requests): (Vec<_>, Vec<_>) =
+        tokio::task::spawn_blocking(move || {
+            let mut requests = Vec::new();
+            while let Some(event) = frames.blocking_recv() {
+                if event.direction == CaptureDirection::Rx
+                    && event.frame.type_key == parrot_remote::roles::directory::ownership::KEY
+                {
+                    requests.push((event.seq, event.frame.split_reply_to().unwrap().1));
+                }
+            }
+            assert_eq!(frames.final_stats().lost, 0);
+            requests
+                .into_iter()
+                .partition(|(seq, _)| *seq < activation_start)
+        })
+        .await
+        .unwrap();
+    let (_, observed) = reference_reads
+        .last()
+        .expect("missing reference owner query");
+    let (_, first_query) = activation_requests
+        .first()
+        .expect("missing cold activation query");
+    assert_eq!(
+        first_query, observed,
+        "cold activation must read ownership before claiming"
+    );
+    let held = owner(&authority, &resource).await.unwrap();
+    assert_eq!(held.holder.as_deref(), Some("router-local"));
+    assert_eq!(held.generation, activated);
+    assert_eq!(recovery_events.created.lock().unwrap().len(), 1);
+    recovering.close().await.unwrap();
+    let released = owner(&authority, &resource).await.unwrap();
+    assert!(released.holder.is_none() && released.generation > activated);
+
     concurrency::run(&node, &members, &routes, &authority).await;
     let events = new_events();
     let router = node

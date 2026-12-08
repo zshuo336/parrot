@@ -739,12 +739,12 @@ impl EntityHost {
             }
             let view = self
                 .authority
-                .read_value(&resource, self.timeout)
+                .observe(&resource, self.timeout)
                 .await
-                .map_err(|e| error(e.to_string()))?;
+                .map_err(|e| error(format!("shard pre-claim observation for {resource}: {e}")))?;
             let (expected, replace) = match view {
                 OwnershipStatus::Applied {
-                    outcome: OwnershipOutcome::ValueObserved { ownership, .. },
+                    outcome: OwnershipOutcome::Observed(ownership),
                     ..
                 } => match ownership {
                     None => (None, false),
@@ -802,14 +802,14 @@ impl EntityHost {
                     .submit_shard_control(
                         request,
                         &OwnershipCommand::Claim {
-                            resource,
+                            resource: resource.clone(),
                             expected: *expected,
                         },
                         self.timeout,
                     )
                     .await
             }
-            .map_err(|e| error(e.to_string()))?;
+            .map_err(|e| error(format!("shard claim for {resource}: {e}")))?;
             drop(_authority);
             match result {
                 OwnershipStatus::Applied {
@@ -870,7 +870,9 @@ impl EntityHost {
                 self.authority
                     .read_value(&resource, self.timeout)
                     .await
-                    .map_err(|e| error(e.to_string()))?
+                    .map_err(|e| {
+                        error(format!("shard activation state read for {resource}: {e}"))
+                    })?
             };
             let value = match status {
                 OwnershipStatus::Applied {
