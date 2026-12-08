@@ -28,6 +28,18 @@ Websearch 使用上述四种运行时，不是 Parrot 全部能力的演示或�
 本 README 同时说明启动、持久化与恢复契约；三份技术文档按相同实现展开。
 循序渐进的完整教程与本地网页语料见 [documents](../../documents/README.md)。
 
+## 获取运行版本的源码
+
+在任一页面底部点击“下载此版本源码”。下载由当前 Websearch 进程直接提供，链接中的 64 位十六进制值是整个压缩包的 SHA-256。解包目录包含应用源码、工作区清单、Cargo 锁文件和本地依赖补丁。使用 Python 3.9+ 和项目指定的 Rust 工具链重建服务：
+
+```sh
+tar -xzf parrot-websearch-source.tar.gz
+cd parrot-websearch
+cargo build --locked -p websearch
+```
+
+构建时按 `apps/websearch/source-files.txt` 读取文件的实际内容。新增或改名的发布输入加入 Git 索引后，运行 `python3 apps/websearch/source_bundle.py --refresh` 并一并提交更新的清单。下载包自身包含这份清单，可以在没有 Git 元数据的目录重建。
+
 ## 快速上手
 
 ```bash

@@ -1166,7 +1166,8 @@ async fn serve_web(
         let qc = query_count.clone();
         let stop = stop.clone();
         connections.spawn(async move {
-            let request = async move {
+            let mut source_requested = false;
+            let request = async {
                 let read = tokio::select! {
                     biased;
                     _ = stop.wait() => return,
@@ -1197,6 +1198,7 @@ async fn serve_web(
                     })
                     .collect();
                 match path.as_str() {
+                    SOURCE_ROUTE => source_requested = true,
                     "/search" => {
                         let q = params.get("q").cloned().unwrap_or_default();
                         // Fetch the bounded result window once so navigation
@@ -1294,20 +1296,52 @@ async fn serve_web(
                             }
                         }
                     }
-                    _ => {
+                    "/" => {
                         let html = render_home();
                         let _ = sock
                             .write_all(&http_resp(200, "text/html; charset=utf-8", &html))
                             .await;
                     }
+                    _ => {
+                        let _ = sock
+                            .write_all(&http_resp(404, "text/plain", "Not found"))
+                            .await;
+                    }
                 }
             };
             // A client that never reads/writes cannot retain a task indefinitely.
-            let _ = tokio::time::timeout(Duration::from_secs(15), request).await;
+            if tokio::time::timeout(Duration::from_secs(15), request)
+                .await
+                .is_ok()
+                && source_requested
+            {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait() => {}
+                    _ = send_source(&mut sock) => {}
+                }
+            }
         });
     }
     drop(listener);
     while connections.join_next().await.is_some() {}
+}
+
+async fn send_source(socket: &mut (impl tokio::io::AsyncWrite + Unpin)) {
+    use tokio::io::AsyncWriteExt;
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"parrot-websearch-source.tar.gz\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        SOURCE_ARCHIVE.len()
+    );
+    // A slow download can take longer than a page request. Bound each stall.
+    for mut bytes in [header.as_bytes(), SOURCE_ARCHIVE] {
+        while !bytes.is_empty() {
+            match tokio::time::timeout(Duration::from_secs(15), socket.write(bytes)).await {
+                Ok(Ok(n)) if n > 0 => bytes = &bytes[n..],
+                _ => return,
+            }
+        }
+    }
 }
 
 fn url_decode(s: &str) -> String {
@@ -1343,6 +1377,7 @@ fn http_resp(status: u16, ct: &str, body: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         302 => "Found",
+        404 => "Not Found",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -1370,6 +1405,9 @@ fn esc(s: &str) -> String {
 
 const SEARCH_PAGE_SIZE: usize = 10;
 const MAX_SEARCH_RESULTS: usize = 100;
+
+const SOURCE_ROUTE: &str = concat!("/source/", env!("WEBSEARCH_SOURCE_SHA256"), ".tar.gz");
+const SOURCE_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/websearch-source.tar.gz"));
 
 const PAGE_CSS: &str = r#"
 *{box-sizing:border-box}
@@ -1427,6 +1465,7 @@ fn page_shell(q: &str, body: &str) -> String {
 <input type="text" name="q" value="{}" aria-label="搜索关键词" placeholder="搜索网页" autofocus>
 <button type="submit">搜索</button></form><a href="/docs" style="font-size:13px;color:#2932E1;white-space:nowrap">站点</a><a href="/terms" style="font-size:13px;color:#2932E1;white-space:nowrap">分词表</a><span class="stats" id="st" aria-live="polite"></span></header>
 <main class="bd">{}</main>
+<footer class="bd"><a href="{SOURCE_ROUTE}" download>下载此版本源码（AGPL-3.0-only）</a></footer>
 <script>async function updateStats(){{try{{const r=await fetch('/stats');if(!r.ok)return;const j=await r.json();
 const e=document.getElementById('st');
 if(e&&typeof j.docs==='number'&&typeof j.terms==='number')e.textContent=`已索引 ${{j.docs}} 页 · ${{j.terms}} 词项`;}}catch(_){{}}}}

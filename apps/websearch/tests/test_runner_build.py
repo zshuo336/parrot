@@ -61,7 +61,7 @@ class RunnerBuildContracts(unittest.TestCase):
                     self.corpus = SimpleNamespace(base="owned-fixture", requests={}, blocked=[])
                     self.runtime_proxy = SimpleNamespace(blocked=[])
 
-                def run(self):
+                def run(self, rebuild_source=False):
                     result = subprocess.run([self.binary], capture_output=True, text=True, timeout=10)
                     web.require(result.returncode == 0 and result.stdout == "business-ok\n", "business failed")
 
