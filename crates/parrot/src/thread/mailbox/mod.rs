@@ -99,19 +99,13 @@ enum CloseAttempt<T> {
 /// cancelled waiter therefore cannot abandon cleanup, and a later close cannot
 /// report completion before the first drain has finished.
 /// Admission waits happen before claiming or detaching the queue.
+#[derive(Default)]
 pub(crate) struct CloseState {
     status: Mutex<CloseStatus>,
     complete: tokio::sync::Notify,
 }
 
 impl CloseState {
-    pub(crate) fn new() -> Self {
-        Self {
-            status: Mutex::new(CloseStatus::default()),
-            complete: tokio::sync::Notify::new(),
-        }
-    }
-
     fn claim(&self, has_values: bool, reserved: bool) -> CloseAttempt<()> {
         let mut status = self.status.lock().unwrap();
         if status.claimed {

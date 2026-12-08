@@ -33,12 +33,10 @@ pub struct MpscMailbox {
     path: ActorPath,
     /// Capacity of the mailbox
     capacity: usize,
-    /// Flag to indicate if the mailbox has messages and is ready for processing
-    is_ready: Arc<AtomicBool>,
     /// Notify mechanism to wake up processors when new messages arrive
     notify: Arc<Notify>,
     /// Flag indicating if this mailbox has been closed
-    is_closed: Arc<AtomicBool>,
+    is_closed: AtomicBool,
     /// Associated processor (interior mutability so `&self` suffices)
     processor: Mutex<Option<Arc<dyn ProcessorInterface>>>,
     /// Wake hook fired after a successful push (re-enqueue scheduling).
@@ -57,7 +55,7 @@ pub struct MpscMailbox {
     enqueue_gate: Mutex<()>,
     business_sealed: Arc<AtomicBool>,
     capacity_notify: Notify,
-    close_state: Arc<crate::thread::mailbox::CloseState>,
+    close_state: std::sync::LazyLock<Arc<super::CloseState>>,
 }
 
 impl Debug for MpscMailbox {
@@ -65,7 +63,6 @@ impl Debug for MpscMailbox {
         f.debug_struct("MpscMailbox")
             .field("path", &self.path)
             .field("capacity", &self.capacity)
-            .field("is_ready", &self.is_ready)
             .field("is_closed", &self.is_closed)
             .field(
                 "processor",
@@ -87,9 +84,8 @@ impl MpscMailbox {
     ) -> Self {
         let capacity = capacity.max(1);
         let (sender, receiver) = flume::bounded(capacity);
-        let is_ready = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
-        let is_closed = Arc::new(AtomicBool::new(false));
+        let is_closed = AtomicBool::new(false);
         let processor = Mutex::new(None);
         let wake_hook = Mutex::new(None);
 
@@ -98,7 +94,6 @@ impl MpscMailbox {
             receiver: Mutex::new(Some(receiver)),
             path,
             capacity,
-            is_ready,
             notify,
             is_closed,
             processor,
@@ -109,7 +104,7 @@ impl MpscMailbox {
             enqueue_gate: Mutex::new(()),
             business_sealed,
             capacity_notify: Notify::new(),
-            close_state: Arc::new(crate::thread::mailbox::CloseState::new()),
+            close_state: Default::default(),
         }
     }
 
@@ -133,7 +128,6 @@ impl MpscMailbox {
 
     /// Signal work availability + wake hook (shared by all push paths).
     fn signal_ready_and_wake(&self) {
-        self.is_ready.store(true, Ordering::SeqCst);
         notification::one(&self.notify);
         self.fire_wake_hook();
     }
@@ -374,8 +368,6 @@ impl Mailbox for MpscMailbox {
     }
 
     async fn signal_ready(&self) {
-        // Set the ready flag and notify any waiting processors
-        self.is_ready.store(true, Ordering::SeqCst);
         notification::one(&self.notify);
     }
 
@@ -426,6 +418,7 @@ impl Mailbox for MpscMailbox {
     async fn close(&self) {
         notification::observe(async {
             self.seal();
+            let close_state = &*self.close_state;
             let mut reservation = None;
             let extracted = loop {
                 let attempt = {
@@ -434,7 +427,7 @@ impl Mailbox for MpscMailbox {
                     let mut high = self.high_lane.lock().unwrap();
                     let has_values = receiver.as_ref().is_some_and(|queue| !queue.is_empty())
                         || !high.is_empty();
-                    match self.close_state.claim(has_values, reservation.is_some()) {
+                    match close_state.claim(has_values, reservation.is_some()) {
                         super::CloseAttempt::Owned(()) => super::CloseAttempt::Owned((
                             receiver.take(),
                             std::mem::take(&mut *high),
@@ -447,7 +440,7 @@ impl Mailbox for MpscMailbox {
                     super::CloseAttempt::Owned(values) => break Some(values),
                     super::CloseAttempt::Observing => break None,
                     super::CloseAttempt::Reservation => {
-                        reservation = self.close_state.reserve().await;
+                        reservation = close_state.reserve().await;
                         if reservation.is_none() {
                             break None;
                         }
@@ -456,7 +449,7 @@ impl Mailbox for MpscMailbox {
             };
             let Some((receiver, high)) = extracted else {
                 drop(reservation);
-                self.close_state.wait().await;
+                close_state.wait().await;
                 return;
             };
             let notifications = receiver.as_ref().map(Receiver::disconnect_deferred);
@@ -476,8 +469,8 @@ impl Mailbox for MpscMailbox {
                 .into_iter()
                 .chain(high.into_iter().map(|(_, item)| item))
                 .collect();
-            self.close_state.start_drain(drained, reservation);
-            self.close_state.wait().await;
+            close_state.start_drain(drained, reservation);
+            close_state.wait().await;
         })
         .await;
     }
@@ -693,21 +686,6 @@ mod tests {
 
         // Should fail with Full error
         assert!(matches!(result, Err(MailboxError::Full { .. })));
-    }
-
-    #[tokio::test]
-    async fn test_signal_ready() {
-        let path = create_test_actor_path("test-actor");
-        let mailbox = MpscMailbox::new(10, path);
-
-        // Check that it's initially not ready
-        assert!(!mailbox.is_ready.load(Ordering::SeqCst));
-
-        // Signal ready
-        mailbox.signal_ready().await;
-
-        // Verify the flag is set
-        assert!(mailbox.is_ready.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

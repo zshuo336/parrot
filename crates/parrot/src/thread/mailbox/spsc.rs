@@ -33,7 +33,7 @@ pub struct SpscMailbox {
     /// Notify mechanism to wake up processors when new messages arrive
     notify: Arc<Notify>,
     /// Flag indicating if this mailbox has been closed
-    is_closed: Arc<AtomicBool>,
+    is_closed: AtomicBool,
     closed_notify: Notify,
     /// Associated processor
     processor: StdMutex<Option<Arc<dyn ProcessorInterface>>>,
@@ -41,7 +41,7 @@ pub struct SpscMailbox {
     wake_hook: StdMutex<Option<crate::thread::mailbox::WakeHook>>,
     /// Scheduling slot state (single-owner processing guard).
     schedule_state: crate::thread::mailbox::ScheduleState,
-    close_state: Arc<crate::thread::mailbox::CloseState>,
+    close_state: std::sync::LazyLock<Arc<super::CloseState>>,
 }
 
 impl Debug for SpscMailbox {
@@ -69,12 +69,12 @@ impl SpscMailbox {
             path,
             capacity,
             notify,
-            is_closed: Arc::new(AtomicBool::new(false)),
+            is_closed: AtomicBool::new(false),
             closed_notify: Notify::new(),
             processor,
             wake_hook,
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
-            close_state: Arc::new(crate::thread::mailbox::CloseState::new()),
+            close_state: Default::default(),
         }
     }
 
@@ -278,11 +278,12 @@ impl Mailbox for SpscMailbox {
     async fn close(&self) {
         notification::observe(async {
             self.seal();
+            let close_state = &*self.close_state;
             let mut reservation = None;
             let drained = loop {
                 let attempt = {
                     let mut receiver = notification::lock(&self.receiver).await;
-                    match self.close_state.claim(
+                    match close_state.claim(
                         receiver
                             .as_ref()
                             .is_some_and(|receiver| !receiver.is_empty()),
@@ -299,7 +300,7 @@ impl Mailbox for SpscMailbox {
                     super::CloseAttempt::Owned(values) => break Some(values),
                     super::CloseAttempt::Observing => break None,
                     super::CloseAttempt::Reservation => {
-                        reservation = self.close_state.reserve().await;
+                        reservation = close_state.reserve().await;
                         if reservation.is_none() {
                             break None;
                         }
@@ -318,11 +319,11 @@ impl Mailbox for SpscMailbox {
                     }
                     super::retire_on_drop(receiver, "receiver");
                 }
-                self.close_state.start_drain(values, reservation);
+                close_state.start_drain(values, reservation);
             } else {
                 drop(reservation);
             }
-            self.close_state.wait().await;
+            close_state.wait().await;
         })
         .await;
     }

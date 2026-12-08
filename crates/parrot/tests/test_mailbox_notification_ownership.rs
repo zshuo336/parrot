@@ -70,6 +70,30 @@ fn mailbox(kind: usize) -> (Arc<dyn Mailbox>, Arc<Notify>) {
         }
     }
 }
+async fn explicit_ready(kind: usize) {
+    let (mailbox, notify) = mailbox(kind);
+    let consumer = notify.clone();
+    let (registered, registration) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(async move {
+        let notified = consumer.notified();
+        tokio::pin!(notified);
+        assert!(futures::poll!(notified.as_mut()).is_pending());
+        registered.send(()).unwrap();
+        notified.await;
+    });
+    registration.await.unwrap();
+    mailbox.signal_ready().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("signal_ready must wake the registered consumer")
+        .unwrap();
+
+    mailbox.signal_ready().await;
+    assert!(
+        notify.notified().now_or_never().is_some(),
+        "signal_ready before registration must leave a permit"
+    );
+}
 async fn ready(kind: usize) {
     let (mailbox, notify) = mailbox(kind);
     let hook_calls = Arc::new(AtomicUsize::new(0));
@@ -231,6 +255,9 @@ macro_rules! contract {
         }
     };
 }
+contract!(mpsc_explicit_signal_reaches_consumers, explicit_ready, 0);
+contract!(spsc_explicit_signal_reaches_consumers, explicit_ready, 1);
+contract!(ring_explicit_signal_reaches_consumers, explicit_ready, 2);
 contract!(mpsc_readiness_does_not_skip_scheduler_hook, ready, 0);
 contract!(spsc_readiness_does_not_skip_scheduler_hook, ready, 1);
 contract!(ring_readiness_does_not_skip_scheduler_hook, ready, 2);
