@@ -545,3 +545,6 @@ async fn managed_shard_close_joins_stop_reserved_by_last_system_owner() {
         RetirementStatus::Retired(_)
     ));
 }
+
+#[path = "sharded_typed_shutdown_contracts.rs"]
+mod typed;

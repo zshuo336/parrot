@@ -376,6 +376,9 @@ impl<T: Send + 'static> OwnedPayload<T> {
     pub(crate) fn value(&self) -> &T {
         self.value.as_ref().expect("unconsumed payload")
     }
+    pub(crate) fn value_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("unconsumed payload")
+    }
     pub(crate) fn protect<R: Send + 'static>(&self, value: R) -> OwnedPayload<R> {
         OwnedPayload {
             context: self.context.clone(),

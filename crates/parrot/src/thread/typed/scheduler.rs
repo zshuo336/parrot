@@ -1,6 +1,6 @@
 //! Drive one static lifecycle on an existing native scheduler. The empty
 //! routing mailbox carries only its processor; typed messages never cross it.
-use super::{SystemError, TypedExit};
+use super::{SystemError, TypedControl, TypedExit};
 use crate::{
     owned_payload::{OwnedPayload, PublicationInput},
     thread::{
@@ -86,8 +86,40 @@ impl Drop for Work {
     }
 }
 
+// A shard can transfer the polling of a suspended lifecycle to its shutdown
+// loop on the same thread. Keep the pinned future in its slot across polls.
+enum DriverWork {
+    Once(Mutex<Option<OwnedPayload<Work>>>),
+    Sharded(tokio::sync::Mutex<Option<OwnedPayload<Work>>>),
+}
+impl DriverWork {
+    async fn take(&self) -> Option<OwnedPayload<Work>> {
+        match self {
+            Self::Once(slot) => slot.lock().unwrap().take(),
+            Self::Sharded(slot) => slot.lock().await.take(),
+        }
+    }
+
+    async fn run(&self) -> Result<(), SystemError> {
+        if let Self::Sharded(slot) = self {
+            let mut slot = slot.lock().await;
+            if let Some(work) = slot.as_mut() {
+                let result = work.value_mut().await;
+                // The driver owns the completed work on this affinity thread.
+                drop(slot.take().unwrap().take());
+                return result;
+            }
+            return Ok(());
+        }
+        match self.take().await {
+            Some(work) => work.take().await,
+            None => Ok(()),
+        }
+    }
+}
+
 pub(super) struct Driver {
-    work: Mutex<Option<OwnedPayload<Work>>>,
+    work: DriverWork,
     retirement: StopCompletion,
     cancelled: AtomicBool,
     changed: Notify,
@@ -104,6 +136,7 @@ impl Driver {
         future: impl Future<Output = Outcome> + Send + 'static,
         runtime: tokio::runtime::Handle,
         cleanup: Arc<Semaphore>,
+        mode: &SchedulingMode,
     ) -> (Arc<Self>, oneshot::Receiver<OwnedPayload<Outcome>>) {
         let (result, receiver) = oneshot::channel();
         let (retired, retirement) = watch::channel(None);
@@ -114,9 +147,15 @@ impl Driver {
             runtime: runtime.clone(),
             cleanup: cleanup.clone(),
         };
+        let work = Some(OwnedPayload::new(work, &runtime, &cleanup));
+        let work = if matches!(mode, SchedulingMode::Sharded { .. }) {
+            DriverWork::Sharded(tokio::sync::Mutex::new(work))
+        } else {
+            DriverWork::Once(Mutex::new(work))
+        };
         (
             Arc::new(Self {
-                work: Mutex::new(Some(OwnedPayload::new(work, &runtime, &cleanup))),
+                work,
                 retirement,
                 cancelled: AtomicBool::new(false),
                 changed: Notify::new(),
@@ -131,6 +170,7 @@ impl Driver {
         group: &SchedulerGroup,
         path: &str,
         mode: &SchedulingMode,
+        control: &Arc<TypedControl>,
     ) -> Result<(), SystemError> {
         let mailbox = Arc::new(MpscMailbox::new(1, ActorPath::placeholder(path)));
         mailbox.set_processor(self.clone());
@@ -141,10 +181,21 @@ impl Driver {
                 self.clone(),
                 ThreadActorConfig::default(),
             )?,
-            SchedulingMode::Sharded { affinity_key } => group
-                .try_sharded()?
-                .schedule_affinity(path, mailbox, affinity_key)
-                .map_err(SystemError::ThreadSetupError)?,
+            SchedulingMode::Sharded { affinity_key } => {
+                let driver = self.clone();
+                let control = control.clone();
+                let close = Box::pin(async move {
+                    control.request_stop(control.deadline());
+                    // Sealing before the first poll skips factory construction
+                    // and init. An active lifecycle resumes its own stop path.
+                    let _ = driver.work.run().await;
+                    let _ = await_stop(control.retirement()).await;
+                });
+                group
+                    .try_sharded()?
+                    .register_affinity(path, mailbox, affinity_key, Some(close))
+                    .map_err(SystemError::ThreadSetupError)?;
+            }
             SchedulingMode::SharedPool { .. } => {
                 group.shared_scheduler.schedule_now(path, mailbox, None)?;
             }
@@ -190,7 +241,10 @@ impl ProcessorStatsTrait for Driver {
 }
 impl ProcessorInterface for Driver {
     fn is_initialized(&self) -> bool {
-        self.work.lock().unwrap().is_none()
+        match &self.work {
+            DriverWork::Once(slot) => slot.lock().unwrap().is_none(),
+            DriverWork::Sharded(slot) => slot.try_lock().map_or(true, |work| work.is_none()),
+        }
     }
     fn initialize_and_start_erased(
         self: Arc<Self>,
@@ -198,20 +252,14 @@ impl ProcessorInterface for Driver {
         // The scheduler's initialization stage is a single owned async driver.
         // It multiplexes Pending normally; actual actor init/handlers/hooks and
         // replacements remain inside the existing typed lifecycle state machine.
-        Box::pin(async move {
-            let work = self.work.lock().unwrap().take();
-            match work {
-                Some(work) => work.take().await,
-                None => Ok(()),
-            }
-        })
+        Box::pin(async move { self.work.run().await })
     }
     fn stop_erased(self: Arc<Self>) -> BoxedFuture<'static, Result<(), SystemError>> {
         Box::pin(async { Ok(()) })
     }
     fn retire_erased(self: Arc<Self>) -> BoxedFuture<'static, Result<(), SystemError>> {
         Box::pin(async move {
-            let work = self.work.lock().unwrap().take();
+            let work = self.work.take().await;
             if let Some(work) = work {
                 // Accepted but unpolled storage is disposed on this owner too.
                 let _ = PublicationInput::new(work.take()).retire();
@@ -221,7 +269,7 @@ impl ProcessorInterface for Driver {
     }
     fn retirement(&self) -> BoxedFuture<'_, Result<(), SystemError>> {
         Box::pin(async move {
-            let work = self.work.lock().unwrap().take();
+            let work = self.work.take().await;
             if let Some(work) = work {
                 // This fallback is reached only after native submission failed
                 // or the native owner exited before taking its queued input.

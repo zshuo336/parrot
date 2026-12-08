@@ -1126,15 +1126,16 @@ impl ThreadActorSystem {
                         ).await
                     }), None)
                 } else {
-                    let (driver, result) = scheduler::Driver::new(work, retirement_runtime, cleanup_slots.clone());
+                    let (driver, result) = scheduler::Driver::new(work, retirement_runtime, cleanup_slots.clone(), &mode);
                     let cancel = scheduler::CancelOnDrop(driver.clone());
                     let task_driver = driver.clone();
+                    let scheduled_control = control.clone();
                     let group = group.clone();
                     let path = path.clone();
                     let mode = mode.clone();
                     let execution = execution_runtime.spawn(async move {
                         let _cancel = cancel;
-                        task_driver.schedule(&group, &path, &mode)?;
+                        task_driver.schedule(&group, &path, &mode, &scheduled_control)?;
                         result.await?.take()
                     });
                     (execution, Some(driver))
