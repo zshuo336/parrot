@@ -410,7 +410,8 @@ jobs:
       - name: Check borrowed views, repeated writes and C field offsets
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
-        run: cargo miri test --locked --target ${{ matrix.target }} -p parrot-abi --lib -- --skip loader::
+        run: |
+          cargo miri test --locked --target ${{ matrix.target }} -p parrot-abi --lib -- --skip loader::
 
   envelope-fuzz:
     name: Single-allocation envelope ownership
