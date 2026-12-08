@@ -14,6 +14,17 @@ from parrot_protocol.ray_environments import host_environment, validate_environm
 from parrot_protocol import ray_snapshot_lease as leases
 
 
+@pytest.fixture
+def parser_names(monkeypatch):
+    names = {}
+    for module in (ray.actor, ray.remote_function):
+        name = ('parse_runtime_env_for_task_or_actor'
+                if hasattr(module, 'parse_runtime_env_for_task_or_actor') else 'parse_runtime_env')
+        monkeypatch.setattr(module, name, getattr(module, name))
+        names[module] = name
+    return names
+
+
 @pytest.mark.parametrize('parent,expected', [
     ({}, None),
     ({'worker_process_setup_hook': 'app.setup'}, 'app.setup'),
@@ -44,7 +55,7 @@ def test_users_cannot_configure_recursive_internal_hook():
 
 
 @pytest.mark.parametrize('kind', ['import','callable','child','disabled','import-failure','callable-failure'])
-def test_worker_runs_effective_hook_once_after_lease_and_propagates_failure(tmp_path, monkeypatch, kind):
+def test_worker_runs_effective_hook_once_after_lease_and_propagates_failure(tmp_path, monkeypatch, kind, parser_names):
     monkeypatch.setattr(leases.tempfile, 'tempdir', str(tmp_path))
     snapshot = leases.SnapshotLease()
     control = str(snapshot.path)
@@ -73,8 +84,6 @@ def test_worker_runs_effective_hook_once_after_lease_and_propagates_failure(tmp_
     monkeypatch.setattr(ray, 'get_runtime_context', no_context)
     manager = ray._private.worker.global_worker.function_actor_manager
     monkeypatch.setattr(manager, 'get_execution_info', manager.get_execution_info)
-    for module in (ray.actor, ray.remote_function):
-        monkeypatch.setattr(module, 'parse_runtime_env_for_task_or_actor', module.parse_runtime_env_for_task_or_actor)
     monkeypatch.setenv('PARROT_SNAPSHOT_USER_HOOK', user if selected == leases.SETUP_HOOK else selected)
     monkeypatch.setenv('PARROT_SNAPSHOT_CONTROL', control)
     try:
@@ -95,18 +104,16 @@ def test_worker_runs_effective_hook_once_after_lease_and_propagates_failure(tmp_
 
 
 @pytest.mark.parametrize('module', [ray.actor, ray.remote_function], ids=['actor','task'])
-def test_submission_adapter_is_idempotent_and_preserves_requests(monkeypatch, module):
+def test_submission_adapter_is_idempotent_and_preserves_requests(monkeypatch, module, parser_names):
     from parrot_protocol.ray_environments import install_child_hook_adapter
-    for target in (ray.actor, ray.remote_function):
-        monkeypatch.setattr(target, 'parse_runtime_env_for_task_or_actor', target.parse_runtime_env_for_task_or_actor)
-    original = module.parse_runtime_env_for_task_or_actor
+    original = getattr(module, parser_names[module])
     monkeypatch.setenv('PARROT_SNAPSHOT_CONTROL', '/control')
     request={'worker_process_setup_hook':'child.setup','env_vars':{'EXTRA':'value'},'pip':['local-demo==1']}
     saved=deepcopy(request)
     install_child_hook_adapter()
-    adapter=module.parse_runtime_env_for_task_or_actor
+    adapter=getattr(module, parser_names[module])
     install_child_hook_adapter()
-    assert module.parse_runtime_env_for_task_or_actor is adapter
+    assert getattr(module, parser_names[module]) is adapter
     result=adapter(request)
     assert result['worker_process_setup_hook']==leases.SETUP_HOOK
     assert result['env_vars']['PARROT_SNAPSHOT_USER_HOOK']=='child.setup'

@@ -133,11 +133,14 @@ def install_child_hook_adapter():
     import ray.actor
     import ray.remote_function
     for module in (ray.actor, ray.remote_function):
-        original = module.parse_runtime_env_for_task_or_actor
+        # Ray 2.9 imports parse_runtime_env into both submission modules.
+        name = ('parse_runtime_env_for_task_or_actor'
+                if hasattr(module, 'parse_runtime_env_for_task_or_actor') else 'parse_runtime_env')
+        original = getattr(module, name)
         if getattr(original, '_parrot_snapshot_adapter', False):
             continue
         def parse(env, _original=original):
             control = os.environ.get('PARROT_SNAPSHOT_CONTROL')
             return _original(child_environment(env, control) if control is not None else env)
         parse._parrot_snapshot_adapter = True
-        module.parse_runtime_env_for_task_or_actor = parse
+        setattr(module, name, parse)
