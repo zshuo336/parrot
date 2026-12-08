@@ -128,6 +128,14 @@ struct Command {
     reply: oneshot::Sender<Result<u64, OutboxError>>,
 }
 
+impl Command {
+    // Drop the payload and its byte permit before waking a submitter that may
+    // immediately enqueue another command of the same size.
+    fn into_reply(self) -> oneshot::Sender<Result<u64, OutboxError>> {
+        self.reply
+    }
+}
+
 /// Durable acceptance of a caller-supplied ID on this specific outbox stream.
 /// In transactional mode an acknowledged sequence has a receiver commit receipt.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -154,6 +162,7 @@ impl Lookup {
             .map_err(OutboxError::Storage)?
             .receipts
             .submission(&identity.receiver, &identity.sender, &self.id);
+        drop((self.id, self._bytes));
         let _ = self
             .reply
             .send(entry.map(|(sequence, content_sha256)| SubmissionReceipt {
@@ -180,6 +189,7 @@ enum Request {
 pub struct OutboxHandle {
     tx: mpsc::Sender<Request>,
     bytes: Arc<Semaphore>,
+    command_bytes: u32,
     status: watch::Receiver<OutboxStatus>,
     stop: CancellationToken,
     pid: u32,
@@ -273,11 +283,35 @@ impl OutboxHandle {
             return Err(OutboxError::Closed);
         }
         let parent = parrot_api::trace::TraceContext::current().map(|context| context.as_parent());
-        let size = self
+        let admission = self
             .identity
-            .validate_message(type_key, payload.len(), parent.is_some())?
-            .checked_add(request_id.map_or(0, |id| id.len() as u32))
-            .ok_or(OutboxError::Capacity)?;
+            .validate_message(type_key, payload.len(), parent.is_some())
+            .and_then(|size| {
+                size.checked_add(request_id.map_or(0, |id| id.len() as u32))
+                    .filter(|total| *total <= self.command_bytes)
+                    .ok_or(OutboxError::Capacity)
+            });
+        let size = match admission {
+            Ok(size) => size,
+            Err(error) => {
+                let Some(id) = request_id else {
+                    return Err(error);
+                };
+                // The WAL owns the first submission's parent. A retry that cannot
+                // create a new command can still read its synced receipt.
+                self.identity
+                    .validate_message(type_key, payload.len(), false)?;
+                let receipt = self.lookup_submission(id).await?.ok_or(error)?;
+                return super::submission::match_content(
+                    receipt.sequence,
+                    receipt.content_sha256,
+                    &self.identity.path,
+                    type_key,
+                    payload,
+                )
+                .map_err(OutboxError::Rejected);
+            }
+        };
         let (permit, bytes) = self.reserve(size)?;
         let (tx, rx) = oneshot::channel();
         permit.send(Request::Submit(Command {
@@ -384,6 +418,7 @@ impl DurableOutbox {
         let handle = OutboxHandle {
             tx,
             bytes: Arc::new(Semaphore::new(config.command_bytes as usize)),
+            command_bytes: config.command_bytes,
             status,
             stop: stop.clone(),
             pid: std::process::id(),

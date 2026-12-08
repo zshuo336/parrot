@@ -25,7 +25,8 @@ int pl_outbox_open(const char *directory, const char *source, const char *peer,
                    pl_outbox **out);
 
 /* Success means local WAL acceptance. Repeating the same request_id with the
- * same key and bytes returns the original sequence, including after restart. */
+ * same key and bytes returns the original sequence, including after restart.
+ * A zero-length payload can use NULL. On error a valid sequence slot is zeroed. */
 int pl_outbox_submit(const pl_outbox *box, const char *request_id, const char *key,
                      const uint8_t *bytes, size_t len, uint64_t *sequence);
 /* Optional symbol. parent is the 25-byte Wire v1 trace parent. The first

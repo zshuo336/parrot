@@ -95,14 +95,17 @@ impl ReceiptIndex {
     }
     pub(super) fn lookup(&self, record: &WalRecord, id: &str) -> Result<Option<u64>, String> {
         validate_id(id)?;
-        let key = (record.endpoint.clone(), record.sender.clone(), id.into());
-        match self.entries.get(&key) {
-            Some(receipt) if receipt.saved.fingerprint == fingerprint(record) => {
-                Ok(Some(receipt.seq))
-            }
-            Some(_) => Err("submission ID conflicts with previously accepted content".into()),
-            None => Ok(None),
-        }
+        self.submission(&record.endpoint, &record.sender, id)
+            .map(|(sequence, saved)| {
+                match_content(
+                    sequence,
+                    saved,
+                    &record.path,
+                    &record.type_key,
+                    &record.payload,
+                )
+            })
+            .transpose()
     }
     pub(super) fn check(&self, receipt: &Receipt, limits: WalLimits) -> Result<(), String> {
         if let Some(saved) = self.entries.get(&receipt.key()) {
@@ -149,14 +152,23 @@ impl ReceiptIndex {
         Ok(())
     }
 }
-fn fingerprint(record: &WalRecord) -> [u8; 32] {
+pub(super) fn match_content(
+    sequence: u64,
+    saved: [u8; 32],
+    path: &str,
+    key: &str,
+    payload: &[u8],
+) -> Result<u64, String> {
+    if saved == fingerprint(path, key, payload) {
+        Ok(sequence)
+    } else {
+        Err("submission ID conflicts with previously accepted content".into())
+    }
+}
+fn fingerprint(path: &str, key: &str, payload: &[u8]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"parrot.outbox.submission.v1\0");
-    for bytes in [
-        record.path.as_bytes(),
-        record.type_key.as_bytes(),
-        &record.payload,
-    ] {
+    for bytes in [path.as_bytes(), key.as_bytes(), payload] {
         digest.update((bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     }
@@ -171,7 +183,7 @@ pub(super) fn wrap(record: &WalRecord, id: &str) -> Result<(WalRecord, Receipt),
         seq: record.seq,
         saved: SavedReceipt {
             request_id: id.into(),
-            fingerprint: fingerprint(record),
+            fingerprint: fingerprint(&record.path, &record.type_key, &record.payload),
         },
     };
     let payload = parrot_api::message::serde_remote_serialize(&Acceptance {
@@ -207,7 +219,7 @@ pub(super) fn read(record: WalRecord) -> Result<(Option<WalRecord>, Option<Recei
                 seq: business.seq,
                 saved: SavedReceipt {
                     request_id: saved.request_id,
-                    fingerprint: fingerprint(&business),
+                    fingerprint: fingerprint(&business.path, &business.type_key, &business.payload),
                 },
             };
             Ok((Some(business), Some(receipt)))

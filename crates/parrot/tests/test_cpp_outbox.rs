@@ -150,6 +150,81 @@ async fn kill_port(pid_file: &Path) {
 }
 
 #[tokio::test]
+async fn cpp_outbox_payload_limits_survive_reopen_and_traced_retries() {
+    use parrot_remote::{
+        bytes::BytesMut,
+        durable::{DURABLE_KEY, DurableEnvelope, Wal},
+        frame::{Frame, MAX_FRAME_LEN},
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"limits-\xff"));
+    fs::create_dir(&path).unwrap();
+    let dir = path.as_path();
+    let binary = dir.join("admission-client");
+    compile_cpp("test_outbox_admission.cpp", &binary).await;
+    let certs = lite_tls::tls_test_nodes(&[("reader.test", "reader.test")]);
+    for (name, data) in [
+        ("cert.pem", &certs[0].cert_pem),
+        ("key.pem", &certs[0].key_pem),
+        ("ca.pem", &certs[0].ca_pem),
+    ] {
+        fs::write(dir.join(name), data).unwrap();
+    }
+    let empty = DurableEnvelope {
+        source: "reader.test".into(),
+        session: "bounds".into(),
+        receiver: "rust.test".into(),
+        path: "/user/counter".into(),
+        sequence: 1,
+        type_key: "k".into(),
+        payload: Default::default(),
+    };
+    let frame = Frame::tell_with_ack(
+        1,
+        &empty.target_path(),
+        DURABLE_KEY,
+        empty.encode().unwrap(),
+    );
+    let mut wire = BytesMut::new();
+    frame.encode(&mut wire).unwrap();
+    let exact = MAX_FRAME_LEN as usize + 4 - wire.len();
+    // Hold the port without serving receipts. Both processes must recover pending records.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = format!("tcp://rust.test@{}", listener.local_addr().unwrap());
+    for phase in ["write", "reopen"] {
+        let mut child = cpp_program(&binary);
+        child
+            .arg(dir)
+            .arg(&peer)
+            .arg(exact.to_string())
+            .arg(phase)
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(Duration::from_secs(120), child.status())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.success(),
+            "C++ admission phase {phase} returned {status}"
+        );
+    }
+    let records = Wal::open(dir.join("wal"))
+        .unwrap()
+        .replay("rust.test")
+        .unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!((records[0].seq, records[0].payload.len()), (1, 0));
+    assert_eq!((records[1].seq, records[1].payload.len()), (2, exact));
+    assert_eq!(records[1].payload[exact - 1], 0xa5);
+    assert!(records[1].payload[..exact - 1].iter().all(|&b| b == 0x5a));
+    assert_eq!((records[2].seq, records[2].payload.len()), (3, exact - 25));
+    assert!(records[2].payload.iter().all(|&b| b == 0x5a));
+}
+
+#[tokio::test]
 async fn cpp_outbox_replays_after_both_processes_exit() {
     outbox_recovery("cpp_outbox_replays_after_both_processes_exit", Sender::Cpp).await;
 }

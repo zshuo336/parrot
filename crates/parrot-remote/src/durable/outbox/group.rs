@@ -60,7 +60,7 @@ pub(super) async fn accept(
     collect.finish(!stop.is_cancelled());
     if stop.is_cancelled() {
         for command in commands {
-            let _ = command.reply.send(Err(OutboxError::Closed));
+            let _ = command.into_reply().send(Err(OutboxError::Closed));
         }
         return Ok(());
     }
@@ -105,13 +105,13 @@ fn persist(
             Err(error) => {
                 if wal.state().is_err() {
                     let error = OutboxError::Storage(error);
-                    let _ = command.reply.send(Err(error.clone()));
+                    let _ = command.into_reply().send(Err(error.clone()));
                     for command in commands.chain(staged.into_iter().map(|(_, command)| command)) {
-                        let _ = command.reply.send(Err(error.clone()));
+                        let _ = command.into_reply().send(Err(error.clone()));
                     }
                     return Err(error);
                 }
-                let _ = command.reply.send(Err(OutboxError::Rejected(error)));
+                let _ = command.into_reply().send(Err(OutboxError::Rejected(error)));
             }
         }
     }
@@ -121,7 +121,7 @@ fn persist(
     if let Err(error) = sync(wal) {
         let error = OutboxError::Storage(error);
         for (_, command) in staged {
-            let _ = command.reply.send(Err(error.clone()));
+            let _ = command.into_reply().send(Err(error.clone()));
         }
         return Err(error);
     }
@@ -134,7 +134,7 @@ fn persist(
         state.last_group_records = appended;
     });
     for (seq, command) in staged {
-        let _ = command.reply.send(Ok(seq));
+        let _ = command.into_reply().send(Ok(seq));
     }
     Ok(())
 }
@@ -188,6 +188,44 @@ mod tests {
             },
             result,
         )
+    }
+
+    #[test]
+    fn acceptance_wakes_the_caller_after_releasing_its_byte_permit() {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+
+        struct Observe {
+            bytes: Arc<Semaphore>,
+            available: AtomicUsize,
+        }
+        impl Wake for Observe {
+            fn wake(self: Arc<Self>) {
+                self.available
+                    .store(self.bytes.available_permits(), Ordering::SeqCst);
+            }
+        }
+
+        let scratch = Scratch::new();
+        let wal = Wal::open(&scratch.0).unwrap();
+        let bytes = Arc::new(Semaphore::new(2));
+        let (cmd, mut reply) = command(&bytes, 1);
+        let watch = Arc::new(Observe {
+            bytes,
+            available: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(watch.clone());
+        assert!(std::pin::Pin::new(&mut reply)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        let (status, _) = tokio::sync::watch::channel(OutboxStatus::default());
+        persist(&wal, &identity(), vec![cmd], &status, Wal::sync).unwrap();
+        assert_eq!(reply.try_recv().unwrap().unwrap(), 1);
+        assert_eq!(
+            watch.available.load(Ordering::SeqCst),
+            2,
+            "receipt woke before byte release"
+        );
     }
 
     #[test]
