@@ -44,13 +44,15 @@ struct Registration {
     // ScheduleState retains ownership until a worker actually takes this work.
     deferred: Option<Admission>,
 }
+const LOCAL_PREFERENCE_TURNS: u8 = 4;
+
 #[derive(Default)]
 struct State {
     normal: VecDeque<Entry>,
     high: VecDeque<Entry>,
     local: Vec<VecDeque<Entry>>,
     local_capacity: usize,
-    local_runs: Vec<u8>,
+    normal_turns: Vec<u8>,
     resident: usize,
     local_pops: u64,
     steals: u64,
@@ -90,7 +92,7 @@ impl State {
         }
         if let Some(id) = worker
             && let Some(entry) = self.local.get(id).and_then(|queue| queue.front())
-            && self.local_runs[id] < 4
+            && self.normal_turns[id] < LOCAL_PREFERENCE_TURNS
         {
             let local = (Source::Local(id), entry.admission);
             return Some(
@@ -114,13 +116,6 @@ impl State {
     }
     fn take_resident(&mut self, source: Source, worker: Option<usize>) -> Entry {
         self.resident -= 1;
-        if let Some(worker) = worker.filter(|&worker| worker < self.local_runs.len()) {
-            self.local_runs[worker] = if matches!(source, Source::Local(owner) if owner == worker) {
-                self.local_runs[worker].saturating_add(1)
-            } else {
-                0
-            };
-        }
         match source {
             Source::High => self.high.pop_front().unwrap(),
             Source::Global => self.normal.pop_front().unwrap(),
@@ -240,7 +235,7 @@ impl SchedulingQueue {
         Self {
             state: Mutex::new(State {
                 local: (0..workers).map(|_| VecDeque::new()).collect(),
-                local_runs: vec![0; workers],
+                normal_turns: vec![0; workers],
                 // Bound retained local backing storage by capacity + workers,
                 // rather than allowing every local queue to retain the full cap.
                 local_capacity: if workers == 0 {
@@ -490,6 +485,14 @@ impl SchedulingQueue {
             } else {
                 state.take_resident(resident?.0, worker)
             };
+            // Every normal turn advances the deadline to compare all queues.
+            // Intervening global injections and high-priority work must not
+            // let a busy worker indefinitely skip an older peer entry.
+            if entry.admission.lane == Lane::Normal
+                && let Some(turns) = worker.and_then(|id| state.normal_turns.get_mut(id))
+            {
+                *turns = (*turns + 1) % (LOCAL_PREFERENCE_TURNS + 1);
+            }
             state.refill(self.max_capacity);
             return Some(entry.mailbox);
         }

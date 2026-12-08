@@ -198,3 +198,87 @@ fn concurrent_thieves_deliver_each_saturated_registration_once() {
     assert_eq!(actual, expected);
     assert_eq!((queue.len(), queue.deferred_len()), (0, 0));
 }
+
+fn check_blocked_owner_progress(competing_lane: Lane) {
+    let queue = SchedulingQueue::with_workers(4, 2);
+    let blocked = ready(&queue, "oldest-on-blocked-owner", Lane::Normal, Some(0));
+    let competing = ready(&queue, "injection", competing_lane, None);
+    let local = ready(&queue, "continuously-ready", Lane::Normal, Some(1));
+    for _ in 0..5 {
+        if competing_lane == Lane::High {
+            take(&queue, 1, &competing);
+        }
+        let next = queue.try_pop_for_worker(1).unwrap();
+        next.schedule_state().force_release();
+        if Arc::ptr_eq(&next, &blocked) {
+            assert_eq!(queue.steals(), 1);
+            return;
+        }
+        let placement = if Arc::ptr_eq(&next, &local) {
+            Some(1)
+        } else {
+            assert!(Arc::ptr_eq(&next, &competing));
+            None
+        };
+        assert!(next.schedule_state().try_enqueue());
+        assert!(queue.enqueue_on_worker(next, Lane::Normal, placement));
+        if competing_lane == Lane::High {
+            assert!(competing.schedule_state().try_enqueue());
+            assert!(queue.enqueue_on_worker(competing.clone(), Lane::High, None));
+        }
+    }
+    panic!("oldest peer still waiting after five normal turns");
+}
+
+#[test]
+fn global_injections_cannot_restart_the_local_preference_budget() {
+    check_blocked_owner_progress(Lane::Normal);
+}
+
+#[test]
+fn priority_interruptions_cannot_restart_the_local_preference_budget() {
+    check_blocked_owner_progress(Lane::High);
+}
+
+#[test]
+fn last_local_entry_and_concurrent_admission_have_single_owners() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    for _ in 0..32 {
+        let queue = SchedulingQueue::with_workers(1, 2);
+        let first = ready(&queue, "last-local", Lane::Normal, Some(0));
+        let second: ReadyMailbox = Arc::new(MpscMailbox::new(1, ActorPath::placeholder("next")));
+        assert!(queue.register(&second));
+        let start = Barrier::new(3);
+        let pop = |id| {
+            start.wait();
+            queue.try_pop_for_worker(id)
+        };
+        let (owner, thief) = thread::scope(|scope| {
+            let owner = scope.spawn(|| pop(0));
+            let thief = scope.spawn(|| pop(1));
+            start.wait();
+            assert!(queue.wake_registered(&second, Lane::Normal) == WakeAdmission::Queued);
+            (owner.join().unwrap(), thief.join().unwrap())
+        });
+        let mut taken: Vec<_> = [owner, thief].into_iter().flatten().collect();
+        // Both consumers can run before the injection. At most that injection
+        // can still be waiting when the producer and consumers have returned.
+        if let Some(tail) = queue.try_pop_for_worker(1) {
+            assert!(Arc::ptr_eq(&tail, &second));
+            taken.push(tail);
+        }
+        assert_eq!(taken.len(), 2);
+        for mailbox in [&first, &second] {
+            assert_eq!(taken.iter().filter(|m| Arc::ptr_eq(m, mailbox)).count(), 1);
+            assert!(!mailbox.schedule_state().release(false));
+            assert!(mailbox.schedule_state().try_enqueue());
+        }
+        assert!(queue.try_pop_for_worker(0).is_none());
+        assert_eq!(
+            (queue.len(), queue.local_len(), queue.deferred_len()),
+            (0, 0, 0)
+        );
+    }
+}
