@@ -132,7 +132,7 @@ def exercise(args, root):
         run(inside("sh", "-c", "cat > complete"), snapshot)
         require(run(inside("sha256sum", "complete")).decode().split()[0] == digest(snapshot), "bad retransmit")
         report["installed"] = run(receive("complete")).decode().strip()
-        require(report["installed"].endswith("delivery revision 1"), report["installed"])
+        require(report["installed"] == "received inbox orders at delivery revision 1", report["installed"])
         run(remote("docker", "exec", "-d", name, "sh", "-c",
                    'echo $$ > pid; exec "$@" >service.log 2>&1', "service", *launch))
         log = run(inside("timeout", "10", "sh", "-c",
@@ -149,10 +149,17 @@ def exercise(args, root):
             require(rollback["acked"] == 2, rollback)
             run(inside("sh", "-ec", 'pid=$(cat pid); kill -TERM "$pid"; '
                        'timeout 10 sh -c \'while kill -0 "$1" 2>/dev/null; do sleep .05; done\' stop "$pid"'))
+        advanced = run(inside("sha256sum", "inbox/inbox.state"))
+        report["replayed_after_delivery"] = run(receive("complete")).decode().strip()
+        require(report["replayed_after_delivery"] == report["installed"], report["replayed_after_delivery"])
+        require(run(inside("sha256sum", "inbox/inbox.state")) == advanced,
+                "a delayed receipt retry changed the advanced inbox snapshot")
+        report["advanced_sha256"] = advanced.decode().split()[0]
         latest = run(inside(*migrate, "--seal-for", rollback["ticket"])).decode()
         match = re.fullmatch(r"snapshot ([^\n]+)\nreceipt ([^\n]+)\n", latest)
         require(match and match[2].startswith(rollback["ticket"] + ":"), latest)
         body = run(inside("cat", match[1]))
+        require(digest(body) == report["advanced_sha256"], "return seal differs from the advanced snapshot")
         Path(rollback["file"]).write_bytes(body)
         report["return_transfer"] = dict(bytes=len(body), sha256=digest(body), receipt=match[2])
         reply(match[2])

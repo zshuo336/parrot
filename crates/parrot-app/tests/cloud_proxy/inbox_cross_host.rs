@@ -141,7 +141,7 @@ async fn interrupted_upload_and_return() {
             .insert("bind".into(), endpoint.to_string().into());
         let prepared = success(transfer_command(&bin, &dir, &rollback, &["--prepare"]).await);
         let input = dir.0.join("return.snapshot");
-        let receipt = exchange(
+        let return_receipt = exchange(
             &mut channel,
             json!({
                 "stage":"return", "ticket":prepared.trim().strip_prefix("ticket ").unwrap(),
@@ -149,20 +149,47 @@ async fn interrupted_upload_and_return() {
             }),
         )
         .await;
-        let received = success(
-            transfer_command(
-                &bin,
-                &dir,
-                &rollback,
-                &["--receive", input.to_str().unwrap(), "--receipt", &receipt],
-            )
-            .await,
+        let flags = [
+            "--receive",
+            input.to_str().unwrap(),
+            "--receipt",
+            &return_receipt,
+        ];
+        let received = success(transfer_command(&bin, &dir, &rollback, &flags).await);
+        assert_eq!(
+            received.trim_end(),
+            "received inbox orders at delivery revision 2"
         );
-        assert!(received.contains("delivery revision 2"));
         let (mut running, back) = launch_binary(&dir, &rollback, &bin).await;
         assert_eq!(back, endpoint);
         send(&out, 5, 3).await;
         stop(&mut running).await;
+
+        // Both receipts came from real seals. Once business has advanced,
+        // a late retry must identify the original install without rewriting it.
+        let state_path = returned.join("inbox.state");
+        let advanced = std::fs::read(&state_path).unwrap();
+        let replayed = success(transfer_command(&bin, &dir, &rollback, &flags).await);
+        assert_eq!(replayed, received);
+        let conflict = transfer_command(
+            &bin,
+            &dir,
+            &rollback,
+            &["--receive", snapshot, "--receipt", receipt],
+        )
+        .await;
+        assert_eq!(conflict.status.code(), Some(1));
+        let reason = String::from_utf8(conflict.stderr).unwrap();
+        assert!(
+            reason.contains("destination contains a different transfer"),
+            "{reason}"
+        );
+        assert_eq!(std::fs::read(state_path).unwrap(), advanced);
+        eprintln!(
+            "return replay: {}, earlier transfer refused: {}",
+            replayed.trim(),
+            reason.trim()
+        );
     }
     let mut inbox = InboxHandler::named("parrot.counter.v1")
         .unwrap()
