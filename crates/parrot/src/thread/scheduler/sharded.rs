@@ -640,7 +640,15 @@ impl ShardedScheduler {
             mailbox: Arc::downgrade(&mailbox),
             shard: self.shards[idx].clone(),
         };
-        {
+        let schedule = mailbox.schedule_state();
+        let shutting = self.shutdown.clone();
+        let wake_registration = registration.clone();
+        let target = Arc::new(move || {
+            if !shutting.load(Ordering::Acquire) {
+                wake_registration.enqueue();
+            }
+        });
+        let (hook, previous) = {
             let mut assigned = self.assigned.lock().unwrap();
             // Admission and shutdown use the same lock so a registration
             // cannot be published after shutdown has taken ownership of the
@@ -652,50 +660,22 @@ impl ShardedScheduler {
                 return Err(format!("actor {path} is already scheduled"));
             }
             assigned.insert(path.to_string(), registration.clone());
-        }
+            schedule.publish_wake(target)
+        };
+        drop(previous);
 
-        // Re-arm the wake hook: every message arrival pushes this mailbox
-        // into its home shard (subject to the schedule-slot single-entry
-        // invariant).
-        let shutting = self.shutdown.clone();
-        let assigned = Arc::downgrade(&self.assigned);
-        let path = path.to_owned();
-        let rollback_active = active.clone();
-        let rollback_path = path.clone();
-        let rollback_assigned = self.assigned.clone();
-        let rollback = move || {
-            rollback_active.store(false, Ordering::Release);
-            let mut assigned = rollback_assigned.lock().unwrap();
+        let rollback = || {
+            active.store(false, Ordering::Release);
+            let mut assigned = self.assigned.lock().unwrap();
             if assigned
-                .get(rollback_path.as_str())
-                .is_some_and(|current| Arc::ptr_eq(&current.active, &rollback_active))
+                .get(path)
+                .is_some_and(|current| Arc::ptr_eq(&current.active, &active))
             {
-                assigned.remove(rollback_path.as_str());
+                assigned.remove(path);
             }
         };
-        let hook_path = path.clone();
-
         let hook_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mailbox.set_wake_hook(Arc::new(move || {
-                if shutting.load(Ordering::Acquire) {
-                    return;
-                }
-                if !registration.enqueue()
-                    && let Some(assigned) = assigned.upgrade()
-                {
-                    // A slow old set_wake_hook can complete after a replacement.
-                    // Follow only that same mailbox, never a reused path's actor.
-                    let current = assigned
-                        .lock()
-                        .unwrap()
-                        .get(&hook_path)
-                        .filter(|current| Weak::ptr_eq(&current.mailbox, &registration.mailbox))
-                        .cloned();
-                    if let Some(current) = current {
-                        current.enqueue();
-                    }
-                }
-            }));
+            mailbox.set_wake_hook(hook);
         }));
         if let Err(payload) = hook_result {
             rollback();
@@ -705,21 +685,11 @@ impl ShardedScheduler {
             ));
         }
 
-        // Initial enqueue so an already-nonempty mailbox is drained.
-        if mailbox.schedule_state().try_enqueue() {
-            let shard = self.shards[idx].clone();
-            if shard
-                .tx
-                .send(ShardItem {
-                    mailbox: mailbox.clone(),
-                    active: active.clone(),
-                })
-                .is_err()
-            {
-                mailbox.schedule_state().force_release();
-                rollback();
-                return Err("shard worker channel closed during registration".into());
-            }
+        // A delayed installer may already have been descheduled. Only the
+        // live registration should claim an idle slot for its initial turn.
+        if !registration.enqueue() && active.load(Ordering::Acquire) {
+            rollback();
+            return Err("shard worker channel closed during registration".into());
         }
         Ok(())
     }

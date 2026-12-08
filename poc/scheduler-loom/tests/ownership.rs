@@ -3,6 +3,8 @@ use loom::sync::{Arc, atomic};
 use loom::thread;
 use std::sync::atomic::Ordering;
 
+type WakeHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 #[path = "../../../crates/parrot/src/thread/mailbox/schedule_state.rs"]
 mod schedule_state;
 use schedule_state::ScheduleState;
@@ -12,6 +14,7 @@ fn release_or_producer_takes_exactly_one_turn() {
     loom::model(|| {
         let slot = Arc::new(ScheduleState::default());
         let message = Arc::new(atomic::AtomicUsize::new(0));
+        assert!(slot.is_idle());
         assert!(slot.try_enqueue());
         let producer = {
             let slot = slot.clone();

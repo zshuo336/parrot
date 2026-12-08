@@ -632,7 +632,33 @@ impl SharedThreadPool {
             )));
         }
 
-        let registration = {
+        let queue = self.scheduling_queue.clone();
+        let weak_mailbox = Arc::downgrade(&mailbox);
+        let shutting_down = self.is_shutting_down.clone();
+        // Elastic-scaling probe: every wake (message arrival under load)
+        // feeds the burst-worker controller.
+        let elastic = self.elastic_controller();
+        let hook = Arc::new(move || {
+            if shutting_down.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(strong) = weak_mailbox.upgrade() {
+                if strong.schedule_state().wake_if_owned() {
+                    return;
+                }
+                // M2: wake path also honors the priority lane.
+                let lane = if strong.has_high_priority_messages() {
+                    Lane::High
+                } else {
+                    Lane::Normal
+                };
+                if queue.wake_registered(&strong, lane) == WakeAdmission::Queued {
+                    elastic.probe();
+                }
+            }
+        });
+        let schedule = mailbox.schedule_state();
+        let (registration, (hook, previous)) = {
             let mut paths = self.scheduled_paths.lock().unwrap();
             if paths.contains_key(path) {
                 return Err(SystemError::RegistrationError(format!(
@@ -644,8 +670,9 @@ impl SharedThreadPool {
             }
             let registration = Arc::new(ScheduledMailbox(mailbox.clone()));
             paths.insert(path.to_string(), registration.clone());
-            registration
+            (registration, schedule.publish_wake(hook))
         };
+        drop(previous);
 
         // Every admission after this point can race with shutdown. Keep the
         // rollback in one place so a failed initial enqueue never leaves a
@@ -657,41 +684,14 @@ impl SharedThreadPool {
         // scheduled, (re-)enqueue the mailbox so a worker picks it up even if
         // it had previously drained it to empty. The schedule slot ensures at
         // most one queue entry per mailbox.
-        {
-            let queue = self.scheduling_queue.clone();
-            let weak_mailbox = Arc::downgrade(&mailbox);
-            let shutting_down = self.is_shutting_down.clone();
-            // Elastic-scaling probe: every wake (message arrival under load)
-            // feeds the burst-worker controller.
-            let elastic = self.elastic_controller();
-            let hook = Arc::new(move || {
-                if shutting_down.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Some(strong) = weak_mailbox.upgrade() {
-                    if strong.schedule_state().wake_if_owned() {
-                        return;
-                    }
-                    // M2: wake path also honors the priority lane.
-                    let lane = if strong.has_high_priority_messages() {
-                        Lane::High
-                    } else {
-                        Lane::Normal
-                    };
-                    if queue.wake_registered(&strong, lane) == WakeAdmission::Queued {
-                        elastic.probe();
-                    }
-                }
-            });
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mailbox.set_wake_hook(hook);
-            })) {
-                rollback();
-                return Err(SystemError::Other(anyhow::anyhow!(
-                    "failed to install scheduler wake hook for {path}: {}",
-                    crate::owned_payload::panic_message(payload)
-                )));
-            }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mailbox.set_wake_hook(hook);
+        })) {
+            rollback();
+            return Err(SystemError::Other(anyhow::anyhow!(
+                "failed to install scheduler wake hook for {path}: {}",
+                crate::owned_payload::panic_message(payload)
+            )));
         }
 
         if self
