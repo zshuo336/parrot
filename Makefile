@@ -568,7 +568,7 @@ check-py:
 
 .PHONY: test-ray-mtls test-python-delivery
 test-python-delivery: ## Python mTLS receipts and bidirectional transactional crash recovery against Rust
-	$(call run_lite_case,python_delivery::python_sender_waits_for_rust_handler)
+	PYTHONOPTIMIZE=1 $(call run_lite_case,python_delivery::python_sender_waits_for_rust_handler)
 	bash scripts/run_durable_interop.sh python $(CARGO)
 
 test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorization

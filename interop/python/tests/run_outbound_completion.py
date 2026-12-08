@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from parrot_protocol import DeliveryError, delivery_session, wire
-from full_deliveries import run_full_deliveries
+from full_deliveries import expect, run_full_deliveries
 
 
 async def entered(root, value):
@@ -26,17 +26,17 @@ async def run(port, root):
             try:
                 await client.deliver_with_ack(path, key, b'x')
             except DeliveryError as error:
-                assert error.code == code, error
+                expect('Rust refusal', error.code, code)
             else:
                 raise AssertionError('Rust refusal became success')
 
         first = asyncio.create_task(add(11))
         await asyncio.wait_for(entered(root, 11), 4)
-        assert not first.done() and client.pending_count == 1
+        expect('blocked delivery', (first.done(), client.pending_count), (False, 1))
         try:
             await add(99)
         except DeliveryError as error:
-            assert error.code == wire.ERR_OVERLOADED
+            expect('callback limit refusal', error.code, wire.ERR_OVERLOADED)
         else:
             raise AssertionError('oversubscribed the only callback slot')
         first.cancel()
@@ -46,7 +46,7 @@ async def run(port, root):
             pass
         else:
             raise AssertionError('cancelled send returned a receipt')
-        assert (client.pending_count, client.pending_bytes) == (0, 0)
+        expect('cancelled delivery', (client.pending_count, client.pending_bytes), (0, 0))
         second = asyncio.create_task(add(3))
         (root/'release-11').touch()
         await asyncio.wait_for(entered(root, 3), 4)
@@ -66,10 +66,10 @@ async def run(port, root):
             pass
         else:
             raise AssertionError('blocked handler reported completion before release')
-        assert (client.pending_count, client.pending_bytes) == (0, 0)
+        expect('timed-out delivery', (client.pending_count, client.pending_bytes), (0, 0))
         (root/'release-5').touch()
         await add(2)
-        assert client.pending_count == 0
+        expect('last delivery', (client.pending_count, client.pending_bytes), (0, 0))
     await run_full_deliveries(port, root)
 
 

@@ -10,6 +10,11 @@ import time
 from parrot_protocol import DeliveryError, delivery_session, wire
 
 
+def expect(label, actual, expected):
+    if actual != expected:
+        raise AssertionError(f'{label}: expected {expected!r}, got {actual!r}')
+
+
 async def run_full_deliveries(port, root):
     path, key = '/user/ledger', 'bin:u:Echo'
     lanes, frame_bytes = 8, (1 << 20) + 4
@@ -26,7 +31,8 @@ async def run_full_deliveries(port, root):
         try:
             await client.deliver_with_ack(path, key, bytes(size + 1))
         except ValueError as error:
-            assert 'negotiated frame limit' in str(error)
+            if 'negotiated frame limit' not in str(error):
+                raise AssertionError(f'unexpected size refusal: {error}') from error
         else:
             raise AssertionError('oversize delivery was accepted')
         start = time.monotonic()
@@ -36,11 +42,14 @@ async def run_full_deliveries(port, root):
             calls = [asyncio.create_task(client.deliver_with_ack(path, key, prefix + tail)) for tail in tails]
             try:
                 await asyncio.sleep(0)
-                assert (client.pending_count, client.pending_bytes) == (lanes, lanes * frame_bytes)
+                expect('full pending budget', (client.pending_count, client.pending_bytes),
+                       (lanes, lanes * frame_bytes))
                 try:
                     await client.deliver_with_ack(path, key, b'x')
                 except DeliveryError as error:
-                    assert error.code == wire.ERR_OVERLOADED and 'byte limit' in error.detail
+                    expect('byte budget refusal', error.code, wire.ERR_OVERLOADED)
+                    if 'byte limit' not in error.detail:
+                        raise AssertionError(f'unexpected overload detail: {error.detail}') from error
                 else:
                     raise AssertionError('full pending byte budget admitted an extra delivery')
                 await asyncio.gather(*calls)
@@ -49,7 +58,7 @@ async def run_full_deliveries(port, root):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*calls, return_exceptions=True)
-            assert (client.pending_count, client.pending_bytes) == (0, 0)
+            expect('completed round', (client.pending_count, client.pending_bytes), (0, 0))
             rounds += 1
             elapsed = time.monotonic() - start
             finished = rounds >= 2 and elapsed >= seconds
