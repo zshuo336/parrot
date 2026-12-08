@@ -2226,10 +2226,18 @@ async fn stop_actor_resources_tracked(
         }
     };
     progress.enter(super::stop_deadline::Phase::StopHook);
+    let mut pending_retirement = None;
     let stopped = match (&processor, drain) {
         (Some(processor), Ok(())) => tokio::time::timeout_at(
             deadline,
-            schedulers.stop_hook(path, &mode, processor.clone(), slots.clone(), deadline),
+            schedulers.stop_hook(
+                path,
+                &mode,
+                processor.clone(),
+                slots.clone(),
+                deadline,
+                &mut pending_retirement,
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -2241,9 +2249,14 @@ async fn stop_actor_resources_tracked(
     };
     progress.enter(super::stop_deadline::Phase::SchedulerRetirement);
     let retired = if let Some(processor) = processor {
-        schedulers
-            .retire_actor(path, &mode, processor, slots, deadline)
-            .await
+        if let Some(retired) = pending_retirement {
+            let _ = retired.await;
+            processor.retirement().await
+        } else {
+            schedulers
+                .retire_actor(path, &mode, processor, slots, deadline)
+                .await
+        }
     } else {
         Ok(())
     };

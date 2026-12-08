@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use crate::thread::{
+    ThreadActorRef, ThreadActorSystem, ThreadActorSystemConfig, config::SchedulingMode,
+};
+use parrot_api::address::{ActorRef, RetirementStatus};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,4 +165,214 @@ async fn shard_retirement_late_sender_existing_replacement() {
 #[tokio::test]
 async fn shard_retirement_late_sender_later_replacement() {
     late_sender(false).await;
+}
+
+#[tokio::test]
+async fn shard_control_close_ends_queued_hook_and_releases_processor() {
+    let gate = Gate::default();
+    let release = ReleaseGate(gate.clone());
+    let scheduler = ShardedScheduler::start_with_startup(1, 1, move || gate.wait());
+    let (_, processor, _) = mailbox(false);
+    let observer = Arc::downgrade(&processor);
+    let (completion, result) = tokio::sync::oneshot::channel();
+    scheduler
+        .enqueue_stop_hook(
+            "one",
+            super::super::StopHookRequest {
+                path: "/queued".into(),
+                trace_context: None,
+                processor,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                completion,
+                retire_only: false,
+            },
+        )
+        .unwrap();
+    scheduler.request_shutdown();
+    drop(release);
+    scheduler.shutdown_result().unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(1), result)
+        .await
+        .expect("joined shard retained an accepted stop hook");
+    assert!(matches!(outcome, Ok(Err(SystemError::ShuttingDown))));
+    assert!(observer.upgrade().is_none());
+}
+
+struct StoppingActor {
+    hook: flume::Sender<ThreadId>,
+    dropped: flume::Sender<ThreadId>,
+}
+impl Drop for StoppingActor {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(std::thread::current().id());
+    }
+}
+impl parrot_api::actor::Actor for StoppingActor {
+    type Config = parrot_api::actor::EmptyConfig;
+    type Context = crate::thread::ThreadContext<Self>;
+    fn state(&self) -> parrot_api::actor::ActorState {
+        parrot_api::actor::ActorState::Running
+    }
+    fn receive_message<'a>(
+        &'a mut self,
+        _: parrot_api::types::BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, parrot_api::types::ActorResult<parrot_api::types::BoxedMessage>> {
+        Box::pin(async { Ok(Box::new(std::thread::current().id()) as _) })
+    }
+    fn before_stop<'a>(
+        &'a mut self,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, parrot_api::types::ActorResult<()>> {
+        Box::pin(async move {
+            self.hook.send(std::thread::current().id()).unwrap();
+            std::future::pending().await
+        })
+    }
+}
+
+struct ActorOnShard {
+    system: Arc<ThreadActorSystem>,
+    scheduler: Arc<ShardedScheduler>,
+    actor: ThreadActorRef<StoppingActor>,
+    started: flume::Receiver<ThreadId>,
+    drops: flume::Receiver<ThreadId>,
+    owner: ThreadId,
+}
+
+async fn actor_on_shard() -> ActorOnShard {
+    let system = ThreadActorSystem::shared(ThreadActorSystemConfig {
+        shared_pool_size: 1,
+        shared_burst_workers_max: 0,
+        default_scheduling_mode: SchedulingMode::Sharded {
+            affinity_key: "one".into(),
+        },
+        shutdown_timeout: Duration::from_secs(10),
+        ..Default::default()
+    });
+    let scheduler = ShardedScheduler::try_start(1, 32).unwrap();
+    *system.scheduler_group().sharded_scheduler.lock().unwrap() = Some(scheduler.clone());
+    let (hook, started) = flume::unbounded();
+    let (dropped, drops) = flume::unbounded();
+    let actor = system
+        .spawn_at(
+            StoppingActor { hook, dropped },
+            "/close-hook",
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let owner = *actor
+        .send(Box::new(1u8))
+        .await
+        .unwrap()
+        .downcast::<ThreadId>()
+        .unwrap();
+    ActorOnShard {
+        system,
+        scheduler,
+        actor,
+        started,
+        drops,
+        owner,
+    }
+}
+
+#[tokio::test]
+async fn shard_control_close_retires_public_actor_after_suspended_hook() {
+    let ActorOnShard {
+        system,
+        scheduler,
+        actor,
+        started,
+        drops,
+        owner,
+    } = actor_on_shard().await;
+    let stop = actor.stop();
+    tokio::pin!(stop);
+    tokio::select! {
+        result = &mut stop => panic!("stop completed before the suspended hook: {result:?}"),
+        entered = reached(started) => assert_eq!(entered, owner),
+    }
+    scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), drops.recv_async())
+            .await
+            .expect("joined shard abandoned the actor's storage")
+            .unwrap(),
+        owner
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), &mut stop)
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert!(matches!(
+        actor.retirement_status(),
+        RetirementStatus::Retired(Err(_))
+    ));
+    assert_eq!(system.actor_count(), 0);
+    assert_eq!(format!("{result:?}"), format!("{:?}", actor.stop().await));
+    system.shutdown_internal().await.unwrap();
+    assert!(drops.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn shard_control_close_waits_for_inflight_storage_retirement() {
+    let ActorOnShard {
+        system,
+        scheduler,
+        actor,
+        drops,
+        owner,
+        ..
+    } = actor_on_shard().await;
+    let mailbox = system.get_mailbox("/close-hook").unwrap();
+    let processor = mailbox.get_processor().unwrap();
+    // Acquiring the actual batch execution lease pins actor storage, even
+    // before its first poll. Only dropping it permits the destructor to run.
+    let lease = processor.clone().process_batch_erased(mailbox, 1, false);
+    let (completion, result) = tokio::sync::oneshot::channel();
+    scheduler
+        .enqueue_stop_hook_until(
+            "one",
+            super::super::StopHookRequest {
+                path: actor.path(),
+                trace_context: None,
+                processor: processor.clone(),
+                deadline: tokio::time::Instant::now(),
+                completion,
+                retire_only: true,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), processor.processing_cancelled())
+        .await
+        .expect("retirement was never polled on its scheduler");
+    let early = scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_millis(50))
+        .await;
+    drop(lease);
+    assert!(
+        matches!(early, Err(SystemError::Timeout(_))),
+        "shard joined before releasing the execution lease: {early:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(drops.try_recv().unwrap(), owner);
+    assert!(drops.try_recv().is_err());
+    assert!(actor.stop().await.is_err());
+    assert_eq!(system.actor_count(), 0);
+    system.shutdown_internal().await.unwrap();
 }

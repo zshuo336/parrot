@@ -72,8 +72,8 @@ pub(crate) struct StopHookRequest {
     retire_only: bool,
 }
 
-pub(crate) enum ControlEnqueueError {
-    Full(StopHookRequest),
+pub(crate) enum ControlEnqueueError<Request = StopHookRequest> {
+    Full(Request),
     Disconnected,
     Rejected(SystemError),
 }
@@ -288,9 +288,15 @@ impl Drop for CancellationObserver<'_> {
 
 impl StopHookRequest {
     fn run(self) -> impl std::future::Future<Output = ()> + Send {
-        parrot_api::trace::scope(self.trace_context.clone(), self.run_scoped())
+        self.run_until(std::future::pending())
     }
-    async fn run_scoped(self) {
+    fn run_until(
+        self,
+        closing: impl std::future::Future<Output = ()> + Send,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        parrot_api::trace::scope(self.trace_context.clone(), self.run_scoped(closing))
+    }
+    async fn run_scoped(self, closing: impl std::future::Future<Output = ()>) {
         let Self {
             path,
             processor,
@@ -325,6 +331,7 @@ impl StopHookRequest {
         let result = tokio::select! {
             biased;
             _ = completion.closed() => return,
+            () = closing => Err(SystemError::ShuttingDown),
             cancelled = &mut cancellation => {
                 match cancelled {
                     Err(error) => Err(error),
@@ -414,6 +421,7 @@ impl SchedulerGroup {
         processor: Arc<dyn ProcessorInterface>,
         slots: Arc<tokio::sync::Semaphore>,
         deadline: tokio::time::Instant,
+        pending_retirement: &mut Option<tokio::sync::oneshot::Receiver<Result<(), SystemError>>>,
     ) -> Result<(), SystemError> {
         if processor.has_failed() {
             return Ok(());
@@ -433,7 +441,25 @@ impl SchedulerGroup {
             completion,
             retire_only: false,
         };
-        if let Err(error) = self.run_control(mode, request, slots).await {
+        let submission = if let SchedulingMode::Sharded { affinity_key } = mode {
+            let scheduler = self
+                .sharded_scheduler
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| SystemError::ActorNotFound(path.into()))?;
+            let (done, retired) = tokio::sync::oneshot::channel();
+            scheduler
+                .enqueue_control_until(affinity_key, request, Some(done))
+                .await
+                .map(|()| {
+                    // Publish ownership before the first cancellable hook wait.
+                    *pending_retirement = Some(retired);
+                })
+        } else {
+            self.run_control(mode, request, slots).await
+        };
+        if let Err(error) = submission {
             // A dedicated member can fail and exit after the cohort reserved a
             // healthy stop. Missing hook execution is then expected; callers
             // must still obtain the separate real retirement receipt.

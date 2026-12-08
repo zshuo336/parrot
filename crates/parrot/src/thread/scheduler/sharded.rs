@@ -343,7 +343,44 @@ mod join_owner_contracts {
 /// Per-shard handle shared with producers (wake hooks).
 struct Shard {
     tx: Sender<ShardItem>,
-    stop_tx: Sender<StopHookRequest>,
+    stop_tx: Sender<ShardControl>,
+}
+
+// A public stop gives the shard both lifecycle obligations in one queue
+// entry. Closing the shard can interrupt the hook while storage still retires
+// on the affinity thread, even if the hook caller has already timed out.
+struct ShardControl {
+    request: StopHookRequest,
+    retirement: Option<tokio::sync::oneshot::Sender<Result<(), SystemError>>>,
+}
+impl ShardControl {
+    async fn run(self, mut closing: tokio::sync::watch::Receiver<()>) {
+        let request = self.request;
+        let retirement = self.retirement.map(|done| {
+            (
+                done,
+                request.processor.clone(),
+                request.trace_context.clone(),
+            )
+        });
+        if !request.retire_only && closing.has_changed().is_err() {
+            let _ = request.completion.send(Err(SystemError::ShuttingDown));
+        } else {
+            request
+                .run_until(async move {
+                    let _ = closing.changed().await;
+                })
+                .await;
+        }
+        if let Some((done, processor, context)) = retirement {
+            let result = parrot_api::trace::scope(context, async move {
+                processor.cancel_processing();
+                super::ControlWork::new(processor, true).await
+            })
+            .await;
+            let _ = done.send(result);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -552,7 +589,7 @@ impl ShardedScheduler {
 
         for i in 0..n {
             let (tx, rx) = unbounded::<ShardItem>();
-            let (stop_tx, stop_rx) = bounded::<StopHookRequest>(super::MAX_CONTROL_QUEUE);
+            let (stop_tx, stop_rx) = bounded::<ShardControl>(super::MAX_CONTROL_QUEUE);
             let tx2 = tx.clone();
             let shard = Arc::new(Shard { tx, stop_tx });
             shards.push(shard);
@@ -760,7 +797,13 @@ impl ShardedScheduler {
         affinity_key: &str,
         request: StopHookRequest,
     ) -> Result<(), crate::thread::error::SystemError> {
-        match self.try_enqueue_stop_hook(affinity_key, request) {
+        match self.try_enqueue_stop_hook(
+            affinity_key,
+            ShardControl {
+                request,
+                retirement: None,
+            },
+        ) {
             Ok(()) => Ok(()),
             Err(ControlEnqueueError::Full(_)) => {
                 Err(crate::thread::error::SystemError::ShutdownError(format!(
@@ -780,8 +823,8 @@ impl ShardedScheduler {
     fn try_enqueue_stop_hook(
         &self,
         affinity_key: &str,
-        request: StopHookRequest,
-    ) -> Result<(), ControlEnqueueError> {
+        request: ShardControl,
+    ) -> Result<(), ControlEnqueueError<ShardControl>> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(ControlEnqueueError::Rejected(
                 crate::thread::error::SystemError::ShuttingDown,
@@ -800,7 +843,20 @@ impl ShardedScheduler {
         affinity_key: &str,
         request: StopHookRequest,
     ) -> Result<(), crate::thread::error::SystemError> {
-        let mut request = request;
+        self.enqueue_control_until(affinity_key, request, None)
+            .await
+    }
+
+    pub(super) async fn enqueue_control_until(
+        &self,
+        affinity_key: &str,
+        request: StopHookRequest,
+        retirement: Option<tokio::sync::oneshot::Sender<Result<(), SystemError>>>,
+    ) -> Result<(), SystemError> {
+        let mut request = ShardControl {
+            request,
+            retirement,
+        };
         loop {
             match self.try_enqueue_stop_hook(affinity_key, request) {
                 Ok(()) => return Ok(()),
@@ -937,13 +993,14 @@ async fn shard_loop(
     shard_id: usize,
     inbox: ShardInbox,
     tx: Sender<ShardItem>,
-    stop_rx: Receiver<StopHookRequest>,
+    stop_rx: Receiver<ShardControl>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     batch_size: usize,
 ) {
     let mut running = FuturesUnordered::new();
     let mut stopping = FuturesUnordered::new();
+    let (hooks_open, closing) = tokio::sync::watch::channel(());
     let mut check_shutdown = tokio::time::interval(std::time::Duration::from_millis(50));
     while !shutdown.load(Ordering::Acquire) {
         let notified = shutdown_notify.notified();
@@ -962,14 +1019,23 @@ async fn shard_loop(
             }
             request = stop_rx.recv_async() => {
                 let Ok(request) = request else { break };
-                stopping.push(request.run());
+                stopping.push(request.run(closing.clone()));
             }
             _ = running.next(), if !running.is_empty() => {}
             _ = stopping.next(), if !stopping.is_empty() => {}
             _ = check_shutdown.tick() => {}
         }
     }
+    // Seal admission before taking the queue. A sender that passed the
+    // shutdown check can no longer publish behind the drain.
+    drop(stop_rx.disconnect_deferred());
+    drop(hooks_open);
+    drop(running);
     drop(inbox);
+    for request in stop_rx.drain() {
+        stopping.push(request.run(closing.clone()));
+    }
+    while stopping.next().await.is_some() {}
     #[cfg(test)]
     pause_if_armed(PauseAt::Drained);
 }
@@ -1214,7 +1280,13 @@ mod panic_contracts {
         let processor = Processor::new(Mode::Creation);
         for _ in 0..super::super::MAX_CONTROL_QUEUE {
             let (request, _result) = control_request(&processor, true);
-            scheduler.shards[0].stop_tx.try_send(request).unwrap();
+            scheduler.shards[0]
+                .stop_tx
+                .try_send(ShardControl {
+                    request,
+                    retirement: None,
+                })
+                .unwrap();
         }
         assert_eq!(
             scheduler.shards[0].stop_tx.len(),
