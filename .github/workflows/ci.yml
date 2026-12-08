@@ -364,6 +364,18 @@ jobs:
           cargo test --locked -p parrot --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
           cargo test --locked --release -p parrot --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
 
+  scheduler-ownership:
+    name: Thread mailbox scheduling ownership
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Explore mailbox handoffs with Loom
+        env:
+          LOOM_LOG: loom::model=info
+        run: cargo test --locked --release --manifest-path poc/scheduler-loom/Cargo.toml --test ownership -- --test-threads=1 --nocapture
+
   core-poc-memory-safety:
     name: Production and POC allocation Miri
     runs-on: ubuntu-24.04
