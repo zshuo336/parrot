@@ -2,11 +2,11 @@
 use super::*;
 use parrot_remote::tls::TlsConfig;
 use std::{
-    ffi::OsStr,
     io::Write,
-    os::unix::ffi::OsStrExt,
     process::{Command, Output, Stdio},
 };
+#[path = "../support/native_path.rs"]
+mod native_path;
 
 fn handoff_cli(action: &str, directory: &Path, extra: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_parrot-receiver-handoff"))
@@ -24,14 +24,11 @@ fn handoff_cli(action: &str, directory: &Path, extra: &[&str], input: &[u8]) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn offline_cli_transfers_delivery_to_a_non_utf8_directory() {
+async fn offline_cli_transfers_delivery_between_native_paths() {
     use sha2::{Digest, Sha256};
     let root = tempfile::tempdir().unwrap();
-    let old = root.path().join(OsStr::from_bytes(b"old-\xfe"));
-    let new = root.path().join(OsStr::from_bytes(b"new-\xff"));
-    for path in [&old, &new] {
-        std::fs::create_dir(path).unwrap();
-    }
+    let old = native_path::create_native_subdir(root.path(), "old");
+    let new = native_path::create_native_subdir(root.path(), "new");
     let original = start(config(&old), state(None).0).await;
     let receiver = hex::encode(original.ordered_receiver_id().unwrap());
     original.shutdown().await.unwrap();

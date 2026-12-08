@@ -7,6 +7,8 @@ mod cpp_inbox;
 mod durable_counter;
 #[path = "support/lite_tls.rs"]
 mod lite_tls;
+#[path = "../../parrot-remote/tests/support/native_path.rs"]
+mod native_path;
 
 use std::{fs, path::Path, time::Duration};
 use tokio::process::{Child, Command};
@@ -156,12 +158,8 @@ async fn cpp_outbox_payload_limits_survive_reopen_and_traced_retries() {
         durable::{DURABLE_KEY, DurableEnvelope, Wal},
         frame::{Frame, MAX_FRAME_LEN},
     };
-    use std::os::unix::ffi::OsStrExt;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory
-        .path()
-        .join(std::ffi::OsStr::from_bytes(b"limits-\xff"));
-    fs::create_dir(&path).unwrap();
+    let path = native_path::create_native_subdir(directory.path(), "limits");
     let dir = path.as_path();
     let binary = dir.join("admission-client");
     compile_cpp("test_outbox_admission.cpp", &binary).await;

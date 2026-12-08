@@ -45,8 +45,6 @@ bincode = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 parrot-cpp-tls = { path = "../parrot-cpp-tls" }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
 
 
