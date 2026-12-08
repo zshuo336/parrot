@@ -1229,11 +1229,27 @@ impl RemoteActorSystem {
             ));
             let gossip_weak = Arc::downgrade(self);
             self.spawn_background(async move {
+                let mut prefix_cursor = 0usize;
                 while let Some((gossip, targets)) = gossip_rx.recv().await {
                     let Some(system) = gossip_weak.upgrade() else {
                         break;
                     };
-                    let payload = crate::swim::encode_gossip(&gossip);
+                    let frame = Frame {
+                        header: crate::frame::FrameHeader {
+                            frame_len: 0,
+                            version: crate::frame::PROTOCOL_VERSION,
+                            frame_type: crate::frame::frame_type::SYSTEM_EVENT,
+                            flags: 0,
+                            correlation_id: 0,
+                            hop_count: 0,
+                            hop_limit: system.config.knobs.unwrap_or_default().default_hop_limit,
+                            seq: crate::frame::SEQ_NONE,
+                        },
+                        path: String::new(),
+                        type_key: String::new(),
+                        payload: crate::swim::encode_gossip(&gossip),
+                    };
+                    system.gossip_prefix_routes(&mut prefix_cursor, &frame);
                     for target in targets {
                         let Some(sender) = system.direct_sender_of(&target) else {
                             continue;
@@ -1249,29 +1265,7 @@ impl RemoteActorSystem {
                         {
                             continue;
                         }
-                        let frame = Frame {
-                            header: crate::frame::FrameHeader {
-                                frame_len: 0,
-                                version: crate::frame::PROTOCOL_VERSION,
-                                frame_type: crate::frame::frame_type::SYSTEM_EVENT,
-                                flags: 0,
-                                correlation_id: 0,
-                                hop_count: 0,
-                                hop_limit: system
-                                    .config
-                                    .knobs
-                                    .unwrap_or_default()
-                                    .default_hop_limit,
-                                seq: crate::frame::SEQ_NONE,
-                            },
-                            path: String::new(),
-                            type_key: String::new(),
-                            payload: payload.clone(),
-                        };
-                        if sender.prefix_routes.is_some() {
-                            system.send_prefix_routes(&sender, &frame);
-                        }
-                        let _ = sender.send_frame_sync(frame);
+                        let _ = sender.send_frame_sync(frame.clone());
                     }
                 }
             });

@@ -179,3 +179,154 @@ async fn sparse_certified_relays_publish_reflect_and_withdraw_actor_prefixes() {
     assert_eq!(edges, expected);
     eprintln!("edges={edges:?} worker={delivered:?} lost=0");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_cluster_workers_deliver_withdraw_and_reconnect() {
+    const COUNT: usize = 199;
+    const LIMIT: Duration = Duration::from_secs(10);
+    let ca = pki::Pki::new()
+        .with_hub(INLET)
+        .with_hub(BORDER)
+        .with_hub(MIDDLE);
+    let make = |id: &str, role, echo: Echo| {
+        let bind = (role == TopologyRole::Hub).then(|| "127.0.0.1:0".parse().unwrap());
+        let mut config = RemoteConfig::tcp(id, bind)
+            .with_role(role)
+            .with_mtls(ca.node(id), []);
+        config.topology.mode = TopologyMode::Hub;
+        config.topology.relay_fallback = false;
+        RemoteActorSystem::new(config, Arc::new(echo)).unwrap()
+    };
+    let inlet = make(INLET, TopologyRole::Hub, Echo::default());
+    let border = make(BORDER, TopologyRole::Hub, Echo::default());
+    let source = make("a-source.test", TopologyRole::Normal, Echo::default());
+    for node in [&inlet, &border, &source] {
+        node.start().await.unwrap();
+    }
+    multi_hub::connect(&source, &inlet).await;
+    let mut workers = Vec::new();
+    for i in 1..=COUNT {
+        let id = format!("fold-c0-n{i}");
+        let prefix = format!("parrot://{id}/");
+        border.publish_route_prefix(&prefix).unwrap();
+        let echo = Echo::default();
+        let worker = make(&id, TopologyRole::Normal, echo.clone());
+        worker.start().await.unwrap();
+        multi_hub::connect(&worker, &border).await;
+        workers.push((worker, echo, prefix));
+    }
+    let wait_all = || async {
+        tokio::time::timeout(LIMIT, async {
+            while workers.iter().any(|(_, _, prefix)| {
+                inlet
+                    .learned_prefix_route(prefix)
+                    .is_none_or(|r| r.next_hop != BORDER)
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all 199 worker prefixes must converge");
+    };
+    let start = std::time::Instant::now();
+    multi_hub::connect(&inlet, &border).await;
+    wait_all().await;
+    println!("first_full_view_ms={}", start.elapsed().as_millis());
+    for (i, (_, echo, prefix)) in workers.iter().enumerate() {
+        let value = i as u64 + 1;
+        let actor = source.remote_ref(&format!("{prefix}echo")).unwrap();
+        let reply = actor
+            .send_with_timeout(Box::new(Ping(value)), Some(LIMIT))
+            .await
+            .unwrap();
+        assert_eq!(reply.downcast_ref::<Ping>().unwrap().0, value);
+        assert_eq!(*echo.1.lock().unwrap(), [value]);
+    }
+    let (_, last, withdrawn) = workers.last().unwrap();
+    assert!(border.withdraw_route_prefix(withdrawn));
+    tokio::time::timeout(LIMIT, async {
+        while inlet.learned_prefix_route(withdrawn).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("withdrawn prefix persisted");
+    let actor = source.remote_ref(&format!("{withdrawn}echo")).unwrap();
+    unreachable(&actor, 999).await;
+    assert_eq!(*last.1.lock().unwrap(), [COUNT as u64]);
+    assert!(workers[..COUNT - 1]
+        .iter()
+        .all(|(_, _, prefix)| inlet.learned_prefix_route(prefix).is_some()));
+    inlet
+        .links_snapshot()
+        .await
+        .into_iter()
+        .find(|(id, _, _)| id == BORDER)
+        .unwrap()
+        .1
+        .close();
+    tokio::time::timeout(LIMIT, async {
+        while workers
+            .iter()
+            .any(|(_, _, prefix)| inlet.learned_prefix_route(prefix).is_some())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closed peer retained routes");
+    border.publish_route_prefix(withdrawn).unwrap();
+    let reconnect = std::time::Instant::now();
+    multi_hub::connect(&inlet, &border).await;
+    wait_all().await;
+    println!(
+        "reconnected_full_view_ms={}",
+        reconnect.elapsed().as_millis()
+    );
+    multi_hub::exchange(&actor, last, 1000).await;
+    // Fill the remaining slots with reflected subtrees whose names sort before
+    // every local worker. The third hub must still see all attached workers.
+    let reflected: Vec<_> = (0..COUNT)
+        .map(|i| format!("parrot://a-source.test/echo/r{i:03}"))
+        .collect();
+    for prefix in &reflected {
+        inlet.publish_route_prefix(prefix).unwrap();
+    }
+    tokio::time::timeout(LIMIT, async {
+        while reflected
+            .iter()
+            .any(|p| border.learned_prefix_route(p).is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("neighbor did not receive competing prefixes");
+    let observer = make(MIDDLE, TopologyRole::Hub, Echo::default());
+    observer.start().await.unwrap();
+    multi_hub::connect(&observer, &border).await;
+    tokio::time::timeout(LIMIT, async {
+        while workers
+            .iter()
+            .any(|(_, _, p)| observer.learned_prefix_route(p).is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reflected routes displaced locally attached workers");
+    let remaining = parrot_remote::MAX_ROUTE_PREFIXES - COUNT;
+    for (i, prefix) in reflected.iter().enumerate() {
+        assert_eq!(
+            observer.learned_prefix_route(prefix).is_some(),
+            i < remaining
+        );
+    }
+    observer.shutdown().await.unwrap();
+    for (worker, _, _) in workers {
+        worker.shutdown().await.unwrap();
+    }
+    source.shutdown().await.unwrap();
+    inlet.shutdown().await.unwrap();
+    border.shutdown().await.unwrap();
+}

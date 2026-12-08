@@ -263,11 +263,49 @@ fn deployment_refuses_an_unpublishable_hub_before_writing() {
         "--clusters",
         "2",
         "--nodes-per-cluster",
-        "66",
+        "258",
         "--out",
         path.to_str().unwrap(),
     ]);
     assert_eq!(result.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("65 worker prefixes"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("257 worker prefixes"));
     assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+}
+
+#[test]
+fn full_federation_deployment_assigns_all_worker_profiles() {
+    let directory = Directory::new();
+    let path = directory.0.join("full.json");
+    let result = invoke(&[
+        "composegen",
+        "--realm",
+        "fed",
+        "--node-configs",
+        "./profiles",
+        "--clusters",
+        "50",
+        "--nodes-per-cluster",
+        "200",
+        "--fold",
+        "4",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let services = doc["services"].as_object().unwrap();
+    assert_eq!(services.len(), 2500);
+    for c in 0..50 {
+        for n in 0..200 {
+            let service = &services[&format!("fed-c{c}-n{}", n / 4)];
+            assert_eq!(
+                service["volumes"][n % 4]["target"],
+                format!("/etc/parrot/nodes/fed-c{c}-n{n}")
+            );
+        }
+    }
 }

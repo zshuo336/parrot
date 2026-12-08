@@ -982,6 +982,7 @@ where
                 }
                 if local_routes {
                     crate::handshake::offer_prefix_routes(&mut body);
+                    crate::handshake::offer_large_prefix_view(&mut body);
                 }
                 if receive_origin {
                     crate::handshake::request_actor_origin(&mut body);
@@ -1138,6 +1139,9 @@ where
                     )
                 {
                     crate::handshake::offer_prefix_routes(&mut body);
+                    if extensions.large_prefix_view {
+                        crate::handshake::offer_large_prefix_view(&mut body);
+                    }
                 }
                 if let Some(pair) = protection {
                     if pair.peer != theirs.node_id {
@@ -1189,7 +1193,7 @@ where
             extensions.path_shadow_drain && extensions.path_mailbox_id && path_receipts,
             extensions.path_shadow_drain && extensions.path_target_journal && path_target_journal,
             extensions.replicas,
-            prefix_routes,
+            prefix_routes.then_some(extensions.large_prefix_view),
         ))
     };
     let connection_token = peer.connection_token();
@@ -1270,7 +1274,8 @@ where
     back_sender.path_shadow_drain = path_shadow_drain;
     back_sender.path_mailbox_id = path_mailbox_id;
     back_sender.path_target_journal = path_target_journal;
-    back_sender.prefix_routes = prefix_routes.then(Default::default);
+    back_sender.prefix_routes =
+        prefix_routes.map(|large| Arc::new(crate::system::prefix_routes::PeerRoutes::new(large)));
     back_sender.peer_role = peer_role;
     if let Some(replicas) = peer_replicas {
         let _ = back_sender.peer_node.directory_replicas.set(replicas);
