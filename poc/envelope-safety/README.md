@@ -16,6 +16,12 @@ interprets all unit/integration targets with strict provenance and default leak
 checking. It requires an installed nightly Miri component and rust-src. An
 explicit test filter narrows the selected cases; an unmatched filter is an error.
 
+The same script runs a core library test of the production timer registry.
+`./scripts/miri.sh pinned_timer_owner` exercises abandonment before and after
+the first poll, generation shutdown and normal completion. The test moves the
+outer task and checks the inner future's address, registration and ticket
+through disposal.
+
 The shared message pool tests exercise the public production API. They check
 the wrapper layout, the identity and contents of reused allocations, per-thread
 counters, the 4 KiB inline admission boundary and exactly-once disposal across

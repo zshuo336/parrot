@@ -783,8 +783,7 @@ impl<A: Actor + Send + Sync + 'static> ActorContextScheduler for ThreadContext<A
             };
             let target: Arc<dyn parrot_api::address::ActorRef> = Arc::from(target.take());
             self.spawn_context_task(task);
-            let tasks = self.tasks.clone();
-            let cancel = Arc::new(move || tasks.cancel_schedule(id)) as Arc<dyn Fn() + Send + Sync>;
+            let cancel = self.tasks.schedule_canceller(id);
             Ok(ScheduledTask::with_cancel(
                 id,
                 target,

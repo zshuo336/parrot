@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Miri checks production envelope allocation and public message pool ownership.
+# Miri checks envelope allocation, message pool ownership and timer retirement.
 # Usage: ./scripts/miri.sh [test_filter]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,8 +15,21 @@ fi
 export MIRIFLAGS="${MIRIFLAGS:-} -Zmiri-strict-provenance"
 miri_command=(cargo +nightly miri test --locked --manifest-path poc/envelope-safety/Cargo.toml --all-targets)
 listing="$("${miri_command[@]}" -- --list "$@")"
-if ! printf '%s\n' "$listing" | grep -q ': test$'; then
+timer_test=context_tasks::timer_retirement_contracts::pinned_timer_owner_retires_registration_before_disposal
+ran=false
+if grep -q ': test$' <<< "$listing"; then
+    "${miri_command[@]}" -- "$@"
+    ran=true
+fi
+if [[ "$timer_test" == *"${1:-}"* ]]; then
+    # This contract uses the real generation registry and its private admission path.
+    core_command=(cargo +nightly miri test --locked -p parrot --lib)
+    listing="$("${core_command[@]}" -- --exact --list "$timer_test")"
+    grep -Fxq "$timer_test: test" <<< "$listing"
+    "${core_command[@]}" -- --exact "$timer_test"
+    ran=true
+fi
+if [[ "$ran" == false ]]; then
     echo "ERROR: Miri filter selected no tests" >&2
     exit 1
 fi
-"${miri_command[@]}" -- "$@"

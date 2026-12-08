@@ -1027,8 +1027,7 @@ where
             };
             let target: Arc<dyn parrot_api::address::ActorRef> = Arc::from(target.take());
             actix::spawn(task);
-            let tasks = self.tasks.clone();
-            let cancel = Arc::new(move || tasks.cancel_schedule(id)) as Arc<dyn Fn() + Send + Sync>;
+            let cancel = self.tasks.schedule_canceller(id);
             Ok(ScheduledTask::with_cancel(
                 id,
                 target,
