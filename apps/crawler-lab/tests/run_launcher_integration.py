@@ -18,11 +18,12 @@ import tempfile
 import time
 import traceback
 
-from ray._private.services import psutil
-from process_observer import command_line
+from ray._private.services import RAYLET_EXECUTABLE, psutil
+from process_observer import command_line, record_raylet
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / 'apps/crawler-lab/deploy/run-lab.sh'
+RAYLET = Path(RAYLET_EXECUTABLE).resolve(strict=True)
 
 
 def require(condition, message):
@@ -81,9 +82,13 @@ class Run:
                         # macOS can deny command-line access during process
                         # teardown. Keep the identity for retirement checking.
                         command = ['<command unavailable during sampling>']
-                    self.identities[(child.pid, created)] = dict(
-                        pid=child.pid, created=created, command=command,
-                        group=os.getpgid(child.pid))
+                    group = os.getpgid(child.pid)
+                    row = self.identities.setdefault((child.pid, created), dict(pid=child.pid, created=created))
+                    row.update(command=command, group=group)
+                    try:
+                        record_raylet(row, child.exe(), RAYLET)
+                    except psutil.AccessDenied:
+                        pass
                     if sample_listeners:
                         for connection in child.net_connections(kind='tcp'):
                             if connection.status == psutil.CONN_LISTEN:
@@ -160,7 +165,7 @@ class Run:
         require((marker in text) == (code == 0), text[-3000:])
         if self.interrupt:
             require(self.sent, 'did not actually inject signal')
-        require(any('raylet' in ' '.join(row['command']) for row in self.identities.values()), 'no actual Ray runtime observed')
+        require(any('raylet_executable' in row for row in self.identities.values()), 'no actual Ray runtime observed')
         return record
 
 
