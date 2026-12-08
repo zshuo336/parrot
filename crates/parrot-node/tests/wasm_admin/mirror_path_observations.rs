@@ -27,6 +27,8 @@ async fn local_path_records_both_mailbox_incarnations() {
         if let Some(source) = std::env::var_os("PARROT_TEST_PATH_SOURCE") {
             args.extend(["--source-directory".into(), source]);
         }
+        // Libtest may have written its status prefix without a trailing newline.
+        println!();
         parrot_app::cli::execute(args).await.unwrap();
         return;
     }
@@ -467,6 +469,7 @@ async fn inspect(
     cmd.args([
         "--exact",
         "mirror_path_observations::local_path_records_both_mailbox_incarnations",
+        "--test-threads=1",
         "--nocapture",
     ])
     .env("PARROT_TEST_PATH_SCOPE", dir)

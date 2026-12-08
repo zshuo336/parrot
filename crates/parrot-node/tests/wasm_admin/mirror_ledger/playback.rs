@@ -26,6 +26,7 @@ async fn control(dir: &Path, identity: &str, command: &[&str]) -> Result<Value, 
             .args([
                 "--exact",
                 "mirror_ledger::playback::controls_only_the_selected_source_revision",
+                "--test-threads=1",
                 "--nocapture",
             ])
             .env(
@@ -73,6 +74,8 @@ async fn wait_ledger(dir: &Path, expected: &str) {
 async fn controls_only_the_selected_source_revision() {
     if let Ok(args) = std::env::var("PARROT_PLAYBACK_TEST_ARGS") {
         let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        // Keep the CLI response on its own line after libtest prints the case name.
+        println!();
         if let Err(e) = Box::pin(parrot_app::cli::execute(args.into_iter().map(Into::into))).await {
             eprintln!("{e}");
             std::process::exit(1);

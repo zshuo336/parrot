@@ -6,7 +6,12 @@ async fn invoke(case: &Case, source: &str, command: &[&str]) -> std::process::Ou
     let mut args = vec!["mirror-debug", "--socket", "debug.sock", source];
     args.extend(command);
     tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fixture_command", "--nocapture"])
+        .args([
+            "--exact",
+            "fixture_command",
+            "--test-threads=1",
+            "--nocapture",
+        ])
         .env(
             "PARROT_TRACE_TEST_ARGS",
             serde_json::to_string(&args).unwrap(),

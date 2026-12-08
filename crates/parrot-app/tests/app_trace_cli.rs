@@ -22,6 +22,8 @@ fn fixture_command() {
         .enable_all()
         .build()
         .unwrap();
+    // Libtest may have written its status prefix without a trailing newline.
+    println!();
     let result = runtime.block_on(parrot_app::cli::execute(args.into_iter().map(Into::into)));
     if let Err(error) = &result {
         eprintln!("CLI_ERROR={error}");
