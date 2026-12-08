@@ -11,17 +11,22 @@ struct Probe {
     _pin: PhantomPinned,
 }
 
-impl Future for Probe {
-    type Output = ActorResult<()>;
-
-    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+impl Probe {
+    fn registry_snapshot(&self) -> (bool, usize) {
         let status = self
             .state
             .status
             .try_lock()
-            .expect("poll outside registry lock");
-        assert!(status.scheduled.contains_key(&self.id));
-        assert_eq!(status.active, 1);
+            .expect("user code runs outside registry lock");
+        (status.scheduled.contains_key(&self.id), status.active)
+    }
+}
+
+impl Future for Probe {
+    type Output = ActorResult<()>;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        assert_eq!(self.registry_snapshot(), (true, 1));
         let address = ptr::from_ref(self.as_ref().get_ref()).addr();
         self.events.lock().unwrap().push("poll");
         match self.address.replace(Some(address)) {
@@ -36,19 +41,9 @@ impl Future for Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        let status = self
-            .state
-            .status
-            .try_lock()
-            .expect("dispose outside registry lock");
-        assert!(
-            !status.scheduled.contains_key(&self.id),
-            "timer still registered at disposal"
-        );
-        assert_eq!(
-            status.active, 1,
-            "generation released the ticket before disposal"
-        );
+        let (registered, active) = self.registry_snapshot();
+        assert!(!registered, "timer still registered at disposal");
+        assert_eq!(active, 1, "generation released the ticket before disposal");
         if let Some(first) = self.address.get() {
             assert_eq!(first, ptr::from_ref(self).addr());
         }
