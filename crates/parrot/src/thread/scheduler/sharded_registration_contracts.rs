@@ -688,3 +688,6 @@ async fn migrated_hook_shard_to_shared() {
 async fn migrated_hook_shard_to_shard() {
     late_install_after_migration(MigrationOwner::shard(), MigrationOwner::shard()).await;
 }
+
+#[path = "sharded_shutdown_contracts.rs"]
+pub(super) mod shutdown;
