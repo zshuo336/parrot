@@ -61,6 +61,27 @@ jobs:
           python3 -B scripts/check_licenses.py
           python3 -B "$RUNNER_TEMP/project-inputs/source/scripts/check_licenses.py" --root "$RUNNER_TEMP/project-inputs/source" --manifest "$RUNNER_TEMP/project-inputs/manifest.json"
 
+  python-sdk-minimum-ray:
+    name: Python SDK on Ray 2.9.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install the minimum supported Ray and SDK test dependencies
+        run: |
+          # Ray 2.9 imports pkg_resources at runtime.
+          python3 -m pip install 'setuptools<81' 'ray==2.9.0' './interop/python[ray,test]'
+          python3 -m pip check
+      - name: Run the full Python gateway suite
+        env:
+          RAY_USAGE_STATS_ENABLED: '0'
+        run: make check-py
+
   timeout-wrapper-contracts:
     name: Timeout status and process-group retirement (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
