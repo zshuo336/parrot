@@ -90,11 +90,7 @@ impl<'a> Session<'a> {
             Ok(code) => code,
             Err(payload) => {
                 self.panicked = true;
-                if let Err(secondary) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-                {
-                    std::mem::forget(secondary);
-                }
+                crate::disposal::drop_catching(payload);
                 ABI_RECORDING_PANIC
             }
         }
@@ -366,6 +362,80 @@ mod tests {
     }
 
     #[test]
+    fn callback_handles_and_abandoned_children_follow_the_invocation_outcome() {
+        use std::mem::MaybeUninit;
+
+        let recorder = TraceRecorder::new(16).unwrap();
+        let root = recorder.root();
+        let mut next = 1;
+        let mut stale = 0;
+        for (outcome, expected) in [
+            (Ok(()), SpanStatus::Cancelled),
+            (
+                Err((ABI_ERR_STATE, "guest error".into())),
+                SpanStatus::Error,
+            ),
+            (
+                Err((ABI_ERR_PANIC, "guest panic".into())),
+                SpanStatus::Panicked,
+            ),
+        ] {
+            let mut session = Session::new(Some(root.clone()), &mut next);
+            let host = session.host();
+            let begin = |parent, target: AbiStr| {
+                let mut slot = MaybeUninit::<AbiSpanV1>::uninit();
+                // SAFETY: the live input and aligned output are disjoint. Only
+                // a successful synchronous call initializes the returned span.
+                let code = unsafe { (host.start)(host.context, parent, target, slot.as_mut_ptr()) };
+                if code == ABI_RECORDING_OK {
+                    Ok(unsafe { slot.assume_init() })
+                } else {
+                    Err(code)
+                }
+            };
+            let outer = begin(0, AbiStr::of_str("outer")).unwrap();
+            let inner = begin(outer.handle, AbiStr::of_str("子")).unwrap();
+            let done = begin(inner.handle, AbiStr::of_str("explicit")).unwrap();
+            let finish = |id, status| unsafe { (host.finish)(host.context, id, status) };
+            assert_eq!(finish(done.handle, u32::MAX), ABI_RECORDING_INVALID);
+            assert_eq!(finish(done.handle, ABI_SPAN_OK), ABI_RECORDING_OK);
+            assert_eq!(
+                finish(done.handle, ABI_SPAN_ERROR),
+                ABI_RECORDING_UNKNOWN_HANDLE
+            );
+            if stale != 0 {
+                assert_eq!(finish(stale, ABI_SPAN_OK), ABI_RECORDING_UNKNOWN_HANDLE);
+                assert_eq!(
+                    begin(stale, AbiStr::of_str("stale")).unwrap_err(),
+                    ABI_RECORDING_UNKNOWN_HANDLE
+                );
+            }
+            let mut result = outcome.clone();
+            session.complete(&mut result);
+            assert_eq!(result, outcome);
+            let snapshot = recorder.snapshot();
+            assert_eq!(snapshot.counts.in_flight, 0);
+            for (span, parent, target, status) in [
+                (outer, root.span_id(), "outer", expected),
+                (inner, outer.parent.span_id, "子", expected),
+                (done, inner.parent.span_id, "explicit", SpanStatus::Ok),
+            ] {
+                let record = snapshot
+                    .records
+                    .iter()
+                    .find(|r| r.span_id == span.parent.span_id)
+                    .unwrap();
+                assert_eq!(record.trace_id, root.trace_id());
+                assert_eq!(record.parent_span_id, Some(parent));
+                assert_eq!(record.target, target);
+                assert_eq!(record.status, status);
+            }
+            stale = inner.handle;
+        }
+        assert_eq!(recorder.snapshot().counts.completed, 9);
+    }
+
+    #[test]
     fn exhausted_handles_and_callback_panics_do_not_escape_or_leak_owners() {
         let recorder = TraceRecorder::new(8).unwrap();
         let mut next = u64::MAX;
@@ -377,14 +447,15 @@ mod tests {
         assert_eq!(*session.next, u64::MAX);
         *session.next = 1;
         session.start(0, "owned").unwrap();
-        struct Payload;
+        struct Payload(std::sync::Arc<()>);
         impl Drop for Payload {
             fn drop(&mut self) {
-                panic!("host payload drop");
+                std::panic::panic_any(self.0.clone());
             }
         }
+        let owner = std::sync::Arc::new(());
         assert_eq!(
-            session.boundary(|_| std::panic::panic_any(Payload)),
+            session.boundary(|_| std::panic::panic_any(Payload(owner.clone()))),
             ABI_RECORDING_PANIC
         );
         let mut result = Ok(());
@@ -394,5 +465,10 @@ mod tests {
         let snapshot = recorder.snapshot();
         assert!(snapshot.terminal);
         assert_eq!(snapshot.counts.panicked, 1);
+        assert_eq!(
+            std::sync::Arc::strong_count(&owner),
+            1,
+            "secondary payload retained"
+        );
     }
 }

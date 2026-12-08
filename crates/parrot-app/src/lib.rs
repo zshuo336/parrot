@@ -1,3 +1,6 @@
+// Checking that gateway startup futures are Send traverses the startup and shutdown branches.
+#![recursion_limit = "256"]
+
 //! # parrot-app
 //!
 //! Parrot 应用体系（DEV_09 A 阶段）：声明式多引擎应用模型。

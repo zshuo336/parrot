@@ -405,7 +405,7 @@ jobs:
             python3 scripts/require_libtest_cases.py pinned_future_migrates_without_leaking_context_into_either_poller nested_scopes_restore_some_and_none_after_unwind
 
   native-service-miri:
-    name: Native service event delivery under Miri
+    name: Native host callbacks under Miri
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -425,6 +425,18 @@ jobs:
           retry="$suite::retry_writes_exact_path_bytes_once_after_capacity_or_budget_refusal"
           cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$closed" "$retry" --show-output |
             python3 scripts/require_libtest_cases.py "$closed" "$retry"
+
+      - name: Check native recording handles and panic cleanup
+        env:
+          # The production recorder reads the wall clock when it is created.
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+        run: |
+          set -o pipefail
+          suite=host::dylib::recording::tests
+          handles="$suite::callback_handles_and_abandoned_children_follow_the_invocation_outcome"
+          cleanup="$suite::exhausted_handles_and_callback_panics_do_not_escape_or_leak_owners"
+          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$handles" "$cleanup" --show-output |
+            python3 scripts/require_libtest_cases.py "$handles" "$cleanup"
 
   abi-view-miri:
     name: Native ABI views under Miri (${{ matrix.target }})

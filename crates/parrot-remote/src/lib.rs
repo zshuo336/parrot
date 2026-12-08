@@ -1,3 +1,6 @@
+// Checking that acknowledged delivery is Send traverses the transport and receipt futures.
+#![recursion_limit = "256"]
+
 //! # parrot-remote
 //!
 //! Parrot 远程层：Wire 1.0 帧 + 传输 + 编解码注册表 + 远程 ref（DEV_01）。
