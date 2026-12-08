@@ -51,7 +51,7 @@ sys.path.insert(0,sys.argv[3])
 from owned_process import process_exited as exited
 import ray
 from parrot_protocol.ray_startup import initialize
-from parrot_protocol.ray_gw import ParrotDispatcher
+from parrot_protocol.ray_gw import ParrotDispatcher, _actor_death_type
 from parrot_protocol.ray_hosts import IsolatedRuntime
 from parrot_protocol.ray_artifacts import Snapshot,collect_orphaned_snapshots
 root=Path(sys.argv[1]);mode=sys.argv[2];result=dict(passed=False,mode=mode)
@@ -99,7 +99,7 @@ try:
         require(snapshot.is_dir(),'live startup lease was ignored')
         ray.kill(worker,no_restart=True)
         try:ray.get(mount,timeout=5)
-        except ray.exceptions.ActorDiedError:pass
+        except _actor_death_type(ray):pass
         else:raise RuntimeError('coordinator survived injected death')
     else:
         reply=ray.get(retirement,timeout=10)

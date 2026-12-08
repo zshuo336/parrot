@@ -14,7 +14,7 @@ import pytest
 import ray
 
 from parrot_protocol import wire
-from parrot_protocol.ray_gw import ParrotDispatcher, _kill_and_confirm
+from parrot_protocol.ray_gw import ParrotDispatcher, _actor_death_type, _kill_and_confirm
 from parrot_protocol.ray_hosts import IsolatedRuntime
 from ray_test_cluster import owned_ray_cluster
 from test_causal_context import PARENT, OTHER, ask, gateway_connection
@@ -112,7 +112,7 @@ def deployed(tmp_path_factory):
                     (root / 'retirement.json').write_text(json.dumps(receipt))
                     assert receipt == dict(ok=True, pending=[]), receipt
                     for handle in native:
-                        with pytest.raises(ray.exceptions.ActorDiedError):
+                        with pytest.raises(_actor_death_type(ray)):
                             ray.get(handle.__ray_ready__.remote(), timeout=10)
                     _kill_and_confirm(ray, worker, worker.ready, time.monotonic() + 10)
     finally:

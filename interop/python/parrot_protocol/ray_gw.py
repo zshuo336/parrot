@@ -849,6 +849,12 @@ def _detail(error):
     return message.encode('utf-8', errors='replace').decode('utf-8')[:1024]
 
 
+def _actor_death_type(ray):
+    """Ray 2.9 used RayActorError for death; newer versions distinguish outages."""
+    death = getattr(ray.exceptions, 'ActorDiedError', None)
+    return death if death is not None else getattr(ray.exceptions, 'RayActorError', None)
+
+
 def _kill_and_confirm(ray, handle, probe, deadline=None):
     """Wait for Ray's death report; kill may return before a probe stops running."""
     end = time.monotonic() + 5 if deadline is None else deadline
@@ -861,13 +867,12 @@ def _kill_and_confirm(ray, handle, probe, deadline=None):
             raise TimeoutError('actor death was not confirmed')
         try:
             ray.get(probe.remote(), timeout=remaining)
-        except ray.exceptions.ActorDiedError:
-            return
         except Exception as error:
-            setup_error = getattr(ray.exceptions, 'RuntimeEnvSetupError', ())
             # RayTaskError also inherits its user cause. A wrapped user error
-            # cannot prove that actor construction/execution never started.
-            if type(error) is setup_error:
+            # cannot prove either process death or failure to start.
+            if type(error) is _actor_death_type(ray) or type(error) is getattr(
+                ray.exceptions, 'RuntimeEnvSetupError', None
+            ):
                 return
             raise
         # Ray 2.59 can execute a queued method after kill submission. An alive

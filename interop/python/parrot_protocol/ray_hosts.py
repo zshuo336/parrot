@@ -7,7 +7,7 @@ from .ray_environments import host_environment, validate_environment
 from .ray_artifacts import MAX_OWNED_BYTES, Snapshot, source_directory
 from .ray_job import DeploymentJob
 from .trace import capture_parent
-from .ray_gw import _ComponentRuntime, ParrotDispatcher, _detail, _logical_path, _kill_and_confirm, _require_trace_finish
+from .ray_gw import _ComponentRuntime, ParrotDispatcher, _actor_death_type, _detail, _logical_path, _kill_and_confirm, _require_trace_finish
 
 MAX_HOSTS = 64
 
@@ -166,12 +166,12 @@ class IsolatedRuntime(_ComponentRuntime):
                     ref = deployment['host'].retire_paths.remote(name, selected, timeout_ms)
                     try:
                         result = self.ray.get(ref) if deadline is None else self.ray.get(ref, timeout=max(0,deadline-time.monotonic()))
-                    except self.ray.exceptions.ActorDiedError as error:
+                    except Exception as error:
                         # RayTaskError may inherit the exception raised by user
                         # code. Only Ray's own death report establishes this
                         # host's terminal state; remaining workers still protect
                         # their source through the snapshot's file leases.
-                        if type(error) is not self.ray.exceptions.ActorDiedError:
+                        if type(error) is not _actor_death_type(self.ray):
                             raise
                         deployment['dead'] = True
                         if (self._trace_config is not None and self._trace_config.export is not None

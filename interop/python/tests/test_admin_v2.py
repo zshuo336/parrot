@@ -578,7 +578,8 @@ def test_real_ray_deploy_lifecycle(ray_ctx, monkeypatch):
             {"kind": "stop", "req_id": 32, "path_prefix": "/user/recho"}))
         assert r2["kind"] == "stopped"
         # Timeout or a business exception does not establish actor death.
-        with pytest.raises(r.exceptions.ActorDiedError):
+        from parrot_protocol.ray_gw import _actor_death_type
+        with pytest.raises(_actor_death_type(r)):
             r.get(h.__ray_ready__.remote(), timeout=5)
     finally:
         try:
