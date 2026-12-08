@@ -214,7 +214,8 @@ async fn public_stop() {
         .get_processor()
         .unwrap();
     // Retire actual storage on its affinity thread before closing the shard.
-    // An idle shard's shutdown alone does not retire registered actor storage.
+    // Remove this registration explicitly to exercise failed submission on a
+    // fully joined shard after a separate owner already retired the storage.
     let (completion, result) = tokio::sync::oneshot::channel();
     scheduler
         .enqueue_stop_hook_until(
@@ -231,6 +232,7 @@ async fn public_stop() {
         .await
         .unwrap();
     result.await.unwrap().unwrap();
+    scheduler.deschedule("/retirement-diagnostic").unwrap();
     scheduler
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(3))
         .await

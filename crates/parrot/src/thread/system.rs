@@ -1387,7 +1387,7 @@ impl ThreadActorSystem {
                         stop_completion: transition.as_ref().and_then(|t| t.0.clone()),
                         retirement_completion: transition.as_ref().and_then(|t| t.1.clone()),
                         children,
-                        lifetime,
+                        lifetime: lifetime.clone(),
                         supervision: supervision.clone(),
                         restart_cancel: transition.as_ref().and_then(|t| t.2.clone()),
                     })),
@@ -1415,8 +1415,32 @@ impl ThreadActorSystem {
                             .try_sharded()
                             .map_err(|error| SpawnError::SchedulerError(error.to_string()))
                             .and_then(|scheduler| {
+                                let expected = Arc::downgrade(&mailbox);
+                                let name = path.to_owned();
+                                let mut lifetime_done = lifetime.retirement_receipt();
+                                let close = Box::pin(async move {
+                                    if let Some(system) = system_weak.upgrade() {
+                                        let stop = system.request_stop_matching(&name, |entry| {
+                                            entry.dynamic().is_some_and(|entry| {
+                                                expected.ptr_eq(&Arc::downgrade(&entry.mailbox))
+                                            })
+                                        });
+                                        drop(system);
+                                        if let Ok((_, retired)) = stop {
+                                            let _ = await_stop(retired).await;
+                                        }
+                                    } else {
+                                        // The last system owner reserves stops in Drop.
+                                        let _ = lifetime_done.wait_for(Option::is_some).await;
+                                    }
+                                });
                                 scheduler
-                                    .schedule_affinity(path, mailbox.clone(), affinity_key)
+                                    .register_affinity(
+                                        path,
+                                        mailbox.clone(),
+                                        affinity_key,
+                                        Some(close),
+                                    )
                                     .map_err(SpawnError::SchedulerError)
                             }),
                         SchedulingMode::SharedPool { .. } => self

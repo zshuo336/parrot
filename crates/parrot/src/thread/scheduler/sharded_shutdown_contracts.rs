@@ -376,3 +376,172 @@ async fn shard_control_close_waits_for_inflight_storage_retirement() {
     assert_eq!(system.actor_count(), 0);
     system.shutdown_internal().await.unwrap();
 }
+
+#[tokio::test]
+async fn managed_shard_close_before_public_stop_retires_idle_actor() {
+    let ActorOnShard {
+        system,
+        scheduler,
+        actor,
+        drops,
+        started,
+        owner,
+    } = actor_on_shard().await;
+    scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), actor.stop())
+        .await
+        .expect("public stop cannot retire an actor after shard close");
+    assert!(
+        result.is_err(),
+        "the closed shard did not execute the stop hook"
+    );
+    assert!(started.try_recv().is_err());
+    assert_eq!(drops.try_recv().expect("actor storage was retained"), owner);
+    assert!(drops.try_recv().is_err());
+    assert!(matches!(
+        actor.retirement_status(),
+        RetirementStatus::Retired(Err(_))
+    ));
+    assert_eq!(system.actor_count(), 0);
+    assert!(!actor.is_alive().await);
+    assert_eq!(format!("{result:?}"), format!("{:?}", actor.stop().await));
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_shard_close_waits_for_idle_actor_execution_lease() {
+    let ActorOnShard {
+        system,
+        scheduler,
+        actor,
+        drops,
+        owner,
+        ..
+    } = actor_on_shard().await;
+    let mailbox = system.get_mailbox("/close-hook").unwrap();
+    let processor = mailbox.get_processor().unwrap();
+    let lease = processor.clone().process_batch_erased(mailbox, 1, false);
+    let early = scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_millis(50))
+        .await;
+    let kept = drops.try_recv().is_err() && system.actor_count() == 1;
+    drop(lease);
+    assert!(
+        matches!(early, Err(SystemError::Timeout(_))),
+        "managed shard joined before the actor released its execution lease: {early:?}"
+    );
+    assert!(kept);
+    scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(drops.try_recv().unwrap(), owner);
+    assert!(actor.stop().await.is_err());
+    assert!(matches!(
+        actor.retirement_status(),
+        RetirementStatus::Retired(Err(_))
+    ));
+    assert_eq!(system.actor_count(), 0);
+    assert!(drops.try_recv().is_err());
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_shard_close_retires_sibling_while_first_lease_is_held() {
+    let ActorOnShard {
+        system,
+        scheduler,
+        actor,
+        drops,
+        owner,
+        ..
+    } = actor_on_shard().await;
+    let (hook, _started) = flume::unbounded();
+    let (dropped, sibling_drops) = flume::unbounded();
+    let sibling = system
+        .spawn_at(
+            StoppingActor { hook, dropped },
+            "/sibling",
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *sibling
+            .send(Box::new(1u8))
+            .await
+            .unwrap()
+            .downcast::<ThreadId>()
+            .unwrap(),
+        owner
+    );
+    let mailbox = system.get_mailbox("/close-hook").unwrap();
+    let lease = mailbox
+        .get_processor()
+        .unwrap()
+        .process_batch_erased(mailbox, 1, false);
+
+    scheduler.request_shutdown();
+    let sibling_thread =
+        tokio::time::timeout(Duration::from_secs(2), sibling_drops.recv_async()).await;
+    let first_pending =
+        drops.try_recv().is_err() && matches!(actor.retirement_status(), RetirementStatus::Pending);
+    drop(lease);
+    assert_eq!(
+        sibling_thread
+            .expect("sibling retirement blocked by unrelated lease")
+            .unwrap(),
+        owner
+    );
+    assert!(first_pending);
+    scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(drops.try_recv().unwrap(), owner);
+    assert!(drops.try_recv().is_err() && sibling_drops.try_recv().is_err());
+    assert!(sibling.stop().await.is_err() && actor.stop().await.is_err());
+    assert_eq!(system.actor_count(), 0);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_shard_close_joins_stop_reserved_by_last_system_owner() {
+    let ActorOnShard {
+        system,
+        scheduler,
+        actor,
+        drops,
+        owner,
+        ..
+    } = actor_on_shard().await;
+    let mailbox = system.get_mailbox("/close-hook").unwrap();
+    let lease = mailbox
+        .get_processor()
+        .unwrap()
+        .process_batch_erased(mailbox, 1, false);
+    let last = Arc::downgrade(&system);
+    drop(system);
+    assert!(last.upgrade().is_none());
+    let early = scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_millis(50))
+        .await;
+    let kept = drops.try_recv().is_err();
+    drop(lease);
+    assert!(matches!(early, Err(SystemError::Timeout(_))), "{early:?}");
+    assert!(kept);
+    scheduler
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(drops.try_recv().unwrap(), owner);
+    assert!(drops.try_recv().is_err());
+    assert!(matches!(
+        actor.retirement_status(),
+        RetirementStatus::Retired(_)
+    ));
+}

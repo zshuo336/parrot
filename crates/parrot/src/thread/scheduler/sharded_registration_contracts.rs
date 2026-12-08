@@ -152,7 +152,11 @@ fn closed_shard_wake_releases_the_acquired_schedule_slot() {
     let registration = ShardRegistration {
         active: Arc::new(AtomicBool::new(true)),
         mailbox: Arc::downgrade(&mailbox_trait),
-        shard: Arc::new(Shard { tx, stop_tx }),
+        shard: Arc::new(Shard {
+            tx,
+            stop_tx,
+            closing_actors: Mutex::default(),
+        }),
     };
 
     assert!(!registration.enqueue());
