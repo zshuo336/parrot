@@ -481,8 +481,7 @@ impl SharedLease {
         }
         // A new scheduler can have recorded its initial wake against this
         // slot before cancellation disposed the old handler.
-        if self.mailbox.schedule_state().release_pending_wake()
-            && !self.queue.is_registered(&self.mailbox)
+        if self.queue.release_worker_turn(&self.mailbox)
             && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.mailbox.fire_wake_hook();
             }))
@@ -1219,7 +1218,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct EchoActor;
+    pub(super) struct EchoActor;
 
     impl Actor for EchoActor {
         type Config = EmptyConfig;
@@ -2298,21 +2297,7 @@ mod lease_contracts {
             self
         }
     }
-    async fn run(block: Block) {
-        let queue = Arc::new(SchedulingQueue::new(10));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker = Worker::new(
-            0,
-            Handle::current(),
-            queue.clone(),
-            shutdown.clone(),
-            WorkerConfig {
-                batch_size: 1,
-                ..Default::default()
-            },
-        )
-        .spawn();
-        let mut worker = Some(worker);
+    fn gated_processor(block: Block) -> (Arc<Processor>, Release) {
         let (tx, rx) = std::sync::mpsc::channel();
         let release = Release(Some(tx));
         let p = Arc::new(Processor {
@@ -2330,6 +2315,88 @@ mod lease_contracts {
             reserved: AtomicBool::new(false),
             notified: Notify::new(),
         });
+        (p, release)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_delivers_the_same_pools_replacement_first_ask() {
+        use crate::thread::{
+            actor::ThreadActor,
+            config::BackpressureStrategy,
+            context::ThreadContext,
+            envelope::AskEnvelope,
+            processor::ActorProcessor,
+            scheduler::shared::{SharedThreadPool, SharedThreadPoolConfig},
+        };
+
+        let path = "/replaced";
+        let pool = SharedThreadPool::new(
+            Some(SharedThreadPoolConfig {
+                pool_size: 2,
+                burst_workers_max: 0,
+                work_stealing: true,
+                ..Default::default()
+            }),
+            Handle::current(),
+        );
+        let mailbox = Arc::new(MpscMailbox::new(4, ActorPath::placeholder(path)));
+        let (old, release) = gated_processor(Block::Drop);
+        mailbox.set_processor(old.clone());
+        pool.schedule(path, mailbox.clone(), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), old.entered.notified())
+            .await
+            .unwrap();
+        old.cancel_processing();
+        tokio::time::timeout(Duration::from_secs(3), old.drop_entered.notified())
+            .await
+            .unwrap();
+
+        pool.deschedule(path).await.unwrap();
+        mailbox.set_processor(Arc::new(ActorProcessor::new(
+            ThreadActor::new_for_test(super::tests::EchoActor),
+            ThreadContext::new_for_test(path),
+            path.into(),
+            Default::default(),
+        )));
+        pool.schedule(path, mailbox.clone(), None).await.unwrap();
+        let (ask, reply) = AskEnvelope::with_boxed(Box::new(47u64));
+        mailbox
+            .push_ask(ask, BackpressureStrategy::Error)
+            .await
+            .unwrap();
+        // The old future still owns its captures. The new registration and
+        // the accepted ASK both had to coalesce against that same slot.
+        assert_eq!(mailbox.len().await, 1);
+        assert_eq!(old.drops.load(Ordering::SeqCst), 0);
+        drop(release);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), reply).await;
+        let remaining = mailbox.len().await;
+        pool.shutdown(5_000).await.unwrap();
+        assert_eq!(old.drops.load(Ordering::SeqCst), 1);
+        let echoed = outcome
+            .expect("replacement ASK stranded after old cancellation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(*echoed.downcast::<u64>().unwrap(), 47);
+        assert_eq!(remaining, 0);
+    }
+
+    async fn run(block: Block) {
+        let queue = Arc::new(SchedulingQueue::new(10));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker = Worker::new(
+            0,
+            Handle::current(),
+            queue.clone(),
+            shutdown.clone(),
+            WorkerConfig {
+                batch_size: 1,
+                ..Default::default()
+            },
+        )
+        .spawn();
+        let mut worker = Some(worker);
+        let (p, release) = gated_processor(block);
         let mailbox = Arc::new(MpscMailbox::new(4, ActorPath::placeholder("/leased")));
         mailbox.set_processor(p.clone());
         mailbox

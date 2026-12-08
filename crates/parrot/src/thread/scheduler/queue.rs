@@ -39,6 +39,7 @@ struct Entry {
     admission: Admission,
 }
 struct Registration {
+    awaiting_first_turn: bool,
     mailbox: Weak<dyn Mailbox>,
     // Fixed per-actor readiness state, never one allocation per wake/message.
     // ScheduleState retains ownership until a worker actually takes this work.
@@ -304,6 +305,7 @@ impl SchedulingQueue {
         state.registered.insert(
             identity(mailbox),
             Registration {
+                awaiting_first_turn: true,
                 mailbox: Arc::downgrade(mailbox),
                 deferred: None,
             },
@@ -311,13 +313,27 @@ impl SchedulingQueue {
         true
     }
 
-    pub(crate) fn is_registered(&self, mailbox: &ReadyMailbox) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .registered
-            .contains_key(&identity(mailbox))
+    /// Retire a cancelled or failed worker. Return true when a pending wake
+    /// must be handed to the mailbox's current hook in another queue.
+    pub(crate) fn release_worker_turn(&self, mailbox: &ReadyMailbox) -> bool {
+        let schedule = mailbox.schedule_state();
+        if !schedule.release_pending_wake() {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(registration) = state.registered.get(&identity(mailbox)) else {
+            return true;
+        };
+        // A replacement's initial wake can coalesce against its predecessor,
+        // even when both registrations use this pool. Its first turn is due.
+        if registration.awaiting_first_turn && schedule.try_enqueue() {
+            self.admit(&mut state, mailbox, Lane::Normal, None);
+            drop(state);
+            notification::one(&self.notify);
+        }
+        false
     }
+
     /// Called only by a holder of the mailbox's scheduling ownership. Full
     /// queues retain that ownership in one fixed readiness marker per actor.
     #[cfg(test)]
@@ -364,7 +380,9 @@ impl SchedulingQueue {
 
     fn admit(&self, state: &mut State, mailbox: &ReadyMailbox, lane: Lane, worker: Option<usize>) {
         let id = identity(mailbox);
-        if let Some(deferred) = &mut state.registered.get_mut(&id).unwrap().deferred {
+        let registration = state.registered.get_mut(&id).unwrap();
+        registration.awaiting_first_turn = false;
+        if let Some(deferred) = &mut registration.deferred {
             deferred.lane = deferred.lane.min(lane);
         } else {
             state.refill(self.max_capacity);
