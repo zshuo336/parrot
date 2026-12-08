@@ -1111,6 +1111,7 @@ impl NotifiedProject<'_> {
             waiter,
         } = self;
 
+        let mut replacement = None;
         'outer_loop: loop {
             match *state {
                 State::Init => {
@@ -1284,20 +1285,27 @@ impl NotifiedProject<'_> {
 
                         *state = State::Done;
                     } else {
-                        // Safety: we hold the lock, so we can modify the waker.
-                        unsafe {
-                            waiter.waker.with_mut(|v| {
-                                if let Some(ctx) = ctx.as_ref() {
-                                    let waker = ctx.waker();
-                                    let should_update = match &*v {
-                                        Some(current_waker) => !current_waker.will_wake(waker),
-                                        None => true,
+                        if let Some(cx) = ctx.as_ref() {
+                            // Safety: the list lock protects the stored waker.
+                            let needs_update = unsafe {
+                                waiter.waker.with(|slot| {
+                                    (*slot).as_ref().map_or(true, |w| !w.will_wake(cx.waker()))
+                                })
+                            };
+                            if needs_update {
+                                if let Some(waker) = replacement.take() {
+                                    // Safety: the waiter is still registered under this lock.
+                                    old_waker = unsafe {
+                                        waiter.waker.with_mut(|slot| (*slot).replace(waker))
                                     };
-                                    if should_update {
-                                        old_waker = (*v).replace(waker.clone());
-                                    }
+                                } else {
+                                    // Cloning may run user code. Recheck notification and
+                                    // list membership after reacquiring the lock.
+                                    drop(waiters);
+                                    replacement = Some(cx.waker().clone());
+                                    continue 'outer_loop;
                                 }
-                            });
+                            }
                         }
 
                         // Drop the old waker after releasing the lock.

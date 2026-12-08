@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use futures::future::FusedFuture;
 use futures::stream::FusedStream;
-use futures::{FutureExt, SinkExt, StreamExt, select_biased};
+use futures::{select_biased, FutureExt, SinkExt, StreamExt};
 
 #[tokio::test]
 async fn selected_send_reports_success_exactly_once() {

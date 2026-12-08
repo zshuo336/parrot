@@ -275,3 +275,11 @@ The `parrot-oneshot-retirement` feature provides
 and cancellation logic. After a successful poll it holds the receiver until the
 future is dropped. Parrot uses separate unwind boundaries for the business
 reply and for retirement of the registered waker.
+
+## Notify waiter registration
+
+When polling an enabled waiter for the first time or migrating it to a new
+executor waker, Notify clones the waker outside the waiter-list lock. On
+return it rechecks delivery before replacing the stored waker. The Parrot API
+integration test `notify_registration` covers managed channel closure and
+single-permit delivery while registration is in progress.
