@@ -16,13 +16,14 @@ RETURNING id, epoch;
 
 交接时，管理员在事务中调用 `parrot_inbox.promote(mailbox_id, expected_epoch)`。它等待已接纳的旧代事务退出，随后原子核对旧代并返回新代。提交后再将新代次配置给接班的宿主。旧代重试和目的不匹配均返回 SQLSTATE `55000`；序号跳跃返回 `22023`。业务函数以 PostgreSQL 默认的 READ COMMITTED 隔离级别验证。若使用更高隔离级别，调用方须用完整事务重试序列化失败。
 
-在本机已有 `postgres:17` 镜像时，从主仓执行：
+在主仓目录准备 PostgreSQL 17 镜像并运行崩溃恢复验收。已有镜像时可直接执行第二行。
 
 ```sh
-python3 scripts/tests/postgres_inbox.py
+docker pull postgres:17
+python3 -O scripts/tests/postgres_inbox.py
 ```
 
-测试使用独立的无网络容器和临时数据卷。它观察并发重复和接收者换代期间的实际锁等待，在服务强杀重启后重新查询已提交数据，退出时删除该容器和数据卷。
+测试使用独立的无网络容器和临时数据卷。它观察并发重复和接收者换代期间的实际锁等待，在服务强杀重启后重新查询已提交数据，退出时删除该容器和数据卷。成功报告中，`pre_restart` 和 `post_restart` 均为 `[22, 2, 3]`，依次表示业务计数、邮箱代次和已提交序号。重放同一请求得到 `f`。
 
 ## 应用宿主
 

@@ -736,6 +736,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - name: Verify PostgreSQL inbox commit and replay across a crash
+        run: |
+          docker pull postgres:17
+          python3 -O scripts/tests/postgres_inbox.py > "$RUNNER_TEMP/postgres-inbox.json"
+          jq -e 'select(.pre_restart == [22,2,3] and .post_restart == [22,2,3] and .max_sequence == ["t","f"] and .replay_after_restart == "f")' "$RUNNER_TEMP/postgres-inbox.json"
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/checkout@v4
         with:

@@ -36,6 +36,11 @@ GRANT EXECUTE ON FUNCTION public.apply_delta(bigint,numeric,bigint) TO inbox_wor
 """
 
 
+def expect(label, actual, expected):
+    if actual != expected:
+        raise AssertionError(f"{label}: expected {expected!r}, received {actual!r}")
+
+
 def run():
     name = "parrot-pg-inbox-" + uuid.uuid4().hex[:12]
     image = os.environ.get("PARROT_POSTGRES_IMAGE", "postgres:17")
@@ -51,8 +56,15 @@ def run():
     def sql(query, *, error=None):
         result = subprocess.run(client("observer"), input=query, capture_output=True, text=True, timeout=20)
         if error:
-            assert result.returncode != 0 and f"ERROR:  {error}:" in result.stderr, result
-            return error
+            for line in result.stderr.splitlines():
+                if line.startswith("ERROR:  "):
+                    sqlstate = line.removeprefix("ERROR:  ").partition(":")[0]
+                    break
+            else:
+                raise AssertionError(f"expected SQLSTATE {error}, psql exited {result.returncode}: {result.stderr}")
+            expect("psql error exit", result.returncode, 3)
+            expect("SQLSTATE", sqlstate, error)
+            return sqlstate
         result.check_returncode()
         return result.stdout.strip()
 
@@ -93,9 +105,11 @@ def run():
                                              "WHERE a.application_name='first' AND b.application_name='second' "
                                              "AND a.pid=ANY(pg_blocking_pids(b.pid));") == "1")
                         value, err = owner.communicate("COMMIT;\n", timeout=10)
-                        assert owner.returncode == 0 and value.strip() == "t", (value, err)
+                        expect(f"first session exit ({err.strip()})", owner.returncode, 0)
+                        expect("first session result", value.strip(), "t")
                         value, err = waiter.communicate(timeout=10)
-                        assert waiter.returncode == 0 and value.strip() == expected, (value, err)
+                        expect(f"second session exit ({err.strip()})", waiter.returncode, 0)
+                        expect("second session result", value.strip(), expected)
                         return dict(observed_blocker=True, second_result=value.strip(), state=state())
                     finally:
                         if waiter.poll() is None:
@@ -110,19 +124,20 @@ def run():
     try:
         wait_for(ready)
         evidence["server_version"] = sql("SHOW server_version;")
-        assert int(sql("SHOW server_version_num;")) // 10000 == 17
-        assert sql("SHOW fsync; SHOW synchronous_commit; SHOW server_encoding;") == "on\non\nUTF8"
+        expect("PostgreSQL major version", int(sql("SHOW server_version_num;")) // 10000, 17)
+        settings = sql("SHOW fsync; SHOW synchronous_commit; SHOW server_encoding;")
+        expect("durability and encoding", settings.splitlines(), ["on", "on", "UTF8"])
         evidence["image"] = command("inspect","-f","{{.Image}}",name)
         evidence["schema_sha256"] = hashlib.sha256(SCHEMA.read_bytes()).hexdigest()
         sql(SCHEMA.read_text())
         sql(FIXTURE)
         evidence["duplicate"] = contested("SELECT apply_delta(1,1,7)", "SELECT apply_delta(1,1,7)", "f")
-        assert state() == [7,1,1]
+        expect("state after duplicate", evidence["duplicate"]["state"], [7, 1, 1])
         evidence["rollback"] = sql("SET ROLE inbox_worker; SELECT apply_delta(1,2,-100);", error="23514")
-        assert state() == [7,1,1]
+        expect("state after rollback", state(), [7, 1, 1])
         evidence["gap"] = sql("SET ROLE inbox_worker; SELECT apply_delta(1,3,10);", error="22023")
         evidence["promotion"] = contested("SELECT apply_delta(1,2,10)", "SELECT parrot_inbox.promote(1,1)", "2", promote=True)
-        assert state() == [17,2,2]
+        expect("state after promotion", evidence["promotion"]["state"], [17, 2, 2])
         evidence["stale_write"] = sql("SET ROLE inbox_worker; SELECT apply_delta(1,3,99);", error="55000")
         evidence["stale_duplicate"] = sql("SET ROLE inbox_worker; SELECT apply_delta(1,1,7);", error="55000")
         evidence["stale_promotion"] = sql("SELECT parrot_inbox.promote(1,1);", error="55000")
@@ -134,17 +149,22 @@ def run():
                                      "'/elsewhere','sender.test','batch',3);", error="55000")
         boundary = "SELECT parrot_inbox.admit(1,2,'warehouse.test','/orders','sender.test','boundary',"
         sql("INSERT INTO parrot_inbox.stream VALUES (1,'sender.test','boundary',18446744073709551614);")
-        assert sql(boundary+"18446744073709551615);") == "t"
-        assert sql(boundary+"18446744073709551615);") == "f"
+        maximum = boundary + "18446744073709551615);"
+        evidence["max_sequence"] = [sql(maximum), sql(maximum)]
+        expect("maximum sequence first delivery and replay", evidence["max_sequence"], ["t", "f"])
         evidence["sequence_overflow"] = sql(boundary+"18446744073709551616);", error="22023")
         evidence["fractional_sequence"] = sql(boundary+"1.5);", error="22023")
-        assert sql("SET ROLE inbox_worker; SELECT apply_delta(2,3,5);") == "t"
+        delivery = "SET ROLE inbox_worker; SELECT apply_delta(2,3,5);"
+        expect("commit before restart", sql(delivery), "t")
+        evidence["pre_restart"] = state()
+        expect("state before restart", evidence["pre_restart"], [22, 2, 3])
         command("kill","--signal=KILL",name)
         command("start",name)
         wait_for(ready)
-        assert sql("SET ROLE inbox_worker; SELECT apply_delta(2,3,5);") == "f"
+        evidence["replay_after_restart"] = sql(delivery)
+        expect("replay after restart", evidence["replay_after_restart"], "f")
         evidence["post_restart"] = state()
-        assert evidence["post_restart"] == [22,2,3]
+        expect("state after restart", evidence["post_restart"], [22, 2, 3])
         return evidence
     finally:
         command("rm","-fv",name)
