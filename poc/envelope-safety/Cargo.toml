@@ -8,6 +8,10 @@ publish = false
 
 [workspace]
 
+[[test]]
+name = "message_pool_ownership"
+path = "../../crates/parrot/tests/test_message_pool_ownership.rs"
+
 [dependencies]
 parrot = { path = "../../crates/parrot" }
 parrot-api = { path = "../../crates/parrot-api" }

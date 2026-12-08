@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Miri checks the actual production envelope source and shared unwind contracts.
+# Miri checks production envelope allocation and public message pool ownership.
 # Usage: ./scripts/miri.sh [test_filter]
 set -euo pipefail
 cd "$(dirname "$0")/.."

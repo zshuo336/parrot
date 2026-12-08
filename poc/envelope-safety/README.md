@@ -1,4 +1,4 @@
-# Production envelope memory safety
+# Envelope and message pool memory safety
 
 This independent workspace imports the actual production `single_alloc.rs` by
 path and runs the same allocation/unwind contracts as the root integration test.
@@ -16,7 +16,13 @@ interprets all unit/integration targets with strict provenance and default leak
 checking. It requires an installed nightly Miri component and rust-src. An
 explicit test filter narrows the selected cases; an unmatched filter is an error.
 
-This checks the standalone public envelope API. Thread mailboxes currently use
+The shared message pool tests exercise the public production API. They check
+the wrapper layout, the identity and contents of reused allocations, per-thread
+counters, the 4 KiB inline admission boundary and exactly-once disposal across
+acquisition, return and cache clearing.
+Run `./scripts/miri.sh pool_` to select these tests.
+
+The envelope tests check the standalone public envelope API. Thread mailboxes currently use
 `AskEnvelope`/`AskPayload`; this harness does not claim that SingleAllocEnvelope
 is their active path, nor does it replace engine, scheduler or end-to-end tests.
 `new` allocates one message block; `new_ask` also allocates a oneshot state. Payload-
