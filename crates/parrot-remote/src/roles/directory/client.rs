@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
+fn transport_error(error: crate::RemoteError) -> NetworkDirectoryError {
+    match error {
+        crate::RemoteError::CallbacksFull(_) | crate::RemoteError::OutboundFull => {
+            NetworkDirectoryError::Capacity
+        }
+        other => NetworkDirectoryError::Operation(other.to_string()),
+    }
+}
+
 fn request_deadline(timeout: Duration) -> Result<Instant> {
     Instant::now()
         .checked_add(timeout)
@@ -303,7 +312,7 @@ impl DirectoryClient {
                 self.remote
                     .connect(peer)
                     .await
-                    .map_err(|e| NetworkDirectoryError::Operation(e.to_string()))?;
+                    .map_err(transport_error)?;
             }
             check_deadline(deadline)?;
             let sender = self
@@ -323,7 +332,7 @@ impl DirectoryClient {
             let (rx, _pending) = self.remote
                 .callbacks
                 .register_on(cid, peer.node_id.clone(), &sender)
-                .map_err(|e| NetworkDirectoryError::Operation(e.to_string()))?;
+                .map_err(transport_error)?;
             let frame = Frame::ask(
                 cid,
                 &format!("parrot://{}{path}", peer.node_id),
@@ -335,7 +344,7 @@ impl DirectoryClient {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => return Err(NetworkDirectoryError::Timeout),
-                result = sender.send(frame) => result.map_err(|e| NetworkDirectoryError::Operation(e.to_string()))?,
+                result = sender.send(frame) => result.map_err(transport_error)?,
             }
             let reply = tokio::select! {
                 biased;
@@ -358,6 +367,7 @@ impl DirectoryClient {
                     .map_err(NetworkDirectoryError::Invalid)
                     .and_then(std::convert::identity)
                 }
+                ReplyPayload::Err(crate::ErrCode::Overloaded, _) => Err(NetworkDirectoryError::Capacity),
                 ReplyPayload::Err(crate::ErrCode::Forbidden, _) => {
                     Err(NetworkDirectoryError::Forbidden)
                 }

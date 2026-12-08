@@ -403,6 +403,139 @@ async fn admission_errors_are_terminal_and_transient_hints_keep_the_original_rou
     peer.shutdown().await;
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AdmissionLimit {
+    Callback,
+    Outbound,
+    Inbound,
+}
+
+async fn check_admission_limit(limit: AdmissionLimit) {
+    use parrot_remote::transport::RuntimeKnobs;
+    let id = uuid::Uuid::new_v4();
+    let member = format!("owner-{id}");
+    let mut caller = RemoteConfig::mem(format!("caller-{id}"));
+    let mut server = RemoteConfig::mem(&member);
+    match limit {
+        AdmissionLimit::Callback => caller.callback_capacity = 1,
+        AdmissionLimit::Outbound => {
+            caller = caller.with_knobs(RuntimeKnobs {
+                outbound_bytes: 768,
+                ..Default::default()
+            })
+        }
+        AdmissionLimit::Inbound => {
+            server = server.with_knobs(RuntimeKnobs {
+                inbound_ask_bytes: 768,
+                ..Default::default()
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut host = NetworkDirectory::start_with_timing(
+        root.path(),
+        "admission",
+        server,
+        vec![],
+        Arc::new(Empty),
+        DirectoryTiming {
+            election_ms: 100,
+            heartbeat_ms: 20,
+            rpc_timeout_ms: 200,
+        },
+    )
+    .await
+    .unwrap();
+    let remote = RemoteActorSystem::new(caller, Arc::new(Empty)).unwrap();
+    remote.start().await.unwrap();
+    let client =
+        OwnershipClusterClient::new(remote.clone(), "admission", vec![NodeAddr::mem(member)])
+            .unwrap();
+    let timeout = Duration::from_secs(5);
+    let status = client
+        .submit_shard_control("claim", &claim(), timeout)
+        .await
+        .unwrap();
+    let Status::Applied {
+        outcome: Outcome::Changed(record),
+        ..
+    } = status
+    else {
+        panic!("{status:?}");
+    };
+    let write = |value| Command::WriteValue {
+        resource: "entity".into(),
+        generation: record.generation,
+        expected_revision: None,
+        value,
+    };
+    let occupied = if matches!(limit, AdmissionLimit::Callback) {
+        let cid = remote.callbacks.next_cid();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        remote.callbacks.insert(cid, "existing", tx).unwrap();
+        Some((cid, rx))
+    } else {
+        None
+    };
+
+    // One connected client issues one invocation. Sample the CID allocator to detect
+    // any retry, even if it obtained a terminal response on a later attempt.
+    let before = remote.callbacks.next_cid();
+    let refused = client
+        .write_in_window(1, "large", &write(vec![7; 2048]), Duration::from_secs(1))
+        .await;
+    let attempts = remote.callbacks.next_cid() - before - 1;
+    assert!(
+        matches!(refused, Err(NetworkDirectoryError::Capacity)),
+        "{limit:?}: {refused:?}, {attempts} attempts"
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(remote.callbacks.len(), usize::from(occupied.is_some()));
+    if let Some((cid, _rx)) = occupied {
+        assert!(remote.callbacks.remove(cid));
+    }
+
+    assert!(matches!(
+        client.read_value("entity", timeout).await.unwrap(),
+        Status::Applied {
+            outcome: Outcome::ValueObserved { value: None, .. },
+            ..
+        }
+    ));
+    let saved = client
+        .write_in_window(1, "small", &write(vec![42]), timeout)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&saved, Status::Applied { outcome: Outcome::ValueChanged { value, .. }, .. } if value.value.as_ref() == [42])
+    );
+    assert_eq!(
+        client
+            .write_in_window(1, "small", &write(vec![42]), timeout)
+            .await
+            .unwrap(),
+        saved
+    );
+    assert_eq!(remote.callbacks.len(), 0);
+    host.close().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn callback_admission_capacity_is_terminal() {
+    check_admission_limit(AdmissionLimit::Callback).await;
+}
+
+#[tokio::test]
+async fn outbound_admission_capacity_is_terminal() {
+    check_admission_limit(AdmissionLimit::Outbound).await;
+}
+
+#[tokio::test]
+async fn inbound_admission_capacity_is_terminal() {
+    check_admission_limit(AdmissionLimit::Inbound).await;
+}
+
 #[test]
 fn configuration_requires_bounded_explicit_distinct_matching_routes() {
     let remote = remote("cluster-config");
