@@ -394,6 +394,15 @@ jobs:
           rustc -Vv
           cargo miri test --locked --manifest-path poc/Mx-poc/core-lab/Cargo.toml -p erased-alloc
           ./scripts/miri.sh
+      - name: Check engine context borrows and trace scope disposal
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          cargo +nightly miri test --locked -p parrot-api --lib actor::engine_context_handle_tests:: -- --show-output |
+            python3 scripts/require_libtest_cases.py actor::engine_context_handle_tests::raw_handle_preserves_an_owned_value_across_reborrow_and_unwind
+          cargo +nightly miri test --locked -p parrot-api --test trace_scope_contracts -- --show-output |
+            python3 scripts/require_libtest_cases.py pinned_future_migrates_without_leaking_context_into_either_poller nested_scopes_restore_some_and_none_after_unwind
 
   abi-view-miri:
     name: Native ABI views under Miri (${{ matrix.target }})
