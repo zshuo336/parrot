@@ -461,6 +461,7 @@ impl ShardRouter {
                     buckets: Vec::new(),
                     bucket_loads: Vec::new(),
                     authority_slots: Arc::new(Semaphore::new(16)),
+                    release_turn: Arc::new(Mutex::new(())),
                 }),
                 Box::new(()),
                 SpawnOptions::at(format!("/_shard_hosts/{}", config.name)),
@@ -706,6 +707,7 @@ struct EntityHost {
     limit: usize,
     timeout: Duration,
     authority_slots: Arc<Semaphore>,
+    release_turn: Arc<Mutex<()>>,
 }
 impl EntityHost {
     fn discard_claim(&mut self, key: &str, expected: Option<u64>) {
@@ -1041,6 +1043,10 @@ impl EntityHost {
         }) = self.entities.get(key)
         {
             self.fencing.install(record, false, self.timeout).await?;
+            // All releases reach the same durable Directory writer. Waiting here
+            // keeps a bulk drain from filling its queue with timed-out retries.
+            // Child shutdown and receiver fencing finish before taking the turn.
+            let _turn = self.release_turn.lock().await;
             let _authority = self
                 .authority_slots
                 .acquire()

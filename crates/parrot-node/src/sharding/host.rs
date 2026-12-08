@@ -105,6 +105,7 @@ pub(super) struct Host {
     pub(super) buckets: Vec<Owned<BoxedActorRef>>,
     pub(super) bucket_loads: Vec<usize>,
     pub(super) authority_slots: Arc<Semaphore>,
+    pub(super) release_turn: Arc<Mutex<()>>,
 }
 impl Host {
     async fn cell(&mut self, key: &str, ctx: &dyn ActorContext) -> ActorResult<&mut Entry> {
@@ -162,6 +163,7 @@ impl Host {
                     limit: 1,
                     timeout: self.timeout,
                     authority_slots: self.authority_slots.clone(),
+                    release_turn: self.release_turn.clone(),
                 },
                 receiver: Some(receiver),
                 idle: idle.clone(),
