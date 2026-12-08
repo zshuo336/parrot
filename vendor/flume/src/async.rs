@@ -117,6 +117,7 @@ impl<T> Sender<T> {
         SendFut {
             sender: OwnedOrRef::Ref(self),
             hook: Some(SendState::NotYetSent(item)),
+            completed: false,
         }
     }
 
@@ -130,6 +131,7 @@ impl<T> Sender<T> {
         SendFut {
             sender: OwnedOrRef::Owned(self),
             hook: Some(SendState::NotYetSent(item)),
+            completed: false,
         }
     }
 
@@ -142,6 +144,7 @@ impl<T> Sender<T> {
         SendSink(SendFut {
             sender: OwnedOrRef::Ref(self),
             hook: None,
+            completed: false,
         })
     }
 
@@ -153,6 +156,7 @@ impl<T> Sender<T> {
         SendSink(SendFut {
             sender: OwnedOrRef::Owned(self),
             hook: None,
+            completed: false,
         })
     }
 }
@@ -168,8 +172,8 @@ enum SendState<T> {
 #[must_use = "futures/streams/sinks do nothing unless you `.await` or poll them"]
 pub struct SendFut<'a, T> {
     sender: OwnedOrRef<'a, Sender<T>>,
-    // Only none after dropping
     hook: Option<SendState<T>>,
+    completed: bool,
 }
 
 impl<'a, T> Debug for SendFut<'a, T> {
@@ -231,7 +235,7 @@ impl<'a, T> Future for SendFut<'a, T> {
     type Output = Result<(), SendError<T>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(SendState::QueuedItem(hook)) = self.hook.as_ref() {
+        let result = if let Some(SendState::QueuedItem(hook)) = self.hook.as_ref() {
             if hook.is_empty() {
                 Poll::Ready(Ok(()))
             } else if self.sender.shared.is_disconnected() {
@@ -246,7 +250,7 @@ impl<'a, T> Future for SendFut<'a, T> {
                 Poll::Pending
             }
         } else if let Some(SendState::NotYetSent(item)) = self.hook.take() {
-            let this = self.get_mut();
+            let this = self.as_mut().get_mut();
             let (shared, this_hook) = (&this.sender.shared, &mut this.hook);
             let signal = AsyncSignal::new(cx, false);
 
@@ -273,13 +277,15 @@ impl<'a, T> Future for SendFut<'a, T> {
         } else {
             // Nothing to do
             Poll::Ready(Ok(()))
-        }
+        };
+        self.completed = result.is_ready();
+        result
     }
 }
 
 impl<'a, T> FusedFuture for SendFut<'a, T> {
     fn is_terminated(&self) -> bool {
-        self.sender.shared.is_disconnected()
+        self.completed
     }
 }
 
@@ -341,6 +347,7 @@ impl<'a, T> Sink<T> for SendSink<'a, T> {
     fn start_send(mut self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
         self.0.reset_hook();
         self.0.hook = Some(SendState::NotYetSent(item));
+        self.0.completed = false;
 
         Ok(())
     }
@@ -359,6 +366,7 @@ impl<'a, T> Clone for SendSink<'a, T> {
         SendSink(SendFut {
             sender: self.0.sender.clone(),
             hook: None,
+            completed: false,
         })
     }
 }
@@ -396,6 +404,7 @@ impl<T> Receiver<T> {
 pub struct RecvFut<'a, T> {
     receiver: OwnedOrRef<'a, Receiver<T>>,
     hook: Option<Arc<Hook<T, AsyncSignal>>>,
+    completed: bool,
 }
 
 impl<'a, T> RecvFut<'a, T> {
@@ -403,6 +412,7 @@ impl<'a, T> RecvFut<'a, T> {
         Self {
             receiver,
             hook: None,
+            completed: false,
         }
     }
 
@@ -531,8 +541,12 @@ impl<'a, T> Future for RecvFut<'a, T> {
     type Output = Result<T, RecvError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.completed {
+            return Poll::Pending;
+        }
         let result = self.as_mut().poll_inner(cx, false);
         if result.is_ready() {
+            self.completed = true;
             self.reset_hook();
         }
         result
@@ -541,7 +555,7 @@ impl<'a, T> Future for RecvFut<'a, T> {
 
 impl<'a, T> FusedFuture for RecvFut<'a, T> {
     fn is_terminated(&self) -> bool {
-        self.receiver.shared.is_disconnected() && self.receiver.shared.is_empty()
+        self.completed
     }
 }
 
@@ -611,7 +625,7 @@ impl<'a, T> Stream for RecvStream<'a, T> {
 
 impl<'a, T> FusedStream for RecvStream<'a, T> {
     fn is_terminated(&self) -> bool {
-        self.0.is_terminated()
+        self.0.is_disconnected() && self.0.is_empty()
     }
 }
 

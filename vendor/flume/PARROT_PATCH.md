@@ -102,3 +102,8 @@ Selector receive arms rearm under the queue lock when another receiver takes
 the signalled value. Repeated empty polls retain a single registration.
 The selector consumes queued operation tokens before parking because multiple
 thread notifications can share a single unpark permit.
+
+Async send and receive futures report termination after their own result has
+been observed. This lets a fused select deliver the queued handoff or the
+unsent value on disconnect and prevents a completed receive from consuming
+another item. Receive streams continue to drain buffered messages on closure.
