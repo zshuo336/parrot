@@ -19,9 +19,13 @@ typedef struct {
  * and update are borrowed until return. Catch all C++ exceptions in the
  * callback. Compute state without external effects. On success, call
  * pl_inbox_set_state exactly once and return 0. The library copies the bytes
- * before set_state returns. A nonzero callback result rejects the transition. */
+ * before set_state returns. A nonzero callback result rejects the transition.
+ * If the callback returns zero after a failed write, the sender receives the
+ * first set_state error even if the callback attempted another write. */
 typedef int (*pl_inbox_transition)(pl_inbox_bytes state, const pl_inbox_message *message,
                                     pl_inbox_update *update, void *user);
+/* Returns -4 for oversized state and -1 for invalid input or a second call.
+ * A zero-length state may have a NULL data pointer. */
 int pl_inbox_set_state(pl_inbox_update *update, pl_inbox_bytes next);
 /* During a transition, copy the trace ID (16 bytes), native transaction span
  * ID (8), and its parent span ID (8). An untraced transaction returns 32

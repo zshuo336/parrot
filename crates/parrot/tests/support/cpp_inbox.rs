@@ -83,6 +83,11 @@ async fn cpp_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
 }
 
 #[tokio::test]
+async fn cpp_inbox_retries_pending_transition_after_rejected_recovery() {
+    inbox_recovery(Receiver::Cpp, true).await;
+}
+
+#[tokio::test]
 async fn python_inbox_keeps_business_state_and_sequence_after_lost_receipt() {
     inbox_recovery(Receiver::Python, false).await;
 }
@@ -208,6 +213,10 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
         first_outbox.close().await.unwrap();
         fs::remove_file(root.join("port")).unwrap();
 
+        if interrupted && matches!(language, Receiver::Cpp) {
+            assert!(launch("reject-recovery").wait().await.unwrap().success());
+            assert!(!root.join("port").exists());
+        }
         let mut second = launch(if interrupted { "recover-admit" } else { "recover" });
         wait_for_file(&mut second, &root.join("port")).await;
         let target = address(root);
@@ -225,11 +234,23 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
         scoped(traced, 50, require_rejection(&denied, 50, "actor access denied")).await;
         denied.close().await.unwrap();
         guest.shutdown().await.unwrap();
-        let first_error = if matches!(language, Receiver::Cpp) { "omitted state" } else { "transition failed" };
-        for (value, error) in [(1, first_error), (2, "transition failed"), (3, "transition failed"), (4, "transition failed")] {
+        let errors = if matches!(language, Receiver::Cpp) {
+            ["omitted state", "set_state failed (-4)", "set_state failed (-1)", "transition failed (1)"]
+        } else {
+            ["transition failed"; 4]
+        };
+        for (value, error) in (1..=4).zip(errors) {
             let mut rejected = outbox(&root.join(format!("bad-{value}")), &trusted, target, "bad-transition").await;
             scoped(traced, 10 + value, require_rejection(&rejected, value, error)).await;
             rejected.close().await.unwrap();
+        }
+        if matches!(language, Receiver::Cpp) {
+            // Let the receiver accept the original fourth delivery, then resume its WAL.
+            fs::write(root.join("allow-retry"), []).unwrap();
+            let mut retry = outbox(&root.join("bad-4"), &trusted, target, "bad-transition").await;
+            retry.handle().wait_acked(1).await.unwrap();
+            assert_eq!(retry.handle().status().last_acked, 1);
+            retry.close().await.unwrap();
         }
         recovered.close().await.unwrap();
         if matches!(language, Receiver::Jvm { .. }) || erlang {
@@ -249,9 +270,10 @@ async fn inbox_recovery(language: Receiver, interrupted: bool) {
         if erlang { verify_transaction_traces(root, interrupted, "beam", "PARROT_ERL_INBOX_EVIDENCE"); }
         if matches!(language, Receiver::Python) { verify_transaction_traces(root, interrupted, "python", "PARROT_PYTHON_INBOX_EVIDENCE"); }
         if matches!(language, Receiver::Jvm { traced: true }) { verify_jvm_traces(root, interrupted); }
+        let (state, revision) = if matches!(language, Receiver::Cpp) { (14, 3) } else { (10, 2) };
         let language = match language { Receiver::Cpp => "CPP", Receiver::Python => "PYTHON", Receiver::Jvm { .. } => "JVM", Receiver::Erlang => "ERLANG" };
         let crash = if interrupted { "killed during callback at revision 0, recovered to 7 before reconnect" } else { "lost receipt at 7" };
-        println!("{language}-INBOX PASS {crash}, ACK 0 -> 2, reopened state 10 at revision 2, guest and four invalid transitions denied");
+        println!("{language}-INBOX PASS {crash}, ACK 0 -> 2, reopened state {state} at revision {revision}, guest and four invalid transitions denied");
     }).await.expect("transactional receiver deadline");
 }
 

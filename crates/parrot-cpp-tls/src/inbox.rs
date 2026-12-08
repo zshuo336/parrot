@@ -56,9 +56,8 @@ pub struct Message {
     sequence: u64,
 }
 pub struct Update {
-    next: Option<Bytes>,
+    next: Result<Option<Bytes>, i32>,
     limit: usize,
-    failed: bool,
     context: Option<parrot_api::trace::TraceContext>,
 }
 type Transition = unsafe extern "C" fn(ByteView, *const Message, *mut Update, *mut c_void) -> i32;
@@ -79,17 +78,17 @@ impl Handler {
             sequence: envelope.sequence,
         };
         let mut update = Update {
-            next: None,
+            next: Ok(None),
             limit: self.limit,
-            failed: false,
             context: parrot_api::trace::TraceContext::current(),
         };
         let rc = unsafe { (self.transition)(state.into(), &message, &mut update, self.user) };
-        if rc != 0 || update.failed {
+        if rc != 0 {
             return Err(format!("C inbox transition failed ({rc})"));
         }
         update
             .next
+            .map_err(|code| format!("C inbox set_state failed ({code})"))?
             .ok_or_else(|| "C inbox transition omitted state".into())
     }
 }
@@ -118,14 +117,18 @@ pub unsafe extern "C" fn pl_inbox_transition_trace_v1(
 pub unsafe extern "C" fn pl_inbox_set_state(update: *mut Update, next: ByteView) -> i32 {
     status(|| {
         let update = update.as_mut().ok_or(INVALID)?;
-        if update.failed || update.next.is_some() {
-            update.failed = true;
-            return Err(INVALID);
+        match &update.next {
+            Err(_) => return Err(INVALID),
+            Ok(Some(_)) => {
+                update.next = Err(INVALID);
+                return Err(INVALID);
+            }
+            Ok(None) => {}
         }
-        update.failed = true;
-        update.next = Some(next.copy(update.limit)?);
-        update.failed = false;
-        Ok(())
+        // Keep the transition rejected if copying unwinds through the ABI guard.
+        update.next = Err(RUNTIME);
+        update.next = next.copy(update.limit).map(Some);
+        update.next.as_ref().map(|_| ()).map_err(|&code| code)
     })
 }
 
@@ -287,4 +290,78 @@ pub unsafe extern "C" fn pl_inbox_close(receiver: *mut Receiver) -> i32 {
         closed.map_err(code)?;
         shutdown.map_err(|_| RUNTIME)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_can_return_a_copy_of_each_borrowed_view() {
+        unsafe extern "C" fn select(
+            state: ByteView,
+            message: *const Message,
+            update: *mut Update,
+            _: *mut c_void,
+        ) -> i32 {
+            let message = &*message;
+            let view = match message.sequence {
+                1 => &state,
+                2 => &message.source,
+                3 => &message.session,
+                4 => &message.type_key,
+                5 => &message.payload,
+                _ => {
+                    return pl_inbox_set_state(
+                        update,
+                        ByteView {
+                            data: std::ptr::null(),
+                            len: 0,
+                        },
+                    )
+                }
+            };
+            pl_inbox_set_state(
+                update,
+                ByteView {
+                    data: view.data,
+                    len: view.len,
+                },
+            )
+        }
+        let handler = Handler {
+            transition: select,
+            user: std::ptr::null_mut(),
+            limit: 32,
+        };
+        let copies = {
+            let state = vec![0, 255, 1];
+            let mut message = DurableEnvelope {
+                source: "source.test".into(),
+                session: "session".into(),
+                receiver: "receiver.test".into(),
+                path: "/counter".into(),
+                sequence: 1,
+                type_key: "counter:add".into(),
+                payload: Bytes::from(vec![255, 0, 2]),
+            };
+            (1..=6)
+                .map(|sequence| {
+                    message.sequence = sequence;
+                    handler.apply(&state, &message).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected: [&[u8]; 6] = [
+            &[0, 255, 1],
+            b"source.test",
+            b"session",
+            b"counter:add",
+            &[255, 0, 2],
+            &[],
+        ];
+        for (copy, expected) in copies.iter().zip(expected) {
+            assert_eq!(copy.as_ref(), expected);
+        }
+    }
 }
