@@ -13,7 +13,9 @@ use parrot_api::message::Message;
 use parrot_api::typed::TypedReceive;
 use parrot_api::typed_channel::TypedActorRef;
 use parrot_api::types::{ActorResult, BoxedFuture};
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, mpsc};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 // ============ 消息 ============
@@ -38,7 +40,60 @@ impl Message for Ping {
 
 // ============ 纯 actix 基准 actor ============
 
-struct PureActixEcho;
+#[derive(Default)]
+struct Work {
+    handled: u64,
+    first_mismatch: Option<(u64, u64)>,
+    worker: Option<ThreadId>,
+}
+
+struct EchoCounter {
+    work: Work,
+    retired: mpsc::Sender<Work>,
+}
+
+impl EchoCounter {
+    fn new() -> (Self, mpsc::Receiver<Work>) {
+        let (retired, receipt) = mpsc::channel();
+        (
+            Self {
+                work: Work::default(),
+                retired,
+            },
+            receipt,
+        )
+    }
+
+    fn echo(&mut self, payload: u64) -> u64 {
+        self.work
+            .worker
+            .get_or_insert_with(|| thread::current().id());
+        if payload != self.work.handled && self.work.first_mismatch.is_none() {
+            self.work.first_mismatch = Some((self.work.handled, payload));
+        }
+        self.work.handled += 1;
+        payload
+    }
+}
+
+impl Drop for EchoCounter {
+    fn drop(&mut self) {
+        let _ = self.retired.send(std::mem::take(&mut self.work));
+    }
+}
+
+fn verify_retirement(receipt: mpsc::Receiver<Work>, expected: u64, caller: ThreadId) -> ThreadId {
+    let work = receipt
+        .try_recv()
+        .expect("worker joined before retirement receipt");
+    assert_eq!(work.handled, expected, "handler workload");
+    assert_eq!(work.first_mismatch, None, "handler request sequence");
+    let worker = work.worker.expect("handler must run");
+    assert_ne!(worker, caller, "echo must cross a worker thread boundary");
+    worker
+}
+
+struct PureActixEcho(EchoCounter);
 
 impl Actor for PureActixEcho {
     type Context = Context<Self>;
@@ -47,7 +102,7 @@ impl Actor for PureActixEcho {
 impl Handler<PurePing> for PureActixEcho {
     type Result = PureEcho;
     fn handle(&mut self, msg: PurePing, _ctx: &mut Self::Context) -> PureEcho {
-        PureEcho(msg.0)
+        PureEcho(self.0.echo(msg.0))
     }
 }
 
@@ -55,11 +110,11 @@ impl Handler<PurePing> for PureActixEcho {
 
 #[derive(ParrotTypedActor)]
 #[ParrotTypedActor(msgs(Ping))]
-pub struct TypedEcho;
+pub struct TypedEcho(EchoCounter);
 
 impl TypedReceive<Ping> for TypedEcho {
     fn receive_typed<'a>(&'a mut self, msg: Ping) -> BoxedFuture<'a, ActorResult<u64>> {
-        Box::pin(async move { Ok(msg.0) })
+        Box::pin(async move { Ok(self.0.echo(msg.0)) })
     }
 }
 
@@ -77,18 +132,18 @@ impl Drop for BaselineWorker {
     }
 }
 
-async fn measure_pure(actor: &Addr<PureActixEcho>, count: u64) -> Duration {
+async fn measure_pure(actor: &Addr<PureActixEcho>, ids: Range<u64>) -> Duration {
     let start = Instant::now();
-    for i in 0..count {
+    for i in ids {
         let PureEcho(value) = actor.send(PurePing(i)).await.expect("pure response");
         assert_eq!(value, i, "pure echo changed the payload");
     }
     start.elapsed()
 }
 
-async fn measure_typed(actor: &TypedActorRef<TypedEcho, Ping>, count: u64) -> Duration {
+async fn measure_typed(actor: &TypedActorRef<TypedEcho, Ping>, ids: Range<u64>) -> Duration {
     let start = Instant::now();
-    for i in 0..count {
+    for i in ids {
         let value = actor.ask(Ping(i)).await.expect("typed response");
         assert_eq!(value, i, "typed echo changed the payload");
     }
@@ -103,6 +158,7 @@ struct Sample {
 impl Sample {
     fn ratio(&self) -> f64 {
         assert!(!self.pure.is_zero(), "baseline timer must resolve workload");
+        assert!(!self.typed.is_zero(), "typed timer must resolve workload");
         self.typed.as_secs_f64() / self.pure.as_secs_f64()
     }
 }
@@ -111,32 +167,39 @@ fn samples(count: u64, rounds: usize, warmup: u64) -> Vec<Sample> {
     assert!(count > 0 && rounds > 0 && rounds.is_multiple_of(2));
     let runner = System::new();
     let baseline = BaselineWorker(Some(runner.block_on(async { Arbiter::new() })));
-    runner.block_on(async {
+    let caller = thread::current().id();
+    let (pure_counter, pure_retired) = EchoCounter::new();
+    let (typed_counter, typed_retired) = EchoCounter::new();
+    let samples = runner.block_on(async {
         // The old baseline ran on the producer's own arbiter while typed used
         // another worker. Both now cross the producer/worker thread boundary.
-        let pure = PureActixEcho::start_in_arbiter(&baseline.0.as_ref().unwrap().handle(), |_| {
-            PureActixEcho
-        });
+        let pure =
+            PureActixEcho::start_in_arbiter(&baseline.0.as_ref().unwrap().handle(), move |_| {
+                PureActixEcho(pure_counter)
+            });
         let system = Arc::new(ActixActorSystem::with_arbiter_count(1).await.unwrap());
         let typed = system
-            .spawn_typed::<TypedEcho, Ping>(TypedEcho, "/bench/typed")
+            .spawn_typed::<TypedEcho, Ping>(TypedEcho(typed_counter), "/bench/typed")
             .await
             .unwrap();
         let result = std::panic::AssertUnwindSafe(async {
             let mut samples = Vec::with_capacity(rounds);
             for round in 0..rounds {
+                let start = (count + warmup) * round as u64;
+                let warm = start..start + warmup;
+                let measured = warm.end..warm.end + count;
                 let (pure_time, typed_time) = if round % 2 == 0 {
-                    measure_pure(&pure, warmup).await;
-                    measure_typed(&typed, warmup).await;
+                    measure_pure(&pure, warm.clone()).await;
+                    measure_typed(&typed, warm.clone()).await;
                     (
-                        measure_pure(&pure, count).await,
-                        measure_typed(&typed, count).await,
+                        measure_pure(&pure, measured.clone()).await,
+                        measure_typed(&typed, measured.clone()).await,
                     )
                 } else {
-                    measure_typed(&typed, warmup).await;
-                    measure_pure(&pure, warmup).await;
-                    let typed_time = measure_typed(&typed, count).await;
-                    (measure_pure(&pure, count).await, typed_time)
+                    measure_typed(&typed, warm.clone()).await;
+                    measure_pure(&pure, warm.clone()).await;
+                    let typed_time = measure_typed(&typed, measured.clone()).await;
+                    (measure_pure(&pure, measured.clone()).await, typed_time)
                 };
                 samples.push(Sample {
                     pure: pure_time,
@@ -156,7 +219,13 @@ fn samples(count: u64, rounds: usize, warmup: u64) -> Vec<Sample> {
         stopped.expect("typed actor retirement");
         shutdown.expect("typed worker retirement");
         samples
-    })
+    });
+    drop(baseline);
+    let expected = (count + warmup) * rounds as u64;
+    let native = verify_retirement(pure_retired, expected, caller);
+    let parrot = verify_retirement(typed_retired, expected, caller);
+    assert_ne!(native, parrot, "each engine must run on its own worker");
+    samples
 }
 
 #[test]
