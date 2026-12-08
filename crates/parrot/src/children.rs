@@ -346,6 +346,12 @@ struct LiveDecision {
 }
 pub(crate) type RetirementReceipt = watch::Receiver<Option<Result<(), ActorReceipt>>>;
 
+struct ParentReceipts {
+    notification: watch::Sender<Option<()>>,
+    // A child may stop while its creation bridge still owns captures.
+    publication: watch::Sender<Option<Result<(), ActorReceipt>>>,
+}
+
 /// Completed explicitly by the lifecycle owner after actual disposal. ActorRef
 /// retention, user stop deadlines, and obsolete generation Drop are not receipts.
 pub(crate) struct ChildLifetime {
@@ -357,10 +363,7 @@ pub(crate) struct ChildLifetime {
     recover: OnceLock<RecoverChild>,
     parent: Weak<ChildScope>,
     done: watch::Sender<Option<Result<(), ActorReceipt>>>,
-    notification: watch::Sender<Option<()>>,
-    // A child remains a parent-owned member until its creation bridge has
-    // returned and released its captures, even if the live actor stops first.
-    publication: watch::Sender<Option<Result<(), ActorReceipt>>>,
+    parent_receipts: Option<ParentReceipts>,
     policy: crate::supervision_policy::PolicyStore,
     decisions: crate::supervision_policy::DecisionTracker,
     admission: OnceLock<Arc<crate::thread::mailbox::admission::ManagedAdmission>>,
@@ -384,6 +387,11 @@ impl ChildLifetime {
         strategy: Option<SupervisorStrategyType>,
         slots: Arc<Semaphore>,
     ) -> Arc<Self> {
+        // An expired parent still identifies a child with outstanding receipts.
+        let parent_receipts = (!parent.ptr_eq(&Weak::new())).then(|| ParentReceipts {
+            notification: watch::channel(None).0,
+            publication: watch::channel(Some(Ok(()))).0,
+        });
         Arc::new(Self {
             id: Uuid::new_v4(),
             ingress: parent
@@ -401,8 +409,7 @@ impl ChildLifetime {
             restarts: Mutex::new(Vec::new()),
             live_decision: [Mutex::new(None), Mutex::new(None)],
             done: watch::channel(None).0,
-            notification: watch::channel(None).0,
-            publication: watch::channel(Some(Ok(()))).0,
+            parent_receipts,
         })
     }
     pub(crate) fn bind_recovery(&self, recover: RecoverChild) {
@@ -932,7 +939,7 @@ impl ChildLifetime {
         }
     }
     async fn wait_for_notification(&self) -> ActorResult<()> {
-        let mut receiver = self.notification.subscribe();
+        let mut receiver = self.member_receipts().notification.subscribe();
         loop {
             if receiver.borrow_and_update().is_some() {
                 return Ok(());
@@ -969,17 +976,23 @@ impl ChildLifetime {
         };
         drop(displaced);
     }
+    fn member_receipts(&self) -> &ParentReceipts {
+        self.parent_receipts.as_ref().expect("parent-owned child")
+    }
     pub(crate) fn hold_publication(&self) {
-        crate::owned_payload::publish_watch_value(&self.publication, None);
+        crate::owned_payload::publish_watch_value(&self.member_receipts().publication, None);
     }
     pub(crate) fn release_publication(&self, result: Result<(), ActorReceipt>) {
-        crate::owned_payload::publish_watch(&self.publication, result);
+        crate::owned_payload::publish_watch(&self.member_receipts().publication, result);
     }
     pub(crate) fn finish(
         self: &Arc<Self>,
         result: Result<(), ActorReceipt>,
     ) -> BoxedFuture<'static, ()> {
-        let mut publication = self.publication.subscribe();
+        let Some(receipts) = &self.parent_receipts else {
+            return self.finish_actual(result);
+        };
+        let mut publication = receipts.publication.subscribe();
         if let Some(published) = publication.borrow().clone() {
             return self.finish_actual(published.and(result));
         }
@@ -1024,7 +1037,10 @@ impl ChildLifetime {
             recovery.retired_after_abort(self.id);
         }
         crate::owned_payload::publish_watch(&self.done, result);
-        let notification = self.notification.clone();
+        let Some(receipts) = &self.parent_receipts else {
+            return Box::pin(std::future::ready(()));
+        };
+        let notification = receipts.notification.clone();
         Box::pin(async move {
             if let (Some(parent), Some(child)) = (parent, child) {
                 parent.notify(child).await;
@@ -1472,6 +1488,21 @@ mod source_receipt_contracts {
         child.finish(Err(failure(&identity))).await;
         original(child.wait().await, &identity);
         original(child.wait().await, &identity);
+    }
+    #[tokio::test]
+    async fn expired_parent_still_waits_for_publication_and_reports_its_error() {
+        let parent = ChildScope::new(Duration::from_secs(1), Arc::new(Semaphore::new(1)));
+        let weak_parent = Arc::downgrade(&parent);
+        drop(parent);
+        let child = ChildLifetime::new(weak_parent);
+        let identity = Arc::new(AtomicUsize::new(0));
+        child.hold_publication();
+        let mut finish = child.finish(Ok(()));
+        assert!(futures::poll!(&mut finish).is_pending());
+        child.release_publication(Err(failure(&identity)));
+        finish.await;
+        original(child.wait().await, &identity);
+        child.wait_for_notification().await.unwrap();
     }
     #[tokio::test]
     async fn publication_failure_preserves_source_when_actor_retirement_also_fails() {
