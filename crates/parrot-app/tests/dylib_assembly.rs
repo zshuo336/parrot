@@ -1861,6 +1861,54 @@ mod enabled {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_test!(
+        last_native_ask_and_its_caller_can_retire_independently,
+        last_ask_retirement
+    );
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn last_ask_retirement() {
+        use futures::FutureExt;
+        use std::sync::atomic::Ordering;
+
+        for cancel_caller in [false, true] {
+            let mut setup = Setup::new();
+            let probe = UnloadProbe::new(&mut setup, false);
+            let actor = setup.spawn(&["/user/unload"]).await.unwrap().pop().unwrap();
+            probe.0[1].store(0, Ordering::SeqCst);
+            let sender = actor.clone_boxed();
+            let ask = tokio::spawn(async move { ask(&sender, "hold", b"last reply").await });
+            probe.wait_for(9).await;
+            let mut stop = actor.stop();
+            assert!(stop.as_mut().now_or_never().is_none());
+            let live_ask = if cancel_caller {
+                ask.abort();
+                assert!(ask.await.unwrap_err().is_cancelled());
+                None
+            } else {
+                Some(ask)
+            };
+            assert_eq!(probe.value(9), 1, "last call is inside the guest");
+            assert_eq!((probe.value(3), probe.value(4), probe.value(5)), (0, 0, 0));
+            probe.release(1);
+            if let Some(ask) = live_ask {
+                assert_eq!(ask.await.unwrap(), b"last reply");
+            }
+            probe.wait_for(5).await;
+            assert_eq!(probe.value(9), 2, "guest completed the admitted call once");
+            assert_eq!((probe.value(3), probe.value(4)), (1, 1));
+            assert!(
+                stop.as_mut().now_or_never().is_none(),
+                "finalizer still held"
+            );
+            probe.release(6);
+            stop.await.unwrap();
+            probe.retired(&setup).await;
+            setup.engine.shutdown_internal().await.unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn native_unload_survives_cancellation_of_stop_wait() {
         isolated_native(

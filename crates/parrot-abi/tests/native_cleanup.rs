@@ -147,6 +147,61 @@ async fn timeout_leaves_active_native_hook_owned_until_release() {
 }
 
 #[tokio::test]
+async fn delayed_poll_preserves_the_native_completion_deadline() {
+    use std::sync::{mpsc, Arc};
+    use std::task::{Context, Wake, Waker};
+
+    struct Completed(mpsc::Sender<()>);
+    impl Wake for Completed {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let _lock = common::load_mutex();
+    for finish_late in [false, true] {
+        let observer = Observer::new();
+        let h = handle(&["gate"]);
+        let timeout = Duration::from_secs(1);
+        let earliest_deadline = Instant::now() + timeout;
+        let mut pending = Box::pin(DylibLoader.unload(h, timeout));
+        let latest_deadline = Instant::now() + timeout;
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Completed(tx)));
+        assert!(pending
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        observer.wait(0, 1);
+        if finish_late {
+            std::thread::sleep(latest_deadline.saturating_duration_since(Instant::now()));
+        }
+        observer.release();
+        // This current-thread runtime stays inside this poll. Only the native
+        // worker can wake the receiver while its timer driver is parked.
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if !finish_late {
+            assert!(
+                Instant::now() < earliest_deadline,
+                "timely control missed its deadline"
+            );
+        }
+        observer.finished(1);
+        std::thread::sleep(latest_deadline.saturating_duration_since(Instant::now()));
+        let result = pending.await;
+        if finish_late {
+            assert_eq!(
+                result,
+                Err(UnloadError::TimedOut),
+                "late cleanup reported success"
+            );
+        } else {
+            assert_eq!(result.unwrap().drained, 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancelling_polled_wait_keeps_cleanup_and_current_thread_runtime_responsive() {
     let _lock = common::load_mutex();
     let observer = Observer::new();

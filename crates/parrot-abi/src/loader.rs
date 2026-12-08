@@ -875,7 +875,8 @@ impl DylibLoader {
     /// A stuck native hook therefore retains its worker and resources. Use a
     /// process boundary when hard termination of untrusted code is required.
     ///
-    /// The deadline covers the entire cleanup, starting at this call. Await
+    /// The deadline covers the entire cleanup, starting at this call. A delayed
+    /// poll preserves the outcome observed at native cleanup completion. Await
     /// inside a Tokio runtime **with time enabled**. A handle dropped directly
     /// instead runs the same cleanup synchronously, without a runtime.
     ///
@@ -901,6 +902,11 @@ impl DylibLoader {
             .name("parrot-native-cleanup".into())
             .spawn(move || {
                 let result = h.cleanup();
+                let result = if deadline.is_some_and(|limit| Instant::now() > limit) {
+                    Err(UnloadError::TimedOut)
+                } else {
+                    result
+                };
                 let _ = sender.send(result);
             });
         async move {
