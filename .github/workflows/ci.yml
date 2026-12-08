@@ -1073,7 +1073,7 @@ jobs:
         run: |
           cargo build --locked -p parrot-obs
           python3 tools/parrot-obs/tests/run_gateways.py
-          python3 tools/parrot-obs/tests/run_owned_gateways.py
+          python3 -O tools/parrot-obs/tests/run_owned_gateways.py
           python3 tools/parrot-obs/tests/run_owner_retirement.py
       - name: Full workspace with real gateway artifacts and native/Wasm hosts
         run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast

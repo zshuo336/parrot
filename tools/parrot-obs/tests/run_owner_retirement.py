@@ -100,13 +100,10 @@ class Session:
                                  *nodes, '--insecure-development'], text=True, capture_output=True, timeout=45)
         (self.directory / 'business.log').write_text(result.stdout + result.stderr)
         require(result.returncode == 0, result.stdout + result.stderr)
-        # Also exercise real Ray artifact deployment and lifecycle. This existing
-        # helper uses asserts; invoke its body without optimization in a child
-        # so the outer runner's -O can never remove its checks.
-        result = subprocess.run([sys.executable, '-c',
-                                'import sys;sys.path.insert(0,sys.argv[1]);from ray_registry_contract import check_ray_registry;check_ray_registry(int(sys.argv[2]))',
-                                str(TOOL / 'tests'), str(self.state['ports']['ray'])],
-                                env={k:v for k,v in os.environ.items() if k != 'PYTHONOPTIMIZE'},
+        # Isolate business checks while exercising the parent's interpreter mode.
+        result = subprocess.run([sys.executable, str(TOOL / 'tests/ray_registry_contract.py'),
+                                 str(self.state['ports']['ray'])],
+                                env=dict(os.environ, PYTHONOPTIMIZE=str(sys.flags.optimize)),
                                 text=True, capture_output=True, timeout=100)
         (self.directory / 'ray-business.log').write_text(result.stdout + result.stderr)
         require(result.returncode == 0 and 'RAY_REGISTRY_OK' in result.stdout,

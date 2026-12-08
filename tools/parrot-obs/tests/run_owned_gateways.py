@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the public daemon lifecycle against actual Erlang/JVM/Ray gateways."""
 import concurrent.futures
 import json
@@ -8,6 +9,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+
+from gateway_contract import expect, require
 
 ROOT=Path(__file__).resolve().parents[3]
 WRAPPER=ROOT/'tools/parrot-obs/gw.sh'
@@ -26,13 +29,14 @@ def run():
             first=gateway('up')
             line=next(line for line in first.stdout.splitlines() if line.startswith('NODES='))
             nodes=json.loads(line[len('NODES='):])
-            assert 'jvm@search-custom=' in nodes
+            require('jvm@search-custom=' in nodes, f'missing configured JVM node in {nodes!r}')
             second=gateway('up')
-            assert line in second.stdout
+            require(line in second.stdout.splitlines(), 'repeated up changed endpoints')
             snapshot=json.loads(gateway('status').stdout)
-            assert snapshot['phase']=='running' and len(snapshot['ports'])==3
+            expect('manager phase', snapshot['phase'], 'running')
+            expect('gateway names', set(snapshot['ports']), {'erl', 'jvm', 'ray'})
             for name,marker in [('erl','PARROT_ERL_PORT='),('jvm','PARROT_JVM_PORT='),('ray','RAY_GW_PORT=')]:
-                assert marker in gateway('log',name).stdout
+                require(marker in gateway('log',name).stdout, f'missing {name} startup marker')
             for args in [['status'],['ask','--rounds=5'],['load','--seconds=1','--conc=2']]:
                 result=subprocess.run([str(BINARY),*args,nodes,'--insecure-development'],cwd='/tmp',text=True,capture_output=True,timeout=30)
                 if result.returncode:raise AssertionError(result.stdout+'\n'+result.stderr)
@@ -45,11 +49,11 @@ def run():
             from ray_registry_contract import check_ray_registry
             check_ray_registry(snapshot['ports']['ray'])
             gateway('up',environment=dict(env,GW_JVM_NODE='different-node'),success=False)
-            assert json.loads(gateway('status').stdout)['ports']==snapshot['ports']
+            expect('ports after conflicting up', json.loads(gateway('status').stdout)['ports'], snapshot['ports'])
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 results=list(pool.map(lambda _:gateway('down'),range(2)))
-            assert all(json.loads(result.stdout)['phase']=='stopped' for result in results)
-            assert json.loads(gateway('status').stdout)['phase']=='stopped'
+            expect('concurrent down', [json.loads(result.stdout)['phase'] for result in results], ['stopped', 'stopped'])
+            expect('status after down', json.loads(gateway('status').stdout)['phase'], 'stopped')
             for port in snapshot['ports'].values():
                 with socket.socket() as listener:
                     listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)

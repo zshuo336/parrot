@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Actual Ray worker deployment survives client retirement and stops by receipt."""
 from contextlib import contextmanager
 from pathlib import Path
@@ -9,6 +10,7 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'interop/python'))
 from parrot_protocol import admin_v2, wire
+from gateway_contract import expect, receive_frame, require
 
 
 @contextmanager
@@ -21,25 +23,21 @@ def client(port):
             nonlocal sequence
             sequence += 1
             sock.sendall(wire.build_frame(kind, sequence, path, key, payload))
-            while True:
-                frame = decoder.next_frame()
-                if frame is not None:
-                    assert frame.cid == sequence, (frame.cid, sequence)
-                    return frame
-                chunk = sock.recv(65536)
-                assert chunk, 'peer closed before reply'
-                decoder.feed(chunk)
+            frame = receive_frame(sock, decoder)
+            expect('Wire correlation ID', frame.cid, sequence)
+            return frame
 
-        assert exchange(wire.FT_HANDSHAKE, key='__handshake__',
-                        payload=wire.handshake_body('registry-contract')).ft == wire.FT_HANDSHAKE_ACK
+        hello = exchange(wire.FT_HANDSHAKE, key='__handshake__',
+                         payload=wire.handshake_body('registry-contract'))
+        expect('handshake reply', hello.ft, wire.FT_HANDSHAKE_ACK)
 
         def admin(kind, **fields):
             request = sequence + 1
             frame = exchange(wire.FT_SYSTEM_EVENT, path='admin', payload=
                 admin_v2.encode_admin_cmd_v2({'kind':kind, 'req_id':request, **fields}))
-            assert frame.ft == wire.FT_SYSTEM_EVENT
+            expect('admin frame', frame.ft, wire.FT_SYSTEM_EVENT)
             reply = admin_v2.decode_admin_reply_v2(frame.payload)
-            assert reply['req_id'] == request
+            expect('admin request ID', reply['req_id'], request)
             return reply
 
         yield admin, exchange
@@ -60,39 +58,43 @@ def parrot_entry(ctx):
             'kind':'pymodule', 'module':'registry_contract_component',
             'uri':Path(temporary).as_uri()}, 'instances':{'kind':'singleton'}, 'config':None}
         with client(port) as (admin, _):
-            assert admin('deploy', component=component)['kind'] == 'deployed'
+            expect('deployment', admin('deploy', component=component)['kind'], 'deployed')
             measured = admin('measured_metrics')['metrics']
             epoch = measured['epoch']
-            assert epoch and measured['process_kind'] == 'python_threads'
-            assert measured['snapshot']['components'] == 1
+            require(epoch, 'empty metrics epoch')
+            expect('process kind', measured['process_kind'], 'python_threads')
+            expect('deployed component count', measured['snapshot']['components'], 1)
         with client(port) as (admin, exchange):
-            assert admin('status', path_prefix='/user/registry-contract')['states'] == [
-                {'path':'/user/registry-contract', 'state':'running', 'version':'1'}]
+            expect('deployed state', admin('status', path_prefix='/user/registry-contract')['states'], [
+                {'path':'/user/registry-contract', 'state':'running', 'version':'1'}])
             measured = admin('measured_metrics')['metrics']
-            assert measured['epoch'] == epoch
+            expect('epoch after reconnect', measured['epoch'], epoch)
             deadline = time.monotonic() + 5
             while measured['snapshot']['connections'] != 1 and time.monotonic() < deadline:
                 time.sleep(0.01)
                 measured = admin('measured_metrics')['metrics']
-            assert measured['snapshot']['connections'] == 1
-            if sys.platform == 'linux':
-                assert measured['available'] & (1 << 15), 'Linux RSS must be actually measured'
-            else:
-                assert not measured['available'] & (1 << 15)
+            expect('live connections', measured['snapshot']['connections'], 1)
+            expect('RSS availability', bool(measured['available'] & (1 << 15)), sys.platform == 'linux')
             sample = admin('metrics')['snapshot']
-            assert sample['components'] == 1 and len(sample['component_states']) == 1
+            expect('registry counts', (sample['components'], len(sample['component_states'])), (1, 1))
             frame = exchange(wire.FT_ASK, path='/user/registry-contract', key='bin:registry:Echo', payload=wire.with_reply_to_prefix('/test/replies', b'alive'))
-            assert frame.ft == wire.FT_REPLY and frame.payload == b'alive-worker' and frame.path == '/test/replies'
-            assert admin('deploy', component=component)['kind'] == 'failed'
-            assert admin('stop', path_prefix='/user/registry-contract')['kind'] == 'stopped'
+            expect('worker reply', (frame.ft, frame.payload, frame.path),
+                   (wire.FT_REPLY, b'alive-worker', '/test/replies'))
+            expect('duplicate deployment', admin('deploy', component=component)['kind'], 'failed')
+            expect('stop receipt', admin('stop', path_prefix='/user/registry-contract')['kind'], 'stopped')
             # The stop receipt must precede this request after remote unmount.
             frame = exchange(wire.FT_ASK, path='/user/registry-contract', key='bin:registry:Echo', payload=wire.with_reply_to_prefix('/test/replies', b'stopped'))
-            assert frame.ft == wire.FT_REPLY_ERR and frame.path == '/test/replies'
-            assert wire.decode_err_payload(frame.payload)[0] == wire.ERR_ACTOR_NOT_FOUND
-            assert admin('metrics')['snapshot']['components'] == 0
+            expect('stopped actor reply', (frame.ft, frame.path), (wire.FT_REPLY_ERR, '/test/replies'))
+            expect('stopped actor error', wire.decode_err_payload(frame.payload)[0], wire.ERR_ACTOR_NOT_FOUND)
+            expect('component count after stop', admin('metrics')['snapshot']['components'], 0)
         with client(port) as (admin, _):
-            assert admin('status', path_prefix='/user/registry-contract')['code'] == admin_v2.ERR_COMPONENT_NOT_FOUND
-            assert admin('deploy', component=component)['kind'] == 'deployed'
-            assert admin('drain', path_prefix='/user/registry-contract', timeout_ms=5000) == {
-                'kind':'drained', 'req_id':4, 'drained':1, 'aborted':0}
+            expect('status after stop', admin('status', path_prefix='/user/registry-contract')['code'],
+                   admin_v2.ERR_COMPONENT_NOT_FOUND)
+            expect('deployment', admin('deploy', component=component)['kind'], 'deployed')
+            drain = admin('drain', path_prefix='/user/registry-contract', timeout_ms=5000)
+            expect('drain receipt', drain, {'kind':'drained', 'req_id':4, 'drained':1, 'aborted':0})
         print('RAY_REGISTRY_OK: actual worker, reconnect, metrics, business ASK, duplicate rejection, stop receipt and redeploy/drain', flush=True)
+
+
+if __name__ == '__main__':
+    check_ray_registry(int(sys.argv[1]))

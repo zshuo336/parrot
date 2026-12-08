@@ -79,6 +79,6 @@ Ray 所有权补充（第185批）：正式配置使用独立 `ray_gateway.py` �
 
 Ray 在 guardian 的 session leader 主线程运行，避免 macOS Ray 启动 reaper 时 setpgrp 逃离外层进程组。独立 watchdog 在运行时的致命信号处理器或直接退出后仍持有会话 lease，直到组清理结束；它显式报告 runtime 死亡，不能因为其副本 control socket 仍打开而将已死的网关继续显示为running。管理器被 SIGKILL 后通过 EOF 独立清理；正常down必须取得真实guardian终态。此前仅终止外层guardian可能留下活跃Ray，该路径不能用历史正常up/down日志追认为正确。
 
-`python3 tools/parrot-obs/tests/run_owner_retirement.py` 使用实际 Erlang/JVM/Ray 与 parrot-obs，验证幂等公开up/down、三方业务值、Ray制品部署／跨连接状态／停止与重新部署、管理器SIGKILL、Ray运行时SIGKILL、并发私有集群和停止一个owner不影响另一个。采样进程PID＋创建时间，结束后独立核对活进程、端口与lease；输出目录及原始日志保留。外层使用明确异常判据，`python -O` 不会移除这些检查；现有Ray业务helper另用未启用优化的子进程执行。该真实矩阵加入Linux CI，本机与Linux的实际验收状态以修复台账为准。
+`python3 tools/parrot-obs/tests/run_owner_retirement.py` 使用实际 Erlang/JVM/Ray 与 parrot-obs，验证幂等公开up/down、三方业务值、Ray制品部署／跨连接状态／停止与重新部署、管理器SIGKILL、Ray运行时SIGKILL、并发私有集群和停止一个owner不影响另一个。采样进程PID＋创建时间，结束后独立核对活进程、端口与lease；输出目录及原始日志保留。Ray 业务子进程沿用父进程的 Python 优化级别。握手、部署、业务回复、停止和排空的结果在普通模式与优化模式下都会核对。该真实矩阵加入Linux CI，本机与Linux的实际验收状态以修复台账为准。
 
 最后组信号失败也不能中断其他组清理或跳过guardian的wait。管理器保存每个guardian的实际退出码，无法完成的信号／等待明确记为failed，并继续关闭控制通道。macOS上Ray自带reaper先清空进程组时，最后信号可能报EPERM；该错误仍保留，不伪装为成功，后续回收／终态写入必须完成。
