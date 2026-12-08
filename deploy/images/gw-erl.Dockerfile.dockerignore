@@ -1,5 +1,6 @@
 # Only framework gateway sources belong in this image's context.
 **
+!LICENSE
 !interop
 interop/*
 !interop/erlang

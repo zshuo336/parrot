@@ -9,6 +9,8 @@ cargo run --locked -p parrot-obs -- --help
 ./target/debug/parrot-obs load ray=127.0.0.1:19873 --seconds 10 --conc 4 --insecure-development
 ```
 
+直接启动 `deploy/images/gw-jvm.Dockerfile` 构建的镜像时，网关默认身份为 `jvm-gw-1`。连接该镜像时使用 `jvm@jvm-gw-1=127.0.0.1:19872`。上例中的 `jvm=` 对应 `gw.sh up` 配置的 `jvm-search-1`。
+
 `--insecure-development` 显式启用这些演示网关的无加密连接，不是生产认证设置。此 CLI 尚未提供 mTLS 配置入口。
 
 `ask` 与 `load` 验证协议身份和精确业务值：Erlang 返回 `Ping+3`，Ray 返回 `Ping+2`，JVM 原值回显。错误类型、错误值、畸形载荷和请求失败都算失败；任何失败令有限命令非零退出。管理 `ping` 验证管理回复，不代表业务路径正常。有限命令无论成功、错误或中断都执行远程系统关闭。

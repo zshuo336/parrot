@@ -1,5 +1,6 @@
 # This file replaces the root ignore rules for the prebuilt JVM runtime image.
 **
+!LICENSE
 !interop
 interop/*
 !interop/jvm

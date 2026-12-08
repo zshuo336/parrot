@@ -23,6 +23,9 @@
 ARG REGISTRY_PREFIX=""
 FROM ${REGISTRY_PREFIX}eclipse-temurin:21-jdk
 
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY LICENSE /usr/share/doc/parrot/LICENSE
+
 WORKDIR /gw
 # 框架网关宿主 fat（协议层——单一真源）
 COPY interop/jvm/target/parrot-protocol-jvm-0.1.0.jar .

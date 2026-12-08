@@ -19,6 +19,9 @@
 ARG REGISTRY_PREFIX=""
 FROM ${REGISTRY_PREFIX}erlang:27-slim
 
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY LICENSE /usr/share/doc/parrot/LICENSE
+
 WORKDIR /gw
 COPY interop/erlang/parrot_outbox.erl interop/erlang/parrot_inbox.erl ./
 # 框架网关宿主（协议层——单一真源，随框架升级）

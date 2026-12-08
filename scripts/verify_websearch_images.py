@@ -26,6 +26,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from image_license import verify_image_license
+
 ROOT = Path(__file__).resolve().parents[1]
 ROLES = ('app', 'erl', 'ray', 'jvm')
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -139,6 +141,7 @@ class Acceptance:
         for role in ROLES:
             metadata = json.loads(self.docker('image', 'inspect', self.prefix+'-'+role).stdout)[0]
             require((metadata['Os'], metadata['Architecture']) == ('linux', arch[0]), f'{role} platform mismatch')
+            verify_image_license(metadata['Id'], self.docker)
             self.report['images'][role] = metadata['Id']
 
     def create(self, label, port):
@@ -156,7 +159,7 @@ class Acceptance:
         self.docker('run', '-d', '--init', '--name', corpus, '--label', 'parrot.websearch.verify='+self.identity,
                     '--network', network, '--network-alias', 'corpus', '--cpus', '1', '--memory', '256m',
                     '--mount', f'type=bind,src={ROOT / "scripts/fixtures/websearch_corpus.py"},dst=/fixture.py,readonly',
-                    self.prefix+'-ray', 'python3', '-u', '/fixture.py', token)
+                    self.report['images']['ray'], 'python3', '-u', '/fixture.py', token)
         state = json.loads(self.docker('inspect', corpus).stdout)[0]
         address = state['NetworkSettings']['Networks'][network]['IPAddress']
         require(bool(address), 'missing corpus address')
@@ -222,6 +225,7 @@ class Acceptance:
             require(len(ids) == 1, f'{project["name"]}/{role}: expected one container, got {ids}')
             info = json.loads(self.docker('inspect', ids[0]).stdout)[0]
             require(info['Config']['Labels']['com.docker.compose.project'] == project['name'], 'wrong project ownership')
+            require(info['Image'] == self.report['images'][role], f'{role} is running a different image than verified')
             require(info['State']['Running'] and info['RestartCount'] == 0,
                     f'{role} exited/restarted: {info["State"]}, restarts={info["RestartCount"]}')
             result[role] = ids[0]

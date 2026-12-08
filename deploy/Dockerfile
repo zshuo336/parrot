@@ -23,6 +23,9 @@ RUN cargo build --locked --release -p parrot-node
 # ── runtime：与 builder 同代基系（trixie）——glibc 一致性 ──────────────────
 FROM debian:trixie-slim
 
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY LICENSE /usr/share/doc/parrot/LICENSE
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

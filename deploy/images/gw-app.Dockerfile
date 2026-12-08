@@ -19,6 +19,9 @@ RUN python3 /validate_app_binary.py --target-os "$TARGETOS" --arch "$TARGETARCH"
 
 FROM ${REGISTRY_PREFIX}debian:trixie-slim
 
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY LICENSE /usr/share/doc/parrot/LICENSE
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*

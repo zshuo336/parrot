@@ -1,5 +1,6 @@
 """Exercise verifier failure paths; Docker responses are controlled, not a daemon."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import verify_container
 import verify_ray_image
 from check_packaged_protocol import protocol_files
+from image_license import verify_image_license
 
 
 def completed(args, stdout="", stderr="", code=0):
@@ -22,6 +24,31 @@ def completed(args, stdout="", stderr="", code=0):
 
 
 class ContainerAcceptanceTests(unittest.TestCase):
+    def test_image_license_requires_both_the_label_and_complete_text(self):
+        text = (Path(__file__).resolve().parents[2] / "LICENSE").read_bytes()
+        image = "sha256:built-image"
+        for label, content, valid in [
+            ("AGPL-3.0-only", text, True),
+            ("AGPL-3.0-or-later", text, False),
+            ("AGPL-3.0-only", text[:-1], False),
+            ("AGPL-3.0-only", None, False),
+        ]:
+            with self.subTest(label=label, length=len(content) if content else 0):
+                def docker(*args):
+                    if args[:2] == ("image", "inspect"):
+                        self.assertEqual(args[-1], image)
+                        return completed(args, label + "\n")
+                    self.assertEqual(args[-3:], ("sha256sum", image, "/usr/share/doc/parrot/LICENSE"))
+                    if content is None:
+                        raise RuntimeError("image has no LICENSE")
+                    return completed(args, hashlib.sha256(content).hexdigest() + "  " + args[-1] + "\n")
+
+                if valid:
+                    verify_image_license(image, docker)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        verify_image_license(image, docker)
+
     def test_packaged_protocol_checker_rejects_missing_changed_and_extra_inputs(self):
         source = verify_ray_image.ROOT / "interop/python/parrot_protocol"
         checker = verify_ray_image.ROOT / "scripts/check_packaged_protocol.py"

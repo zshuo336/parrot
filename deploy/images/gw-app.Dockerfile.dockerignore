@@ -1,6 +1,7 @@
 # Permit directly selectable release binaries for BIN/TRIPLE, excluding nested
 # compiler outputs. Root target metadata may accompany the required parents.
 **
+!LICENSE
 !deploy
 deploy/*
 !deploy/images

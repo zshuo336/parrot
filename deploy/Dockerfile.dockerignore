@@ -1,5 +1,6 @@
 # Node builds need the complete Cargo workspace and its patched dependencies.
 **
+!LICENSE
 !Cargo.toml
 !Cargo.lock
 !crates

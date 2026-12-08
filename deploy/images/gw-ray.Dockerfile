@@ -21,6 +21,9 @@
 ARG REGISTRY_PREFIX=""
 FROM ${REGISTRY_PREFIX}python:3.11-slim
 
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY LICENSE /usr/share/doc/parrot/LICENSE
+
 COPY deploy/images/requirements-ray-build.lock deploy/images/requirements-ray.lock \
      deploy/images/install-ray.sh /opt/parrot-deps/
 RUN sh /opt/parrot-deps/install-ray.sh
