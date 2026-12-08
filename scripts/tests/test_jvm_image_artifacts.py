@@ -1,7 +1,5 @@
 """Exercise the actual deployment packer using isolated JARs and build contexts."""
 import concurrent.futures
-import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +8,8 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+
+from jvm_release_fixture import write_gateway
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -40,11 +40,7 @@ class JvmImageArtifacts(unittest.TestCase):
         return path
 
     def classpath(self, paths, newline=False):
-        components = [{"evidence": {"occurrences": [{"location": path.name}]},
-                       "hashes": [{"alg": "SHA-256", "content": hashlib.sha256(path.read_bytes()).hexdigest()}]}
-                      for path in dict.fromkeys(paths) if path.is_file()]
-        with zipfile.ZipFile(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", "w") as gateway:
-            gateway.writestr("META-INF/parrot/runtime.cdx.json", json.dumps({"components": components}))
+        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", paths)
         self.cp.write_text(os.pathsep.join(map(str, paths)) + ("\n" if newline else ""))
 
     def run_packer(self):
@@ -122,6 +118,21 @@ class JvmImageArtifacts(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("inventory mismatch", result.stderr)
         self.assertEqual(self.output.read_bytes(), before)
+
+    def test_missing_changed_or_unaccounted_notices_preserve_accepted_archive(self):
+        lib = self.jar("cache/library.jar")
+        self.classpath([lib])
+        self.success()
+        previous = self.output.read_bytes()
+        for options, message in [({"published_notice": None}, "fixture/LICENSE"),
+                                 ({"published_notice": b"wrong notice"}, "notice digest mismatch"),
+                                 ({"include_nested": False}, "notice coverage")]:
+            with self.subTest(options=options):
+                write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", [lib], **options)
+                result = self.run_packer()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.output.read_bytes(), previous)
 
     def test_empty_classpath_is_rejected(self):
         self.cp.write_text("")

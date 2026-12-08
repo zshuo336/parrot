@@ -15,6 +15,18 @@
             "id": "AGPL-3.0-only"
           }
         }
+      ],
+      "externalReferences": [
+        {
+          "type": "license",
+          "url": "pkg:maven/parrot.protocol/parrot-protocol-jvm@0.1.0#META-INF/parrot/notices/index.json",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "aa9a088052481fa962192848a5f6fc32d32d47a1cdfc1bba56f9671f97e8072e"
+            }
+          ]
+        }
       ]
     }
   },
@@ -42,7 +54,20 @@
             "location": "jna-5.13.0.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "a4c45843e8f60df141c4f37602365a421bb278ca1ef30ba0a043d6a871dd29f4"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -69,7 +94,20 @@
             "location": "scala-library-2.13.16.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/org/scala-lang/scala-library/2.13.16/scala-library-2.13.16-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c02edc324e7db59c52115214a6ef36e2d78d0a50dff635eda4dcee5502b1dea5"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -96,7 +134,20 @@
             "location": "akka-actor-typed_2.13-2.6.20.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/typesafe/akka/akka-actor-typed_2.13/2.6.20/akka-actor-typed_2.13-2.6.20-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e3dc20354d3501ac8e39ac81c476a51c975fcd0989bc955d3db5363975da02c4"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -123,7 +174,20 @@
             "location": "akka-actor_2.13-2.6.20.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/typesafe/akka/akka-actor_2.13/2.6.20/akka-actor_2.13-2.6.20-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "bb39c030c62f63cba14de4560450ae77c1e058772b72b4fe6055a0c09fff92d8"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -150,7 +214,20 @@
             "location": "config-1.4.2.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/typesafe/config/1.4.2/config-1.4.2-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "2f1139b6985e24abe09fd05f7b3448dbbcda54854bd490c783cd02fdb82f342f"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -177,7 +254,20 @@
             "location": "scala-java8-compat_2.13-1.0.0.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/org/scala-lang/modules/scala-java8-compat_2.13/1.0.0/scala-java8-compat_2.13-1.0.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "db7bbbf2fbaeefd10898492ae4ef6e400a8b873974a2d44cfc0a460a279680c4"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -204,7 +294,20 @@
             "location": "akka-slf4j_2.13-2.6.20.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/typesafe/akka/akka-slf4j_2.13/2.6.20/akka-slf4j_2.13-2.6.20-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "bcdcca7ff2212b9bab7866a29158323ebbf6f22cb00dce032d1910172dd045c4"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -231,7 +334,20 @@
             "location": "slf4j-api-1.7.36.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "15bc04357a3725b7a5153f132db71379f95e83b7b8590a86cc6d4ad77bfc150a"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -258,7 +374,20 @@
             "location": "protobuf-java-3.25.5.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/google/protobuf/protobuf-java/3.25.5/protobuf-java-3.25.5-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "d686e802329e42954e72e9b3b148b67eeb4f6f3ed327abc4508b79fda4937c3b"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -285,7 +414,20 @@
             "location": "netty-handler-4.1.115.Final.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/netty/netty-handler/4.1.115.Final/netty-handler-4.1.115.Final-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c1facec3ea662bbb8e918ab46fa8d0959ef49163f867b1351edb3a6bc028cda1"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -312,7 +454,50 @@
             "location": "netty-common-4.1.115.Final.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/netty/netty-common/4.1.115.Final/netty-common-4.1.115.Final-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "c845481b98d301c7716a786b07cf0e94b1151db02e06da1878538a73489903e3"
+            }
+          ]
+        }
+      ],
+      "components": [
+        {
+          "type": "library",
+          "group": "org.jctools",
+          "name": "jctools-core",
+          "version": "4.0.5",
+          "purl": "pkg:maven/org.jctools/jctools-core@4.0.5",
+          "description": "Classes relocated inside netty-common",
+          "licenses": [
+            {
+              "license": {
+                "id": "Apache-2.0"
+              }
+            }
+          ],
+          "externalReferences": [
+            {
+              "type": "distribution",
+              "url": "https://repo.maven.apache.org/maven2/org/jctools/jctools-core/4.0.5/jctools-core-4.0.5-sources.jar",
+              "comment": "Upstream Maven sources JAR",
+              "hashes": [
+                {
+                  "alg": "SHA-256",
+                  "content": "c88250f3406aecb27b6e948c3856c622324ce1c4d32ed57a4c06ae132f6771ab"
+                }
+              ]
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -339,7 +524,20 @@
             "location": "netty-resolver-4.1.115.Final.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/netty/netty-resolver/4.1.115.Final/netty-resolver-4.1.115.Final-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "b56c0ad382a2ba9586df13c4b3dab11f65fadec95b2728997f8793634724298c"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -366,7 +564,20 @@
             "location": "netty-buffer-4.1.115.Final.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/netty/netty-buffer/4.1.115.Final/netty-buffer-4.1.115.Final-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "4fab39fb7a6ff8aed28433aa89c3d29e1286e8a8b2b2e77d5e542c801859cb1e"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -393,7 +604,20 @@
             "location": "netty-transport-4.1.115.Final.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/netty/netty-transport/4.1.115.Final/netty-transport-4.1.115.Final-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "162c3531b2819f6b51ca9c59b54508b782e462549b1fffeed9771a1a718a84eb"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -420,7 +644,20 @@
             "location": "netty-transport-native-unix-common-4.1.115.Final.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/netty/netty-transport-native-unix-common/4.1.115.Final/netty-transport-native-unix-common-4.1.115.Final-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "5bfbcb52d0f0d52b996a427eb1b77927d182026c367366548d2c49d0825b5dd9"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -447,7 +684,20 @@
             "location": "netty-codec-4.1.115.Final.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/netty/netty-codec/4.1.115.Final/netty-codec-4.1.115.Final-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "0546519a1db0ab595107ca451e6296ff9c7f3139bd569d6eabe232af98eedeab"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -474,7 +724,20 @@
             "location": "opentelemetry-api-1.67.0.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.67.0/opentelemetry-api-1.67.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "15494206fbc71b4807ed73e3d9c753f1ce5e34b1bb42558bb05cec4ef30d7b91"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -501,7 +764,20 @@
             "location": "opentelemetry-context-1.67.0.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.67.0/opentelemetry-context-1.67.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "b1ef70e590d4013db262c8284f1b0ca2df1078a17bf71805a371106d16b90a5a"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -528,7 +804,20 @@
             "location": "opentelemetry-common-1.67.0.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.67.0/opentelemetry-common-1.67.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e5b8b06055bfab81282211a606559a7f10c2213fc8fd9e98daf3fb8b676158c4"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -555,7 +844,20 @@
             "location": "jackson-databind-2.22.4.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "ffbe06fe73b9e3c3cd9b15ec9049711c91808cbbee133057bf13d3f9b43d7776"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -582,7 +884,20 @@
             "location": "jackson-annotations-2.22.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "f5375c756ee3c585808f9937eb087d074743fd3f05f6aeff9b183cf19230c9f7"
+            }
+          ]
+        }
+      ]
     },
     {
       "type": "library",
@@ -609,7 +924,20 @@
             "location": "jackson-core-2.22.4.jar"
           }
         ]
-      }
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "470b0c061f786de32a48391a716656e14f73a7439466ca4ad17c1f4607982761"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -373,3 +373,12 @@ Websearch 应用配置 `init: true` 和 75 秒停止宽限。应用捕获 INT/TE
 验收另含阻塞在 HTTP 响应中的页面：两次 TERM 后放行响应，随后真正重启
 JVM，要求新增文档及词项完整回放；应用必须退出 0 并报告 shutdown complete。
 这覆盖当前批次的正常收尾，不提供 SIGKILL、机器掉电或待爬队列事务恢复保证。
+
+The gateway JAR contains upstream copyright notices, license texts and their
+provenance under `META-INF/parrot/notices/`. Read `index.json` there to find
+the files for each Maven package. The Netty directory preserves its upstream
+NOTICE and companion texts with their original relative paths. JNA includes
+both offered licenses and the libffi notice. The release verifier checks the
+index and its member digests against the packaged BOM. The BOM also records
+Maven source archive URLs and SHA-256 digests, including JCTools code
+relocated into netty-common.

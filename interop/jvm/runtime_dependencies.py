@@ -10,12 +10,43 @@ import zipfile
 
 
 BOM = 'META-INF/parrot/runtime.cdx.json'
+NOTICES = 'META-INF/parrot/notices'
+NOTICE_INDEX = NOTICES + '/index.json'
+
+
+def component_ids(components):
+    for component in components:
+        yield component['purl']
+        yield from component_ids(component.get('components', []))
+
+
+def verify_notices(jar, bom):
+    index = jar.read(NOTICE_INDEX)
+    digest = hashlib.sha256(index).hexdigest()
+    references = bom['metadata']['component']['externalReferences']
+    if not any(ref['type'] == 'license' and ref['url'].endswith('#' + NOTICE_INDEX)
+               and {'alg': 'SHA-256', 'content': digest} in ref['hashes'] for ref in references):
+        raise ValueError('runtime notice index digest mismatch')
+    covered = []
+    for group, record in json.loads(index).items():
+        if not record['files'] or not record['components']:
+            raise ValueError(f'empty runtime notice group: {group}')
+        covered.extend(record['components'])
+        for name, expected in record['files'].items():
+            path = f'{NOTICES}/{group}/{name}'
+            if hashlib.sha256(jar.read(path)).hexdigest() != expected:
+                raise ValueError('runtime notice digest mismatch: ' + path)
+    if Counter(covered) != Counter(component_ids(bom['components'])):
+        raise ValueError('runtime notice coverage differs from BOM')
+
 
 
 def verify(gateway, entries):
     try:
         with zipfile.ZipFile(gateway) as jar:
-            components = json.loads(jar.read(BOM))['components']
+            bom = json.loads(jar.read(BOM))
+            verify_notices(jar, bom)
+            components = bom['components']
         expected = Counter((c['evidence']['occurrences'][0]['location'],
                             next(h['content'] for h in c['hashes'] if h['alg'] == 'SHA-256'))
                            for c in components)

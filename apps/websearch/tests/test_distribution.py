@@ -11,10 +11,11 @@ import sys
 import tarfile
 import tempfile
 import unittest
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
 DEPLOY = ROOT/'apps/websearch/deploy'
+sys.path.insert(0, str(ROOT/'scripts/tests'))
+from jvm_release_fixture import write_gateway
 
 
 def module(name):
@@ -41,11 +42,7 @@ def checkout(root):
     # Same basename must not collapse distinct dependencies, including last line
     # without a newline (Maven commonly produces this format).
     a=put('cache/a/same.jar','first');b=put('cache/b/same.jar','second')
-    components = [{'evidence': {'occurrences': [{'location': p.name}]},
-                   'hashes': [{'alg': 'SHA-256', 'content': hashlib.sha256(p.read_bytes()).hexdigest()}]}
-                  for p in (a, b)]
-    with zipfile.ZipFile(gateway, 'w') as jar:
-        jar.writestr('META-INF/parrot/runtime.cdx.json', json.dumps({'components': components}))
+    write_gateway(gateway, [a, b])
     put('interop/jvm/target/runtime-cp.txt',str(a)+':'+str(b))
     test_only = put('cache/test-only.jar')
     put('interop/jvm/target/cp.txt',str(test_only))
