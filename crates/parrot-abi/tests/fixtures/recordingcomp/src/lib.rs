@@ -450,6 +450,14 @@ unsafe extern "C" fn lifecycle_construct(
         if code != ABI_OK {
             return code;
         }
+        if config_table["config"]
+            .get("construct_empty")
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+        {
+            *out = std::ptr::null_mut();
+            return ABI_OK;
+        }
         let code = construct(config, out);
         if code == ABI_OK {
             (*(*(*out)).self_.cast::<State>()).lifecycle_handle = previous;

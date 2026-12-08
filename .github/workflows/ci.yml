@@ -437,6 +437,15 @@ jobs:
           cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$views" "$reply" --show-output |
             python3 scripts/require_libtest_cases.py "$views" "$reply"
 
+      - name: Check native instance ownership through unload
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          case_name=loader::inflight_tests::cleanup_owns_constructor_pointers_through_cached_and_implicit_drain
+          cargo +nightly miri test --locked -p parrot-abi --features loader --lib -- --exact "$case_name" --show-output |
+            python3 scripts/require_libtest_cases.py "$case_name"
+
       - name: Check native recording handles and panic cleanup
         env:
           # The production recorder reads the wall clock when it is created.

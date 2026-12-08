@@ -255,6 +255,71 @@ fn cached_failed_drain_is_not_reinvoked_and_destroy_failure_retains_both_codes()
 }
 
 #[test]
+fn missing_construct_output_reports_state_and_preserves_live_siblings() {
+    let _lock = common::load_mutex();
+    let empty = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let last = tempfile::tempdir().unwrap();
+    // SAFETY: the synchronous fixture owns all its allocations. The empty
+    // variant returns a null output without allocating an instance.
+    unsafe {
+        let handle = DylibLoader::load(&fixture(), "").unwrap();
+        let construct = |dir, extra| {
+            DylibLoader.construct_with_recording(&handle, &config(dir, extra), None, None)
+        };
+        let first_component = construct(&first, "drain_error = true\n").unwrap();
+        let error = construct(&empty, "construct_empty = true\n").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                LoadError::Construct {
+                    code: ABI_ERR_STATE,
+                    ..
+                }
+            ),
+            "missing instance must have a failure code: {error:?}"
+        );
+        construct(&last, "destroy_error = true\n").unwrap();
+        assert_eq!(
+            DylibLoader
+                .drain_instance_with_recording(&handle, first_component, None, None)
+                .unwrap_err()
+                .0,
+            ABI_ERR_STATE
+        );
+        match DylibLoader
+            .unload_blocking_with_recording(handle, None, None)
+            .unwrap_err()
+        {
+            UnloadError::DestroyFailed {
+                codes,
+                drain_codes,
+                report,
+            } => {
+                assert_eq!(codes, [ABI_ERR_STATE]);
+                assert_eq!(drain_codes, [ABI_ERR_STATE]);
+                assert_eq!(report.drained, 1);
+            }
+            error => panic!("wrong cleanup outcome: {error}"),
+        }
+    }
+    for (dir, expected) in [
+        (&empty, &["construct"][..]),
+        (&first, &["construct", "drain", "destroy", "released"][..]),
+        (&last, &["construct", "drain", "destroy", "released"][..]),
+    ] {
+        let observed = events(dir);
+        assert_eq!(
+            observed
+                .lines()
+                .map(|line| line.split('|').next().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn cleanup_drains_all_instances_before_any_destroy_and_releases_every_failed_instance() {
     let _lock = common::load_mutex();
     let directory = tempfile::tempdir().unwrap();

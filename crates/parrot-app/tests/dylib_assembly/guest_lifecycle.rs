@@ -356,6 +356,7 @@ async fn failed_constructor_contract() {
     for (suffix, status) in [
         ("error", SpanStatus::Error),
         ("panic", SpanStatus::Panicked),
+        ("empty", SpanStatus::Error),
     ] {
         let mut setup = setup();
         setup
