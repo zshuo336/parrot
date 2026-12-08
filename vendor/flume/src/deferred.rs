@@ -1,6 +1,18 @@
 //! Commit a nonblocking send before invoking receiver callbacks.
 use super::*;
 
+// A deferred wake can run on a consumer returning an already-claimed value.
+// Even a panicking callback or panic-payload destructor cannot revoke the claim.
+pub(super) fn notify_safely(callback: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        if let Err(secondary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+        {
+            std::mem::forget(secondary);
+        }
+    }
+}
+
 /// Receiver notifications retained by [`Sender::try_send_deferred`].
 ///
 /// Dropping this value delivers the notifications. Keep it alive until any
@@ -11,6 +23,7 @@ use super::*;
 pub struct DeferredSendWakes<T> {
     first: Option<Arc<Hook<T, dyn Signal>>>,
     rest: Vec<Arc<Hook<T, dyn Signal>>>,
+    pending_senders: bool,
 }
 
 impl<T> DeferredSendWakes<T> {
@@ -18,7 +31,15 @@ impl<T> DeferredSendWakes<T> {
         Self {
             first: None,
             rest: Vec::new(),
+            pending_senders: false,
         }
+    }
+
+    // A receiver already took responsibility for these offers. Its result may
+    // own an unrelated value from the head of a full queue.
+    pub(crate) fn push_pending_sender(&mut self, hook: Arc<Hook<T, dyn Signal>>) {
+        self.pending_senders = true;
+        self.push(hook);
     }
 
     pub(crate) fn push(&mut self, hook: Arc<Hook<T, dyn Signal>>) {
@@ -54,12 +75,36 @@ impl<T> Drop for DeferredSendWakes<T> {
             }
         }
         if let Some(payload) = failure {
-            if std::thread::panicking() {
+            if self.pending_senders {
+                notify_safely(|| drop(payload));
+            } else if std::thread::panicking() {
                 std::mem::forget(payload);
             } else {
                 std::panic::resume_unwind(payload);
             }
         }
+    }
+}
+
+impl<T> Chan<T> {
+    pub(super) fn try_deliver(
+        &mut self,
+        msg: T,
+        wakes: &mut DeferredSendWakes<T>,
+    ) -> Result<(), T> {
+        if !self.waiting.is_empty() {
+            self.deliver(msg, wakes);
+        } else if self
+            .sending
+            .as_ref()
+            .map(|(cap, _)| self.queue.len() < *cap)
+            .unwrap_or(true)
+        {
+            self.queue.push_back(msg);
+        } else {
+            return Err(msg);
+        }
+        Ok(())
     }
 }
 
@@ -77,19 +122,9 @@ impl<T> Sender<T> {
             let mut chan = wait_lock(&self.shared.chan);
             if self.shared.is_disconnected() {
                 Err(TrySendError::Disconnected(msg))
-            } else if !chan.waiting.is_empty() {
-                chan.deliver(msg, &mut wakes);
-                Ok(())
-            } else if chan
-                .sending
-                .as_ref()
-                .map(|(cap, _)| chan.queue.len() < *cap)
-                .unwrap_or(true)
-            {
-                chan.queue.push_back(msg);
-                Ok(())
             } else {
-                Err(TrySendError::Full(msg))
+                chan.try_deliver(msg, &mut wakes)
+                    .map_err(TrySendError::Full)
             }
         };
         (result, wakes)

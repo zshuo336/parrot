@@ -208,6 +208,7 @@
 644 crates/parrot-api/src/trace/recording.rs
 644 crates/parrot-api/src/typed.rs
 644 crates/parrot-api/src/typed_channel.rs
+644 crates/parrot-api/src/typed_channel/tests/rendezvous.rs
 644 crates/parrot-api/src/typed_channel/wake_contracts.rs
 644 crates/parrot-api/src/typed_context.rs
 644 crates/parrot-api/src/types.rs
@@ -1222,6 +1223,7 @@
 644 vendor/flume/Cargo.lock
 644 vendor/flume/Cargo.toml
 644 vendor/flume/Cargo.toml.orig
+644 vendor/flume/LICENSE-AGPL-3.0
 644 vendor/flume/LICENSE-APACHE
 644 vendor/flume/LICENSE-MIT
 644 vendor/flume/PARROT_PATCH.md
@@ -1238,6 +1240,7 @@
 644 vendor/flume/src/lib.rs
 644 vendor/flume/src/select.rs
 644 vendor/flume/src/select/wake_contracts.rs
+644 vendor/flume/src/send_gate.rs
 644 vendor/flume/src/signal.rs
 644 vendor/flume/tests/after.rs
 644 vendor/flume/tests/array.rs
@@ -1256,6 +1259,7 @@
 644 vendor/flume/tests/same_channel.rs
 644 vendor/flume/tests/select.rs
 644 vendor/flume/tests/select_macro.rs
+644 vendor/flume/tests/send_gate.rs
 644 vendor/flume/tests/stream.rs
 644 vendor/flume/tests/thread_locals.rs
 644 vendor/flume/tests/tick.rs

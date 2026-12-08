@@ -18,7 +18,7 @@ import project_inputs
 SPDX = 'AGPL-3.0-only'
 LICENSE_SHA256 = '0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0'
 LICENSE_COPIES = ('LICENSE', 'docs/LICENSE.md', 'interop/python/LICENSE',
-                  'interop/typescript-lite/LICENSE')
+                  'interop/typescript-lite/LICENSE', 'vendor/flume/LICENSE-AGPL-3.0')
 THIRD_PARTY = {
     'vendor/tokio/LICENSE': '253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552',
     'vendor/flume/LICENSE-MIT': '30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652',

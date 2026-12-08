@@ -166,7 +166,7 @@ impl<A: ParrotTypedDispatch> TypedMailbox<A> {
         trace_context: Option<crate::trace::TraceContext>,
     ) -> ActorResult<()> {
         match self {
-            Self::Raw(tx) => enqueue(state, tx, TypedEnvelope::tell(msg, trace_context)).await,
+            Self::Raw(tx) => enqueue_raw(state, tx, TypedEnvelope::tell(msg, trace_context)).await,
             Self::Managed(tx) => enqueue(state, tx, TypedEnvelope::tell(msg, trace_context)).await,
         }
     }
@@ -179,6 +179,7 @@ pub struct TypedChannelState {
     sealed: AtomicBool,
     // True after business admission closes. Lifecycle stop is independent.
     admission: std::sync::Mutex<bool>,
+    raw_gate: std::sync::OnceLock<flume::SendGate>,
     available: tokio::sync::Notify,
     closed: tokio::sync::Notify,
 }
@@ -196,7 +197,12 @@ impl TypedChannelState {
     /// Reject new sends and wake senders blocked on capacity, keeping the
     /// receiver alive to finish work already admitted under this same lock.
     pub fn seal_business(&self) {
-        *self.admission.lock().unwrap() = true;
+        let wakes = {
+            let mut admission = self.admission.lock().unwrap();
+            *admission = true;
+            self.raw_gate.get().map(flume::SendGate::close_deferred)
+        };
+        Self::notify(|| drop(wakes));
         self.notify_capacity();
     }
     pub fn is_sealed(&self) -> bool {
@@ -205,10 +211,13 @@ impl TypedChannelState {
         self.sealed.load(Ordering::Acquire)
     }
     pub fn seal(&self) {
-        {
+        let wakes = {
             let _admission = self.admission.lock().unwrap();
+            let wakes = self.raw_gate.get().map(flume::SendGate::close_deferred);
             self.sealed.store(true, Ordering::Release);
-        }
+            wakes
+        };
+        Self::notify(|| drop(wakes));
         self.notify_capacity();
         Self::notify(|| self.closed.notify_waiters());
     }
@@ -258,6 +267,49 @@ impl TypedChannelState {
     }
 }
 
+// A raw receiver may use recv(), try_recv(), a stream, or a selector. A
+// lifecycle-bound send must be visible to those receivers even at capacity 0.
+async fn enqueue_raw<T: Send>(
+    state: Option<&TypedChannelState>,
+    tx: &flume::Sender<T>,
+    envelope: T,
+) -> ActorResult<()> {
+    let Some(state) = state else {
+        return enqueue(None, tx, envelope).await;
+    };
+    let mut envelope = crate::owned_input::Input::new(envelope);
+    let (pending, wakes) = {
+        let admission = state.admission.lock().unwrap();
+        if *admission || state.is_sealed() {
+            drop(admission);
+            return envelope.finish(Err(ActorError::Stopped));
+        }
+        let gate = state.raw_gate.get_or_init(flume::SendGate::default);
+        gate.send_deferred(tx, envelope.take())
+    };
+    TypedChannelState::notify(|| drop(wakes));
+    finish_send(pending).await
+}
+
+async fn finish_send<T>(
+    pending: impl std::future::Future<Output = Result<(), flume::SendError<T>>> + Unpin,
+) -> ActorResult<()> {
+    // Cancellation retires the unpublished envelope and its wakers outside
+    // transport and admission locks, including user-provided destructors.
+    let mut pending = crate::owned_input::Input::new(pending);
+    let result = std::future::poll_fn(|cx| {
+        std::future::Future::poll(std::pin::Pin::new(pending.value_mut()), cx)
+    })
+    .await;
+    let result = match result {
+        Ok(()) => Ok(()),
+        Err(flume::SendError(value)) => {
+            crate::owned_input::Input::new(value).finish(Err(ActorError::Stopped))
+        }
+    };
+    pending.finish(result)
+}
+
 async fn enqueue<T: Send>(
     state: Option<&TypedChannelState>,
     tx: &flume::Sender<T>,
@@ -265,22 +317,7 @@ async fn enqueue<T: Send>(
 ) -> ActorResult<()> {
     match state {
         Some(state) => state.enqueue(tx, envelope).await,
-        None => {
-            // flume owns an unadmitted envelope while its send future waits.
-            // Give cancellation an independent destructor boundary as well.
-            let mut pending = crate::owned_input::Input::new(tx.send_async(envelope));
-            let result = std::future::poll_fn(|cx| {
-                std::future::Future::poll(std::pin::Pin::new(pending.value_mut()), cx)
-            })
-            .await;
-            let result = match result {
-                Ok(()) => Ok(()),
-                Err(flume::SendError(envelope)) => {
-                    crate::owned_input::Input::new(envelope).finish(Err(ActorError::Stopped))
-                }
-            };
-            pending.finish(result)
-        }
+        None => finish_send(tx.send_async(envelope)).await,
     }
 }
 
@@ -368,7 +405,11 @@ where
         )
     }
 
-    /// Bind a channel to its engine's registered lifecycle.
+    /// Bind this protocol view to its engine's registered lifecycle.
+    /// On a raw channel, receivers can claim pending sends directly, including
+    /// on a zero-capacity rendezvous. Closing business admission rejects this
+    /// lifecycle's unclaimed offers. Other lifecycles on the same channel and
+    /// sends already claimed by a receiver retain their own outcomes.
     pub fn with_lifecycle(
         mut self,
         lifecycle: std::sync::Arc<dyn TypedActorLifecycle>,
@@ -564,7 +605,11 @@ where
                     trace_context,
                 };
                 let result = self
-                    .exchange(enqueue(state, tx, env), recv.value().recv_async(), timeout)
+                    .exchange(
+                        enqueue_raw(state, tx, env),
+                        recv.value().recv_async(),
+                        timeout,
+                    )
                     .await;
                 recv.finish(result)
             }
@@ -796,6 +841,7 @@ mod wake_contracts;
 
 #[cfg(test)]
 mod tests {
+    mod rendezvous;
     use super::*;
 
     struct EventActor;

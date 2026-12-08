@@ -34,8 +34,12 @@ pub mod r#async;
 pub mod select;
 
 mod deferred;
+#[cfg(feature = "async")]
+mod send_gate;
 mod signal;
 pub use deferred::DeferredSendWakes;
+#[cfg(feature = "async")]
+pub use send_gate::{GuardedSend, SendGate};
 
 // Reexports
 #[cfg(feature = "select")]
@@ -449,9 +453,11 @@ impl<T> Chan<T> {
 
             while self.queue.len() < effective_cap {
                 if let Some(s) = sending.pop_front() {
-                    let (msg, _) = s.fire_recv();
-                    self.queue.push_back(msg);
-                    wakes.push(s);
+                    if s.signal().accepts_send() {
+                        let (msg, _) = s.fire_recv();
+                        self.queue.push_back(msg);
+                    }
+                    wakes.push_pending_sender(s);
                 } else {
                     break;
                 }

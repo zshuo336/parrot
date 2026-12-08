@@ -32,7 +32,7 @@ categories = [
     "concurrency",
     "data-structures",
 ]
-license = "Apache-2.0/MIT"
+license = "(Apache-2.0 OR MIT) AND AGPL-3.0-only"
 repository = "https://github.com/zesterer/flume"
 
 [package.metadata.docs.rs]
