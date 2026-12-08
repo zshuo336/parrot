@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Start one to four standard Node processes in a federation-lab service.
+set -eu
+health=0
+if [[ ${1:-} == --healthcheck ]]; then health=1; shift; fi
+if [[ $# != 5 || ! $1 =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ || ! $2 =~ ^(0|[1-9][0-9]{0,3})$ || ! $3 =~ ^(0|[1-9][0-9]{0,4})$ || ! $4 =~ ^[1-4]$ || ! $5 =~ ^[1-9][0-9]{0,4}$ ]]; then
+  echo 'usage: parrot-fold [--healthcheck] realm cluster first-node count nodes-per-cluster' >&2
+  exit 2
+fi
+realm=$1 cluster=$2 first=$3 count=$4 nodes_per_cluster=$5
+(( first + count <= nodes_per_cluster )) || { echo "node range exceeds cluster size" >&2; exit 2; }
+hub="$realm-c$cluster-n0"
+configs=/etc/parrot/nodes
+for ((slot=0; slot<count; slot++)); do
+  id="$realm-c$cluster-n$((first+slot))"
+  [[ -r "$configs/$id/node.toml" ]] || { echo "missing configuration for $id" >&2; exit 2; }
+done
+
+node() {
+  local slot=$1 logical=$((first+$1)) role=normal seeds='' prior peer worker
+  local args=()
+  export PARROT_NODE_ID="$realm-c$cluster-n$logical"
+  cd "$configs/$PARROT_NODE_ID"
+  export PARROT_CONFIG="$PWD/node.toml" PARROT_BIND="0.0.0.0:$((9801+slot))"
+  if (( logical == 0 )); then
+    role=hub
+    for ((worker=1; worker<nodes_per_cluster; worker++)); do
+      args+=(--publish-prefix "parrot://$realm-c$cluster-n$worker/")
+    done
+    for ((prior=0; prior<cluster; prior++)); do
+      peer="$realm-c$prior-n0"
+      seeds="${seeds:+$seeds,}$peer=$peer:9801"
+    done
+  else
+    seeds="$hub=$hub:9801"
+  fi
+  export PARROT_SEEDS="$seeds" PARROT_TOPOLOGY_ROLE="$role" PARROT_SCHEME=tcp
+  export PARROT_HEALTHCHECK="$health"
+  exec /usr/local/bin/parrot-node "${args[@]}"
+}
+
+if (( health )); then
+  for ((slot=0; slot<count; slot++)); do ( node "$slot" ); done
+  exit 0
+fi
+
+children=()
+stopping=0
+signal_children() {
+  for pid in "${children[@]}"; do kill "-$1" "$pid" 2>/dev/null || true; done
+}
+trap 'stopping=1; signal_children TERM' TERM INT
+trap 'signal_children HUP' HUP
+for ((slot=0; slot<count && !stopping; slot++)); do
+  # A background subshell must exec the Node so its PID accepts TERM directly.
+  node "$slot" &
+  children+=("$!")
+done
+result=0
+if (( !stopping )); then
+  # A trapped HUP interrupts wait. Keep supervising after forwarding reload.
+  while true; do
+    result=0
+    wait -n -p ended || result=$?
+    if (( stopping )) || [[ -n ${ended:-} ]] || (( result == 127 )); then break; fi
+  done
+  if (( !stopping )); then
+    echo 'folded node exited unexpectedly; stopping sibling nodes' >&2
+    if (( result == 0 )); then result=1; fi
+  else
+    result=0
+  fi
+fi
+trap '' TERM INT HUP
+signal_children TERM
+for pid in "${children[@]}"; do
+  if wait "$pid"; then continue; else status=$?; fi
+  # wait -n already reaped the first child. During orderly shutdown surface
+  # any other child that failed to drain.
+  if (( stopping && status != 127 )); then result=$status; fi
+done
+exit "$result"

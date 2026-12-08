@@ -15,7 +15,8 @@ use std::{
 };
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
-const MAX_ROUTES: usize = 64;
+/// Maximum number of route prefixes in a single local publication set or peer view.
+pub const MAX_ROUTE_PREFIXES: usize = 64;
 const MAX_HOPS: usize = 8;
 
 pub(crate) fn supported(role: TopologyRole, capabilities: u32, limit: u32) -> bool {
@@ -113,7 +114,7 @@ impl PeerRoutes {
             return false;
         };
         if view.sequence == 0
-            || view.routes.len() > MAX_ROUTES
+            || view.routes.len() > MAX_ROUTE_PREFIXES
             || !view
                 .routes
                 .windows(2)
@@ -181,7 +182,7 @@ impl RemoteActorSystem {
             return Ok(());
         }
         let total: usize = local.prefixes.keys().map(String::len).sum();
-        if local.prefixes.len() >= MAX_ROUTES
+        if local.prefixes.len() >= MAX_ROUTE_PREFIXES
             || total
                 + prefix.len()
                 + (local.prefixes.len() + 1) * (73 + 2 * self.config.node_id.len())
@@ -286,7 +287,7 @@ impl RemoteActorSystem {
                     continue;
                 }
                 best.insert(prefix.clone(), route.clone());
-                if best.len() > MAX_ROUTES {
+                if best.len() > MAX_ROUTE_PREFIXES {
                     best.pop_last();
                 }
             }

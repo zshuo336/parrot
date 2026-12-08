@@ -173,6 +173,70 @@ impl ComposeGenConfig {
             .map_err(io::Error::other)
     }
 
+    /// Render services running one standard Node per logical identity. Compose
+    /// resolves relative bind sources against the directory of the output file.
+    pub fn render_deployment(&self, config_root: &str) -> io::Result<String> {
+        if config_root.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty node config directory",
+            ));
+        }
+        let root = std::path::Path::new(config_root);
+        let mut services = serde_json::Map::new();
+        let workers = self.nodes_per_cluster.saturating_sub(1);
+        if workers > parrot_remote::MAX_ROUTE_PREFIXES {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+                "each hub must publish {workers} worker prefixes; the transport supports {} per hub",
+                parrot_remote::MAX_ROUTE_PREFIXES
+            )));
+        }
+        let containers = self.containers()?;
+        let per_cluster = self.containers_per_cluster()?;
+        for (index, ct) in containers.iter().enumerate() {
+            let first = (index % per_cluster) * self.fold;
+            let args = [
+                self.realm.clone(),
+                ct.cluster.to_string(),
+                first.to_string(),
+                ct.logical_nodes.to_string(),
+                self.nodes_per_cluster.to_string(),
+            ];
+            let mut health = vec![
+                "CMD".to_owned(),
+                "/usr/local/bin/parrot-fold".into(),
+                "--healthcheck".into(),
+            ];
+            health.extend(args.iter().cloned());
+            let mut volumes = Vec::new();
+            for node in first..first + ct.logical_nodes {
+                let id = format!("{}-c{}-n{}", self.realm, ct.cluster, node);
+                let source = root.join(&id);
+                volumes.push(json!({
+                    "type": "bind", "source": source.to_string_lossy().replace('$', "$$"),
+                    "target": format!("/etc/parrot/nodes/{id}"), "read_only": true,
+                    "bind": { "create_host_path": false }
+                }));
+            }
+            let mut service = json!({
+                "image": "${PARROT_NODE_IMAGE:-parrot-node:latest}", "init": true,
+                "entrypoint": ["/usr/local/bin/parrot-fold"], "command": args,
+                "volumes": volumes,
+                "healthcheck": {"test": health, "interval": "10s", "timeout": "15s", "start_period": "5s"}
+            });
+            if let Some(port) = ct.port {
+                service["ports"] = json!([format!("127.0.0.1:{port}:9801")]);
+            }
+            if !ct.depends_on.is_empty() {
+                service["depends_on"] = json!(ct.depends_on);
+            }
+            services.insert(ct.name.clone(), service);
+        }
+        serde_json::to_string_pretty(&json!({"services": services}))
+            .map(|text| text + "\n")
+            .map_err(io::Error::other)
+    }
+
     /// 拓扑统计（G5 门禁记录用——不依赖 Docker 存在）。
     pub fn stats(&self) -> io::Result<TopologyStats> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);

@@ -18,19 +18,25 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
     let rest = args.get(1..).unwrap_or_default();
     match command {
         Some(Some("composegen")) => {
-            let cfg = parse_compose(rest)?;
-            match cfg.output {
-                Output::Buffer => {
-                    let text = cfg.render_yaml().map_err(|error| error.to_string())?;
-                    std::io::stdout()
-                        .lock()
-                        .write_all(text.as_bytes())
-                        .map_err(|error| error.to_string())?;
-                }
-                Output::File(_) => {
-                    let (stats, bytes) = cfg.write_out().map_err(|error| error.to_string())?;
-                    eprintln!("composegen: {stats:?}, {bytes} bytes (topology plan; network runtime not certified)");
-                }
+            let (cfg, node_configs) = parse_compose(rest)?;
+            let text = match node_configs.as_deref() {
+                Some(root) => cfg.render_deployment(root),
+                None => cfg.render_yaml(),
+            }
+            .map_err(|error| error.to_string())?;
+            match &cfg.output {
+                Output::Buffer => std::io::stdout().lock().write_all(text.as_bytes()),
+                Output::File(path) => std::fs::write(path, &text),
+            }
+            .map_err(|error| error.to_string())?;
+            if matches!(cfg.output, Output::File(_)) {
+                let stats = cfg.stats().map_err(|error| error.to_string())?;
+                let kind = if node_configs.is_some() {
+                    "folded deployment"
+                } else {
+                    "topology plan"
+                };
+                eprintln!("composegen: {stats:?}, {} bytes ({kind})", text.len());
             }
             Ok(())
         }
@@ -67,7 +73,7 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
         }
         None | Some(Some("help" | "--help" | "-h")) if rest.is_empty() => {
             println!("federation-lab: local directory checks and topology planning");
-            println!("  composegen [--clusters N] [--nodes-per-cluster N] [--fold 1..4] [--realm NAME] [--out FILE]");
+            println!("  composegen [--clusters N] [--nodes-per-cluster N] [--fold 1..4] [--realm NAME] [--node-configs DIR] [--out FILE]");
             println!("  twin [--clusters N] [--nodes N] [--sample N] [--shards N] [--realm NAME]");
             println!("  twin-app [--manifest FILE]");
             Ok(())
@@ -76,7 +82,8 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
     }
 }
 
-fn parse_compose(args: &[OsString]) -> Result<ComposeGenConfig, String> {
+fn parse_compose(args: &[OsString]) -> Result<(ComposeGenConfig, Option<String>), String> {
+    let mut node_configs = None;
     let mut cfg = ComposeGenConfig::fifty_clusters();
     let mut seen = HashSet::new();
     let mut args = args.iter();
@@ -87,6 +94,7 @@ fn parse_compose(args: &[OsString]) -> Result<ComposeGenConfig, String> {
             "--nodes-per-cluster",
             "--fold",
             "--realm",
+            "--node-configs",
             "--out",
         ]
         .contains(&flag)
@@ -109,6 +117,10 @@ fn parse_compose(args: &[OsString]) -> Result<ComposeGenConfig, String> {
         let value = value
             .to_str()
             .ok_or_else(|| format!("{flag} must be UTF-8"))?;
+        if flag == "--node-configs" {
+            node_configs = Some(value.to_owned());
+            continue;
+        }
         if flag == "--realm" {
             cfg.realm = value.to_string();
             continue;
@@ -127,7 +139,7 @@ fn parse_compose(args: &[OsString]) -> Result<ComposeGenConfig, String> {
         }
     }
     cfg.stats().map_err(|error| error.to_string())?;
-    Ok(cfg)
+    Ok((cfg, node_configs))
 }
 
 fn parse_manifest(args: &[OsString]) -> Result<PathBuf, String> {

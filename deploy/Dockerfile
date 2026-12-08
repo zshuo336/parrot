@@ -34,6 +34,8 @@ RUN apt-get update \
 COPY --from=builder /build/target/release/parrot-node /usr/local/bin/parrot-node
 COPY --from=builder /build/target/release/parrot-probe /usr/local/bin/parrot-probe
 
+COPY --chmod=0755 deploy/parrot-fold /usr/local/bin/parrot-fold
+
 USER parrot
 WORKDIR /home/parrot
 

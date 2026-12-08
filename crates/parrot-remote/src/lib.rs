@@ -69,6 +69,7 @@ pub use ingress::{LocalLookup, RelayMetrics, DEAD_TELL_DROPPED};
 pub use node::{NodeAddr, NodeEndpoint, NodeId, NodeState, NodeStatus, NodeTable};
 pub use ref_::{RemoteActorRef, RemoteInner};
 pub use registry::{CallbackRegistry, ReplyPayload};
+pub use system::prefix_routes::MAX_ROUTE_PREFIXES;
 pub use system::{RemoteActorSystem, RemoteConfig, RemoteGatewayImpl};
 pub use transport::{
     FrameSender, Transport, HEARTBEAT_INTERVAL, HEARTBEAT_MAX_LOSS, LATE_REPLY_DROPPED,

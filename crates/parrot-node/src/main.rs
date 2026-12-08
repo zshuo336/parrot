@@ -16,6 +16,19 @@ async fn main() -> std::process::ExitCode {
     }
 }
 async fn run() -> Result<(), NodeError> {
+    let mut prefixes = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(flag) = args.next() {
+        if flag != "--publish-prefix" {
+            return Err(format!("unknown node argument: {flag:?}").into());
+        }
+        let prefix = args
+            .next()
+            .and_then(|arg| arg.into_string().ok())
+            .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))
+            .ok_or("--publish-prefix requires an actor URI prefix")?;
+        prefixes.push(prefix);
+    }
     let native_service_policy_path = parrot_node::configuration::native_service_policy_request(
         std::env::var_os("PARROT_NATIVE_SERVICE_POLICY"),
     )?;
@@ -120,6 +133,9 @@ async fn run() -> Result<(), NodeError> {
         feed.accept(&update);
     }
     let result = async {
+        for prefix in &prefixes {
+            node.remote.publish_route_prefix(prefix)?;
+        }
         let endpoint = node.endpoint()?;
         if let Some(path) = &settings.ready_file {
             publish_readiness(path, &endpoint)?;

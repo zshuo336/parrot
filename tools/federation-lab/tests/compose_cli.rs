@@ -201,3 +201,73 @@ fn output_paths_preserve_platform_native_names() {
     assert!(output.stdout.is_empty());
     check_small_plan(&std::fs::read(path).unwrap());
 }
+
+#[test]
+fn folded_deployment_assigns_every_logical_identity_once() {
+    let output = invoke(&[
+        "composegen",
+        "--clusters",
+        "2",
+        "--nodes-per-cluster",
+        "5",
+        "--fold",
+        "4",
+        "--node-configs",
+        "./node $configs",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let services = doc["services"].as_object().unwrap();
+    assert_eq!(services.len(), 4);
+    for cluster in 0..2 {
+        for (container, first, count) in [(0, 0, 4), (1, 4, 1)] {
+            let svc = &services[&format!("fed-c{cluster}-n{container}")];
+            assert_eq!(
+                svc["entrypoint"],
+                serde_json::json!(["/usr/local/bin/parrot-fold"])
+            );
+            assert_eq!(
+                svc["command"],
+                serde_json::json!([
+                    "fed",
+                    cluster.to_string(),
+                    first.to_string(),
+                    count.to_string(),
+                    "5"
+                ])
+            );
+            let health = svc["healthcheck"]["test"].as_array().unwrap();
+            assert_eq!(&health[3..], svc["command"].as_array().unwrap());
+            let volumes = svc["volumes"].as_array().unwrap();
+            assert_eq!(volumes.len(), count);
+            for (slot, v) in volumes.iter().enumerate() {
+                let id = format!("fed-c{cluster}-n{}", first + slot);
+                assert_eq!(v["source"], format!("./node $$configs/{id}"));
+                assert_eq!(v["target"], format!("/etc/parrot/nodes/{id}"));
+                assert_eq!(v["read_only"], true);
+                assert_eq!(v["bind"]["create_host_path"], false);
+            }
+        }
+    }
+}
+
+#[test]
+fn deployment_refuses_an_unpublishable_hub_before_writing() {
+    let directory = Directory::new();
+    let path = directory.0.join("existing.json");
+    std::fs::write(&path, b"existing").unwrap();
+    let result = invoke(&[
+        "composegen",
+        "--node-configs",
+        "./profiles",
+        "--clusters",
+        "2",
+        "--nodes-per-cluster",
+        "66",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("65 worker prefixes"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+}
