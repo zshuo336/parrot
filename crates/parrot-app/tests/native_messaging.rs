@@ -78,8 +78,11 @@ impl Actor for Target {
             if message.0 == b"wrong" {
                 return Ok(Box::new(13u64) as BoxedMessage);
             }
-            let mut bytes = b"business:".to_vec();
-            bytes.extend_from_slice(&message.0);
+            let bytes = match message.0.as_slice() {
+                b"full reply" => vec![0xa5; 4 * 1024 * 1024],
+                b"oversized reply" => vec![0xa5; 4 * 1024 * 1024 + 1],
+                _ => [b"business:".as_slice(), &message.0].concat(),
+            };
             self.completed.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Response(bytes)) as BoxedMessage)
         })
@@ -467,6 +470,44 @@ async fn cumulative_request_bytes_are_bounded_and_the_next_invocation_recovers()
         call(&*actor, "tell", b"new session").await.0,
         ABI_MESSAGE_OK
     );
+    setup.finish(actor).await;
+}
+
+#[tokio::test]
+async fn encoded_replies_spend_the_shared_budget_before_the_next_dispatch() {
+    let setup = Setup::new().await;
+    let spawner = setup
+        .spawner
+        .clone()
+        .with_dylib_messaging(vec![setup.ask()])
+        .unwrap();
+    let actor = setup.spawn(&spawner, "", "/user/native").await;
+    for (request, initial_status, effects) in [
+        (b"full reply".as_slice(), ABI_MESSAGE_OK, 4),
+        (b"oversized reply".as_slice(), ABI_MESSAGE_LIMIT, 8),
+    ] {
+        let (first, rest) = call(&*actor, "reply-budget", request).await;
+        assert_eq!(first, initial_status);
+        let expected = [
+            initial_status,
+            initial_status,
+            ABI_MESSAGE_LIMIT,
+            ABI_MESSAGE_LIMIT,
+        ];
+        assert_eq!(rest, expected.map(u32::to_le_bytes).concat());
+        // The fourth request ran before its reply exhausted the remaining budget.
+        // Only a fresh invocation can dispatch the next request.
+        assert_eq!(
+            setup.completed.load(Ordering::SeqCst),
+            effects,
+            "dispatch after reply budget exhaustion"
+        );
+    }
+    assert_eq!(
+        call(&*actor, "ask", b"next").await,
+        (ABI_MESSAGE_OK, b"business:next".to_vec())
+    );
+    assert_eq!(setup.completed.load(Ordering::SeqCst), 9);
     setup.finish(actor).await;
 }
 

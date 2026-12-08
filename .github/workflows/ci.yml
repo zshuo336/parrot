@@ -426,6 +426,17 @@ jobs:
           cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$closed" "$retry" --show-output |
             python3 scripts/require_libtest_cases.py "$closed" "$retry"
 
+      - name: Check native message views and reply publication
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          suite=host::dylib::messaging::tests
+          views="$suite::invalid_ffi_views_count_attempts_and_clear_failed_output"
+          reply="$suite::borrowed_views_and_reply_publication_preserve_bounds_and_account_encoded_bytes"
+          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$views" "$reply" --show-output |
+            python3 scripts/require_libtest_cases.py "$views" "$reply"
+
       - name: Check native recording handles and panic cleanup
         env:
           # The production recorder reads the wall clock when it is created.

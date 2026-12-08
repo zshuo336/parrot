@@ -93,7 +93,7 @@ unsafe extern "C" fn messaging(
         let timeout = if key == "timeout" { 20 } else { 2000 };
         let count = match key {
             "budget" => 65,
-            "byte-budget" => 5,
+            "byte-budget" | "reply-budget" => 5,
             _ => 1,
         };
         let mut result = Vec::new();
@@ -133,7 +133,7 @@ unsafe extern "C" fn messaging(
                 )
             };
             result.extend_from_slice(&code.to_le_bytes());
-            if !matches!(key, "budget" | "byte-budget") && code == ABI_MESSAGE_OK {
+            if !matches!(key, "budget" | "byte-budget" | "reply-budget") && code == ABI_MESSAGE_OK {
                 result.extend_from_slice(reply.written_slice());
             }
         }
