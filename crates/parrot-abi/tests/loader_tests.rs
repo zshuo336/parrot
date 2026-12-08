@@ -615,3 +615,45 @@ fn constructed_count_reply_checks_capacity() {
 fn message_count_reply_checks_capacity() {
     counter_reply_capacity("msgs");
 }
+
+#[test]
+fn reused_reply_only_publishes_the_current_successful_call() {
+    let (_lock, handle) = load_good();
+    let comp = construct_good(&handle);
+    let mut storage = [0; 8];
+    let mut out = AbiReplyBuf::new(&mut storage);
+    // SAFETY: the trusted fixture is called serially with disjoint live buffers.
+    unsafe {
+        loader()
+            .handle_msg(&handle, comp, AbiMsg::new("echo", b"previous"), &mut out)
+            .unwrap();
+        assert_eq!(out.written_slice(), b"previous");
+        let error = loader()
+            .handle_msg(&handle, comp, AbiMsg::new("echo", b"too large"), &mut out)
+            .unwrap_err();
+        assert_eq!(error.0, parrot_abi::ABI_ERR_OVERFLOW);
+        assert_eq!(out.written, 0, "failed call retained the previous reply");
+        loader()
+            .handle_msg(&handle, comp, AbiMsg::new("echo", b"second"), &mut out)
+            .unwrap();
+        assert_eq!(out.written_slice(), b"second");
+        for key in ["write-then-error", "change-capacity"] {
+            let error = loader()
+                .handle_msg(&handle, comp, AbiMsg::new(key, b"x"), &mut out)
+                .unwrap_err();
+            assert_eq!(error.0, ABI_ERR_STATE);
+            assert_eq!((out.written, out.cap), (0, 8));
+            loader()
+                .handle_msg(&handle, comp, AbiMsg::new("echo", b"ok"), &mut out)
+                .unwrap();
+            assert_eq!(out.written_slice(), b"ok");
+        }
+        loader().drain_instance(&handle, comp).unwrap();
+        let error = loader()
+            .handle_msg(&handle, comp, AbiMsg::new("echo", b""), &mut out)
+            .unwrap_err();
+        assert_eq!(error.0, ABI_ERR_STATE);
+        assert_eq!(out.written, 0, "rejected call retained the previous reply");
+    }
+    loader().unload_blocking(handle).unwrap();
+}

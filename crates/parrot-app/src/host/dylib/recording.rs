@@ -223,9 +223,6 @@ mod tests {
                     Some(&host),
                 )
             };
-            if result.is_ok() && out.written as usize > bytes.len() {
-                result = Err((ABI_ERR_OVERFLOW, "invalid reply length".into()));
-            }
             session.complete(&mut result);
             result.map(|()| bytes[..out.written as usize].to_vec())
         }

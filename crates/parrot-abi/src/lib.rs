@@ -658,19 +658,26 @@ mod tests {
 
     #[test]
     fn repr_c_layouts_stable() {
-        // repr(C) 布局钉死断言（跨编译器版本漂移即破坏——CI 门禁数据源）。
-        // 64 位目标：ptr=8B/align 8，u32=4B → 尾部 padding 到 8 倍数。
-        let p = std::mem::size_of::<usize>();
-        assert_eq!(std::mem::size_of::<AbiStr>(), p + 4 + 4); // ptr+len+pad
-        assert_eq!(std::mem::align_of::<AbiStr>(), p);
-        // AbiMsg：ptr+u32 ×2 → (8+4)+pad+(8+4)+pad
-        assert_eq!(std::mem::size_of::<AbiMsg>(), (p + 4 + 4) * 2);
-        assert_eq!(std::mem::size_of::<AbiReplyBuf>(), p + 4 + 4); // ptr+cap+written
-        assert_eq!(std::mem::size_of::<AbiComponent>(), p * 2);
-        assert_eq!(std::mem::size_of::<AbiVt>(), p * 2);
-        // AbiMeta：u32+u32（8）+ptr(8)+u32(4)+pad(4)+hooks(16)
-        assert_eq!(std::mem::size_of::<AbiMeta>(), 8 + p + 4 + 4 + p * 2);
-        assert_eq!(std::mem::align_of::<AbiMeta>(), p);
+        use std::mem::{align_of, offset_of, size_of};
+        // ABI v1 has separate pointer and u32 fields. Padding depends on the target.
+        let p = size_of::<usize>();
+        assert_eq!(size_of::<AbiStr>(), 2 * p);
+        assert_eq!(align_of::<AbiStr>(), p);
+        assert_eq!(offset_of!(AbiStr, len), p);
+        assert_eq!(size_of::<AbiMsg>(), 4 * p);
+        assert_eq!(offset_of!(AbiMsg, key_len), p);
+        assert_eq!(offset_of!(AbiMsg, payload), 2 * p);
+        assert_eq!(offset_of!(AbiMsg, payload_len), 3 * p);
+        assert_eq!(size_of::<AbiReplyBuf>(), p + 8);
+        assert_eq!(offset_of!(AbiReplyBuf, cap), p);
+        assert_eq!(offset_of!(AbiReplyBuf, written), p + 4);
+        assert_eq!(size_of::<AbiComponent>(), 2 * p);
+        assert_eq!(size_of::<AbiVt>(), 2 * p);
+        assert_eq!(size_of::<AbiMeta>(), 8 + 4 * p);
+        assert_eq!(align_of::<AbiMeta>(), p);
+        assert_eq!(offset_of!(AbiMeta, name), 8);
+        assert_eq!(offset_of!(AbiMeta, name_len), 8 + p);
+        assert_eq!(offset_of!(AbiMeta, hooks), 8 + 2 * p);
     }
 
     #[test]

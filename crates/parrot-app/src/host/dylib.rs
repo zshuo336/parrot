@@ -617,12 +617,6 @@ fn start_worker(
                                     )
                                 };
                                 messages.complete(&mut result);
-                                if result.is_ok() && out.written as usize > buffer.len() {
-                                    result = Err((
-                                        parrot_abi::ABI_ERR_OVERFLOW,
-                                        "native reply length exceeds host buffer".into(),
-                                    ));
-                                }
                                 session.complete(&mut result);
                                 let result = result
                                     .map_err(|(code, detail)| {
@@ -630,7 +624,7 @@ fn start_worker(
                                     })
                                     .map(|()| {
                                         buffer.truncate(out.written as usize);
-                                        buffer
+                                        buffer.into_boxed_slice().into_vec()
                                     });
                                 let _ = reply.send(result);
                             }

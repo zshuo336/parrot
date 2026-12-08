@@ -190,6 +190,29 @@ mod enabled {
     struct NoGateway;
 
     native_test!(
+        native_replies_release_unused_capacity,
+        reply_capacity_contract
+    );
+    async fn reply_capacity_contract() {
+        let setup = Setup::new();
+        let actors = setup.spawn(&["/user/native-reply-capacity"]).await.unwrap();
+        let mut replies = Vec::new();
+        for size in [0, 1, 257, MAX_MESSAGE_BYTES] {
+            let payload = vec![size as u8; size];
+            let reply = ask(&actors[0], "echo", &payload).await;
+            assert_eq!(reply.as_slice(), payload.as_slice());
+            assert_eq!(
+                reply.capacity(),
+                size,
+                "unused native reply capacity escaped"
+            );
+            replies.push(reply);
+        }
+        setup.engine.shutdown_internal().await.unwrap();
+        assert_eq!(replies[2], [1; 257]);
+    }
+
+    native_test!(
         native_constructor_exact_output_preserves_legacy_bytes_and_special_values,
         constructor_output_contract
     );

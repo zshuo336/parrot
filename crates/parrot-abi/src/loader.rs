@@ -601,6 +601,9 @@ impl DylibLoader {
 
     /// 消息处理入口（in-flight 计数 + catch_unwind）。
     ///
+    /// Each call starts with an empty reply. On success only the reported
+    /// prefix of the caller's buffer is published. Errors leave `written` at zero.
+    ///
     /// # Safety
     /// `comp` must be a live instance constructed by this handle. The caller
     /// must ensure exclusive access to its state throughout this synchronous
@@ -729,6 +732,7 @@ impl DylibLoader {
         messaging: Option<Option<&AbiMessagingHostV1>>,
         services: Option<Option<&AbiServicesHostV1>>,
     ) -> Result<(), (u32, String)> {
+        out.written = 0;
         if parent.is_some_and(|parent| !parent.is_valid()) {
             return Err((crate::ABI_ERR_STATE, "invalid trace parent".into()));
         }
@@ -753,12 +757,13 @@ impl DylibLoader {
         }
         let f = (*vt).handle_msg;
         let self_ = (*comp).self_;
+        let mut response = *out;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let (Some(extension), Some(services)) = (h.services_v1, services) {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                     recording
                         .flatten()
@@ -772,7 +777,7 @@ impl DylibLoader {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                     recording
                         .flatten()
@@ -783,7 +788,7 @@ impl DylibLoader {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                     recording.map_or(std::ptr::null(), std::ptr::from_ref),
                 )
@@ -791,15 +796,26 @@ impl DylibLoader {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out as *mut AbiReplyBuf,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                 )
             } else {
-                f(self_, msg, out as *mut AbiReplyBuf)
+                f(self_, msg, &mut response)
             }
         }));
         match r {
-            Ok(code) if code == ABI_OK => Ok(()),
+            Ok(ABI_OK) if response.buf != out.buf || response.cap != out.cap => Err((
+                crate::ABI_ERR_STATE,
+                "native hook replaced the reply buffer".into(),
+            )),
+            Ok(ABI_OK) if response.written > out.cap => Err((
+                crate::ABI_ERR_OVERFLOW,
+                "native reply length exceeds host buffer".into(),
+            )),
+            Ok(ABI_OK) => {
+                out.written = response.written;
+                Ok(())
+            }
             Ok(code) => Err((code, format!("handle_msg code={code}"))),
             Err(p) => Err((crate::ABI_ERR_PANIC, format!("dylib panic: {p:?}"))),
         }

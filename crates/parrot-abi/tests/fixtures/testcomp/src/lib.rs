@@ -119,6 +119,16 @@ unsafe fn handle_msg_raw(self_: *mut (), msg: AbiMsg, out: *mut AbiReplyBuf) -> 
             }
             ABI_OK
         }
+        "write-then-error" => {
+            if !out.write(payload) {
+                return ABI_ERR_OVERFLOW;
+            }
+            ABI_ERR_STATE
+        }
+        "change-capacity" => {
+            out.cap = 0;
+            ABI_OK
+        }
         "err" => ABI_ERR_STATE,
         "panic" => {
             panic!("testcomp deliberate panic");
