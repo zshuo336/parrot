@@ -18,6 +18,7 @@ serde 形态：
 from __future__ import annotations
 
 import struct
+from typing import Optional
 
 TAG_ADMIN_CMD_V2 = 0x03
 TAG_ADMIN_REPLY_V2 = 0x04
@@ -76,7 +77,7 @@ def _read_option_tag(buf: memoryview, off: int) -> tuple[bool, int]:
     return buf[off] == 1, off + 1
 
 
-def _read_opt_str(buf: memoryview, off: int) -> tuple[str | None, int]:
+def _read_opt_str(buf: memoryview, off: int) -> tuple[Optional[str], int]:
     present, off = _read_option_tag(buf, off)
     return read_str(buf, off) if present else (None, off)
 
@@ -102,13 +103,13 @@ def read_str(buf: memoryview, off: int) -> tuple[str, int]:
     return s, off + n
 
 
-def put_opt_bytes(b: bytes | None) -> bytes:
+def put_opt_bytes(b: Optional[bytes]) -> bytes:
     if b is None:
         return b"\x00"
     return b"\x01" + put_varint(len(b)) + b
 
 
-def read_opt_bytes(buf: memoryview, off: int) -> tuple[bytes | None, int]:
+def read_opt_bytes(buf: memoryview, off: int) -> tuple[Optional[bytes], int]:
     present, off = _read_option_tag(buf, off)
     if not present:
         return None, off

@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from typing import Optional
 
 from .wire import (
     BODY_FIXED_OVERHEAD,
@@ -145,7 +146,7 @@ class _GatewayMetrics:
                 "process_kind": "python_threads"}
 
 
-def _resident_bytes() -> int | None:
+def _resident_bytes() -> Optional[int]:
     # Bounded, local RSS only; no Ray cluster RPC and no synthetic zero mask.
     try:
         with open("/proc/self/status", "rb") as source:
@@ -417,7 +418,7 @@ class RayAdminExecutor:
     """
 
     def __init__(self, out_queue, ray_module=None, gateway_dispatcher=None,
-                 worker_ref=None, state: RayAdminState | None = None,
+                 worker_ref=None, state: Optional[RayAdminState] = None,
                  on_reply_failure=None) -> None:
         if on_reply_failure is not None and not callable(on_reply_failure):
             raise TypeError('on_reply_failure must be callable')
@@ -1249,8 +1250,8 @@ class _GatewayResources:
             self._lock.release()
 
 
-def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
-          parrot_addr: str | None = None, *, shutdown_timeout=10.0, trace_config=None,
+def serve(port: int, dispatcher=None, ray_kwargs: Optional[dict] = None,
+          parrot_addr: Optional[str] = None, *, shutdown_timeout=10.0, trace_config=None,
           owned_workers=False, reload_credentials_on_hup=False, wire_protection=None) -> None:
     """启动网关（阻塞）。
 
@@ -1881,7 +1882,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                 batches.flush()
 
 
-def main(argv: list[str], *, ray_kwargs: dict | None = None, owned_workers=False) -> None:
+def main(argv: list[str], *, ray_kwargs: Optional[dict] = None, owned_workers=False) -> None:
     from .gateway_cli import parse_gateway_arguments
     port, parrot_addr, trace_config = parse_gateway_arguments(argv)
     d = ParrotDispatcher()
