@@ -482,6 +482,43 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('    erlang_cpp_delivery::sender_to_callback', result.stdout)
 
+    def test_gateway_targets_require_the_missing_parent_case(self):
+        self.prepare_cargo_fixture()
+        # The unrelated case prints the missing name. Only the parent libtest
+        # success list can establish which cases actually ran.
+        suites = [
+            ('parrot-node', 'jvm_gateway_admin', 'test-jvm-gateway',
+             'jvm_gateway_admin_v2_full_chain', 'mtls::full_frames::full_frames_reach_deployed_component'),
+            ('parrot-remote', 'jvm_causal_context', 'test-jvm-causal',
+             'rust_sender_observes_actual_jvm_handler_children_and_retirement',
+             'receiver_exit::independent_receiver_exit_reconciles_commits_replies_and_export'),
+            ('parrot-remote', 'erlang_gateway_mtls', 'test-erl-mtls',
+             'credential_purpose_matches_the_enabled_directions', 'completion::rust_waits_for_deployed_erlang_handler'),
+        ]
+        (self.directory / 'Cargo.toml').write_text('[workspace]\nmembers=["parrot-node","parrot-remote"]\nresolver="2"\n')
+        for package in ('parrot-node', 'parrot-remote'):
+            root = self.directory / package
+            (root / 'tests').mkdir(parents=True)
+            (root / 'Cargo.toml').write_text(f'[package]\nname="{package}"\nversion="0.1.0"\nedition="2021"\n')
+        for package, suite, _, regular, missing in suites:
+            (self.directory / package / 'tests' / (suite + '.rs')).write_text(
+                f'#[test] fn {regular}() {{}}\n'
+                f'#[test] #[ignore] fn unrelated() {{ println!("successes:\\n    {missing}"); }}\n'
+            )
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        classpath = self.directory / 'interop/jvm/target/cp.txt'
+        classpath.parent.mkdir()
+        classpath.touch()
+        for _, _, target, regular, missing in suites:
+            with self.subTest(target=target):
+                result, _ = self.run_make(target)
+                self.failed(result)
+                self.assertIn('test result: ok. 2 passed', result.stdout)
+                error = next(line for line in result.stderr.splitlines() if 'Missing required libtest cases:' in line)
+                self.assertIn(missing, error)
+                self.assertNotIn(regular, error)
+
     def test_interop_delivery_requires_actual_parent_results(self):
         tests = self.prepare_cargo_fixture('run_durable_interop.sh')
         sender = tests / 'test_lite_interop.rs'

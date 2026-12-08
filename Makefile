@@ -108,6 +108,9 @@ help: ## 显示本帮助
 
 # libtest exits successfully when a filter selects zero tests.
 run_lite_case = $(CARGO) test --locked -p parrot --test test_lite_interop $(1) -- --exact --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py $(1)
+# Run the whole integration binary, then check its required parent test results.
+run_gateway_suite = $(CARGO) test --locked $(CARGO_REL) -p $(1) --test $(2) -- --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py
+
 
 # ══════════════════════════════════════════════════════════════════════════
 # 编译
@@ -231,7 +234,17 @@ build-erl-otel: build-erl ## Optional batch receipts for hosts with the OpenTele
 	cd $(ERL_DIR) && erlc -Werror otel/*.erl
 
 test-erl-mtls: ## Real OTP gateway, Rust TLS peers, actor and admin authorization
-	$(CARGO) test --locked -p parrot-remote --test erlang_gateway_mtls -- --ignored --nocapture
+	$(call run_gateway_suite,parrot-remote,erlang_gateway_mtls) \
+	  completion::rust_waits_for_deployed_erlang_handler \
+	  credential_purpose_matches_the_enabled_directions \
+	  full_frames_reach_deployed_beam_component \
+	  invalid_or_missing_revocation_data_rejects_startup \
+	  listener_authenticates_and_applies_separate_permissions \
+	  live_reload_preserves_state_and_retires_incomplete_handshakes \
+	  mismatched_key_rejects_startup_before_readiness \
+	  registration_and_hinted_link_authenticate_their_own_peer \
+	  revocation_applies_to_listener_registration_and_direct_link \
+	  rsa_and_ed25519_gateway_keys_serve_real_requests
 
 test-erl-causal: ## Actual SDK, TCP, serial worker and isolated BEAM tracing contracts
 	python3 -B $(ERL_DIR)/run_causal.py
@@ -275,7 +288,17 @@ test-jvm-ts-delivery: build-jvm build-ts ## JVM delivery through a Rust relay to
 	$(call run_lite_case,jvm_to_typescript_callback)
 
 test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖缺失即失败）
-	$(CARGO) test --locked -p parrot-node --test jvm_gateway_admin -- --include-ignored --nocapture
+	$(call run_gateway_suite,parrot-node,jvm_gateway_admin) \
+	  failed_gateway_startup_is_bounded_and_reaped \
+	  jvm_gateway_admin_v2_full_chain \
+	  mtls::authenticated_listener_enforces_actor_admin_and_role \
+	  mtls::authenticated_registration_checks_server_before_wire_and_authorizes_requests \
+	  mtls::completion::rust_delivery_waits_for_deployed_jvm_ledger \
+	  mtls::full_frames::full_frames_reach_deployed_component \
+	  mtls::live_rotation_retires_old_links_and_preserves_last_good_credentials \
+	  mtls::registration_redials_only_a_current_upstream_after_reload \
+	  mtls::required_crls_are_checked_before_publishing_a_listener \
+	  ready_gateway_retains_process_until_explicit_cleanup
 
 .PHONY: test-jvm-delivery
 .PHONY: test-jvm-durable
@@ -290,7 +313,10 @@ test-jvm-delivery: build-jvm ## JVM outbound mTLS completion, cancellation and t
 .PHONY: test-jvm-causal
 test-jvm-causal: build-jvm ## Production Rust sender, JVM handler spans, panic recovery and process retirement
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/classes):$$(cat $(JVM_DIR)/target/cp.txt)" \
-	$(CARGO) test --locked -p parrot-remote --test jvm_causal_context -- --ignored --nocapture
+	$(call run_gateway_suite,parrot-remote,jvm_causal_context) \
+	  receiver_exit::graceful::standalone_sigterm_unbinds_before_commit_and_waits_for_component_export \
+	  receiver_exit::independent_receiver_exit_reconciles_commits_replies_and_export \
+	  rust_sender_observes_actual_jvm_handler_children_and_retirement
 
 build-python: ## Python 语法预热（compileall；依赖见 pyproject.toml）
 	cd $(PY_DIR) && python3 -m compileall -q parrot_protocol tests
