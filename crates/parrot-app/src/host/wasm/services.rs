@@ -170,19 +170,19 @@ impl GuestServices for Services {
     ) -> ServiceFuture<'_, Box<dyn GuestSubscription>> {
         Box::pin(async move {
             let key = self.authorize(key, WasmServiceOperation::Subscribe)?;
-            let stream = tokio::time::timeout(
-                Duration::from_millis(timeout_ms.into()),
-                self.gateway.subscribe(key),
-            )
-            .await
-            .map_err(|_| ServiceError::Timeout)?
-            .map_err(|_| ServiceError::Failed)?;
+            let stream = tokio::select! {
+                biased;
+                () = self.scope.closed() => return Err(ServiceError::Closed),
+                result = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms.into()), self.gateway.subscribe(key),
+                ) => result.map_err(|_| ServiceError::Timeout)?,
+            };
             // A delayed subscribe must not publish resources to a closed actor.
             self.scope
                 .with_live(|| ())
                 .map_err(|_| ServiceError::Closed)?;
             Ok(Box::new(ServiceStream {
-                stream,
+                stream: stream.map_err(|_| ServiceError::Failed)?,
                 scope: self.scope.clone(),
             }) as Box<dyn GuestSubscription>)
         })
@@ -197,16 +197,27 @@ struct ServiceStream {
 impl GuestSubscription for ServiceStream {
     fn next(&mut self, timeout_ms: u32) -> ServiceFuture<'_, Option<ServiceEvent>> {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_millis(timeout_ms.into()), async {
-                tokio::select! {
-                    biased;
-                    () = self.scope.closed() => Err(ServiceError::Closed),
-                    event = self.stream.recv() => Ok(event.map(|event| match event {
-                        ReceptionistEvent::Registered { remote_path, .. } => ServiceEvent { registered: true, path: remote_path },
-                        ReceptionistEvent::Unregistered { remote_path, .. } => ServiceEvent { registered: false, path: remote_path },
-                    })),
-                }
-            }).await.map_err(|_| ServiceError::Timeout)?
+            let event = tokio::select! {
+                biased;
+                () = self.scope.closed() => return Err(ServiceError::Closed),
+                result = tokio::time::timeout(Duration::from_millis(timeout_ms.into()), self.stream.recv()) =>
+                    result.map_err(|_| ServiceError::Timeout)?,
+            };
+            // Dequeue can wake a waiting producer that closes this generation.
+            // Commit delivery while the scope is live, including an EOF result.
+            self.scope
+                .with_live(|| ())
+                .map_err(|_| ServiceError::Closed)?;
+            Ok(event.map(|event| match event {
+                ReceptionistEvent::Registered { remote_path, .. } => ServiceEvent {
+                    registered: true,
+                    path: remote_path,
+                },
+                ReceptionistEvent::Unregistered { remote_path, .. } => ServiceEvent {
+                    registered: false,
+                    path: remote_path,
+                },
+            }))
         })
     }
 }

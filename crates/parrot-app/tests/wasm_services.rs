@@ -19,6 +19,9 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 const KEY: &str = "edge/guest-service";
 
+#[path = "wasm_services/generation.rs"]
+mod generation;
+
 #[cfg(unix)]
 #[path = "support/native_path.rs"]
 mod native_path;
