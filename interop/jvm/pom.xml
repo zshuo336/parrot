@@ -21,6 +21,7 @@
         <maven.compiler.source>21</maven.compiler.source>
         <maven.compiler.target>21</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.build.outputTimestamp>2000-01-01T00:00:00Z</project.build.outputTimestamp>
         <scala.major>2.13</scala.major>
         <scala.version>${scala.major}.16</scala.version>
         <akka.version>2.6.20</akka.version>
@@ -92,12 +93,46 @@
         <resources>
             <resource><directory>src/main/resources</directory></resource>
             <resource>
+                <directory>${project.build.directory}/source-release</directory>
+                <includes><include>${project.build.finalName}-sources.jar</include></includes>
+                <targetPath>META-INF/parrot/source</targetPath>
+            </resource>
+            <resource>
                 <directory>${project.basedir}/../..</directory>
                 <includes><include>LICENSE</include></includes>
                 <targetPath>META-INF</targetPath>
             </resource>
         </resources>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.5.0</version>
+                <configuration><forceCreation>true</forceCreation></configuration>
+                <executions>
+                    <execution>
+                        <id>gateway-source-distribution</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>jar</goal></goals>
+                        <configuration>
+                            <classifier>sources</classifier>
+                            <classesDirectory>${project.basedir}/../..</classesDirectory>
+                            <outputDirectory>${project.build.directory}/source-release</outputDirectory>
+                            <includes>
+                                <include>LICENSE</include>
+                                <include>interop/jvm/pom.xml</include>
+                                <include>interop/jvm/settings-central.xml</include>
+                                <include>interop/jvm/src/main/java/**/*.java</include>
+                                <include>interop/jvm/src/main/scala/**/*.scala</include>
+                                <include>interop/jvm/src/main/resources/**</include>
+                                <include>interop/jvm/src/test/scala/**/*.scala</include>
+                                <include>docs/vectors/*.tsv</include>
+                                <include>docs/vectors/*.json</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>net.alchim31.maven</groupId>
                 <artifactId>scala-maven-plugin</artifactId>

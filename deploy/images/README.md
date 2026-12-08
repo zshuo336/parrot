@@ -382,3 +382,9 @@ both offered licenses and the libffi notice. The release verifier checks the
 index and its member digests against the packaged BOM. The BOM also records
 Maven source archive URLs and SHA-256 digests, including JCTools code
 relocated into netty-common.
+
+The JVM gateway also carries its own rebuildable Maven project. In a running
+container, copy `/gw/parrot-protocol-jvm-0.1.0.jar` with `docker cp`. The SSH
+distribution installs the same file under `gw/` and the host bundle installs
+it under `runtime/interop/jvm/target/`. Extract `META-INF/parrot/SOURCE.md`
+from the JAR for the JDK 21 build and test commands.

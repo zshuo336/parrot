@@ -41,7 +41,10 @@ def bundle(repository, destination):
     if not (package/'__init__.py').is_file():
         raise ValueError('missing Python protocol package')
     for source in sorted(package.rglob('*.py')):
-        add(source, 'gw_py/parrot_protocol/'+source.relative_to(package).as_posix())
+        relative = source.relative_to(package)
+        if any(part.startswith('._') for part in relative.parts):
+            continue
+        add(source, 'gw_py/parrot_protocol/'+relative.as_posix())
     classpath = (repository/'interop/jvm/target/runtime-cp.txt').read_text().strip().split(os.pathsep)
     if not classpath or any(not p for p in classpath):
         raise ValueError('empty JVM dependency classpath')

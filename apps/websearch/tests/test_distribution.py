@@ -63,6 +63,8 @@ class DistributionContracts(unittest.TestCase):
         return path,sha,count
 
     def test_bundle_is_portable_and_preserves_dependency_order_and_collisions(self):
+        sidecar = self.repo/'interop/python/parrot_protocol/nested/._helper.py'
+        sidecar.write_bytes(bytes.fromhex('0005160700020000'))
         archive,sha,count=self.packed()
         shutil.rmtree(self.repo/'cache')
         with archive.open('rb') as stream: result=INSTALL.receive(self.root/'installed',sha,stream)
@@ -70,6 +72,7 @@ class DistributionContracts(unittest.TestCase):
         self.assertEqual([(release/'gw'/entry).read_text() for entry in entries],['first','second'])
         self.assertEqual(result['files'],count)
         self.assertTrue((release/'gw_py/parrot_protocol/nested/helper.py').is_file())
+        self.assertFalse((release/'gw_py/parrot_protocol/nested/._helper.py').exists())
         self.assertFalse((release/'gw_py/parrot_protocol/__pycache__').exists())
         self.assertFalse((release/'erlang/frontier.beam').exists())
         self.assertTrue(os.access(release/'start-remote.sh',os.X_OK))

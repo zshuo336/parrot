@@ -2,6 +2,7 @@
 """Check distributed library bytes against the BOM embedded in the gateway."""
 from collections import Counter
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -12,6 +13,28 @@ import zipfile
 BOM = 'META-INF/parrot/runtime.cdx.json'
 NOTICES = 'META-INF/parrot/notices'
 NOTICE_INDEX = NOTICES + '/index.json'
+SOURCE_PREFIX = 'META-INF/parrot/source/'
+
+
+def gateway_sources(jar):
+    archives = [name for name in jar.namelist()
+                if name.startswith(SOURCE_PREFIX) and name.endswith('-sources.jar')]
+    if len(archives) != 1:
+        raise ValueError('expected one embedded JVM gateway source archive')
+    return jar.read(archives[0])
+
+
+def verify_source(jar):
+    with zipfile.ZipFile(io.BytesIO(gateway_sources(jar))) as sources:
+        if sources.testzip() is not None:
+            raise ValueError('damaged gateway source archive')
+        for name in ('interop/jvm/pom.xml', 'interop/jvm/settings-central.xml',
+                     'interop/jvm/src/main/scala/parrot/protocol/jvm/ParrotGatewayMain.scala',
+                     'interop/jvm/src/main/java/parrot/protocol/jvm/InboxNative.java'):
+            if not sources.read(name):
+                raise ValueError('empty gateway source input: ' + name)
+        if sources.read('LICENSE') != jar.read('META-INF/LICENSE'):
+            raise ValueError('gateway source and binary licenses differ')
 
 
 def component_ids(components):
@@ -46,6 +69,7 @@ def verify(gateway, entries):
         with zipfile.ZipFile(gateway) as jar:
             bom = json.loads(jar.read(BOM))
             verify_notices(jar, bom)
+            verify_source(jar)
             components = bom['components']
         expected = Counter((c['evidence']['occurrences'][0]['location'],
                             next(h['content'] for h in c['hashes'] if h['alg'] == 'SHA-256'))

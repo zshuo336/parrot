@@ -139,6 +139,18 @@ class JvmImageArtifacts(unittest.TestCase):
         self.assertNotEqual(self.run_packer().returncode, 0)
         self.assertFalse(self.output.exists())
 
+    def test_gateway_without_its_sources_cannot_replace_a_release(self):
+        library = self.jar("cache/runtime.jar")
+        self.classpath([library])
+        self.success()
+        previous = self.output.read_bytes()
+        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", [library],
+                      include_source=False)
+        result = self.run_packer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected one embedded JVM gateway source archive", result.stderr)
+        self.assertEqual(self.output.read_bytes(), previous)
+
     def test_empty_classpath_element_is_rejected(self):
         jar = self.jar("repository/a.jar")
         self.cp.write_text(str(jar) + os.pathsep)
