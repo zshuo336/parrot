@@ -41,3 +41,23 @@ which failure reaches the caller, how often each callback runs, whether the rece
 observes closure and whether the allocator frees the original message block.
 Production integration, coverage and performance remain separate acceptance work
 under K11/K21/K22/K26.
+
+The `envelope_operations` target uses libFuzzer and AddressSanitizer to exercise
+two public envelopes together. The first byte selects ask or tell for each
+request. Up to 64 further bytes select a request and an operation. The model
+checks disposal of each payload and reply after every step, one-time transfer
+of each sender, and the identity of each delivered or rejected reply. The
+regular Cargo and Miri suites replay fixed traces with the same model.
+
+From the repository root, run a bounded campaign with
+
+```sh
+cargo install --locked cargo-fuzz --version 0.13.1
+cargo fetch --locked --manifest-path poc/envelope-safety/Cargo.toml
+cargo +nightly fuzz run --dev --fuzz-dir poc/envelope-safety --features fuzzing envelope_operations -- -max_len=65 -runs=15000
+```
+
+For exact replay, pass the saved input file immediately after
+`envelope_operations` and before `--`. The standalone allocation test also
+records where a large message's destructor runs and checks that its entire
+body stays inside the original allocation when the envelope is discarded.

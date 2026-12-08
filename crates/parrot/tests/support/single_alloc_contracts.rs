@@ -65,6 +65,41 @@ fn check_block(envelope: &SingleAllocEnvelope) {
 fn was_freed() -> bool {
     FREED.with(Cell::get)
 }
+
+#[test]
+fn discarding_envelope_drops_large_payload_inside_its_allocation() {
+    struct LargeMessage {
+        drop_address: Arc<AtomicUsize>,
+        _body: [u8; 8192],
+    }
+    impl Drop for LargeMessage {
+        fn drop(&mut self) {
+            self.drop_address
+                .store(std::ptr::from_ref(self).addr(), Ordering::SeqCst);
+        }
+    }
+    let address = Arc::new(AtomicUsize::new(0));
+    let (envelope, mut reply) = allocate(|| {
+        SingleAllocEnvelope::new_ask(LargeMessage {
+            drop_address: address.clone(),
+            _body: [0; 8192],
+        })
+    });
+    check_block(&envelope);
+    let (start, size) = LARGEST.with(Cell::get);
+    drop(envelope);
+    let address = address.load(Ordering::SeqCst);
+    assert!(
+        (start..=start + size - size_of::<LargeMessage>()).contains(&address),
+        "destructor moved the payload out of its envelope allocation"
+    );
+    assert!(was_freed());
+    assert!(matches!(
+        reply.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+}
+
 struct Payload {
     drops: Arc<AtomicUsize>,
     panic: bool,

@@ -395,6 +395,22 @@ jobs:
           cargo miri test --locked --manifest-path poc/Mx-poc/core-lab/Cargo.toml -p erased-alloc
           ./scripts/miri.sh
 
+  envelope-fuzz:
+    name: Single-allocation envelope ownership
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install --locked cargo-fuzz --version 0.13.1
+      - run: cargo fetch --locked --manifest-path poc/envelope-safety/Cargo.toml
+      - name: Exercise interleaved envelope operations under AddressSanitizer
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo fuzz run --dev --fuzz-dir poc/envelope-safety --features fuzzing envelope_operations -- -max_len=65 -runs=15000
+
   rust-dependency-security:
     name: Locked Rust dependency security
     runs-on: ubuntu-24.04

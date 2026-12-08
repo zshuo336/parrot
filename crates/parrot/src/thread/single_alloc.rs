@@ -132,21 +132,16 @@ impl SingleAllocEnvelope {
             let raw = alloc(layout);
             let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
 
-            // 写 header（drop_fn 特化到 M）
-            unsafe fn make_drop<M2>() -> unsafe fn(*mut u8) {
-                unsafe fn dropper<M3>(p: *mut u8) {
-                    unsafe {
-                        let m = std::ptr::read(p as *const M3);
-                        drop(m);
-                    }
-                }
-                dropper::<M2>
+            unsafe fn drop_payload<M>(p: *mut u8) {
+                // The header pairs this function with one initialized, aligned M.
+                // Discard it in place so teardown needs no payload-sized stack slot.
+                unsafe { std::ptr::drop_in_place(p.cast::<M>()) };
             }
             std::ptr::write(
                 ptr.as_ptr() as *mut Header,
                 Header {
                     type_id,
-                    drop_fn: make_drop::<M>(),
+                    drop_fn: drop_payload::<M>,
                     payload_off,
                     layout,
                     reply,
