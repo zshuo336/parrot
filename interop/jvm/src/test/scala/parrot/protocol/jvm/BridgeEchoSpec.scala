@@ -21,10 +21,12 @@ class BridgeEchoSpec extends AnyFunSuite {
   test("component child resolution preserves order and cannot escape the owned root") {
     val system = ActorSystem(Behaviors.empty[Any], "bridge-children-test")
     val name = "owned-child-test"
+    val childReady = scala.concurrent.Promise[Unit]()
     try {
       val wrapper = system.systemActorOf(Behaviors.setup[Any] { outer =>
         outer.spawn(Behaviors.setup[Any] { impl =>
           impl.spawn(Behaviors.setup[Any] { _ =>
+            childReady.success(())
             var values = Vector.empty[Byte]
             Behaviors.receiveMessage[Any] {
               case BridgeTell(_, payload) => values ++= payload.toVector; Behaviors.same
@@ -36,7 +38,8 @@ class BridgeEchoSpec extends AnyFunSuite {
         }, "impl")
         Behaviors.empty[Any]
       }, name)
-      AdminV2Executor.ComponentRoutes(system).put(name, wrapper)
+      Await.result(childReady.future, 5.seconds)
+      assert(AdminV2Executor.ComponentRoutes(system).put(name, wrapper))
       val bridge = system.systemActorOf(BridgeActor(
         AdminV2Executor.ComponentRoutes(system).get,
         path => AdminV2Executor.ComponentRoutes(system).resolveChild(path)(system.executionContext)

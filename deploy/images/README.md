@@ -17,7 +17,7 @@ Ray 容器必须使用 Docker 的 `--init`，Compose 使用 `init: true`（仓�
 1. **镜像 = 运行时 + 框架协议层**；**app 制品 = volume 挂载**（beam/jar/py）。
    挂载的业务组件更新无需重建网关镜像；Rust 应用二进制和框架协议升级需要重建对应镜像。
 2. JVM 镜像构建前先跑 `deploy/images/prep-jvm-libs.sh`（把 `~/.m2` 依赖
-   汇成 `gw-jvm-libs.tar` 供 COPY——cp.txt 绝对路径不可 COPY）。
+   按 Maven 运行时范围汇成 `gw-jvm-libs.tar`）。
 3. app deploy uri（admin-v2 `file://`）指**容器内路径**（挂载点），即上表列。
 
 ## app 侧使用样例（websearch）
@@ -35,9 +35,10 @@ services:
 
 ## Build inputs and dependency preparation
 
-`make build-jvm` prepares the gateway JAR and `interop/jvm/target/cp.txt`.
+`make build-jvm` prepares the gateway JAR, the development/test classpath in
+`interop/jvm/target/cp.txt` and the release classpath in `interop/jvm/target/runtime-cp.txt`.
 Then run `bash deploy/images/prep-jvm-libs.sh` with Python 3.9+ before building
-the JVM image. Every classpath entry is included even without a trailing newline.
+the JVM image. Every runtime classpath entry is included even without a trailing newline.
 Each invocation reads and validates current JAR bytes; it never trusts timestamps
 or an existing archive as a cache hit. Missing/corrupt JARs, empty entries and
 conflicting basenames fail without replacing the previous archive. Identical
@@ -45,6 +46,15 @@ repeated paths are deduplicated; symlinks keep their classpath basename. Publica
 uses a unique temporary file and atomic replacement, with deterministic gzip/tar
 metadata and a final input-content check. A failed preparation must stop deployment;
 the retained previous archive is not evidence that the new build succeeded.
+
+The gateway JAR carries its Maven runtime inventory in
+`META-INF/parrot/runtime.cdx.json` (CycloneDX 1.5). The image packer, the
+Docker build and the Websearch SSH and host releases verify the dependency
+filenames and SHA-256 digests against that inventory. The Python 3.11 build
+stage checks the files extracted from the supplied archive. The final image
+uses Temurin 21. To upgrade a runtime dependency, resolve the new Maven runtime
+classpath, check each changed artifact against Maven Central and update its
+coordinate, declared license and digest in the embedded inventory.
 
 The `gw-jvm.Dockerfile.dockerignore` and `gw-app.Dockerfile.dockerignore` files
 replace the root ignore rules for these prebuilt images. The JVM context admits

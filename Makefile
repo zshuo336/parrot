@@ -173,6 +173,7 @@ test-erl-cpp-delivery: build-cpp-mtls ## Erlang completion sender through Rust t
 build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml package -DskipTests
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -Dmdep.outputFile=target/cp.txt
+	cd $(JVM_DIR) && mvn -q -s settings-central.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.regenerateFile=true -Dmdep.outputFile=target/runtime-cp.txt
 
 .PHONY: test-app-host test-app-startup-shutdown test-app-polyglot build-crawler-components build-erl test-crawler-app check-crawler-launcher
 .PHONY: test-container

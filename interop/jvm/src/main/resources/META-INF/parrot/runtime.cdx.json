@@ -1,0 +1,615 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "library",
+      "group": "parrot.protocol",
+      "name": "parrot-protocol-jvm",
+      "version": "0.1.0",
+      "description": "Maven runtime classpath distributed with the standalone JVM gateway",
+      "licenses": [
+        {
+          "license": {
+            "id": "AGPL-3.0-only"
+          }
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "group": "net.java.dev.jna",
+      "name": "jna",
+      "version": "5.13.0",
+      "purl": "pkg:maven/net.java.dev.jna/jna@5.13.0",
+      "licenses": [
+        {
+          "expression": "LGPL-2.1-or-later OR Apache-2.0"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "66d4f819a062a51a1d5627bffc23fac55d1677f0e0a1feba144aabdd670a64bb"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "jna-5.13.0.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "org.scala-lang",
+      "name": "scala-library",
+      "version": "2.13.16",
+      "purl": "pkg:maven/org.scala-lang/scala-library@2.13.16",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1ebb2b6f9e4eb4022497c19b1e1e825019c08514f962aaac197145f88ed730f1"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "scala-library-2.13.16.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.typesafe.akka",
+      "name": "akka-actor-typed_2.13",
+      "version": "2.6.20",
+      "purl": "pkg:maven/com.typesafe.akka/akka-actor-typed_2.13@2.6.20",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b1587c577a8f244aff37bc1418443e01ffbf4291536483de6ecd0054aa460679"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "akka-actor-typed_2.13-2.6.20.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.typesafe.akka",
+      "name": "akka-actor_2.13",
+      "version": "2.6.20",
+      "purl": "pkg:maven/com.typesafe.akka/akka-actor_2.13@2.6.20",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9a8273601fbeb2fd822bcd1df06e0ddb9d76e6e884b0f96a00567f6a2e5d5c0f"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "akka-actor_2.13-2.6.20.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.typesafe",
+      "name": "config",
+      "version": "1.4.2",
+      "purl": "pkg:maven/com.typesafe/config@1.4.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0076c249b4387d8369146528fd5dacb3efba098dc02ecf9ac81debdfc2e12fd5"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "config-1.4.2.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "org.scala-lang.modules",
+      "name": "scala-java8-compat_2.13",
+      "version": "1.0.0",
+      "purl": "pkg:maven/org.scala-lang.modules/scala-java8-compat_2.13@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "879b3e718453c8b934ff5e8225107a24701bde392f96daf6135f94f9e161dbc5"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "scala-java8-compat_2.13-1.0.0.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.typesafe.akka",
+      "name": "akka-slf4j_2.13",
+      "version": "2.6.20",
+      "purl": "pkg:maven/com.typesafe.akka/akka-slf4j_2.13@2.6.20",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d350f8f780f9ae4e9bcadc10ac6c7baef8337370bde8c7d444a52d7b81591561"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "akka-slf4j_2.13-2.6.20.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "org.slf4j",
+      "name": "slf4j-api",
+      "version": "1.7.36",
+      "purl": "pkg:maven/org.slf4j/slf4j-api@1.7.36",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d3ef575e3e4979678dc01bf1dcce51021493b4d11fb7f1be8ad982877c16a1c0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "slf4j-api-1.7.36.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.google.protobuf",
+      "name": "protobuf-java",
+      "version": "3.25.5",
+      "purl": "pkg:maven/com.google.protobuf/protobuf-java@3.25.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8540247fad9e06baefa8fb45eb313802d019f485f14300e0f9d6b556ed88e753"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protobuf-java-3.25.5.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-handler",
+      "version": "4.1.115.Final",
+      "purl": "pkg:maven/io.netty/netty-handler@4.1.115.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5972028cc863b74927ce0d11fb8d58f65da2560bef5602fe8ce8903bd306ca07"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "netty-handler-4.1.115.Final.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-common",
+      "version": "4.1.115.Final",
+      "purl": "pkg:maven/io.netty/netty-common@4.1.115.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "39f1b5a2aaa4eab5d036dfd0486e35a4276df412e092d36b2d88b494705a134d"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "netty-common-4.1.115.Final.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-resolver",
+      "version": "4.1.115.Final",
+      "purl": "pkg:maven/io.netty/netty-resolver@4.1.115.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7b3455d14f59828765a00573bc3967dc59379e874bd62a67eb1926d6512109d1"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "netty-resolver-4.1.115.Final.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-buffer",
+      "version": "4.1.115.Final",
+      "purl": "pkg:maven/io.netty/netty-buffer@4.1.115.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4a7b331d3770c566ab70eb02a0d1feed63b95cf6e4d68c8fe778c4c9de2d116d"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "netty-buffer-4.1.115.Final.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-transport",
+      "version": "4.1.115.Final",
+      "purl": "pkg:maven/io.netty/netty-transport@4.1.115.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c3d71faaa736ffd2c9260ab0b498024b814c39c7d764bea8113fa98de6e2bdd2"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "netty-transport-4.1.115.Final.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-transport-native-unix-common",
+      "version": "4.1.115.Final",
+      "purl": "pkg:maven/io.netty/netty-transport-native-unix-common@4.1.115.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4b03e716272657c296b0204b57c140b2b2ca96b1a746c92da41f595892ec6d88"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "netty-transport-native-unix-common-4.1.115.Final.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.netty",
+      "name": "netty-codec",
+      "version": "4.1.115.Final",
+      "purl": "pkg:maven/io.netty/netty-codec@4.1.115.Final",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "cd189afb70ec6eacfcdfdd3a5f472b4e705a5c91d5bd3ef0386421f2ae15ec77"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "netty-codec-4.1.115.Final.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.opentelemetry",
+      "name": "opentelemetry-api",
+      "version": "1.67.0",
+      "purl": "pkg:maven/io.opentelemetry/opentelemetry-api@1.67.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "538d1dff2f9a37aecbc0ef98fd17273a3affb058e734e6763a3a07a38a5fdc59"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "opentelemetry-api-1.67.0.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.opentelemetry",
+      "name": "opentelemetry-context",
+      "version": "1.67.0",
+      "purl": "pkg:maven/io.opentelemetry/opentelemetry-context@1.67.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "40fb813fb5e27ec2691daa29c81b572b5b1541ef9b41e62490c3ee3e6407c55e"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "opentelemetry-context-1.67.0.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "io.opentelemetry",
+      "name": "opentelemetry-common",
+      "version": "1.67.0",
+      "purl": "pkg:maven/io.opentelemetry/opentelemetry-common@1.67.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "da97bdb395418e16ecdcbe7ad3497f45b9e767ceda4ae7e86133e7a757ac377f"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "opentelemetry-common-1.67.0.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.fasterxml.jackson.core",
+      "name": "jackson-databind",
+      "version": "2.22.4",
+      "purl": "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.22.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d4cbf8947087f305869826801913abdc50735a1fab2074a1993e7bc67ca974a3"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "jackson-databind-2.22.4.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.fasterxml.jackson.core",
+      "name": "jackson-annotations",
+      "version": "2.22",
+      "purl": "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.22",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "21ddb598807d3a51a876704eb979d9296e1c6a6f47ab1826ff88c6d6a127a2d0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "jackson-annotations-2.22.jar"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "group": "com.fasterxml.jackson.core",
+      "name": "jackson-core",
+      "version": "2.22.4",
+      "purl": "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.22.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2d30c375cddea9657a1e1ef97547a2694b663b355facb4de53a097782b312d1a"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "jackson-core-2.22.4.jar"
+          }
+        ]
+      }
+    }
+  ]
+}

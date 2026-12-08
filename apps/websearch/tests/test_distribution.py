@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
 DEPLOY = ROOT/'apps/websearch/deploy'
@@ -35,11 +36,19 @@ def checkout(root):
     put('apps/websearch/build.sh', '#!/bin/sh\nexit "${WS_TEST_BUILD_EXIT:-0}"\n', True)
     for name in ['jvm/target/websearch-jvm-1.0.0.jar','erlang/frontier.erl','python/tokenizer.py']:
         put('apps/websearch/'+name)
-    put('interop/jvm/target/parrot-protocol-jvm-0.1.0.jar')
+    gateway = put('interop/jvm/target/parrot-protocol-jvm-0.1.0.jar')
+    shutil.copyfile(ROOT/'interop/jvm/runtime_dependencies.py', root/'interop/jvm/runtime_dependencies.py')
     # Same basename must not collapse distinct dependencies, including last line
     # without a newline (Maven commonly produces this format).
     a=put('cache/a/same.jar','first');b=put('cache/b/same.jar','second')
-    put('interop/jvm/target/cp.txt',str(a)+':'+str(b))
+    components = [{'evidence': {'occurrences': [{'location': p.name}]},
+                   'hashes': [{'alg': 'SHA-256', 'content': hashlib.sha256(p.read_bytes()).hexdigest()}]}
+                  for p in (a, b)]
+    with zipfile.ZipFile(gateway, 'w') as jar:
+        jar.writestr('META-INF/parrot/runtime.cdx.json', json.dumps({'components': components}))
+    put('interop/jvm/target/runtime-cp.txt',str(a)+':'+str(b))
+    test_only = put('cache/test-only.jar')
+    put('interop/jvm/target/cp.txt',str(test_only))
     for name in ['parrot_gw','parrot_trace','parrot_component_runtime','parrot_tls_crl', 'parrot_tls_runtime','parrot_beam_snapshot','parrot_beam_guest','parrot_beam_host']:
         put('interop/erlang/'+name+'.erl')
     put('interop/python/parrot_protocol/__init__.py')
@@ -72,6 +81,13 @@ class DistributionContracts(unittest.TestCase):
         (self.repo/'cache/b/same.jar').unlink()
         with self.assertRaisesRegex(ValueError,'release input'):self.packed()
         self.assertFalse((self.root/'bundle.tar.gz').exists())
+
+    def test_changed_library_rejected_with_previous_bundle_intact(self):
+        archive, digest, _ = self.packed()
+        (self.repo/'cache/b/same.jar').write_bytes(b'changed test fixture')
+        with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+            DIST.bundle(self.repo, archive)
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest)
 
     def test_integrity_failure_preserves_destination_and_releases_own_lock(self):
         archive,sha,_=self.packed();target=self.root/'release'

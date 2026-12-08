@@ -20,6 +20,7 @@ import platform
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -29,6 +30,9 @@ import uuid
 from image_license import verify_image_license
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'interop/jvm'))
+from runtime_dependencies import verify as verify_runtime_dependencies
+
 ROLES = ('app', 'erl', 'ray', 'jvm')
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 spec = importlib.util.spec_from_file_location('websearch_compose_config', ROOT/'apps/websearch/deploy/compose_config.py')
@@ -200,6 +204,19 @@ class Acceptance:
             require(actual == expected, 'Erlang image source mismatch: '+filename)
         actual = self.docker('exec', containers['jvm'], 'sha256sum', '/gw/parrot-protocol-jvm-0.1.0.jar').stdout.split()[0]
         require(actual == self.report['artifact_sha256']['interop/jvm/target/parrot-protocol-jvm-0.1.0.jar'], 'JVM image gateway artifact mismatch')
+
+        self.verify_jvm_libraries(containers['jvm'])
+
+    def verify_jvm_libraries(self, container):
+        command = ('test -z "$(find . -mindepth 1 ! -type f -print -quit)" && '
+                   'find . -type f -exec sha256sum -z -- {} +')
+        result = self.docker('exec', '-w', '/gw/libs', container, 'sh', '-ec', command)
+        entries = []
+        for record in result.stdout.split('\0'):
+            if record:
+                checksum, name = record.split('  ./', 1)
+                entries.append((name, checksum))
+        verify_runtime_dependencies(ROOT/'interop/jvm/target/parrot-protocol-jvm-0.1.0.jar', entries)
 
     def stopped_states(self, project, roles):
         states = {}

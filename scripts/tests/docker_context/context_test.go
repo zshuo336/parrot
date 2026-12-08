@@ -38,7 +38,7 @@ func matcher(t *testing.T, dockerfile string) *patternmatcher.PatternMatcher {
 
 func TestJvmRuntimeArtifactsReachBuildContext(t *testing.T) {
 	m := matcher(t, "deploy/images/gw-jvm.Dockerfile")
-	for _, path := range []string{"interop/jvm/target/parrot-protocol-jvm-0.1.0.jar", "gw-jvm-libs.tar"} {
+	for _, path := range []string{"interop/jvm/target/parrot-protocol-jvm-0.1.0.jar", "interop/jvm/runtime_dependencies.py", "gw-jvm-libs.tar"} {
 		t.Run(path, func(t *testing.T) {
 			excluded, err := m.MatchesOrParentMatches(path)
 			if err != nil || excluded {
