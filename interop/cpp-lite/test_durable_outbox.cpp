@@ -28,6 +28,14 @@ int main(int argc, char **argv) {
   require(open("ledger", &box) == 0 && box, "open");
   const uint8_t seven = 7, three = 3;
   uint64_t seq = 0, accepted = 0, acked = 0;
+  auto submit_first = [&](uint8_t trace, uint8_t span) {
+    uint8_t parent[25] = {1};
+    for (size_t i = 1; i < 17; i += 2) parent[i] = trace;
+    for (size_t i = 17; i < sizeof(parent); i += 2) parent[i] = span;
+    seq = 0;
+    return pl_outbox_submit_traced_v1(box, "first", "counter:add", &seven, 1,
+                                      parent, sizeof(parent), &seq);
+  };
   if (phase == "commit") {
     uint8_t parent[25] = {1};
     auto invalid = [&](const uint8_t *p, size_t n) {
@@ -44,9 +52,10 @@ int main(int argc, char **argv) {
     parent[0] = 2;
     invalid(parent, sizeof(parent));
     require(pl_outbox_status(box, &accepted, &acked) == 0 && !accepted && !acked, "invalid trace did not enter WAL");
-    require(pl_outbox_submit(box, "first", "counter:add", &seven, 1, &seq) == 0 && seq == 1, "accept 1");
+    require(submit_first(7, 8) == PL_OUTBOX_OK && seq == 1, "accept traced request");
     require(pl_outbox_wait(box, 1, 150) == PL_OUTBOX_TIMEOUT, "lost receipt");
     require(pl_outbox_status(box, &accepted, &acked) == 0 && accepted == 1 && acked == 0, "pending WAL status");
+    require(submit_first(17, 18) == PL_OUTBOX_OK && seq == 1, "retry while receipt is missing");
     std::ofstream marker(dir + "/pending");
     marker << "1 0\n";
     marker.close();
@@ -55,8 +64,8 @@ int main(int argc, char **argv) {
   } else if (phase == "recover") {
     // Require automatic replay before submitting anything in this process.
     require(pl_outbox_wait(box, 1, 10000) == 0, "replay persisted message");
-    require(pl_outbox_submit(box, "first", "counter:add", &seven, 1, &seq) == 0 && seq == 1, "idempotent retry");
-    require(pl_outbox_submit(box, "first", "counter:add", &three, 1, &seq) != 0 && seq == 0, "conflicting retry");
+    require(submit_first(17, 18) == PL_OUTBOX_OK && seq == 1, "idempotent retry after restart");
+    require(pl_outbox_submit(box, "first", "counter:add", &three, 1, &seq) == PL_OUTBOX_REJECTED && seq == 0, "conflicting retry");
     require(pl_outbox_submit(box, "second", "counter:add", &three, 1, &seq) == 0 && seq == 2, "accept 2");
     require(pl_outbox_wait(box, 2, 10000) == 0, "commit 2");
   } else if (phase != "inspect") {

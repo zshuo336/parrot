@@ -190,10 +190,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
     let dir = directory.path();
     let executable = std::env::current_exe().unwrap();
     let binary = dir.join("client");
-    let traced = matches!(sender, Sender::Jvm | Sender::Python | Sender::Erlang);
-    if traced {
-        fs::create_dir(dir.join("trace-receipts")).unwrap();
-    }
+    fs::create_dir(dir.join("trace-receipts")).unwrap();
     if matches!(sender, Sender::Cpp) {
         compile_cpp("test_durable_outbox.cpp", &binary).await;
     }
@@ -276,7 +273,7 @@ async fn outbox_recovery(test_name: &str, sender: Sender) {
         assert_eq!(inbox.handle().snapshot().state.as_ref(), &[10], "duplicate or lost business effect");
         inbox.close().await.unwrap();
         let client = match sender { Sender::Python => "PYTHON", Sender::Cpp => "CPP", Sender::Jvm => "JVM", Sender::Erlang => "ERLANG" };
-        if traced { verify_outbox_parent(dir, client); }
+        verify_outbox_parent(dir, client);
         println!("{client}-OUTBOX PASS accepted 1/acked 0 at crash, automatic replay, persisted 2/2, business total 10");
     }).await.expect("durable outbox process recovery deadline");
 }
