@@ -13,6 +13,7 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
 import time
 import uuid
 
@@ -78,18 +79,18 @@ def verify(sender, receiver, mode):
 
 
 def passed(log, code, case):
-    lines = log.read_text(errors="replace").splitlines()
-    require(code == 0 and f"test {case} ... ok" in lines and
-            any(line.startswith("test result: ok. 1 passed; 0 failed;") for line in lines),
-            f"{case} did not pass on {log.name}\n" + "\n".join(lines))
-    return lines
+    output = log.read_bytes()
+    require(code == 0, f"{case} exited with {code} in {log.name}\n{output.decode(errors='replace')}")
+    subprocess.run([sys.executable, Path(__file__).with_name("require_libtest_cases.py"), "--exact", case],
+                   input=output, stdout=subprocess.DEVNULL, check=True)
+    return output.decode(errors="replace").splitlines()
 
 
 def exercise(args):
     window = args.mode == "window"
     case = "multihost::direct_tcp" if window else "multihost::mtls_multihost"
     prefix = "PARROT_DIRECT_" if window else "PARROT_FLOW_"
-    test_args = ["--ignored", "--exact", case, "--nocapture", "--test-threads=4"]
+    test_args = ["--ignored", "--exact", case, "--format=terse", "--nocapture", "--show-output"]
     ssh = ["ssh", "-T", "-S", args.control, "-o", "BatchMode=yes", "-p", str(args.port)]
 
     def remote(*command):

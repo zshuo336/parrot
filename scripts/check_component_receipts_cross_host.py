@@ -23,9 +23,10 @@ RECOVERY = ("three original calls completed once; ASK and TELL receipts recovere
 def check_case(name, code, output):
     sys.stderr.buffer.write(output)
     lines = output.decode(errors="replace").splitlines()
-    if (code != 0 or f"test {name} ... ok" not in lines
-            or not any(line.startswith("test result: ok. 1 passed; 0 failed;") for line in lines)):
-        raise RuntimeError(f"{name}: expected exactly one named passing test (exit {code})")
+    if code != 0:
+        raise RuntimeError(f"{name}: test process exited with {code}")
+    sp.run([sys.executable, Path(__file__).with_name("require_libtest_cases.py"), "--exact", name],
+           input=output, stdout=sp.DEVNULL, check=True)
     if name == "physical_source" and RECOVERY not in lines:
         raise RuntimeError(f"{name}: missing receipt recovery assertion")
 
@@ -83,8 +84,9 @@ def exercise(a, work):
         for file in ("target.test.key", "target.test.crt", "ca.pem"):
             run(inside("sh", "-ec", "umask 077; cat > /exchange/"+file), input=(work/file).read_bytes())
         target_log = stack.enter_context(tempfile.TemporaryFile())
+        flags = ["--ignored", "--exact", "--format=terse", "--nocapture", "--show-output"]
         target = sp.Popen(inside("env", "PARROT_RECEIPT_EXCHANGE=/exchange",
-                                 "/test", "--ignored", "--exact", "physical_target", "--nocapture"),
+                                 "/test", *flags, "physical_target"),
                           stdout=target_log, stderr=sp.STDOUT)
         stack.callback(stop, target)
         for _ in range(100):
@@ -106,7 +108,7 @@ def exercise(a, work):
             raise ValueError("invalid Linux test listener address")
         run([*ssh, "-O", "forward", "-L", f"{endpoint}:{host}:{port}", "--", a.host])
         env = dict(os.environ, PARROT_RECEIPT_EXCHANGE=str(work), PARROT_RECEIPT_TARGET=endpoint)
-        source = sp.run([a.local_binary, "--ignored", "--exact", "physical_source", "--nocapture"],
+        source = sp.run([a.local_binary, *flags, "physical_source"],
                         env=env, timeout=55, stdout=sp.PIPE, stderr=sp.STDOUT)
         run(inside("touch", "/exchange/done"))
         target.wait(timeout=8)
