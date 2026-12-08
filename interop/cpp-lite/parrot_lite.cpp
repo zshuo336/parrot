@@ -65,6 +65,10 @@ namespace {
 
 std::atomic<uint64_t> g_cid_seed{0x9E3779B97F4A7C15ull};
 std::atomic<uint64_t> g_gen{1}; // 连接代际（close/connect 递增——泵循环防悬垂）
+// Preparation runs outside g_mu. Only a valid replacement or an explicit
+// close may retire a candidate that is still loading its credentials.
+std::atomic<uint64_t> g_connect_ticket{0};
+uint64_t g_last_admitted = 0; // protected by g_mu
 
 uint64_t mix64(uint64_t z) {
   z += 0x9E3779B97F4A7C15ull;
@@ -776,6 +780,7 @@ int pl_connect_with_codec(const char *url, const char *node_id, const char *peer
   std::string host;
   unsigned port = 0;
   if (!pl::parse_address(url, &host, &port)) return -1;
+  const uint64_t ticket = ++pl::g_connect_ticket;
   const std::string expected_peer = tls_dir ? (peer ? peer : host) : "";
 #ifdef PL_WITH_MTLS
   std::unique_ptr<PlTlsCredentials, decltype(&pl_tls_free)> credentials(
@@ -786,6 +791,9 @@ int pl_connect_with_codec(const char *url, const char *node_id, const char *peer
   uint64_t gen;
   {
     std::lock_guard<std::mutex> lock(pl::g_mu);
+    if (ticket <= pl::g_last_admitted) return -2;
+    if (pl::Clock::now() >= deadline) return -3;
+    pl::g_last_admitted = ticket;
     pl::close_locked();
     gen = pl::g_gen.load();
   }
@@ -796,8 +804,15 @@ int pl_connect_with_codec(const char *url, const char *node_id, const char *peer
     if (!pl::current_generation(gen)) return -2;
     if (pl::Clock::now() >= deadline) return -3;
     auto c = std::make_shared<pl::Conn>();
-    c->fd = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+    int socket_type = address->ai_socktype;
+#ifdef SOCK_CLOEXEC
+    socket_type |= SOCK_CLOEXEC;
+#endif
+    c->fd = ::socket(address->ai_family, socket_type, address->ai_protocol);
     if (c->fd < 0) continue;
+#ifndef SOCK_CLOEXEC
+    if (::fcntl(c->fd, F_SETFD, FD_CLOEXEC) < 0) continue;
+#endif
     if (::fcntl(c->fd, F_SETFL, O_NONBLOCK) < 0) continue;
     c->gen = gen; c->node_id = node_id;
     {
@@ -1150,6 +1165,7 @@ void pl_free(void *p) { ::free(p); }
 
 void pl_close(void) {
   std::lock_guard<std::mutex> lk(pl::g_mu);
+  pl::g_last_admitted = pl::g_connect_ticket.load();
   pl::close_locked();
 }
 

@@ -2145,6 +2145,7 @@ name = "parrot-cpp-tls"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
  "parrot-api",
  "parrot-config",
  "parrot-remote",

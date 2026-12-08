@@ -280,6 +280,23 @@ class MutualTls(unittest.TestCase):
         self.assertEqual(self.connect(), 0)
         self.ask(42)
 
+    def test_close_and_replacement_during_tls_startup(self):
+        source = Path(__file__).resolve().parent
+        libraries = Path(LIB._name).parent
+        probe = self.root / "tls-admission"
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-pthread", "-O2",
+                        "-DPL_WITH_MTLS", str(source / "test_tls_admission.cpp"),
+                        str(source / "parrot_poll.cpp"), "-L", str(libraries),
+                        f"-Wl,-rpath,{libraries}", "-lparrot_cpp_tls", "-o", str(probe)],
+                       check=True, timeout=90)
+        for phase in ("credentials", "bridge"):
+            for action in ("close", "replace", "invalid"):
+                with self.subTest(phase=phase, action=action):
+                    subprocess.run([probe, self.url, self.reader, phase, action],
+                                   check=True, timeout=20)
+        subprocess.run([probe, self.url, self.reader, "bridge", "write-shutdown"],
+                       check=True, timeout=20)
+
     def test_completed_counter_effect_and_permission(self):
         def add(n):
             return LIB.pl_tell_with_ack(b"/user/counter", b"bin:deploy::NInc#v1", bytes([n]), 1, 3000)

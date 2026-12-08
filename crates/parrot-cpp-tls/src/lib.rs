@@ -31,6 +31,24 @@ pub struct Credentials {
     server_name: ServerName<'static>,
 }
 
+// A C host can retain the default SIGPIPE disposition. A vectored TLS write
+// racing shutdown must deliver EPIPE to this worker without signalling its host.
+fn block_worker_sigpipe() -> std::io::Result<()> {
+    unsafe {
+        let mut set = std::mem::MaybeUninit::uninit();
+        if libc::sigemptyset(set.as_mut_ptr()) != 0
+            || libc::sigaddset(set.as_mut_ptr(), libc::SIGPIPE) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+        Ok(())
+    }
+}
+
 /// # Safety
 /// Both inputs are NUL-terminated. Free a successful result with pl_tls_free.
 #[no_mangle]
@@ -92,6 +110,28 @@ pub unsafe extern "C" fn pl_tls_start(
         let server_name = config.server_name.clone();
         let tcp = TcpStream::from(BorrowedFd::borrow_raw(fd).try_clone_to_owned()?);
         let (local, remote) = UnixStream::pair()?;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            use std::os::fd::AsRawFd;
+            let on: libc::c_int = 1;
+            for socket in [tcp.as_raw_fd(), local.as_raw_fd(), remote.as_raw_fd()] {
+                if libc::setsockopt(
+                    socket,
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&on as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&on) as libc::socklen_t,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
         local.set_nonblocking(true)?;
         remote.set_nonblocking(true)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -103,6 +143,9 @@ pub unsafe extern "C" fn pl_tls_start(
         let worker = thread::Builder::new()
             .name("parrot-lite-tls".into())
             .spawn(move || {
+                if block_worker_sigpipe().is_err() {
+                    return;
+                }
                 runtime.block_on(async move {
                     let transfer = async {
                         let tcp = tokio::net::TcpStream::from_std(tcp)?;

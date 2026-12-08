@@ -74,6 +74,7 @@ extern "C" {
 /// mTLS 构建从 tls_dir 读取 ca.pem、cert.pem 和 key.pem，以 URL 主机名验证对端。
 /// 无 TLS 构建拒绝证书目录。连接成功须通过完整 Wire 握手。
 /// DNS、所有地址连接和握手共享 5 秒预算；pl_close 或新连接取消旧尝试。
+/// 证书准备期间发生关闭或后续有效连接时，旧尝试在准备返回后退出；凭据无效的尝试保留原连接。
 /// 最多一个 DNS 工作线程；系统解析不可强制取消，退出可能等待它完成。
 int pl_connect(const char *url, const char *node_id, const char *tls_dir);
 /// 以显式节点名验证证书和 Wire ACK，适用于地址和节点名不同的部署。
