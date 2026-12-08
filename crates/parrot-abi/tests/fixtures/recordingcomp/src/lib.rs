@@ -367,6 +367,17 @@ unsafe fn lifecycle_phase(
                 assert_eq!(end(host, handle, ABI_SPAN_OK), ABI_RECORDING_OK);
                 // The host must retire this one according to the actual result.
                 begin(host, 0, &format!("guest/{phase}/unfinished")).unwrap();
+                if phase == "drain"
+                    && config
+                        .get("probe_drain_callback")
+                        .and_then(toml::Value::as_bool)
+                        == Some(true)
+                {
+                    assert_eq!(
+                        begin(host, 0, "fixture/panic-in-recording-callback").unwrap_err(),
+                        ABI_RECORDING_PANIC
+                    );
+                }
                 if config
                     .get("lifecycle_budget")
                     .and_then(toml::Value::as_bool)

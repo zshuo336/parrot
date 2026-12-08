@@ -36,6 +36,8 @@ impl<'a> Session<'a> {
     }
 
     fn start(&mut self, parent: u64, target: &str) -> Result<AbiSpanV1, u32> {
+        #[cfg(test)]
+        assert_ne!(target, "fixture/panic-in-recording-callback");
         if target.is_empty() || target.len() > MAX_TARGET_BYTES {
             return Err(ABI_RECORDING_INVALID);
         }
@@ -470,5 +472,124 @@ mod tests {
             1,
             "secondary payload retained"
         );
+    }
+
+    async fn drain_callback_retirement(explicit: bool, destroy_error: bool) {
+        use crate::{
+            assemble::{ParrotAppHook, ParrotSpawner},
+            hook_phase,
+            host::ThreadPropsSpawner,
+            manifest::ArtifactRef,
+        };
+        use parrot::thread::system::ThreadActorSystem;
+        use sha2::{Digest, Sha256};
+
+        let engine = ThreadActorSystem::shared(Default::default());
+        let temp = tempfile::tempdir().unwrap();
+        let events = temp.path().join("events");
+        let image = fixture().canonicalize().unwrap();
+        let digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(std::fs::read(&image).unwrap())
+        );
+        // SAFETY: this test builds the trusted non-unwinding native fixture.
+        let spawner =
+            unsafe { ThreadPropsSpawner::new(engine.clone()).with_trusted_dylib(&digest) }.unwrap();
+        let artifact = ArtifactRef::Dylib {
+            digest,
+            uri: url::Url::from_file_path(image).unwrap().into(),
+            abi: 1,
+        };
+        let mut config = toml::Table::new();
+        config.insert("lifecycle".into(), true.into());
+        config.insert("lifecycle_events".into(), events.to_str().unwrap().into());
+        config.insert("probe_drain_callback".into(), true.into());
+        config.insert("destroy_error".into(), destroy_error.into());
+        let recorder = TraceRecorder::new(64).unwrap();
+        let path = "/user/drain-callback";
+        let actors = recorder
+            .root()
+            .scope(spawner.spawn_artifact(&artifact, &[path.into()], Some(&config)))
+            .await
+            .unwrap();
+        if explicit {
+            let error = recorder
+                .root()
+                .scope(async {
+                    actors[0]
+                        .send(Box::new(ParrotAppHook(hook_phase::DRAIN)))
+                        .await
+                })
+                .await
+                .err()
+                .expect("explicit drain must report the callback panic");
+            assert!(
+                error
+                    .to_string()
+                    .contains("native recording callback panicked"),
+                "{error}"
+            );
+        }
+        let stopped = recorder.root().in_scope(|| actors[0].stop()).await;
+        let retired = parrot_api::address::stop_for_owned_cleanup(&*actors[0]).await;
+        engine.shutdown_internal().await.unwrap();
+        recorder.close();
+        let events = std::fs::read_to_string(events).unwrap();
+        assert_eq!(
+            events
+                .lines()
+                .map(|s| s.split('|').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["construct", "drain", "destroy", "released"]
+        );
+        let snapshot = recorder.snapshot();
+        assert!(snapshot.terminal);
+        let status = |target: &str| {
+            snapshot
+                .records
+                .iter()
+                .find(|s| s.target == target)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status("guest/drain/unfinished"), SpanStatus::Panicked);
+        for receipt in [stopped, retired] {
+            let error = receipt
+                .expect_err("native stop lost the drain callback panic")
+                .to_string();
+            assert!(
+                error.contains("native recording callback panicked"),
+                "{error}"
+            );
+            if destroy_error {
+                assert!(error.contains("DestroyFailed"), "{error}");
+            }
+        }
+        // A failed explicit hook can retire the actor before the caller submits
+        // its traced stop. Implicit drain always runs in the requested stop scope.
+        assert_eq!(
+            status("native/drain:/user/drain-callback"),
+            SpanStatus::Panicked
+        );
+        if !explicit {
+            assert_eq!(
+                status("native/retire:/user/drain-callback"),
+                SpanStatus::Panicked
+            );
+            assert_eq!(status("guest/destroy/unfinished"), SpanStatus::Panicked);
+            assert_eq!(status("guest/destroy/nested"), SpanStatus::Ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn implicit_drain_callback_panic_reaches_stop_after_release() {
+        drain_callback_retirement(false, false).await;
+        drain_callback_retirement(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_drain_callback_panic_reaches_stop_after_release() {
+        drain_callback_retirement(true, false).await;
+        drain_callback_retirement(true, true).await;
     }
 }

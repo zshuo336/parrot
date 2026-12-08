@@ -117,43 +117,78 @@ pub(super) fn construct(
     result
 }
 
-pub(super) unsafe fn drain(
-    handle: &DylibHandle,
-    component: *mut AbiComponent,
-    next: &mut u64,
-) -> Result<(), (u32, String)> {
-    let context = TraceContext::current();
-    let parent = parent(&context);
-    let mut session = super::recording::Session::new(context, next);
-    let host = session.host();
-    let mut result =
-        DylibLoader.drain_instance_with_recording(handle, component, parent.as_ref(), Some(&host));
-    session.complete(&mut result);
-    result
+/// One worker owns the explicit drain reply and any host-side error that the
+/// loader cannot observe when it caches the guest's return code.
+#[derive(Default)]
+pub(super) struct Drain {
+    result: Option<super::NativeResult>,
+    callback_panicked: bool,
 }
 
-pub(super) fn unload(handle: DylibHandle, next: &mut u64) -> Result<UnloadReport, UnloadError> {
-    let context = TraceContext::current();
-    let parent = parent(&context);
-    let mut session = super::recording::Session::new(context, next);
-    let host = session.host();
-    // SAFETY: all native instances are exclusive to this worker; every borrowed
-    // callback finishes before unload returns, including library finalizers.
-    let result =
-        unsafe { DylibLoader.unload_blocking_with_recording(handle, parent.as_ref(), Some(&host)) };
-    let mut outcome = match unload_status(&result) {
-        SpanStatus::Ok => Ok(()),
-        SpanStatus::Panicked => Err((ABI_ERR_PANIC, "native cleanup panicked".into())),
-        _ => Err((ABI_ERR_STATE, "native cleanup failed".into())),
-    };
-    let panicked = session.panicked();
-    session.complete(&mut outcome);
-    if panicked {
-        return Err(UnloadError::RecordingCallbackPanicked {
-            cleanup: format!("{result:?}"),
-        });
+impl Drain {
+    /// The worker has exclusive use of this handle and its live component.
+    pub(super) unsafe fn run(
+        &mut self,
+        context: Option<TraceContext>,
+        path: &str,
+        handle: &DylibHandle,
+        component: *mut AbiComponent,
+        next: &mut u64,
+    ) -> &super::NativeResult {
+        self.result.get_or_insert_with(|| {
+            run(
+                context,
+                "drain",
+                path,
+                || {
+                    let context = TraceContext::current();
+                    let parent = parent(&context);
+                    let mut session = super::recording::Session::new(context, next);
+                    let host = session.host();
+                    let mut result = DylibLoader.drain_instance_with_recording(
+                        handle,
+                        component,
+                        parent.as_ref(),
+                        Some(&host),
+                    );
+                    self.callback_panicked = session.panicked();
+                    session.complete(&mut result);
+                    result
+                },
+                drain_status,
+            )
+            .map_err(|(code, detail)| format!("native code {code}: {detail}"))
+        })
     }
-    result
+
+    pub(super) fn unload(
+        self,
+        handle: DylibHandle,
+        next: &mut u64,
+    ) -> Result<UnloadReport, UnloadError> {
+        let context = TraceContext::current();
+        let parent = parent(&context);
+        let mut session = super::recording::Session::new(context, next);
+        let host = session.host();
+        // SAFETY: releasing the handle waits synchronously for all native hooks.
+        let cleanup = unsafe {
+            DylibLoader.unload_blocking_with_recording(handle, parent.as_ref(), Some(&host))
+        };
+        let result = if self.callback_panicked || session.panicked() {
+            Err(UnloadError::RecordingCallbackPanicked {
+                cleanup: format!("{cleanup:?}"),
+            })
+        } else {
+            cleanup
+        };
+        let mut outcome = match unload_status(&result) {
+            SpanStatus::Ok => Ok(()),
+            SpanStatus::Panicked => Err((ABI_ERR_PANIC, "native cleanup panicked".into())),
+            _ => Err((ABI_ERR_STATE, "native cleanup failed".into())),
+        };
+        session.complete(&mut outcome);
+        result
+    }
 }
 
 #[cfg(test)]

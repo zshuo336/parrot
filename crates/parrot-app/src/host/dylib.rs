@@ -553,6 +553,7 @@ fn start_worker(
                         return Ok(());
                     }
                 };
+                let mut drain = lifecycle::Drain::default();
                 let component = match lifecycle::run(
                     initialization_context.clone(),
                     "construct",
@@ -566,7 +567,7 @@ fn start_worker(
                             initialization_context.clone(),
                             "retire",
                             &path,
-                            || lifecycle::unload(handle, &mut next_span_handle),
+                            || drain.unload(handle, &mut next_span_handle),
                             lifecycle::unload_status,
                         )
                         .map(|_| ())
@@ -576,7 +577,6 @@ fn start_worker(
                     }
                 };
                 let published = ready.send(Ok(())).is_ok();
-                let mut drain_result = None;
                 if published {
                     while let Some(command) = receiver.blocking_recv() {
                         if worker_stop.requested() {
@@ -629,29 +629,16 @@ fn start_worker(
                                 let _ = reply.send(result);
                             }
                             Command::Drain { context, reply } => {
-                                let result = drain_result
-                                    .get_or_insert_with(|| {
-                                        lifecycle::run(
-                                            context,
-                                            "drain",
-                                            &path,
-                                            || unsafe {
-                                                lifecycle::drain(
-                                                    &handle,
-                                                    component,
-                                                    &mut next_span_handle,
-                                                )
-                                            },
-                                            lifecycle::drain_status,
-                                        )
-                                        .map_err(
-                                            |(code, detail)| {
-                                                format!("native code {code}: {detail}")
-                                            },
-                                        )
-                                    })
-                                    .clone();
-                                let _ = reply.send(result);
+                                let result = unsafe {
+                                    drain.run(
+                                        context,
+                                        &path,
+                                        &handle,
+                                        component,
+                                        &mut next_span_handle,
+                                    )
+                                };
+                                let _ = reply.send(result.clone());
                             }
                             Command::Stop => break,
                         }
@@ -669,18 +656,18 @@ fn start_worker(
                     "retire",
                     &path,
                     || {
-                        if drain_result.is_none() {
-                            let _ = lifecycle::run(
+                        // The receipt is produced after unload. Drain retains any
+                        // recording failure alongside the loader's cached guest result.
+                        let _ = unsafe {
+                            drain.run(
                                 TraceContext::current(),
-                                "drain",
                                 &path,
-                                || unsafe {
-                                    lifecycle::drain(&handle, component, &mut next_span_handle)
-                                },
-                                lifecycle::drain_status,
-                            );
-                        }
-                        lifecycle::unload(handle, &mut next_span_handle)
+                                &handle,
+                                component,
+                                &mut next_span_handle,
+                            )
+                        };
+                        drain.unload(handle, &mut next_span_handle)
                     },
                     lifecycle::unload_status,
                 )
