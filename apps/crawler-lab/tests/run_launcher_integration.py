@@ -202,6 +202,7 @@ def main():
         }))],
         [('concurrent-direct', {}), ('concurrent-registry', dict(mode='registry'))],
         [('app-failure', dict(bad_app=True))],
+        [('interrupt', dict(interrupt=signal.SIGINT))],
         [('term', dict(interrupt=signal.SIGTERM))],
         [('kill', dict(interrupt=signal.SIGKILL))],
     ]
