@@ -404,6 +404,28 @@ jobs:
           cargo +nightly miri test --locked -p parrot-api --test trace_scope_contracts -- --show-output |
             python3 scripts/require_libtest_cases.py pinned_future_migrates_without_leaking_context_into_either_poller nested_scopes_restore_some_and_none_after_unwind
 
+  native-service-miri:
+    name: Native service event delivery under Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Check native service event writeback and generation retirement
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          suite=host::dylib::services::tests
+          closed="$suite::scope_closing_during_dequeue_retires_the_handle_before_publishing"
+          retry="$suite::retry_writes_exact_path_bytes_once_after_capacity_or_budget_refusal"
+          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$closed" "$retry" --show-output |
+            python3 scripts/require_libtest_cases.py "$closed" "$retry"
+
   abi-view-miri:
     name: Native ABI views under Miri (${{ matrix.target }})
     runs-on: ubuntu-24.04

@@ -151,10 +151,14 @@ async fn real_native_snapshot_live_events_timeout_and_overflow_preserve_order() 
         event(&mut observed, true).await;
         let handle = ok(&guest, "subscribe", b"").await;
         assert_eq!(handle, 1u64.to_le_bytes());
-        assert_eq!(
-            call(&guest, "small", &handle).await,
-            [ABI_SERVICE_LIMIT.to_le_bytes(), 0u32.to_le_bytes()].concat()
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                call(&guest, "small", &handle).await,
+                [ABI_SERVICE_LIMIT.to_le_bytes(), 0u32.to_le_bytes()].concat()
+            );
+        }
+        ok(&guest, "deregister", b"").await;
+        event(&mut observed, false).await;
         assert_eq!(
             ok(&guest, "next", &handle).await,
             [
@@ -164,18 +168,16 @@ async fn real_native_snapshot_live_events_timeout_and_overflow_preserve_order() 
             .concat()
         );
         assert_eq!(
-            call(&guest, "poll", &handle).await,
-            [ABI_SERVICE_TIMEOUT.to_le_bytes(), 0u32.to_le_bytes()].concat()
-        );
-        ok(&guest, "deregister", b"").await;
-        event(&mut observed, false).await;
-        assert_eq!(
             ok(&guest, "next", &handle).await,
             [
                 ABI_SERVICE_UNREGISTERED.to_le_bytes().as_slice(),
                 b"/user/guest"
             ]
             .concat()
+        );
+        assert_eq!(
+            call(&guest, "poll", &handle).await,
+            [ABI_SERVICE_TIMEOUT.to_le_bytes(), 0u32.to_le_bytes()].concat()
         );
         ok(&guest, "close", &handle).await;
         assert_eq!(
@@ -280,6 +282,11 @@ async fn all_sixteen_stream_slots_are_recovered_after_close_and_actor_retirement
             ABI_SERVICE_HANDLE
         );
         assert!(h.gateway.subscribe(key()).await.is_err());
+        ok(&guest, "register", b"").await;
+        assert_eq!(
+            call(&guest, "small", &17u64.to_le_bytes()).await,
+            [ABI_SERVICE_LIMIT.to_le_bytes(), 0u32.to_le_bytes()].concat()
+        );
         guest.stop().await.unwrap();
         let mut recovered = Vec::new();
         for _ in 0..16 {
