@@ -90,15 +90,22 @@ struct View {
 }
 
 impl View {
-    fn routes_for_node(&self, root: &str) -> impl Iterator<Item = &Route> {
+    fn routes_for_node<'a>(&'a self, root: &'a str) -> impl Iterator<Item = &'a Route> {
         // Receive accepts only strictly ordered prefixes. Every route for one
-        // destination starts with the same slash-terminated node root.
-        let first = self
-            .routes
-            .partition_point(|r| r.entry.prefix.as_str() < root);
-        let routes = &self.routes[first..];
-        let count = routes.partition_point(|r| r.entry.prefix.starts_with(root));
-        routes[..count].iter()
+        // destination starts with the same slash-terminated node root. Views
+        // whose bounds exclude the root need no binary search.
+        let mut routes = self.routes.as_slice();
+        if let (Some(first), Some(last)) = (routes.first(), routes.last()) {
+            if last.entry.prefix.as_str() < root {
+                routes = &[];
+            } else if first.entry.prefix.as_str() < root {
+                let start = routes.partition_point(|r| r.entry.prefix.as_str() < root);
+                routes = &routes[start..];
+            }
+        }
+        routes
+            .iter()
+            .take_while(move |r| r.entry.prefix.starts_with(root))
     }
 }
 
@@ -482,6 +489,26 @@ mod tests {
                     .collect();
                 assert_eq!(actual, expected, "{path}");
             }
+        }
+    }
+
+    #[test]
+    fn lookup_includes_subtrees_at_view_boundaries_without_a_root_publication() {
+        let mut view = View::default();
+        assert_eq!(view.routes_for_node("parrot://a/").count(), 0);
+        for prefix in ["parrot://a/only", "parrot://b/one", "parrot://b/two"] {
+            let mut r = route();
+            r.entry.prefix = prefix.into();
+            view.routes.push(r);
+        }
+        for (root, count) in [
+            ("parrot://0/", 0),
+            ("parrot://a/", 1),
+            ("parrot://aa/", 0),
+            ("parrot://b/", 2),
+            ("parrot://z/", 0),
+        ] {
+            assert_eq!(view.routes_for_node(root).count(), count, "{root}");
         }
     }
 
