@@ -587,7 +587,7 @@ impl SharedThreadPool {
 
             self.worker_manager.track_worker(worker.status());
 
-            let handle = worker.spawn();
+            let handle = worker.spawn_pool_core();
             self.workers.lock().unwrap().push(handle);
         }
     }

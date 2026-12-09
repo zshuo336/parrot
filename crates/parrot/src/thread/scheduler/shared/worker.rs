@@ -153,6 +153,13 @@ pub struct Worker {
     cleanups: Arc<IsolatedCleanupTracker>,
 }
 
+#[derive(Clone, Copy)]
+enum WorkerLifetime {
+    Standalone,
+    Pool,
+    Burst(Duration),
+}
+
 impl Worker {
     /// Creates a new worker with the specified parameters
     ///
@@ -217,7 +224,11 @@ impl Worker {
 
     /// Launches a core worker on the runtime.
     pub fn spawn(self) -> JoinHandle<()> {
-        self.spawn_inner(None, None)
+        self.spawn_inner(WorkerLifetime::Standalone, None)
+    }
+
+    pub(super) fn spawn_pool_core(self) -> JoinHandle<()> {
+        self.spawn_inner(WorkerLifetime::Pool, None)
     }
 
     pub(super) fn spawn_burst(
@@ -225,32 +236,40 @@ impl Worker {
         idle_timeout: Duration,
         alive: Arc<AtomicUsize>,
     ) -> JoinHandle<()> {
-        self.spawn_inner(Some(idle_timeout), Some(BurstGuard(alive)))
+        self.spawn_inner(WorkerLifetime::Burst(idle_timeout), Some(BurstGuard(alive)))
     }
 
-    fn spawn_inner(
-        self,
-        idle_timeout: Option<Duration>,
-        guard: Option<BurstGuard>,
-    ) -> JoinHandle<()> {
+    fn spawn_inner(self, lifetime: WorkerLifetime, guard: Option<BurstGuard>) -> JoinHandle<()> {
         let runtime_handle = self.runtime_handle.clone();
         runtime_handle.spawn(async move {
             let _guard = guard;
-            Arc::new(self).run_loop(idle_timeout).await;
+            Arc::new(self).run_loop(lifetime).await;
         })
     }
 
     /// Multiplex suspended mailboxes, allowing one blocking poll at a time.
-    async fn run_loop(self: &Arc<Self>, idle_timeout: Option<Duration>) {
+    async fn run_loop(self: &Arc<Self>, lifetime: WorkerLifetime) {
         let mut idle_since = time::Instant::now();
         let slots = Arc::new(Semaphore::new(1));
         let poll_finished = Arc::new(Notify::new());
         let queue_notify = self.scheduling_queue.notify_handle();
         let mut running = FuturesUnordered::new();
-        while !self.shutdown_flag.load(Ordering::Acquire) {
+        loop {
+            // Register before observing shutdown or the queue. A worker whose
+            // poll permit is occupied must leave queue notifications to eligible peers.
+            let can_poll = slots.available_permits() > 0;
+            let notified = queue_notify.notified();
+            tokio::pin!(notified);
+            if can_poll {
+                notified.as_mut().enable();
+            }
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
             if !running.is_empty() || !self.scheduling_queue.is_empty() {
                 idle_since = time::Instant::now();
-            } else if idle_timeout.is_some_and(|timeout| idle_since.elapsed() >= timeout) {
+            } else if matches!(lifetime, WorkerLifetime::Burst(timeout) if idle_since.elapsed() >= timeout)
+            {
                 break;
             }
             let status = if slots.available_permits() == 0 {
@@ -264,7 +283,7 @@ impl Worker {
             tokio::select! {
                 // Reserve capacity BEFORE dequeuing, keeping CPU backlog visible
                 // to priority selection, other workers and the elastic controller.
-                permit = slots.clone().acquire_owned(), if !self.scheduling_queue.is_empty() => {
+                permit = slots.clone().acquire_owned(), if can_poll && !self.scheduling_queue.is_empty() => {
                     let permit = permit.expect("worker semaphore stays open");
                     if let Some(mailbox) = self.scheduling_queue.try_pop_for_worker(self.id) {
                         let worker = self.clone();
@@ -300,8 +319,12 @@ impl Worker {
                 }
                 _ = running.next(), if !running.is_empty() => {}
                 _ = poll_finished.notified() => {}
-                _ = queue_notify.notified() => {}
-                _ = time::sleep(self.config.idle_sleep_duration) => {}
+                _ = &mut notified, if can_poll => {}
+                // Standalone workers accept an externally stored shutdown flag.
+                // Burst workers check their idle expiry. The pool wakes its core
+                // workers when it closes the queue, including occupied workers.
+                _ = time::sleep(self.config.idle_sleep_duration),
+                    if !matches!(lifetime, WorkerLifetime::Pool) || !can_poll => {}
             }
         }
         self.status
@@ -1006,6 +1029,39 @@ mod tests {
         ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage, WeakActorTarget,
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn idle_pool_core_wakes_for_queue_and_close_without_periodic_polling() {
+        struct WakeCount(AtomicUsize);
+        impl ArcWake for WakeCount {
+            fn wake_by_ref(w: &Arc<Self>) {
+                w.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let queue = Arc::new(SchedulingQueue::new(4));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = Arc::new(Worker::new(
+            0,
+            Handle::current(),
+            queue.clone(),
+            stop.clone(),
+            WorkerConfig::default(),
+        ));
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = waker_ref(&count);
+        let mut cx = Context::from_waker(&waker);
+        let mut driver = std::pin::pin!(worker.run_loop(WorkerLifetime::Pool));
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        tokio::time::sleep(worker.config.idle_sleep_duration * 3).await;
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        queue.notify_handle().notify_one();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        stop.store(true, Ordering::Release);
+        queue.close_and_take();
+        assert_eq!(count.0.load(Ordering::SeqCst), 2);
+        assert!(driver.as_mut().poll(&mut cx).is_ready());
+    }
 
     #[test]
     fn cancelled_queued_poll_does_not_deadlock_host_runtime_shutdown() {

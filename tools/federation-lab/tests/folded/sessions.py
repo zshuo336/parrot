@@ -11,13 +11,28 @@ import sys
 INSPECT = r"""
 set -eu
 for proc in /proc/[0-9]*; do
-  [[ $(cat "$proc/comm" 2>/dev/null) == parrot-node ]] || continue
+  IFS= read -r comm <"$proc/comm" 2>/dev/null || continue
+  [[ $comm == parrot-node ]] || continue
   # The healthcheck briefly runs a second executable with the same identity.
-  envlines=$(tr '\0' '\n' <"$proc/environ") || continue
-  [[ $envlines != *PARROT_HEALTHCHECK=1* ]] || continue
-  node=$(sed -n 's/^PARROT_NODE_ID=//p' <<<"$envlines")
-  echo "node $node"
-  ls -l "$proc/fd" 2>/dev/null | sed -n "s/.*socket:\[\([0-9]*\)\]$/fd $node \1/p"
+  node=''
+  health=0
+  while IFS= read -r -d '' entry; do
+    case "$entry" in
+      PARROT_HEALTHCHECK=1) health=1 ;;
+      PARROT_NODE_ID=*) node=${entry#*=} ;;
+    esac
+  done <"$proc/environ" || continue
+  [[ $health == 0 && -n $node ]] || continue
+  printf 'node %s\n' "$node"
+  for fd in "$proc"/fd/*; do
+    [[ -S $fd ]] || continue
+    while read -r key value; do
+      if [[ $key == ino: ]]; then
+        printf 'fd %s %s\n' "$node" "$value"
+        break
+      fi
+    done <"$proc/fdinfo/${fd##*/}" || continue
+  done
 done
 awk '$4=="01" { print "tcp", $10, $2, $3 }' /proc/net/tcp /proc/net/tcp6
 """

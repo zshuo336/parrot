@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import ssl
 import subprocess
 import tempfile
@@ -78,7 +79,9 @@ async def check_data(root, addresses, hubs, groups, fold):
         print(f"verified_cross_cluster_writes_total={verified}", flush=True)
 
 
-def run(generator, image, root, clusters, nodes_per_cluster, fold):
+def run(generator, image, root, clusters, nodes_per_cluster, fold, startup_batch=32):
+    if startup_batch < 1:
+        raise ValueError("startup batch must be positive")
     containers_per_cluster = (nodes_per_cluster + fold - 1) // fold
     check_bridge_capacity(clusters, containers_per_cluster)
     # Bind 7000..7049 on host loopback as specified by the generator.
@@ -123,7 +126,20 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold):
                                             "{{.Id}} {{.State.StartedAt}} {{.RestartCount}}", cid], text=True)
         first = started_service()
         print(f"isolated_ready={late} absent_hub_names={len(hubs) - 1}", flush=True)
-        subprocess.run(up, env=env, check=True, timeout=240)
+        # Admit hubs first, then distribute each wave of worker containers across clusters.
+        # Compose's --parallel limits API calls, while --wait here bounds cold starts.
+        remaining = [hub for hub in hubs if hub != late]
+        remaining.extend(f"fold-c{c}-n{slot}" for slot in range(1, containers_per_cluster)
+                         for c in range(clusters))
+        if set(remaining) | {late} != set(services):
+            raise RuntimeError("startup plan differs from the generated services")
+        for start in range(0, len(remaining), startup_batch):
+            wave = remaining[start:start + startup_batch]
+            began = time.monotonic()
+            subprocess.run([*up, "--no-deps", *wave], env=env, check=True, timeout=240)
+            print("startup_wave=" + json.dumps({"ready": len(wave),
+                                                "elapsed_s": round(time.monotonic() - began, 3)}),
+                  flush=True)
         if started_service() != first:
             raise RuntimeError("initial service restarted during DNS discovery")
         deadline = time.monotonic() + 60
@@ -161,8 +177,17 @@ if __name__ == "__main__":
     parser.add_argument("--clusters", type=int, default=CLUSTERS)
     parser.add_argument("--nodes-per-cluster", type=int, default=2, choices=range(2, 201), metavar="2..200")
     parser.add_argument("--fold", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--startup-batch", type=int, default=32,
+                        help="maximum number of services started before waiting for health")
     args = parser.parse_args()
     if not 2 <= args.clusters <= CLUSTERS:
         parser.error(f"--clusters must be between 2 and {CLUSTERS}")
+    if args.startup_batch < 1:
+        parser.error("--startup-batch must be positive")
+    def terminate(signum, _frame):
+        # Unwind the active Compose command and run project teardown on a normal TERM.
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, terminate)
     with tempfile.TemporaryDirectory(prefix="folded-mesh-") as temp:
-        run(args.generator.resolve(), args.image, Path(temp), args.clusters, args.nodes_per_cluster, args.fold)
+        run(args.generator.resolve(), args.image, Path(temp), args.clusters, args.nodes_per_cluster,
+            args.fold, args.startup_batch)
