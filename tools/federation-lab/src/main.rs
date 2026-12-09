@@ -18,7 +18,19 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
     let rest = args.get(1..).unwrap_or_default();
     match command {
         Some(Some("composegen")) => {
-            let (cfg, node_configs) = parse_compose(rest)?;
+            let ComposeArgs {
+                cfg,
+                node_configs,
+                out_dir,
+            } = parse_compose(rest)?;
+            if let Some(dir) = out_dir {
+                let root = node_configs
+                    .as_deref()
+                    .ok_or("--out-dir requires --node-configs")?;
+                return cfg
+                    .write_deployment_bundle(root, &dir)
+                    .map_err(|e| e.to_string());
+            }
             let text = match node_configs.as_deref() {
                 Some(root) => cfg.render_deployment(root),
                 None => cfg.render_yaml(),
@@ -73,7 +85,7 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
         }
         None | Some(Some("help" | "--help" | "-h")) if rest.is_empty() => {
             println!("federation-lab: local directory checks and topology planning");
-            println!("  composegen [--clusters N] [--nodes-per-cluster N] [--fold 1..4] [--realm NAME] [--node-configs DIR] [--out FILE]");
+            println!("  composegen [--clusters N] [--nodes-per-cluster N] [--fold 1..4] [--realm NAME] [--node-configs DIR] [--out FILE | --out-dir NEW_DIR]");
             println!("  twin [--clusters N] [--nodes N] [--sample N] [--shards N] [--realm NAME]");
             println!("  twin-app [--manifest FILE]");
             Ok(())
@@ -82,8 +94,15 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
     }
 }
 
-fn parse_compose(args: &[OsString]) -> Result<(ComposeGenConfig, Option<String>), String> {
+struct ComposeArgs {
+    cfg: ComposeGenConfig,
+    node_configs: Option<String>,
+    out_dir: Option<PathBuf>,
+}
+
+fn parse_compose(args: &[OsString]) -> Result<ComposeArgs, String> {
     let mut node_configs = None;
+    let mut out_dir = None;
     let mut cfg = ComposeGenConfig::fifty_clusters();
     let mut seen = HashSet::new();
     let mut args = args.iter();
@@ -96,6 +115,7 @@ fn parse_compose(args: &[OsString]) -> Result<(ComposeGenConfig, Option<String>)
             "--realm",
             "--node-configs",
             "--out",
+            "--out-dir",
         ]
         .contains(&flag)
         {
@@ -112,6 +132,10 @@ fn parse_compose(args: &[OsString]) -> Result<(ComposeGenConfig, Option<String>)
         }
         if flag == "--out" {
             cfg.output = Output::File(PathBuf::from(value));
+            continue;
+        }
+        if flag == "--out-dir" {
+            out_dir = Some(PathBuf::from(value));
             continue;
         }
         let value = value
@@ -139,7 +163,14 @@ fn parse_compose(args: &[OsString]) -> Result<(ComposeGenConfig, Option<String>)
         }
     }
     cfg.stats().map_err(|error| error.to_string())?;
-    Ok((cfg, node_configs))
+    if out_dir.is_some() && matches!(cfg.output, Output::File(_)) {
+        return Err("--out and --out-dir cannot be combined".into());
+    }
+    Ok(ComposeArgs {
+        cfg,
+        node_configs,
+        out_dir,
+    })
 }
 
 fn parse_manifest(args: &[OsString]) -> Result<PathBuf, String> {

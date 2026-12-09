@@ -2,6 +2,7 @@
 """Verify a generated folded deployment on a native Linux Docker bridge."""
 import argparse
 import asyncio
+from collections import Counter
 from contextlib import AsyncExitStack
 import json
 import os
@@ -19,7 +20,7 @@ from sessions import verify as verify_sessions
 
 def check_bridge_capacity(clusters, containers_per_cluster):
     # Each hub namespace needs a live IPv4 neighbour for every other hub on
-    # this single Linux bridge. Workers in the same container share its table.
+    # the hub mesh. The node-to-hub entries also count on segmented bridges.
     limit_file = Path("/proc/sys/net/ipv4/neigh/default/gc_thresh3")
     if not limit_file.exists():
         return
@@ -34,11 +35,28 @@ def check_bridge_capacity(clusters, containers_per_cluster):
         )
 
 
-async def check_data(root, containers, hubs, groups, project, fold):
+def service_addresses(containers, services, project):
+    addresses = {}
+    memberships = Counter()
+    for container in containers:
+        service = container["Config"]["Labels"]["com.docker.compose.service"]
+        declared = list(services[service].get("networks", ["default"]))
+        actual = container["NetworkSettings"]["Networks"]
+        if set(actual) != {f"{project}_{name}" for name in declared}:
+            raise RuntimeError(f"unexpected network attachments for {service}: {list(actual)}")
+        # Connect directly on the worker segment even for a dual-homed hub.
+        segment, = (name for name in declared if name != "hubs")
+        addresses[service] = actual[f"{project}_{segment}"]["IPAddress"]
+        memberships.update(declared)
+    if set(addresses) != set(services):
+        raise RuntimeError("running services differ from the generated deployment")
+    print("bridge_memberships=" + json.dumps(memberships, sort_keys=True), flush=True)
+    return addresses
+
+
+async def check_data(root, addresses, hubs, groups, fold):
     tls = ssl.create_default_context(cafile=root / "ca.pem")
     tls.load_cert_chain(root / "fold-probe/cert.pem", root / "fold-probe/key.pem")
-    addresses = {c["Config"]["Labels"]["com.docker.compose.service"]:
-                 c["NetworkSettings"]["Networks"][project + "_default"]["IPAddress"] for c in containers}
 
     async def link(node, cluster, logical, stack):
         service = f"fold-c{cluster}-n{logical // fold}"
@@ -64,13 +82,16 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold):
     containers_per_cluster = (nodes_per_cluster + fold - 1) // fold
     check_bridge_capacity(clusters, containers_per_cluster)
     # Bind 7000..7049 on host loopback as specified by the generator.
-    compose_file = root / "compose.json"
+    bundle = root / "deployment"
+    compose_file = bundle / "compose.yaml"
     project = "parrot-" + root.name.replace("_", "-").lower()
     compose = ["docker", "compose", "--parallel", "8", "-p", project, "-f", str(compose_file)]
     env = dict(os.environ, PARROT_NODE_IMAGE=image)
     subprocess.run([generator, "composegen", "--clusters", str(clusters), "--nodes-per-cluster", str(nodes_per_cluster),
-                    "--fold", str(fold), "--realm", "fold", "--node-configs", "./profiles",
-                    "--out", compose_file], check=True)
+                    "--fold", str(fold), "--realm", "fold", "--node-configs", "../profiles",
+                    "--out-dir", bundle], check=True)
+    services = json.loads(subprocess.check_output(
+        [*compose, "config", "--format", "json"], env=env))["services"]
     hubs = [f"fold-c{i}-n0" for i in range(clusters)]
     groups = [[f"fold-c{i}-n{j}" for j in range(1, nodes_per_cluster)] for i in range(clusters)]
     workers = [worker for group in groups for worker in group]
@@ -119,7 +140,8 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold):
         if len(ids) != expected:
             raise RuntimeError(f"expected {expected} containers, got {len(ids)}")
         containers = json.loads(subprocess.check_output(["docker", "inspect", *ids]))
-        asyncio.run(check_data(root, containers, hubs, groups, project, fold))
+        addresses = service_addresses(containers, services, project)
+        asyncio.run(check_data(root, addresses, hubs, groups, fold))
     except Exception:
         for cid in subprocess.check_output([*compose, "ps", "-aq"], env=env, text=True).split():
             state = json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .State}}", cid]))

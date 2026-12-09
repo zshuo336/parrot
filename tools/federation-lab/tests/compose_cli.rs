@@ -217,6 +217,7 @@ fn folded_deployment_assigns_every_logical_identity_once() {
     ]);
     assert!(output.status.success(), "{output:?}");
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(doc.get("networks").is_none());
     let services = doc["services"].as_object().unwrap();
     assert_eq!(services.len(), 4);
     for cluster in 0..2 {
@@ -303,7 +304,20 @@ fn full_federation_deployment_assigns_all_worker_profiles() {
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let services = doc["services"].as_object().unwrap();
     assert_eq!(services.len(), 2500);
+    let networks = doc["networks"].as_object().unwrap();
+    assert_eq!(networks.len(), 11);
+    assert!(networks.values().all(|v| v["driver"] == "bridge"));
     for c in 0..50 {
+        let segment = format!("segment-{}", c / 5);
+        assert!(networks.contains_key(&segment) && networks.contains_key("hubs"));
+        for i in 0..50 {
+            let expected = if i == 0 {
+                serde_json::json!([segment, "hubs"])
+            } else {
+                serde_json::json!([segment])
+            };
+            assert_eq!(services[&format!("fed-c{c}-n{i}")]["networks"], expected);
+        }
         for n in 0..200 {
             let service = &services[&format!("fed-c{c}-n{}", n / 4)];
             assert_eq!(
@@ -312,4 +326,39 @@ fn full_federation_deployment_assigns_all_worker_profiles() {
             );
         }
     }
+}
+
+#[test]
+fn compose_bundle_preserves_the_full_deployment_and_refuses_existing_output() {
+    let temp = Directory::new();
+    let dir = temp.0.join("deployment");
+    let args = ["composegen", "--node-configs", "../profiles"];
+    let out_dir = dir.to_str().unwrap();
+    let write = || invoke(&[&args[..], &["--out-dir", out_dir]].concat());
+    assert!(write().status.success());
+    let entry = dir.join("compose.yaml");
+    let bytes = std::fs::read(&entry).unwrap();
+    assert_eq!(write().status.code(), Some(2));
+    assert_eq!(std::fs::read(entry).unwrap(), bytes);
+
+    let entry: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let paths = entry["include"][0]["path"].as_array().unwrap();
+    assert!(paths.len() > 1);
+    let mut services = serde_json::Map::new();
+    let mut networks = None;
+    for path in paths {
+        let bytes = std::fs::read(dir.join(path.as_str().unwrap())).unwrap();
+        let part: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for (name, spec) in part["services"].as_object().unwrap() {
+            assert!(services.insert(name.clone(), spec.clone()).is_none());
+        }
+        if let Some(declared) = part.get("networks") {
+            assert!(networks.replace(declared.clone()).is_none());
+        }
+    }
+    let single = invoke(&args);
+    assert!(single.status.success());
+    let original: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(services, *original["services"].as_object().unwrap());
+    assert_eq!(networks.as_ref(), original.get("networks"));
 }

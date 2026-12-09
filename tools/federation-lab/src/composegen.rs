@@ -7,13 +7,33 @@
 //! 用法：cargo run --manifest-path tools/federation-lab/Cargo.toml -- composegen
 //!      [--clusters N] [--nodes-per-cluster N] [--fold K] [--out FILE]
 
-use serde_json::json;
-use std::{io, path::PathBuf};
+use serde_json::{json, Map, Value};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 pub const MAX_COMPOSE_CONTAINERS: usize = 10_000;
 pub const MAX_COMPOSE_LOGICAL_NODES: usize = 1_000_000;
 pub const MAX_FOLD: usize = 4;
 const FIRST_HUB_PORT: usize = 7000;
+// Leave room on a /24 for the gateway and observers. Keep a cluster together.
+const SEGMENT_TARGET: usize = 250;
+
+struct Deployment {
+    networks: Map<String, Value>,
+    services: Map<String, Value>,
+}
+
+impl Deployment {
+    fn document(self) -> Value {
+        let mut doc = json!({"services": self.services});
+        if !self.networks.is_empty() {
+            doc["networks"] = self.networks.into();
+        }
+        doc
+    }
+}
 
 /// 生成参数。
 #[derive(Debug, Clone)]
@@ -176,6 +196,61 @@ impl ComposeGenConfig {
     /// Render services running one standard Node per logical identity. Compose
     /// resolves relative bind sources against the directory of the output file.
     pub fn render_deployment(&self, config_root: &str) -> io::Result<String> {
+        serde_json::to_string_pretty(&self.deployment(config_root)?.document())
+            .map(|text| text + "\n")
+            .map_err(io::Error::other)
+    }
+
+    /// Write a Compose include project. Each individual YAML/JSON document is
+    /// small enough for Compose's parser even at the full 2,500-container size.
+    /// The directory is new, and the entry point is published last.
+    pub fn write_deployment_bundle(&self, config_root: &str, dir: &Path) -> io::Result<()> {
+        use std::io::Write;
+        let Deployment {
+            mut networks,
+            services,
+        } = self.deployment(config_root)?;
+        fs::create_dir(dir)?;
+        let mut created = Vec::new();
+        let mut write = |name: &str, doc: Value| -> io::Result<()> {
+            let path = dir.join(name);
+            let mut f = fs::File::create_new(&path)?;
+            created.push(path);
+            f.write_all(&serde_json::to_vec(&doc)?)?;
+            f.write_all(b"\n")
+        };
+        let result = (|| {
+            let mut services = services.into_iter();
+            let mut parts = Vec::new();
+            loop {
+                let chunk: Map<_, _> = services.by_ref().take(100).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                let name = format!("services-{}.json", parts.len());
+                write(
+                    &name,
+                    Deployment {
+                        services: chunk,
+                        networks: std::mem::take(&mut networks),
+                    }
+                    .document(),
+                )?;
+                parts.push(name);
+            }
+            write("compose.pending", json!({"include":[{"path":parts}]}))?;
+            fs::rename(dir.join("compose.pending"), dir.join("compose.yaml"))
+        })();
+        if result.is_err() {
+            for path in created {
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_dir(dir);
+        }
+        result
+    }
+
+    fn deployment(&self, config_root: &str) -> io::Result<Deployment> {
         if config_root.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -193,6 +268,15 @@ impl ComposeGenConfig {
         }
         let containers = self.containers()?;
         let per_cluster = self.containers_per_cluster()?;
+        let clusters_per_segment = (SEGMENT_TARGET / per_cluster).max(1);
+        let segmented = per_cluster > 1 && self.clusters > clusters_per_segment;
+        let mut networks = serde_json::Map::new();
+        if segmented {
+            networks.insert("hubs".into(), json!({"driver": "bridge"}));
+            for segment in 0..self.clusters.div_ceil(clusters_per_segment) {
+                networks.insert(format!("segment-{segment}"), json!({"driver": "bridge"}));
+            }
+        }
         for (index, ct) in containers.iter().enumerate() {
             let first = (index % per_cluster) * self.fold;
             let args = [
@@ -228,14 +312,19 @@ impl ComposeGenConfig {
             if let Some(port) = ct.port {
                 service["ports"] = json!([format!("127.0.0.1:{port}:9801")]);
             }
+            if segmented {
+                let mut attached = vec![format!("segment-{}", ct.cluster / clusters_per_segment)];
+                if ct.is_hub {
+                    attached.push("hubs".into());
+                }
+                service["networks"] = json!(attached);
+            }
             if !ct.depends_on.is_empty() {
                 service["depends_on"] = json!(ct.depends_on);
             }
             services.insert(ct.name.clone(), service);
         }
-        serde_json::to_string_pretty(&json!({"services": services}))
-            .map(|text| text + "\n")
-            .map_err(io::Error::other)
+        Ok(Deployment { services, networks })
     }
 
     /// 拓扑统计（G5 门禁记录用——不依赖 Docker 存在）。
