@@ -127,6 +127,52 @@ async fn real_tcp_helper_requires_target_pong_without_dialing_a_direct_link() {
         && r.request_id == ping.request_id && r.target == "probe-c" && r.outcome == ProbeOutcome::Reachable)));
 }
 #[tokio::test]
+async fn direct_success_does_not_consume_an_indirect_helpers_turn() {
+    let (capture, mut receiver) = FrameCapture::channel(CaptureLimits::default()).unwrap();
+    let mut cfg = config("rotation-observer").with_capture(capture.clone());
+    cfg.swim.indirect_probes = 1;
+    let observer = RemoteActorSystem::new(cfg, Arc::new(Empty)).unwrap();
+    observer.start().await.unwrap();
+    let a = node("helper-a").await;
+    let b = node("helper-b").await;
+    connect(&observer, &a).await;
+    connect(&observer, &b).await;
+    let collector = std::thread::spawn(move || {
+        let mut helpers = Vec::new();
+        while let Some(event) = receiver.blocking_recv() {
+            if event.direction == CaptureDirection::Tx
+                && matches!(decode_sys_event(&event.frame.payload),
+                    Ok(SysEvent::MembershipProbe(ProbeEvent::PingReq(r))) if r.target == "unrouted")
+            {
+                helpers.push(event.wire.peer_node.unwrap());
+            }
+        }
+        assert_eq!(receiver.final_stats().lost, 0);
+        helpers
+    });
+    for _ in 0..4 {
+        assert_eq!(
+            observer.probe_member("helper-a").await,
+            ProbeOutcome::Reachable
+        );
+        assert_eq!(
+            observer.probe_member("unrouted").await,
+            ProbeOutcome::Unavailable
+        );
+    }
+    capture.close();
+    let helpers = collector.join().unwrap();
+    for node in [observer, a, b] {
+        node.shutdown().await.unwrap();
+    }
+    assert_eq!(helpers.len(), 4);
+    assert!(
+        helpers.windows(2).all(|pair| pair[0] != pair[1]),
+        "direct probes starved an eligible helper: {helpers:?}"
+    );
+}
+
+#[tokio::test]
 async fn helper_without_a_target_route_does_not_invent_reachability_or_failure() {
     let a = node("unknown-a").await;
     let b = node("unknown-b").await;

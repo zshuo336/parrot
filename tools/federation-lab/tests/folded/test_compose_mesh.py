@@ -18,7 +18,38 @@ from full_cluster import connected_pairs
 from hub_mesh import verify_writes
 from sessions import verify
 from parrot_protocol.admin_v2 import put_str, put_varint
-from swim_recovery import MembershipObservations, first_readback
+from parrot_protocol import wire
+from swim_recovery import MembershipObservations, MembershipSilence, first_readback, healed_star_digests, record_digest
+
+
+class MembershipSilenceTests(unittest.TestCase):
+    def test_only_outbound_membership_is_silenced_and_transport_echo_requires_its_id(self):
+        fault = MembershipSilence()
+        for tag in range(0x10, 0x15):
+            frame = wire.Frame(wire.FT_SYSTEM_EVENT, 9, "", "", bytes([tag]))
+            self.assertTrue(fault.forward(frame, True))
+            fault.active = True
+            self.assertFalse(fault.forward(frame, True))
+            self.assertTrue(fault.forward(frame, False))
+            fault.active = False
+        self.assertEqual(fault.dropped, Counter(range(0x10, 0x15)))
+        fault.active = True
+        for kind in [wire.FT_TELL, wire.FT_SYSTEM_EVENT]:
+            self.assertTrue(fault.forward(wire.Frame(kind, 0, "", "", b"\x22"), True))
+        self.assertTrue(fault.forward(wire.Frame(wire.FT_HEARTBEAT, 13, "", "", b""), False))
+        for cid in [0, 12, 13, 13]:
+            self.assertTrue(fault.forward(wire.Frame(wire.FT_HEARTBEAT_ACK, cid, "", "", b""), True))
+        self.assertEqual(fault.echoes, 1)
+
+    def test_both_live_owners_can_refute_but_neither_can_remain_dead(self):
+        addresses = {"hub": "127.0.0.1:123", "leaf": "127.0.0.1:456"}
+        hub = lambda version, state: record_digest("hub", addresses["hub"], version, state)
+        leaf = lambda version, state: record_digest("leaf", addresses["leaf"], version, state)
+        rest = 1234567
+        accepted = healed_star_digests(rest ^ hub(1, 0), "hub", "leaf", addresses)
+        self.assertEqual(accepted[rest ^ hub(2, 0) ^ leaf(3, 0)], (2, 3))
+        for h, l in [(hub(2, 2), leaf(3, 0)), (hub(2, 0), leaf(3, 2)), (hub(2, 0), leaf(1, 0))]:
+            self.assertNotIn(rest ^ h ^ l, accepted)
 
 
 class ReadbackTests(unittest.IsolatedAsyncioTestCase):

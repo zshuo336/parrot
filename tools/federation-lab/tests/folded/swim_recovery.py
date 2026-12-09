@@ -35,6 +35,15 @@ def record_digest(node, address, incarnation=1, status=0):
     return int.from_bytes(h.digest()[:8], "little")
 
 
+def healed_star_digests(others, hub, victim, addresses):
+    # A leaf with silenced outbound probes can also suspect its hub. Both live
+    # owners can legitimately advance their incarnation when the link heals.
+    rest = others ^ record_digest(hub, addresses[hub])
+    hub_records = {v: record_digest(hub, addresses[hub], v) for v in range(1, 33)}
+    leaf_records = {v: record_digest(victim, addresses[victim], v) for v in range(2, 33)}
+    return {rest ^ a ^ b: (i, j) for i, a in hub_records.items() for j, b in leaf_records.items()}
+
+
 class MembershipObservations:
     """Track each sender's latest evidence and when its current digest first appeared."""
 
@@ -69,9 +78,35 @@ class MembershipObservations:
             if len(matching) == len(nodes) and len(digests) == 1:
                 return {node: (digest, at - since) for node, (digest, at) in matching.items()}
             if time.monotonic() - since >= timeout:
-                raise RuntimeError(f"membership agreement timed out: missing={set(nodes)-matching.keys()}, "
-                                   f"current matching digests={digests}")
+                counts = Counter(self.latest[n][0] for n in nodes if n in self.latest)
+                missing = sorted(set(nodes) - matching.keys())
+                raise RuntimeError(f"membership agreement timed out: missing={len(missing)} {missing[:6]}, "
+                                   f"latest digests={counts.most_common(4)}, current matching digests={digests}")
             await asyncio.sleep(.02)
+
+
+class MembershipSilence:
+    """Withhold one leaf's outbound SWIM messages while its original TCP link stays up."""
+
+    def __init__(self):
+        self.active = False
+        self.dropped = Counter()
+        self.heartbeat = None
+        self.echoes = 0
+
+    def forward(self, frame, from_leaf):
+        if self.active:
+            if from_leaf and frame.ft == wire.FT_SYSTEM_EVENT and frame.payload[:1] in (
+                b"\x10", b"\x11", b"\x12", b"\x13", b"\x14"
+            ):
+                self.dropped[frame.payload[0]] += 1
+                return False
+            if not from_leaf and frame.ft == wire.FT_HEARTBEAT and frame.cid:
+                self.heartbeat = frame.cid
+            if from_leaf and frame.ft == wire.FT_HEARTBEAT_ACK and frame.cid == self.heartbeat:
+                self.echoes += 1
+                self.heartbeat = None
+        return True
 
 
 async def measure(binaries, root, processes, args):
@@ -86,17 +121,24 @@ async def measure(binaries, root, processes, args):
     views = MembershipObservations()
     proxy_ports = {}
     victim = nodes[-1]
+    silence = MembershipSilence() if args.fault == "membership" else None
     fault_started = False
     sampling = False
     closing = False
 
     async def pipe(reader, writer, source, dest):
         decoder = wire.FrameDecoder()
+        filtered = silence is not None and victim in (source, dest)
         while chunk := await reader.read(65536):
-            writer.write(chunk)
-            await writer.drain()
+            if not filtered:
+                writer.write(chunk)
+                await writer.drain()
             decoder.feed(chunk)
             while (frame := decoder.next_frame()) is not None:
+                if filtered:
+                    if not silence.forward(frame, source == victim):
+                        continue
+                    writer.write(frame.encode())
                 length = wire.BODY_FIXED_OVERHEAD + 4 + len(frame.path.encode()) + len(frame.type_key.encode()) + len(frame.payload)
                 gossip = frame.ft == wire.FT_SYSTEM_EVENT and frame.payload[:1] == b"\x10"
                 if gossip:
@@ -120,6 +162,8 @@ async def measure(binaries, root, processes, args):
                         observed[source]["gossip_frames_tx"] += 1
                     if frame.ft in (wire.FT_TELL, wire.FT_ASK, wire.FT_REPLY, wire.FT_REPLY_ERR):
                         errors.append(f"business frame during idle interval: {source}")
+            if filtered:
+                await writer.drain()
 
     async def relay(reader, writer, leaf, port):
         peer_writer = None
@@ -210,9 +254,9 @@ async def measure(binaries, root, processes, args):
                 limit_Bps=args.max_tx_bps, all_tx_within_budget=within_budget,
             )), flush=True)
             if args.fault != "none":
-                fault_started = True
+                fault_started = silence is None
                 await recover(args.fault, nodes, hub, victim, addresses, processes, root, views,
-                              proxy_ports[victim], start, digest, errors, links)
+                              proxy_ports[victim], start, digest, errors, links, silence)
             if not within_budget:
                 raise RuntimeError(f"maximum idle TX {maxima['tx']:.2f} B/s exceeds {args.max_tx_bps} B/s")
         finally:
@@ -268,7 +312,7 @@ async def first_readback(addresses, hub, victim, restart_at, generation):
 
 
 async def recover(fault, nodes, hub, victim, addresses, processes, root, views,
-                  proxy_port, start, initial_digest, errors, links):
+                  proxy_port, start, initial_digest, errors, links, silence):
     generation = secrets.token_hex(12)
     if not await asyncio.wait_for(readback_once(addresses, hub, victim, generation + "/before"), 8):
         raise RuntimeError("business readback failed on healthy topology")
@@ -282,7 +326,9 @@ async def recover(fault, nodes, hub, victim, addresses, processes, root, views,
     old_address = addresses[victim]
     others = initial_digest ^ record_digest(victim, old_address)
     fault_at = views.begin()
-    if fault == "stop":
+    if silence is not None:
+        silence.active = True
+    elif fault == "stop":
         os.kill(proc.pid, signal.SIGSTOP)
     else:
         proc.kill()
@@ -292,6 +338,31 @@ async def recover(fault, nodes, hub, victim, addresses, processes, root, views,
     dead_views = {}
     if fault != "immediate":
         dead_views = await views.wait(set(nodes) - {victim}, {dead}, fault_at, errors)
+    if silence is not None:
+        if not silence.dropped[0x13] or not silence.echoes:
+            raise RuntimeError(f"missing withheld Pong or live transport echo: {silence.dropped}, {silence.echoes}")
+        if not await asyncio.wait_for(readback_once(addresses, hub, victim, generation + "/during"), 8):
+            raise RuntimeError("live business path failed during membership silence")
+        print(json.dumps(dict(phase="membership_dead", pid=proc.pid, dead_nodes=len(dead_views),
+                              dropped=silence.dropped, transport_echoes=silence.echoes,
+                              hub_dead_s=dead_views[hub][1], last_dead_s=max(t for _, t in dead_views.values()),
+                              readback_during=True)), flush=True)
+        silence.active = False
+        restored_at = views.begin()
+        versions = healed_star_digests(others, hub, victim, addresses)
+        if not await asyncio.wait_for(readback_once(addresses, hub, victim, generation + "/after"), 8):
+            raise RuntimeError("business path failed after membership resumed")
+        alive = await views.wait(nodes, versions, restored_at, errors)
+        if proc.poll() is not None or links != Counter(nodes[1:]) or connected_pairs(processes) or errors:
+            raise RuntimeError("membership-only fault changed the process or TCP topology")
+        print(json.dumps(dict(phase="membership_restored", pid=proc.pid, address=old_address,
+                              dropped=silence.dropped, transport_echoes=silence.echoes,
+                              hub_dead_s=dead_views[hub][1], last_dead_s=max(t for _, t in dead_views.values()),
+                              last_alive_s=max(t for _, t in alive.values()), dead_nodes=len(dead_views),
+                              restored_nodes=len(alive), hub_incarnation=versions[alive[hub][0]][0],
+                              incarnation=versions[alive[hub][0]][1],
+                              readback_during=True, readback_after=True)), flush=True)
+        return
     if fault == "stop":
         if proc.poll() is not None:
             raise RuntimeError("suspended node exited before replacement")
@@ -339,7 +410,7 @@ if __name__ == "__main__":
     parser.add_argument("nodes", type=int)
     parser.add_argument("seconds", type=float)
     parser.add_argument("period_ms", type=int)
-    parser.add_argument("fault", choices=("none", "kill", "stop", "immediate"))
+    parser.add_argument("fault", choices=("none", "kill", "stop", "immediate", "membership"))
     parser.add_argument("--max-tx-bps", type=int, default=10000)
     args = parser.parse_args()
     if args.nodes < 2 or args.seconds <= 0 or args.period_ms < 0:

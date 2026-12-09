@@ -19,48 +19,71 @@ fn eligible(system: &RemoteActorSystem, sender: &FrameSender) -> bool {
             .allows_cluster(sender)
 }
 
+fn is_helper(system: &RemoteActorSystem, target: &str, link: &super::Link) -> bool {
+    link.node_id() != target
+        && link.node_id() != system.config.node_id
+        && eligible(system, &link.sender)
+}
+
+fn select_helpers(system: &RemoteActorSystem, target: &str) -> Vec<FrameSender> {
+    let limit = system.config.swim.indirect_probes;
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let links = system.links.read().unwrap();
+    let mut candidates: Vec<_> = links
+        .iter()
+        .rev()
+        .filter(|link| is_helper(system, target, link) && seen.insert(link.node_id()))
+        .collect();
+    candidates.sort_unstable_by(|a, b| a.node_id().cmp(b.node_id()));
+    if candidates.len() > limit {
+        let cursor = system
+            .probe_cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let offset = cursor % candidates.len();
+        candidates.rotate_left(offset);
+    }
+    candidates
+        .into_iter()
+        .take(limit)
+        .map(|link| link.sender.clone())
+        .collect()
+}
+
 pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> ProbeOutcome {
-    let (state, direct, can_probe_direct, helpers, total, shutdown) = {
+    let (state, direct, direct_budget, total, shutdown) = {
         let Some(system) = weak.upgrade() else {
             return ProbeOutcome::Unavailable;
         };
         if system.is_closing() || !system.config.membership_gossip_enabled() {
             return ProbeOutcome::Unavailable;
         }
+        let total = system.config.swim.probe_timeout;
         let direct = system.direct_sender_of(&target);
-        let can_probe_direct = direct
+        let direct_budget = direct
             .as_ref()
-            .is_some_and(|sender| eligible(&system, sender));
-        let mut seen = HashSet::new();
-        let mut helpers = system
-            .links
-            .read()
-            .unwrap()
-            .iter()
-            .rev()
-            .filter(|link| {
-                link.node_id() != target
-                    && link.node_id() != system.config.node_id
-                    && eligible(&system, &link.sender)
-                    && seen.insert(link.node_id().to_owned())
-            })
-            .map(|link| (link.node_id().to_owned(), link.sender.clone()))
-            .collect::<Vec<_>>();
-        helpers.sort_by(|a, b| a.0.cmp(&b.0));
-        if !helpers.is_empty() {
-            let cursor = system
-                .probe_cursor
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let offset = cursor % helpers.len();
-            helpers.rotate_left(offset);
-        }
-        helpers.truncate(system.config.swim.indirect_probes);
+            .filter(|sender| eligible(&system, sender))
+            .map(|_| {
+                if system.config.swim.indirect_probes > 0
+                    && system
+                        .links
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .any(|link| is_helper(&system, &target, link))
+                {
+                    total / 2
+                } else {
+                    total
+                }
+            });
         (
             system.probes.clone(),
             direct,
-            can_probe_direct,
-            helpers,
-            system.config.swim.probe_timeout,
+            direct_budget,
+            total,
             system.shutdown_tx.subscribe(),
         )
     };
@@ -77,8 +100,7 @@ pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> Pr
                     .is_none_or(|old| !current.same_connection(old))
             })
     };
-    if let Some(sender) = direct.as_ref().filter(|_| can_probe_direct) {
-        let budget = if helpers.is_empty() { total } else { total / 2 };
+    if let (Some(sender), Some(budget)) = (&direct, direct_budget) {
         let result = state
             .clone()
             .exchange(
@@ -95,7 +117,12 @@ pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> Pr
         failed = result == ProbeOutcome::Failed && !route_replaced();
     }
     let mut requests = FuturesUnordered::new();
-    for (_, sender) in helpers {
+    let Some(system) = weak.upgrade() else {
+        return ProbeOutcome::Unavailable;
+    };
+    let helpers = select_helpers(&system, &target);
+    drop(system);
+    for sender in helpers {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
