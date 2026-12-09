@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Test the generated 50-cluster, two-node-per-container deployment on Linux."""
+"""Verify a generated folded deployment on a native Linux Docker bridge."""
 import argparse
 import asyncio
 from contextlib import AsyncExitStack
@@ -17,30 +17,63 @@ from hub_mesh import CLUSTERS, KvConnection, verify_writes
 from sessions import verify as verify_sessions
 
 
-async def check_data(root, containers, hubs, workers, project):
+def check_bridge_capacity(clusters, containers_per_cluster):
+    # Each hub namespace needs a live IPv4 neighbour for every other hub on
+    # this single Linux bridge. Workers in the same container share its table.
+    limit_file = Path("/proc/sys/net/ipv4/neigh/default/gc_thresh3")
+    if not limit_file.exists():
+        return
+    limit = int(limit_file.read_text())
+    peers = clusters * (clusters - 1) + 2 * clusters * (containers_per_cluster - 1)
+    print(f"bridge_peer_neighbors={peers} host_gc_thresh3={limit}", flush=True)
+    if limit < peers:
+        raise RuntimeError(
+            f"IPv4 neighbour capacity is {limit}, below the {peers} inter-container "
+            f"entries for this topology. Provision the Docker "
+            "host with headroom for its other neighbours before this run."
+        )
+
+
+async def check_data(root, containers, hubs, groups, project, fold):
     tls = ssl.create_default_context(cafile=root / "ca.pem")
     tls.load_cert_chain(root / "fold-probe/cert.pem", root / "fold-probe/key.pem")
     addresses = {c["Config"]["Labels"]["com.docker.compose.service"]:
                  c["NetworkSettings"]["Networks"][project + "_default"]["IPAddress"] for c in containers}
-    async with AsyncExitStack() as stack:
-        async def link(node, hub, port):
-            return await KvConnection.connect(node, port, tls, stack, host=addresses[hub])
-        entries = dict(zip(hubs, await asyncio.gather(*(link(h, h, 9801) for h in hubs))))
-        direct = dict(zip(workers, await asyncio.gather(*(link(w, h, 9802) for h, w in zip(hubs, workers)))))
-        await verify_writes(hubs, workers, entries, direct)
+
+    async def link(node, cluster, logical, stack):
+        service = f"fold-c{cluster}-n{logical // fold}"
+        return await asyncio.wait_for(KvConnection.connect(
+            node, 9801 + logical % fold, tls, stack, host=addresses[service]), 10)
+
+    async with AsyncExitStack() as entries_stack:
+        entries = dict(zip(hubs, await asyncio.gather(
+            *(link(hub, i, 0, entries_stack) for i, hub in enumerate(hubs)))))
+        # Hold one target connection per cluster. Every nonlocal ingress writes
+        # its own key, then the actual target reads the entire column back.
+        verified = 0
+        for logical, workers in enumerate(zip(*groups), 1):
+            async with AsyncExitStack() as worker_stack:
+                direct = dict(zip(workers, await asyncio.gather(
+                    *(link(worker, i, logical, worker_stack) for i, worker in enumerate(workers)))))
+                await asyncio.wait_for(verify_writes(hubs, workers, entries, direct), 120)
+                verified += len(workers) * (len(hubs) - 1)
+        print(f"verified_cross_cluster_writes_total={verified}", flush=True)
 
 
-def run(generator, image, root, clusters):
+def run(generator, image, root, clusters, nodes_per_cluster, fold):
+    containers_per_cluster = (nodes_per_cluster + fold - 1) // fold
+    check_bridge_capacity(clusters, containers_per_cluster)
     # Bind 7000..7049 on host loopback as specified by the generator.
     compose_file = root / "compose.json"
     project = "parrot-" + root.name.replace("_", "-").lower()
     compose = ["docker", "compose", "--parallel", "8", "-p", project, "-f", str(compose_file)]
     env = dict(os.environ, PARROT_NODE_IMAGE=image)
-    subprocess.run([generator, "composegen", "--clusters", str(clusters), "--nodes-per-cluster", "2",
-                    "--fold", "2", "--realm", "fold", "--node-configs", "./profiles",
+    subprocess.run([generator, "composegen", "--clusters", str(clusters), "--nodes-per-cluster", str(nodes_per_cluster),
+                    "--fold", str(fold), "--realm", "fold", "--node-configs", "./profiles",
                     "--out", compose_file], check=True)
     hubs = [f"fold-c{i}-n0" for i in range(clusters)]
-    workers = [f"fold-c{i}-n1" for i in range(clusters)]
+    groups = [[f"fold-c{i}-n{j}" for j in range(1, nodes_per_cluster)] for i in range(clusters)]
+    workers = [worker for group in groups for worker in group]
     create_ca(root)
     profile(root, "fold-probe", 1, False)
     profiles = root / "profiles"
@@ -75,17 +108,18 @@ def run(generator, image, root, clusters):
         deadline = time.monotonic() + 60
         while True:
             try:
-                verify_sessions(project, str(compose_file), "fold", clusters, 2)
+                verify_sessions(project, str(compose_file), "fold", clusters, nodes_per_cluster)
                 break
             except RuntimeError:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.25)
         ids = subprocess.check_output([*compose, "ps", "-q"], text=True, env=env).split()
-        if len(ids) != clusters:
-            raise RuntimeError(f"expected {clusters} containers, got {len(ids)}")
+        expected = clusters * containers_per_cluster
+        if len(ids) != expected:
+            raise RuntimeError(f"expected {expected} containers, got {len(ids)}")
         containers = json.loads(subprocess.check_output(["docker", "inspect", *ids]))
-        asyncio.run(asyncio.wait_for(check_data(root, containers, hubs, workers, project), 120))
+        asyncio.run(check_data(root, containers, hubs, groups, project, fold))
     except Exception:
         for cid in subprocess.check_output([*compose, "ps", "-aq"], env=env, text=True).split():
             state = json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .State}}", cid]))
@@ -103,8 +137,10 @@ if __name__ == "__main__":
     parser.add_argument("generator", type=Path)
     parser.add_argument("image")
     parser.add_argument("--clusters", type=int, default=CLUSTERS)
+    parser.add_argument("--nodes-per-cluster", type=int, default=2, choices=range(2, 201), metavar="2..200")
+    parser.add_argument("--fold", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args()
     if not 2 <= args.clusters <= CLUSTERS:
         parser.error(f"--clusters must be between 2 and {CLUSTERS}")
     with tempfile.TemporaryDirectory(prefix="folded-mesh-") as temp:
-        run(args.generator.resolve(), args.image, Path(temp), args.clusters)
+        run(args.generator.resolve(), args.image, Path(temp), args.clusters, args.nodes_per_cluster, args.fold)
