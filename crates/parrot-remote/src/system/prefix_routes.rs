@@ -121,6 +121,58 @@ pub(super) struct PrefixGossip {
 }
 
 impl PrefixGossip {
+    fn transit_routes(&self, target: usize, recipient: &str, slots: usize) -> Vec<&Route> {
+        if slots == 0 {
+            return Vec::new();
+        }
+        let mut best: Vec<&Route> = Vec::with_capacity(slots);
+        let mut merged = Vec::with_capacity(slots);
+        for (index, view) in self.views.iter().enumerate() {
+            if index == target || view.routes.is_empty() {
+                continue;
+            }
+            // Both lists are ordered by prefix. An equal boundary may still
+            // supply a better path, even after all slots have been filled.
+            if best.len() == slots && view.routes[0].entry.prefix > best[slots - 1].entry.prefix {
+                continue;
+            }
+            let mut retained = best.iter().copied().peekable();
+            merged.clear();
+            for route in &view.routes {
+                while retained
+                    .peek()
+                    .is_some_and(|r| r.entry.prefix < route.entry.prefix)
+                {
+                    merged.push(retained.next().unwrap());
+                    if merged.len() == slots {
+                        break;
+                    }
+                }
+                if merged.len() == slots {
+                    break;
+                }
+                let existing = retained.next_if(|r| r.entry.prefix == route.entry.prefix);
+                let chosen = if existing.is_none_or(|old| route.entry.preferred_to(&old.entry))
+                    && route.path.len() < MAX_HOPS
+                    && !route.path.iter().any(|hop| hop == recipient)
+                    && !crate::ingress::target_node(&route.entry.prefix)
+                        .is_some_and(|node| self.direct.contains(node))
+                {
+                    Some(route)
+                } else {
+                    existing
+                };
+                merged.extend(chosen);
+                if merged.len() == slots {
+                    break;
+                }
+            }
+            merged.extend(retained.take(slots - merged.len()));
+            std::mem::swap(&mut best, &mut merged);
+        }
+        best
+    }
+
     fn refresh(
         &mut self,
         direct: HashSet<String>,
@@ -400,35 +452,8 @@ impl RemoteActorSystem {
         }
         let slots = state.max_routes - routes.len();
         if slots > 0 {
-            let mut best = BTreeMap::<String, Route>::new();
-            for (index, learned) in round.views.iter().enumerate() {
-                if index == target {
-                    continue;
-                }
-                for route in &learned.routes {
-                    let prefix = &route.entry.prefix;
-                    if route.path.len() >= MAX_HOPS
-                        || route.path.iter().any(|hop| hop == sender.node_id())
-                        || crate::ingress::target_node(prefix)
-                            .is_some_and(|target| round.direct.contains(target))
-                        || best
-                            .get(prefix)
-                            .is_some_and(|current| !route.entry.preferred_to(&current.entry))
-                    {
-                        continue;
-                    }
-                    if best.len() == slots
-                        && best.last_key_value().is_some_and(|(last, _)| prefix > last)
-                    {
-                        continue;
-                    }
-                    best.insert(prefix.clone(), route.clone());
-                    if best.len() > slots {
-                        best.pop_last();
-                    }
-                }
-            }
-            for mut route in best.into_values() {
+            for selected in round.transit_routes(target, sender.node_id(), slots) {
+                let mut route = selected.clone();
                 route.path.push(id.clone());
                 route.entry.next_hop.clone_from(id);
                 route.entry.cost += 1;
@@ -457,6 +482,45 @@ mod tests {
             },
             path: vec!["border".into()],
         }
+    }
+
+    #[test]
+    fn transit_merge_preserves_preference_at_capacity_and_falls_back_on_withdrawal() {
+        let via = |prefix: &str, version, hops: &[&str]| Route {
+            entry: RouteEntry {
+                prefix: format!("parrot://{prefix}/"),
+                version,
+                next_hop: hops.last().unwrap().to_string(),
+                cost: hops.len() as u32,
+            },
+            path: hops.iter().map(|hop| hop.to_string()).collect(),
+        };
+        let view = |routes| {
+            Arc::new(View {
+                routes,
+                ..Default::default()
+            })
+        };
+        let a = via("a", 1, &["first"]);
+        let b = via("b", 1, &["first"]);
+        let better_b = via("b", 2, &["second"]);
+        let mut round = PrefixGossip {
+            direct: HashSet::from(["attached".into()]),
+            views: vec![
+                view(vec![a.clone(), b.clone()]),
+                view(vec![better_b.clone(), via("c", 1, &["second"])]),
+                view(vec![
+                    via("a", 3, &["receiver", "third"]),
+                    via("attached", 1, &["third"]),
+                ]),
+                view(vec![via("a", 4, &["receiver"])]),
+            ],
+            ..Default::default()
+        };
+        assert!(round.transit_routes(3, "receiver", 0).is_empty());
+        assert_eq!(round.transit_routes(3, "receiver", 2), [&a, &better_b]);
+        round.views[1] = view(vec![]);
+        assert_eq!(round.transit_routes(3, "receiver", 256), [&a, &b]);
     }
 
     #[test]
