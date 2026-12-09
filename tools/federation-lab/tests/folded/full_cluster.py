@@ -29,7 +29,9 @@ def profile(root, node, serial, hub):
             "ec_paramgen_curve:P-256", "-subj", subject, "-keyout", "key.pem",
             "-out", "request.pem")
     (directory / "extensions").write_text(
-        f"subjectAltName=DNS:{node}\nextendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=CA:FALSE\n"
+        f"subjectAltName=DNS:{node}\nextendedKeyUsage=serverAuth,clientAuth\n"
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
     )
     openssl(directory, "x509", "-req", "-in", "request.pem", "-CA", "../ca.pem",
             "-CAkey", "../ca.key", "-set_serial", str(serial), "-extfile", "extensions",
@@ -65,18 +67,22 @@ def connected_pairs(processes):
 def create_ca(root):
     openssl(root, "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
             "ec_paramgen_curve:P-256", "-days", "1", "-subj", "/CN=process-test-ca",
-            "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash", "-keyout", "ca.key", "-out", "ca.pem")
 
 
-def launch_node(binaries, root, processes, node, role, seeds, prefixes):
+def launch_node(binaries, root, processes, node, role, seeds, prefixes, *, bind="127.0.0.1:0",
+                worker_threads=None):
     config = root / node
     args = [binaries / "parrot-node"]
     for prefix in prefixes:
         args.extend(["--publish-prefix", prefix])
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     env.update(PARROT_CONFIG=str(config / "node.toml"), PARROT_NODE_ID=node,
-               PARROT_BIND="127.0.0.1:0", PARROT_READY_FILE=str(config / "ready"),
+               PARROT_BIND=bind, PARROT_READY_FILE=str(config / "ready"),
                PARROT_SEEDS=",".join(seeds), PARROT_TOPOLOGY_ROLE=role)
+    if worker_threads is not None:
+        env["PARROT_NODE_WORKER_THREADS"] = str(worker_threads)
     with (config / "node.log").open("wb") as log:
         processes[node] = subprocess.Popen(args, cwd=config, stdout=log,
                                           stderr=subprocess.STDOUT, env=env)

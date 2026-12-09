@@ -81,8 +81,9 @@ class KvConnection:
             if code == wire.ERR_ROUTE_UNREACHABLE:
                 return False
             raise RuntimeError(f"{node} refused {operation}: {code}, {detail}")
+        expected_payload = b"\x00" if expected is None else b"\x01" + put_str(expected)
         if (reply.ft != wire.FT_REPLY or reply.type_key != "bin:deploy::NGot#v1"
-                or reply.payload != b"\x01" + put_str(expected)):
+                or reply.payload != expected_payload):
             raise RuntimeError(f"{node} wrong {operation} receipt for {key!r}: {reply!r}")
         return True
 

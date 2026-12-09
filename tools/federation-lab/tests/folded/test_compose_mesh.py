@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -14,12 +15,27 @@ import unittest
 from unittest.mock import patch
 
 from compose_mesh import check_bridge_capacity
-from full_cluster import connected_pairs
+from full_cluster import connected_pairs, create_ca, profile
 from hub_mesh import verify_writes
 from sessions import verify
 from parrot_protocol.admin_v2 import put_str, put_varint
 from parrot_protocol import wire
 from swim_recovery import MembershipObservations, MembershipSilence, first_readback, healed_star_digests, record_digest
+
+
+class CertificateTests(unittest.TestCase):
+    def test_folded_identity_supports_strict_tls_in_both_roles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            create_ca(root)
+            profile(root, "strict-hub", 11, True)
+            verify = ["openssl", "verify", "-x509_strict", "-CAfile", str(root / "ca.pem")]
+            cert = str(root / "strict-hub/cert.pem")
+            for purpose in ("sslclient", "sslserver"):
+                subprocess.run([*verify, "-purpose", purpose, "-verify_hostname", "strict-hub", cert],
+                               capture_output=True, check=True)
+            wrong = subprocess.run([*verify, "-verify_hostname", "other-hub", cert], capture_output=True)
+            self.assertNotEqual(wrong.returncode, 0)
 
 
 class MembershipSilenceTests(unittest.TestCase):
