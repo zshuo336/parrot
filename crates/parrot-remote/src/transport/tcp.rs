@@ -270,13 +270,9 @@ impl Transport for TcpTransport {
                     .await
                     .map_err(|e| RemoteError::Transport(format!("tcp accept: {e}")))?;
                 let (connection, _handshake) = self.tasks.admit()?;
-                crate::security::handshake_deadline(self.establish(
-                    stream,
-                    connection,
-                    ConnSide::Accept,
-                    None,
-                ))
-                .await
+                // Idle accepts only need the listener. Allocate handshake state after admission.
+                let handshake = self.establish(stream, connection, ConnSide::Accept, None);
+                crate::security::handshake_deadline(Box::pin(handshake)).await
             })
             .await
     }

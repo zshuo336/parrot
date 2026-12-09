@@ -1728,6 +1728,45 @@ mod tests {
     use crate::node::NodeAddr;
 
     #[tokio::test]
+    async fn idle_network_accept_fits_listener_budget() {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let (inbound, _receiver) = mpsc::channel(1);
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let tcp = tcp::TcpTransport::new(
+            HandshakeBody::default(),
+            inbound.clone(),
+            Arc::new(|_| {}),
+            shutdown.clone(),
+            None,
+        );
+        tcp.listen(bind).await.unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let quic = quic::QuicTransport::new(
+            HandshakeBody::default(),
+            inbound,
+            Arc::new(|_| {}),
+            shutdown,
+            bind,
+            quic::dev_crypto_insecure(),
+            None,
+        )
+        .unwrap();
+        let mut sizes = Vec::new();
+        for transport in [&tcp as &dyn Transport, &quic] {
+            let mut waiting = transport.accept();
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            sizes.push((
+                transport.scheme(),
+                std::mem::size_of_val(waiting.as_ref().get_ref()),
+            ));
+        }
+        tokio::join!(tcp.shutdown(), quic.shutdown());
+        // At 64 concurrent accepts this allows 256 KiB per idle listener.
+        eprintln!("idle accept future sizes (bytes): {sizes:?}");
+        assert!(sizes.iter().all(|(_, bytes)| *bytes <= 4096), "{sizes:?}");
+    }
+
+    #[tokio::test]
     async fn negotiated_frame_limit_applies_to_encode_and_decode() {
         use bytes::Bytes;
         use tokio_util::codec::Encoder;

@@ -326,7 +326,8 @@ impl Transport for QuicTransport {
                     return Err(RemoteError::Transport("quic endpoint closed".into()));
                 };
                 let (connection, _handshake) = self.tasks.admit()?;
-                crate::security::handshake_deadline(async {
+                // Idle accepts only need the endpoint. Allocate handshake state after admission.
+                let handshake = async {
                     let generation = self.crypto.current();
                     // An Initial may have arrived before reload. Bind this
                     // handshake to the same generation as its Parrot driver.
@@ -368,8 +369,8 @@ impl Transport for QuicTransport {
                         self.capture.as_ref(),
                     )
                     .await
-                })
-                .await
+                };
+                crate::security::handshake_deadline(Box::pin(handshake)).await
             })
             .await
     }
