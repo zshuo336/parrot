@@ -77,3 +77,59 @@ async fn simultaneous_observers_spread_checks_and_complete_the_live_sweep() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_digest_retains_only_the_selected_recipient_list() {
+    let mut membership = Membership::new(0);
+    for index in 0..512 {
+        let name = format!("peer-{index:03}");
+        membership.members.insert(
+            name.clone(),
+            Member {
+                node_id: name.clone(),
+                addr: NodeAddrWire {
+                    node_id: name,
+                    scheme: "mem".into(),
+                    host: String::new(),
+                    port: 0,
+                },
+                status: if index == 1 {
+                    MemberStatus::Dead
+                } else {
+                    MemberStatus::Alive
+                },
+                incarnation: 1,
+                status_until_ms: u64::MAX,
+                metadata: Default::default(),
+            },
+        );
+    }
+    let swim = Arc::new(Swim {
+        self_node: "peer-000".into(),
+        membership: Arc::new(Mutex::new(membership)),
+        config: Default::default(),
+    });
+    let fanout = swim.config.gossip_fanout;
+    let (out, mut incoming) = mpsc::channel(4);
+    let (stop, stopping) = watch::channel(false);
+    let task = tokio::spawn(swim.run(Box::new(|_| Box::pin(async { true })), out, stopping));
+    for first in [1, 1 + fanout] {
+        let (gossip, targets) = incoming.recv().await.unwrap();
+        assert!(gossip.events.is_empty());
+        let expected: Vec<_> = (first..first + fanout)
+            .map(|i| format!("peer-{i:03}"))
+            .collect();
+        assert_eq!(targets, expected);
+        println!(
+            "members=512 fanout={fanout} queued_recipient_capacity={}",
+            targets.capacity()
+        );
+        assert!(
+            targets.capacity() <= 2 * fanout,
+            "queued digest retains {} recipient slots for fanout {fanout}",
+            targets.capacity()
+        );
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}

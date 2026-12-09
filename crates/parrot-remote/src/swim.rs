@@ -561,15 +561,16 @@ impl Swim {
                         // Keep retained dead peers eligible for reconciliation:
                         // after reconnect they must be able to refute stale death.
                         // The transport sends only to established direct links.
-                        let mut targets = m.members.keys()
-                            .filter(|&n| n != &self.self_node).cloned().collect::<Vec<_>>();
-                        targets.sort();
-                        if !targets.is_empty() {
-                            let offset = gossip_cursor % targets.len();
-                            targets.rotate_left(offset);
+                        let mut candidates: Vec<_> = m.members.keys()
+                            .filter(|&n| n != &self.self_node).collect();
+                        candidates.sort_unstable();
+                        if !candidates.is_empty() {
+                            let offset = gossip_cursor % candidates.len();
+                            candidates.rotate_left(offset);
                             gossip_cursor = gossip_cursor.wrapping_add(self.config.gossip_fanout);
                         }
-                        targets.truncate(self.config.gossip_fanout);
+                        let targets = candidates.iter().take(self.config.gossip_fanout)
+                            .map(|&node| node.clone()).collect();
                         (m.periodic_gossip(&self.self_node, mode != GossipMode::Digest, true), targets)
                     };
                     // Periodic state is replaceable: a full consumer queue
