@@ -283,6 +283,48 @@ async fn full_inbound_queue_rejects_ask_without_hanging_the_caller() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bidirectional_progress_skips_redundant_heartbeats_and_idle_resumes_them() {
+    use parrot_remote::frame::frame_type;
+    let mut fixture = Fixture::new(true, false).await;
+    let first = fixture.peer.next().await.unwrap().unwrap();
+    assert_eq!(first.header.frame_type, frame_type::HEARTBEAT);
+    assert_ne!(first.header.correlation_id, 0);
+    let mut ack = Frame::heartbeat_ack();
+    ack.header.correlation_id = first.header.correlation_id;
+    fixture.peer.send(ack).await.unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    fixture
+        .peer
+        .send(Frame::tell("/received", "", Bytes::new()))
+        .await
+        .unwrap();
+    assert_eq!(fixture.inbound.recv().await.unwrap().0.path, "/received");
+    assert!(fixture.handle.sender.heartbeat_rtt().is_some());
+    fixture
+        .handle
+        .sender
+        .send(Frame::tell("/sent", "", Bytes::new()))
+        .await
+        .unwrap();
+    assert_eq!(fixture.peer.next().await.unwrap().unwrap().path, "/sent");
+
+    tokio::time::advance(Duration::from_secs(8)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), fixture.peer.next())
+            .await
+            .is_err(),
+        "redundant heartbeat after completed traffic in both directions"
+    );
+    let heartbeat = tokio::time::timeout(Duration::from_secs(10), fixture.peer.next())
+        .await
+        .expect("no heartbeat in the next idle interval")
+        .unwrap()
+        .unwrap();
+    assert_eq!(heartbeat.header.frame_type, frame_type::HEARTBEAT);
+    fixture.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn blocked_write_cannot_disable_heartbeat_deadline() {
     let mut fixture = Fixture::new(true, false).await;
     fixture.block_write().await;

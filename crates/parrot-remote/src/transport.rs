@@ -4,7 +4,7 @@
 //! 半开判定 + 断连回调），DEV_01 §3.6 时序图的落地。
 
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1328,6 +1328,7 @@ where
             let ack_needed = tokio::sync::Notify::new();
             let ack_cid = AtomicU64::new(0);
             let heartbeat_needed = tokio::sync::Notify::new();
+            let sent_non_heartbeat = AtomicBool::new(false);
             // Bound pending control work to the newest request per connection.
             let (fatal_tx, mut fatal_rx) = oneshot::channel::<Frame>();
             let (last_seen, mut activity) =
@@ -1569,11 +1570,18 @@ where
                         connection = timing_connection, cid = frame.header.correlation_id,
                         frame_type = frame.header.frame_type, path = %frame.path);
                     let timing = crate::durable::timing::Phase::new(span, "transport.write_flush");
+                    let non_heartbeat = !matches!(
+                        frame.header.frame_type,
+                        frame_type::HEARTBEAT | frame_type::HEARTBEAT_ACK
+                    );
                     let result = sink.send(frame).await;
                     drop(charge);
                     timing.finish(result.is_ok());
                     if result.is_err() {
                         return;
+                    }
+                    if non_heartbeat {
+                        sent_non_heartbeat.store(true, Ordering::Relaxed);
                     }
                     metrics.sent(measured);
                     if terminal {
@@ -1588,6 +1596,7 @@ where
                 }
                 let mut interval = tokio::time::interval(knobs.heartbeat_interval);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut previous_tick = tokio::time::Instant::now();
                 loop {
                     let deadline = *activity.borrow() + heartbeat_budget;
                     tokio::select! {
@@ -1600,7 +1609,19 @@ where
                                 return;
                             }
                         }
-                        _ = interval.tick() => heartbeat_needed.notify_one(),
+                        _ = interval.tick() => {
+                            // Only flushed traffic counts. Keep a timed heartbeat when
+                            // the current RTT would expire before the next opportunity.
+                            let sent = sent_non_heartbeat.swap(false, Ordering::Relaxed);
+                            let received = *activity.borrow() > previous_tick;
+                            previous_tick = tokio::time::Instant::now();
+                            if !sent || !received || Instant::now().checked_add(knobs.heartbeat_interval)
+                                .and_then(|next| back_sender.peer_node.rtt.lock().unwrap().sample(next))
+                                .is_none()
+                            {
+                                heartbeat_needed.notify_one();
+                            }
+                        }
                     }
                 }
             };
