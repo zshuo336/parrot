@@ -16,6 +16,10 @@ import time
 from sessions import connected_node_pairs, endpoint
 
 
+# Allow time for setup and fresh mutual TLS handshakes throughout a 72-hour soak.
+TEST_CERTIFICATE_DAYS = "7"
+
+
 def openssl(directory, *args):
     subprocess.run(["openssl", *args], cwd=directory, stdout=subprocess.DEVNULL,
                    stderr=subprocess.PIPE, check=True)
@@ -35,7 +39,7 @@ def profile(root, node, serial, hub):
     )
     openssl(directory, "x509", "-req", "-in", "request.pem", "-CA", "../ca.pem",
             "-CAkey", "../ca.key", "-set_serial", str(serial), "-extfile", "extensions",
-            "-days", "1", "-out", "cert.pem")
+            "-days", TEST_CERTIFICATE_DAYS, "-out", "cert.pem")
     (directory / "node.toml").write_text(
         f'[remote.node]\nnode_id="{node}"\n[remote.security]\nmode="mtls"\n'
         'admin_nodes=["fold-probe"]\ncert_path="cert.pem"\nkey_path="key.pem"\nca_path="../ca.pem"\n'
@@ -66,7 +70,7 @@ def connected_pairs(processes):
 
 def create_ca(root):
     openssl(root, "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
-            "ec_paramgen_curve:P-256", "-days", "1", "-subj", "/CN=process-test-ca",
+            "ec_paramgen_curve:P-256", "-days", TEST_CERTIFICATE_DAYS, "-subj", "/CN=process-test-ca",
             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
             "-addext", "subjectKeyIdentifier=hash", "-keyout", "ca.key", "-out", "ca.pem")
 

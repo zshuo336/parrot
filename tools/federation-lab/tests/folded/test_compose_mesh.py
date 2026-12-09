@@ -33,9 +33,15 @@ class CertificateTests(unittest.TestCase):
             profile(root, "strict-hub", 11, True)
             verify = ["openssl", "verify", "-x509_strict", "-CAfile", str(root / "ca.pem")]
             cert = str(root / "strict-hub/cert.pem")
-            for purpose in ("sslclient", "sslserver"):
-                subprocess.run([*verify, "-purpose", purpose, "-verify_hostname", "strict-hub", cert],
-                               capture_output=True, check=True)
+            # A node can reconnect in either role after a 72-hour run and setup.
+            after_soak = int(time.time()) + 73 * 3600
+            for when in ([], ["-attime", str(after_soak)]):
+                for purpose in ("sslclient", "sslserver"):
+                    with self.subTest(when=when, purpose=purpose):
+                        result = subprocess.run(
+                            [*verify, *when, "-purpose", purpose, "-verify_hostname", "strict-hub", cert],
+                            capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
             wrong = subprocess.run([*verify, "-verify_hostname", "other-hub", cert], capture_output=True)
             self.assertNotEqual(wrong.returncode, 0)
 
