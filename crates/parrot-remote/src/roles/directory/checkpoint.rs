@@ -20,16 +20,39 @@ pub(super) struct Recovered {
     pub ownership: ownership::State,
 }
 #[derive(Serialize, Deserialize)]
-struct Image {
+struct Image<
+    Nodes = Vec<(String, DirEntry)>,
+    Borders = Vec<(String, String)>,
+    Keys = Vec<(String, Vec<String>)>,
+    RequestEntries = Vec<(RequestKey, RequestResult)>,
+    Ownership = ownership::checkpoint::Image,
+> {
     version: u8,
     index: u64,
     term: u64,
     revision: u64,
-    nodes: Vec<(String, DirEntry)>,
-    borders: Vec<(String, String)>,
-    keys: Vec<(String, Vec<String>)>,
-    requests: Vec<(RequestKey, RequestResult)>,
-    ownership: ownership::checkpoint::Image,
+    nodes: Nodes,
+    borders: Borders,
+    keys: Keys,
+    requests: RequestEntries,
+    ownership: Ownership,
+}
+// Counting is independent of entry order. Only allocate the sort index once
+// the complete image fits, and release it before sorting the next collection.
+struct Entries<'a, K, V> {
+    map: &'a HashMap<K, V>,
+    ordered: bool,
+}
+impl<K: Ord + Serialize, V: Serialize> Serialize for Entries<'_, K, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.ordered {
+            let mut entries: Vec<_> = self.map.iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            serializer.collect_seq(entries)
+        } else {
+            serializer.collect_seq(self.map.iter())
+        }
+    }
 }
 pub(super) fn encode(
     index: u64,
@@ -39,42 +62,45 @@ pub(super) fn encode(
     ownership: &ownership::State,
     floors: &Floors,
 ) -> Result<Vec<u8>, DirectoryApplyError> {
-    fn sorted<V: Clone>(map: &HashMap<String, V>) -> Vec<(String, V)> {
-        let mut entries: Vec<_> = map
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        entries
-    }
-    let mut requests: Vec<_> = requests
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    requests.sort_by(|a, b| a.0.cmp(&b.0));
     let bounds = floors.capture();
-    let image = Image {
-        version: if bounds.is_empty() { 1 } else { 2 },
-        index,
-        term,
-        revision: sm.version,
-        nodes: sorted(&sm.nodes),
-        borders: sorted(&sm.borders),
-        keys: sorted(&sm.key_index),
-        requests,
-        ownership: ownership.capture(),
+    let ownership = ownership.capture();
+    let write_image = |ordered, mut writer: &mut dyn Write| {
+        let image = Image {
+            version: if bounds.is_empty() { 1 } else { 2 },
+            index,
+            term,
+            revision: sm.version,
+            nodes: Entries {
+                map: &sm.nodes,
+                ordered,
+            },
+            borders: Entries {
+                map: &sm.borders,
+                ordered,
+            },
+            keys: Entries {
+                map: &sm.key_index,
+                ordered,
+            },
+            requests: Entries {
+                map: requests,
+                ordered,
+            },
+            ownership: &ownership,
+        };
+        let config = bincode::config::standard();
+        if bounds.is_empty() {
+            bincode::serde::encode_into_std_write(image, &mut writer, config)
+        } else {
+            bincode::serde::encode_into_std_write((image, &bounds), &mut writer, config)
+        }
     };
-    if bounds.is_empty() {
-        encode_image(&image)
-    } else {
-        encode_image(&(image, bounds))
-    }
-}
-fn encode_image<T: Serialize>(image: &T) -> Result<Vec<u8>, DirectoryApplyError> {
-    bincode::serde::encode_into_std_write(image, &mut Counter(0), bincode::config::standard())
-        .map_err(|_| DirectoryApplyError::Capacity)?;
-    bincode::serde::encode_to_vec(image, bincode::config::standard())
-        .map_err(|error| DirectoryApplyError::Invalid(error.to_string()))
+    let mut size = Counter(0);
+    write_image(false, &mut size).map_err(|_| DirectoryApplyError::Capacity)?;
+    let mut bytes = Vec::with_capacity(size.0);
+    write_image(true, &mut bytes)
+        .map_err(|error| DirectoryApplyError::Invalid(error.to_string()))?;
+    Ok(bytes)
 }
 fn invalid() -> DirectoryApplyError {
     DirectoryApplyError::Invalid("inconsistent directory snapshot".into())
@@ -310,7 +336,9 @@ mod tests {
                     bound(Domain::Ownership, "c", "1"),
                 ],
             };
-            let mut data = encode_image(&(image, floors)).unwrap();
+            let mut data =
+                bincode::serde::encode_to_vec((image, floors), bincode::config::standard())
+                    .unwrap();
             if case == 5 {
                 data.push(0);
             }
@@ -402,3 +430,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_encoding_tests.rs"]
+mod encoding_tests;
