@@ -638,14 +638,7 @@ fn valid_gossip_member(member: &Member) -> bool {
             if let Ok(ip) = member.addr.host.parse::<std::net::IpAddr>() {
                 return !ip.is_unspecified();
             }
-            parrot_config::endpoint::SeedEndpoint::parse(
-                &format!(
-                    "{}://{}@{}:{}",
-                    member.addr.scheme, member.node_id, member.addr.host, member.addr.port
-                ),
-                "tcp",
-            )
-            .is_ok_and(|endpoint| endpoint.host.as_deref() == Some(member.addr.host.as_str()))
+            parrot_config::endpoint::is_valid_hostname(&member.addr.host)
         }
         _ => false,
     }
@@ -661,7 +654,9 @@ fn gossip_event_is_well_formed(event: &MemberEvent) -> bool {
 /// Preserve a valid discovered hostname without inventing a socket address.
 pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint> {
     use crate::node::NodeEndpoint;
+    // Provisional and outbound-only network members have no listener to project.
     if member.status == MemberStatus::Dead
+        || (member.addr.port == 0 && member.addr.scheme != "mem")
         || member.node_id != member.addr.node_id
         || parrot_config::endpoint::validate_node_id(&member.node_id).is_err()
     {
@@ -670,7 +665,7 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
     match member.addr.scheme.as_str() {
         "mem" => Some(NodeAddr::mem(&member.node_id).into()),
         "tcp" | "quic" => {
-            if member.addr.port == 0 || member.addr.host.len() > 253 {
+            if member.addr.host.len() > 253 {
                 return None;
             }
             if let Ok(ip) = member.addr.host.parse::<std::net::IpAddr>() {
@@ -687,23 +682,13 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
                     .into(),
                 );
             }
-            // Reuse the configured-endpoint grammar, with an explicit identity.
-            let endpoint = parrot_config::endpoint::SeedEndpoint::parse(
-                &format!(
-                    "{}://{}@{}:{}",
-                    member.addr.scheme, member.node_id, member.addr.host, member.addr.port
-                ),
-                "tcp",
-            )
-            .ok()?;
-            let host = endpoint.host?;
-            if host != member.addr.host {
+            if !parrot_config::endpoint::is_valid_hostname(&member.addr.host) {
                 return None;
             }
             Some(NodeEndpoint::Dns {
                 node_id: member.node_id.clone(),
                 scheme: member.addr.scheme.clone(),
-                host,
+                host: member.addr.host.clone(),
                 port: member.addr.port,
             })
         }
