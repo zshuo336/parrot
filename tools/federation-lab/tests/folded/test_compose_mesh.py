@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, patch
 from compose_mesh import check_bridge_capacity, check_data
 from full_cluster import connected_pairs, create_ca, profile
 from hub_mesh import KvConnection, verify_writes, wait_pairs
-from sessions import verify
+from sessions import HealthcheckCapture, verify
 from parrot_protocol.admin_v2 import put_str, put_varint
 from parrot_protocol import wire
 from swim_recovery import MembershipObservations, MembershipSilence, first_readback, healed_star_digests, record_digest
@@ -304,6 +304,61 @@ class BridgeCapacityTests(unittest.TestCase):
 
 
 class SessionGraphTests(unittest.TestCase):
+    def test_health_capture_requires_current_complete_records_from_each_running_container(self):
+        cids = {"fold-c0-n0": "a" * 64, "fold-c1-n0": "b" * 64}
+        config = {"healthcheck": {"test": ["CMD", "/test-health"]}}
+        addresses = ["0100000A:1234", "0200000A:2345"]
+        with tempfile.TemporaryDirectory() as temp:
+            capture = HealthcheckCapture(Path(temp), dict.fromkeys(cids, config))
+            for fault in ("none", "stale", "partial", "replaced", "missing edge", "extra edge",
+                          "duplicate node", "duplicate service", "absent service"):
+                with self.subTest(fault=fault), patch("sessions.time") as clock:
+                    clock.monotonic.return_value = 0
+
+                    def publish(*args, **kwargs):
+                        token = (capture.control / "request").read_text().strip()
+                        listing = []
+                        for i, (name, cid) in enumerate(cids.items()):
+                            listing.append(f"{cid} {name}")
+                            node = "fold-c0-n0" if fault == "duplicate node" else name
+                            local, peer = addresses[i], addresses[1-i]
+                            rows = [f"node {node}", f"fd {node} 11", f"tcp 11 {local} {peer}"]
+                            if fault == "missing edge" and i == 1:
+                                rows.pop()
+                            if fault == "extra edge":
+                                rows.extend([f"fd {node} 12", f"tcp 12 {local[:-1]}0 {peer[:-1]}0"])
+                            end = f"end {token} {cid[:12]}"
+                            if i == 1 and fault == "stale":
+                                end = f"end old-round {cid[:12]}"
+                            if i == 1 and fault == "replaced":
+                                end = f"end {token} {'c' * 12}"
+                            if i == 0 or fault != "partial":
+                                rows.append(end)
+                            capture.files[name].write_text("\n".join(rows) + "\n")
+                        if fault == "duplicate service":
+                            listing.append(listing[0])
+                        if fault == "absent service":
+                            listing.pop()
+                        return "\n".join(listing)
+
+                    def expire(_seconds):
+                        clock.monotonic.return_value = 61
+
+                    clock.sleep.side_effect = expire
+                    with patch("sessions.subprocess.check_output", side_effect=publish), redirect_stdout(StringIO()):
+                        def check():
+                            verify("project", "compose.yaml", "fold", 2, 1, deadline=60, capture=capture)
+
+                        if fault == "none":
+                            check()
+                        elif fault in ("stale", "partial", "replaced"):
+                            with self.assertRaises(TimeoutError):
+                                check()
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                check()
+                    self.assertFalse((capture.control / "request").exists())
+
     def check_pair(self, left, right, *, shared_namespace=False, clock=None):
         def proc(address, port):
             packed = ip_address(address).packed

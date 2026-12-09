@@ -11,12 +11,13 @@ import shutil
 import signal
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 
 from full_cluster import create_ca, profile
 from hub_mesh import CLUSTERS, KvConnection, gather_requests, verify_writes
-from sessions import verify as verify_sessions
+from sessions import HealthcheckCapture, verify as verify_sessions
 
 
 def check_bridge_capacity(clusters, containers_per_cluster):
@@ -101,6 +102,8 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold, startup_batch
                     "--out-dir", bundle], check=True)
     services = json.loads(subprocess.check_output(
         [*compose, "config", "--format", "json"], env=env))["services"]
+    capture = HealthcheckCapture(root, services)
+    compose.extend(["-f", str(capture.override)])
     hubs = [f"fold-c{i}-n0" for i in range(clusters)]
     groups = [[f"fold-c{i}-n{j}" for j in range(1, nodes_per_cluster)] for i in range(clusters)]
     workers = [worker for group in groups for worker in group]
@@ -152,7 +155,7 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold, startup_batch
         while True:
             try:
                 verify_sessions(project, str(compose_file), "fold", clusters, nodes_per_cluster,
-                                deadline=deadline)
+                                deadline=deadline, capture=capture)
                 break
             except RuntimeError:
                 if time.monotonic() >= deadline:
@@ -165,7 +168,8 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold, startup_batch
         containers = json.loads(subprocess.check_output(["docker", "inspect", *ids]))
         addresses = service_addresses(containers, services, project)
         asyncio.run(check_data(root, addresses, hubs, groups, fold))
-    except Exception:
+    except Exception as error:
+        print(f"folded deployment failed: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         for cid in subprocess.check_output([*compose, "ps", "-aq"], env=env, text=True).split():
             state = json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .State}}", cid]))
             health = state.get("Health", {})
