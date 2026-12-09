@@ -184,6 +184,68 @@ async fn a_connected_but_unresponsive_target_is_not_indirectly_reachable() {
     b.shutdown().await.unwrap();
 }
 #[tokio::test]
+async fn periodic_membership_detects_a_stalled_peer_on_a_live_tcp_link() {
+    use parrot_remote::swim::MemberStatus;
+
+    let mut cfg = config("heartbeat-observer");
+    cfg.swim.probe_interval = Duration::from_millis(90);
+    cfg.swim.probe_timeout = Duration::from_millis(60);
+    cfg.swim.suspect_timeout = Duration::from_millis(300);
+    cfg.knobs
+        .get_or_insert_with(Default::default)
+        .heartbeat_interval = Duration::from_millis(40);
+    let observer = RemoteActorSystem::new(cfg, Arc::new(Empty)).unwrap();
+    observer.start().await.unwrap();
+    let target = "heartbeat-peer";
+    let mut peer = raw_peer(&observer, target, caps::MEMBERSHIP_PROBES).await;
+
+    let mut probes = 0;
+    let mut heartbeats = 0;
+    let mut saw_suspect = false;
+    let mut sent_after_death = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = peer
+                .next()
+                .await
+                .expect("original TCP link remains open")
+                .unwrap();
+            match frame.header.frame_type {
+                frame_type::HEARTBEAT => {
+                    peer.send(Frame::heartbeat_ack()).await.unwrap();
+                    heartbeats += 1;
+                }
+                frame_type::SYSTEM_EVENT => {
+                    if let Ok(SysEvent::MembershipProbe(ProbeEvent::Ping(request))) =
+                        decode_sys_event(&frame.payload)
+                    {
+                        assert_eq!(request.target, target);
+                        probes += 1;
+                    }
+                }
+                frame_type::HEARTBEAT_ACK if sent_after_death => break,
+                _ => {}
+            }
+            let membership = observer.membership.lock().await;
+            let status = membership.members.get(target).map(|member| member.status);
+            drop(membership);
+            saw_suspect |= status == Some(MemberStatus::Suspect);
+            if status == Some(MemberStatus::Dead) && !sent_after_death {
+                // Only this side initiates this final round trip after observing death.
+                peer.send(Frame::heartbeat()).await.unwrap();
+                sent_after_death = true;
+            }
+        }
+    })
+    .await
+    .expect("periodic SWIM must retire a silent member while transport heartbeats still succeed");
+    assert!(saw_suspect && probes > 0 && heartbeats > 0);
+    assert!(observer.missing_direct_connections(&[target]).is_empty());
+    drop(peer);
+    observer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn helper_count_zero_disables_indirect_queries() {
     let mut cfg = config("disabled-a");
     cfg.swim.indirect_probes = 0;

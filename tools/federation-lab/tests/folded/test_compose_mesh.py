@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import struct
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from compose_mesh import check_bridge_capacity
 from full_cluster import connected_pairs
 from hub_mesh import verify_writes
 from sessions import verify
+from swim_recovery import first_readback
 
 
 class ReadbackTests(unittest.IsolatedAsyncioTestCase):
@@ -41,6 +43,21 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
             drop = True
             with self.assertRaisesRegex(RuntimeError, "failed destination readback"):
                 await verify_writes(hubs, workers, entries, direct)
+
+
+    async def test_replacement_readback_retries_unreachable_with_a_new_value(self):
+        with patch("swim_recovery.readback_once", side_effect=[False, True]) as probe:
+            attempts = await first_readback({}, "hub", "worker", time.monotonic(), "generation")
+        self.assertEqual([a["result"] for a in attempts], ["unreachable", "readback"])
+        self.assertEqual([call.args[-1] for call in probe.await_args_list],
+                         ["generation/1", "generation/2"])
+        self.assertLessEqual(attempts[0]["end_s"], attempts[1]["start_s"])
+
+    async def test_wrong_value_stops_the_recovery_measurement(self):
+        with patch("swim_recovery.readback_once", side_effect=RuntimeError("wrong receipt")) as probe:
+            with self.assertRaisesRegex(RuntimeError, "wrong receipt"):
+                await first_readback({}, "hub", "worker", time.monotonic(), "generation")
+        probe.assert_awaited_once()
 
 
 class BridgeCapacityTests(unittest.TestCase):
