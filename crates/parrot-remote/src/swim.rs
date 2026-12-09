@@ -366,11 +366,59 @@ impl Membership {
         }
     }
 
-    /// 全表 xor 指纹（digest 对账）。
-    ///
-    /// 覆盖字段完整性（s1_reg_digest_covers_addr 锁死）：id、addr
-    /// （scheme/host/port——节点迁移必须触发对账）、incarnation、status。
+    /// Order-independent fingerprint of the replicated membership records.
+    /// Failure deadlines are expressed in each observer's monotonic clock.
     pub fn digest(&self) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut table = 0u64;
+        for member in self.members.values() {
+            let mut record = Sha256::new();
+            for field in [
+                member.node_id.as_bytes(),
+                member.addr.scheme.as_bytes(),
+                member.addr.host.as_bytes(),
+                member.metadata.as_ref(),
+            ] {
+                record.update((field.len() as u64).to_le_bytes());
+                record.update(field);
+            }
+            record.update(member.addr.port.to_le_bytes());
+            record.update(member.incarnation.to_le_bytes());
+            record.update([status_rank(member.status)]);
+            let hash = record.finalize();
+            table ^= u64::from_le_bytes(hash[..8].try_into().unwrap());
+        }
+        table
+    }
+
+    pub(crate) fn periodic_gossip(
+        &self,
+        origin: &str,
+        include_events: bool,
+        record_digest: bool,
+    ) -> MembershipGossip {
+        let events = if include_events {
+            self.members
+                .values()
+                .cloned()
+                .map(MemberEvent::Upsert)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        MembershipGossip {
+            events,
+            seen_from: origin.to_owned(),
+            digest: self.wire_digest(record_digest),
+            full_sync: None,
+        }
+    }
+
+    pub(crate) fn wire_digest(&self, record_digest: bool) -> u64 {
+        if record_digest {
+            return self.digest();
+        }
+        // Byte-compatible with peers predating the membership-record offer.
         let mut d: u64 = 0;
         for (id, m) in &self.members {
             let mut h = fxhash(id);
@@ -535,17 +583,7 @@ impl Swim {
                             gossip_cursor = gossip_cursor.wrapping_add(self.config.gossip_fanout);
                         }
                         targets.truncate(self.config.gossip_fanout);
-                        let events = if mode == GossipMode::Digest {
-                            Vec::new()
-                        } else {
-                            m.members.values().cloned().map(MemberEvent::Upsert).collect()
-                        };
-                        (MembershipGossip {
-                            events,
-                            seen_from: self.self_node.clone(),
-                            digest: m.digest(),
-                            full_sync: None,
-                        }, targets)
+                        (m.periodic_gossip(&self.self_node, mode != GossipMode::Digest, true), targets)
                     };
                     // Periodic state is replaceable: a full consumer queue
                     // must not stop probing, failure expiry or cancellation.
@@ -592,6 +630,14 @@ pub(crate) fn authenticated_origin(gossip: &MembershipGossip, peer: &str) -> boo
 /// - 带 full_sync → 全量合并（对账修复完成）；
 /// - digest 与本地不符 → 返回 true（调用方回 full_sync = pull 半程）。
 pub fn handle_gossip(membership: &mut Membership, g: &MembershipGossip) -> bool {
+    handle_wire_gossip(membership, g, true)
+}
+
+pub(crate) fn handle_wire_gossip(
+    membership: &mut Membership,
+    g: &MembershipGossip,
+    record_digest: bool,
+) -> bool {
     for ev in &g.events {
         if gossip_event_is_well_formed(ev) {
             membership.merge_event(ev);
@@ -605,7 +651,7 @@ pub fn handle_gossip(membership: &mut Membership, g: &MembershipGossip) -> bool 
         }
         return false; // 对账已完成
     }
-    g.digest != membership.digest()
+    g.digest != membership.wire_digest(record_digest)
 }
 
 /// Validate the semantic shape of a remote membership record before it enters
@@ -1517,6 +1563,27 @@ mod tests {
             b.digest(),
             "地址变化必须改变 digest（对账基件完整性）"
         );
+    }
+
+    #[test]
+    fn record_digest_is_stable_across_order_and_clocks_and_tracks_metadata() {
+        let x = member("x", MemberStatus::Suspect, 3);
+        let y = member("y", MemberStatus::Dead, 8);
+        let mut a = Membership::new(100);
+        let mut b = Membership::new(900);
+        for entry in [&x, &y] {
+            a.merge_event(&MemberEvent::Upsert(entry.clone()));
+        }
+        for entry in [&y, &x] {
+            b.merge_event(&MemberEvent::Upsert(entry.clone()));
+        }
+        assert_ne!(
+            a.members["x"].status_until_ms,
+            b.members["x"].status_until_ms
+        );
+        assert_eq!(a.digest(), b.digest());
+        b.members.get_mut("x").unwrap().metadata = Bytes::from_static(b"changed");
+        assert_ne!(a.digest(), b.digest());
     }
 
     /// S1-REG-2：digest 对成员数敏感（增/删成员指纹必变——空表陷阱）。

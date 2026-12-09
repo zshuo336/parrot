@@ -1277,6 +1277,7 @@ impl RemoteActorSystem {
                         payload: crate::swim::encode_gossip(&gossip),
                     };
                     system.gossip_prefix_routes(&mut prefix_cursor, &frame);
+                    let mut legacy_frame = None;
                     for target in targets {
                         let Some(sender) = system.direct_sender_of(&target) else {
                             continue;
@@ -1292,7 +1293,26 @@ impl RemoteActorSystem {
                         {
                             continue;
                         }
-                        let _ = sender.send_frame_sync(frame.clone());
+                        let outgoing = if sender.membership_record_digest {
+                            &frame
+                        } else {
+                            // Build one consistent snapshot for all legacy links in this round.
+                            match &mut legacy_frame {
+                                Some(cached) => cached,
+                                slot => {
+                                    let legacy = system.membership.lock().await.periodic_gossip(
+                                        &gossip.seen_from,
+                                        !gossip.events.is_empty(),
+                                        false,
+                                    );
+                                    slot.insert(Frame {
+                                        payload: crate::swim::encode_gossip(&legacy),
+                                        ..frame.clone()
+                                    })
+                                }
+                            }
+                        };
+                        let _ = sender.send_frame_sync(outgoing.clone());
                     }
                 }
             });
@@ -3045,7 +3065,8 @@ impl crate::ingress::SysEventHook for AdminHook {
                 };
                 let need_full = {
                     let mut m = self.membership.lock().await;
-                    let need_full = crate::swim::handle_gossip(&mut m, &g);
+                    let need_full =
+                        crate::swim::handle_wire_gossip(&mut m, &g, back.membership_record_digest);
                     let refuted = m.refute(&self.self_node).is_some();
                     need_full || refuted
                 };
@@ -3053,7 +3074,10 @@ impl crate::ingress::SysEventHook for AdminHook {
                     // pull 半程：回定向 full_sync（对端 digest 落后——补齐）
                     let (members, digest) = {
                         let m = self.membership.lock().await;
-                        (m.members.values().cloned().collect(), m.digest())
+                        (
+                            m.members.values().cloned().collect(),
+                            m.wire_digest(back.membership_record_digest),
+                        )
                     };
                     let full = crate::swim::MembershipGossip {
                         events: Vec::new(),

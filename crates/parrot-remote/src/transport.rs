@@ -56,6 +56,7 @@ pub struct FrameSender {
     pub(crate) send_actor_origin: bool,
     pub(crate) receive_actor_origin: bool,
     pub(crate) direct_serial: bool,
+    pub(crate) membership_record_digest: bool,
     pub(crate) tell_window: Option<Arc<tell_window::Window>>,
     pub(crate) component_receipts: bool,
     pub(crate) instance_shadow: bool,
@@ -134,6 +135,7 @@ impl FrameSender {
             send_actor_origin: false,
             receive_actor_origin: false,
             direct_serial: false,
+            membership_record_digest: false,
             tell_window: None,
             component_receipts: false,
             instance_shadow: false,
@@ -945,6 +947,8 @@ where
         let supports_routes = |role, caps, limit| {
             mtls && owner.is_some() && crate::system::prefix_routes::supported(role, caps, limit)
         };
+        let offers_record_digest = owner.is_some()
+            && local_handshake.capabilities & crate::handshake::caps::MEMBERSHIP_GOSSIP != 0;
         let local_routes = supports_routes(
             local_handshake.topology_role,
             local_handshake.capabilities,
@@ -962,6 +966,9 @@ where
                 }
                 if let Some(replicas) = replicas {
                     replicas.encode(&mut body);
+                }
+                if offers_record_digest {
+                    crate::handshake::offer_membership_record_digest(&mut body);
                 }
                 if owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
@@ -1100,6 +1107,12 @@ where
                 if receive_origin {
                     crate::handshake::request_actor_origin(&mut body);
                 }
+                if offers_record_digest
+                    && extensions.membership_record_digest
+                    && common & crate::handshake::caps::MEMBERSHIP_GOSSIP != 0
+                {
+                    crate::handshake::offer_membership_record_digest(&mut body);
+                }
                 if extensions.direct_serial && owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                 }
@@ -1178,8 +1191,12 @@ where
                 peer_body.capabilities,
                 peer_body.max_frame_len,
             );
+        let membership_record_digest = offers_record_digest
+            && extensions.membership_record_digest
+            && peer_body.capabilities & crate::handshake::caps::MEMBERSHIP_GOSSIP != 0;
         Ok::<_, RemoteError>((
             peer_body,
+            membership_record_digest,
             mtls && extensions.actor_origin,
             receive_origin,
             extensions.direct_serial && owner.is_some(),
@@ -1199,6 +1216,7 @@ where
     let connection_token = peer.connection_token();
     let (
         peer_body,
+        membership_record_digest,
         send_origin,
         receive_origin,
         direct_serial,
@@ -1264,6 +1282,7 @@ where
     back_sender.send_actor_origin = send_origin;
     back_sender.receive_actor_origin = receive_origin;
     back_sender.direct_serial = direct_serial;
+    back_sender.membership_record_digest = membership_record_digest;
     back_sender.tell_window =
         tell_window.map(|(local, peer)| Arc::new(tell_window::Window::new(local, peer)));
     back_sender.component_receipts = component_receipts;

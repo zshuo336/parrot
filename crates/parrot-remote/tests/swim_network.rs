@@ -1,7 +1,7 @@
 //! Membership must converge to nodes' own advertised/listening addresses,
 //! including a replacement process with the same identity and a new endpoint.
 use parrot_api::types::BoxedActorRef;
-use parrot_remote::swim::{Member, MemberStatus};
+use parrot_remote::swim::{GossipMode, Member, MemberEvent, MemberStatus, SwimConfig};
 use parrot_remote::{LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig};
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -63,6 +63,157 @@ async fn converge(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn digest_reconciles_concurrent_member_revisions_over_tcp() {
+    let node = |id| {
+        let config = RemoteConfig::tcp(id, Some("127.0.0.1:0".parse().unwrap()))
+            .with_insecure_development()
+            .with_swim_config(SwimConfig {
+                gossip_mode: GossipMode::Digest,
+                gossip_interval: Duration::from_millis(25),
+                probe_interval: Duration::from_secs(60),
+                ..SwimConfig::default()
+            });
+        RemoteActorSystem::new(config, Arc::new(Empty)).unwrap()
+    };
+    let a = node("digest-a");
+    let b = node("digest-b");
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+    let owner_a = snapshot(&a).await.remove("digest-a").unwrap();
+    let owner_b = snapshot(&b).await.remove("digest-b").unwrap();
+
+    // Both views know the live owners. Only the retained records differ.
+    // Two members advanced together and exchanged endpoints during downtime.
+    let mut current = Vec::new();
+    for (system, revision) in [(&a, 2), (&b, 1)] {
+        let mut table = system.membership.lock().await;
+        for owner in [&owner_a, &owner_b] {
+            table.merge_event(&MemberEvent::Upsert(owner.clone()));
+        }
+        for (index, id) in ["retired-x", "retired-y"].into_iter().enumerate() {
+            let mut m = owner_a.clone();
+            m.node_id = id.into();
+            m.addr.node_id = id.into();
+            m.addr.port = [9081, 9082][if revision == 1 { index } else { 1 - index }];
+            m.status = MemberStatus::Dead;
+            m.incarnation = revision;
+            m.metadata = format!("{id}-{revision}").into();
+            table.merge_event(&MemberEvent::Upsert(m.clone()));
+            if revision == 2 {
+                current.push(m);
+            }
+        }
+    }
+    a.connect(&NodeAddr::tcp("digest-b", b.local_addr().unwrap()))
+        .await
+        .unwrap();
+    let observed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let view = snapshot(&b).await;
+            if current.iter().all(|m| view.get(&m.node_id) == Some(m)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let last = snapshot(&b).await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    assert!(
+        observed.is_ok(),
+        "expected {current:?}, last membership {last:?}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_membership_probes_and_full_replies_use_the_original_digest() {
+    use bytes::BytesMut;
+    use futures::{SinkExt, StreamExt};
+    use parrot_remote::{
+        admin::sys_event_tag::MEMBERSHIP_GOSSIP,
+        frame::{frame_type, Frame},
+        handshake::{caps, HandshakeBody},
+        swim::{decode_gossip, encode_gossip},
+        transport::FrameCodec,
+    };
+    use tokio_util::codec::Framed;
+
+    let config = RemoteConfig::tcp("current", Some("127.0.0.1:0".parse().unwrap()))
+        .with_insecure_development()
+        .with_direct_addr("127.0.0.1:9081")
+        .with_swim_config(SwimConfig {
+            gossip_mode: GossipMode::Digest,
+            gossip_interval: Duration::from_millis(25),
+            probe_interval: Duration::from_secs(60),
+            ..SwimConfig::default()
+        });
+    let system = RemoteActorSystem::new(config, Arc::new(Empty)).unwrap();
+    system.start().await.unwrap();
+    let mut legacy = snapshot(&system).await.remove("current").unwrap();
+    legacy.node_id = "legacy".into();
+    legacy.addr.node_id = legacy.node_id.clone();
+    legacy.addr.port = 9082;
+    system
+        .membership
+        .lock()
+        .await
+        .merge_event(&MemberEvent::Upsert(legacy));
+
+    let stream = tokio::net::TcpStream::connect(system.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut wire = Framed::new(stream, FrameCodec);
+    let mut hello = BytesMut::new();
+    HandshakeBody {
+        node_id: "legacy".into(),
+        capabilities: caps::BIN | caps::MEMBERSHIP_GOSSIP,
+        ..Default::default()
+    }
+    .encode_tlv(&mut hello)
+    .unwrap();
+    wire.send(Frame::handshake(hello.freeze())).await.unwrap();
+
+    // Published V1 value for these two fixed members, independent of the candidate encoder.
+    const EXPECTED: u64 = 0x5525f50feb6221ab;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(
+            wire.next().await.unwrap().unwrap().header.frame_type,
+            frame_type::HANDSHAKE_ACK
+        );
+        let mut requested = false;
+        let mut received_full = false;
+        let mut steady = 0;
+        while steady < 4 {
+            let mut frame = wire.next().await.unwrap().unwrap();
+            if frame.header.frame_type != frame_type::SYSTEM_EVENT
+                || frame.payload.first() != Some(&MEMBERSHIP_GOSSIP)
+            {
+                continue;
+            }
+            let mut gossip = decode_gossip(&frame.payload[1..]).unwrap();
+            assert_eq!(gossip.digest, EXPECTED);
+            assert!(gossip.events.is_empty());
+            if let Some(members) = gossip.full_sync.take() {
+                assert!(requested && !received_full);
+                assert_eq!(members.len(), 2);
+                received_full = true;
+            } else if received_full {
+                steady += 1;
+            }
+            gossip.seen_from = "legacy".into();
+            gossip.digest = if requested { EXPECTED } else { EXPECTED ^ 1 };
+            frame.payload = encode_gossip(&gossip);
+            wire.send(frame).await.unwrap();
+            requested = true;
+        }
+    })
+    .await
+    .unwrap();
+    system.shutdown().await.unwrap();
 }
 
 #[tokio::test]

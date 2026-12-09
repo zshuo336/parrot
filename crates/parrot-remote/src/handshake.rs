@@ -40,6 +40,7 @@ pub mod tlv_tag {
     pub const MIRROR_PLAYBACK: u8 = 22;
     /// Negotiate 256 entries per snapshot under the existing 64 KiB wire limit.
     pub const LARGE_PREFIX_VIEW: u8 = 23;
+    pub const MEMBERSHIP_RECORD_DIGEST: u8 = 24;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -326,7 +327,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::LARGE_PREFIX_VIEW as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::MEMBERSHIP_RECORD_DIGEST as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -381,6 +382,10 @@ pub(crate) fn offer_direct_serial(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::DIRECT_SERIAL, 1, 0, 1]);
 }
 
+pub(crate) fn offer_membership_record_digest(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::MEMBERSHIP_RECORD_DIGEST, 1, 0, 1]);
+}
+
 pub(crate) fn offer_large_prefix_view(buf: &mut BytesMut) {
     buf.put_slice(&[tlv_tag::LARGE_PREFIX_VIEW, 1, 0, 1]);
 }
@@ -433,6 +438,7 @@ pub(crate) struct Extensions {
     pub replicas: Option<DirectoryReplicas>,
     pub prefix_routes: bool,
     pub large_prefix_view: bool,
+    pub membership_record_digest: bool,
 }
 
 impl Extensions {
@@ -451,6 +457,7 @@ impl Extensions {
             direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
             replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,
             prefix_routes: version_one(tlvs, tlv_tag::PREFIX_ROUTES)?,
+            membership_record_digest: version_one(tlvs, tlv_tag::MEMBERSHIP_RECORD_DIGEST)?,
             large_prefix_view: version_one(tlvs, tlv_tag::LARGE_PREFIX_VIEW)?,
         })
     }
