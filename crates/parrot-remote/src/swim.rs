@@ -477,7 +477,26 @@ impl Swim {
         gossip_out: GossipOut,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(probe, gossip_out, shutdown, None).await;
+        self.run_inner(
+            probe,
+            move |swim, members, targets| {
+                if let Ok(slot) = gossip_out.try_reserve() {
+                    slot.send((swim.periodic_gossip(members, true), targets));
+                }
+            },
+            shutdown,
+            None,
+        )
+        .await;
+    }
+
+    pub(crate) fn periodic_gossip(
+        &self,
+        members: &Membership,
+        record_digest: bool,
+    ) -> MembershipGossip {
+        let mode = self.config.effective_mode(members.members.len());
+        members.periodic_gossip(&self.self_node, mode != GossipMode::Digest, record_digest)
     }
 
     /// Network observers distinguish target failure from unavailable helpers.
@@ -486,17 +505,24 @@ impl Swim {
         self: Arc<Self>,
         probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
         uplink: Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>,
-        gossip_out: GossipOut,
+        gossip_out: tokio::sync::mpsc::Sender<Vec<String>>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(probe, gossip_out, shutdown, Some(uplink))
-            .await;
+        self.run_inner(
+            probe,
+            move |_, _, targets| {
+                let _ = gossip_out.try_send(targets);
+            },
+            shutdown,
+            Some(uplink),
+        )
+        .await;
     }
 
     async fn run_inner(
         self: Arc<Self>,
         mut probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
-        gossip_out: GossipOut,
+        mut gossip_tick: impl FnMut(&Swim, &Membership, Vec<String>) + Send,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
         uplink: Option<Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>>,
     ) {
@@ -569,27 +595,23 @@ impl Swim {
                     let _ = m.tick_with_retention(self.config.dead_retention);
                 }
                 _ = gossip_ticker.tick() => {
-                    let (gossip, targets) = {
-                        let m = self.membership.lock().await;
-                        let mode = self.config.effective_mode(m.members.len());
-                        // Keep retained dead peers eligible for reconciliation:
-                        // after reconnect they must be able to refute stale death.
-                        // The transport sends only to established direct links.
-                        let mut candidates: Vec<_> = m.members.keys()
-                            .filter(|&n| n != &self.self_node).collect();
-                        candidates.sort_unstable();
-                        if !candidates.is_empty() {
-                            let offset = gossip_cursor % candidates.len();
-                            candidates.rotate_left(offset);
-                            gossip_cursor = gossip_cursor.wrapping_add(self.config.gossip_fanout);
-                        }
-                        let targets = candidates.iter().take(self.config.gossip_fanout)
-                            .map(|&node| node.clone()).collect();
-                        (m.periodic_gossip(&self.self_node, mode != GossipMode::Digest, true), targets)
-                    };
+                    let m = self.membership.lock().await;
+                    // Keep retained dead peers eligible for reconciliation:
+                    // after reconnect they must be able to refute stale death.
+                    // The transport sends only to established direct links.
+                    let mut candidates: Vec<_> = m.members.keys()
+                        .filter(|&n| n != &self.self_node).collect();
+                    candidates.sort_unstable();
+                    if !candidates.is_empty() {
+                        let offset = gossip_cursor % candidates.len();
+                        candidates.rotate_left(offset);
+                        gossip_cursor = gossip_cursor.wrapping_add(self.config.gossip_fanout);
+                    }
+                    let targets = candidates.iter().take(self.config.gossip_fanout)
+                        .map(|&node| node.clone()).collect();
                     // Periodic state is replaceable: a full consumer queue
                     // must not stop probing, failure expiry or cancellation.
-                    let _ = gossip_out.try_send((gossip, targets));
+                    gossip_tick(&self, &m, targets);
                 }
             }
         }
@@ -792,6 +814,46 @@ mod tests {
             status_until_ms: 0,
             metadata: Bytes::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_tick_without_peers_does_not_retain_member_payloads() {
+        let mut local = member("self", MemberStatus::Alive, 1);
+        let bytes: Arc<[u8]> = Arc::from(&b"membership metadata"[..]);
+        let retained = Arc::downgrade(&bytes);
+        local.metadata = Bytes::from_owner(bytes);
+        let mut table = Membership::new(0);
+        table.members.insert(local.node_id.clone(), local);
+        let membership = Arc::new(tokio::sync::Mutex::new(table));
+        let swim = Arc::new(Swim {
+            config: SwimConfig::default(),
+            membership: membership.clone(),
+            self_node: "self".into(),
+        });
+        let (out, mut ticks) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let driver = tokio::spawn(swim.run_observer(
+            Box::new(|_| panic!("a standalone node has no probe target")),
+            Box::new(|| None),
+            out,
+            stopped,
+        ));
+        // Hold the pending network round while replacing the local metadata.
+        let round = ticks.recv().await.unwrap();
+        membership
+            .lock()
+            .await
+            .members
+            .get_mut("self")
+            .unwrap()
+            .metadata = Bytes::new();
+        assert!(
+            retained.upgrade().is_none(),
+            "empty fanout retained a snapshot"
+        );
+        drop(round);
+        stop.send(true).unwrap();
+        driver.await.unwrap();
     }
 
     #[test]

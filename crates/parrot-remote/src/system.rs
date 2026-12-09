@@ -1268,7 +1268,7 @@ impl RemoteActorSystem {
             let gossip_weak = Arc::downgrade(self);
             self.spawn_background(async move {
                 let mut prefix_gossip = prefix_routes::PrefixGossip::default();
-                while let Some((gossip, targets)) = gossip_rx.recv().await {
+                while let Some(targets) = gossip_rx.recv().await {
                     let Some(system) = gossip_weak.upgrade() else {
                         break;
                     };
@@ -1285,45 +1285,39 @@ impl RemoteActorSystem {
                         },
                         path: String::new(),
                         type_key: String::new(),
-                        payload: crate::swim::encode_gossip(&gossip),
+                        payload: bytes::Bytes::new(),
                     };
                     system.gossip_prefix_routes(&mut prefix_gossip, &frame);
-                    let mut legacy_frame = None;
-                    for target in targets {
-                        let Some(sender) = system.direct_sender_of(&target) else {
-                            continue;
-                        };
-                        if !system
-                            .config
-                            .security
-                            .control_policy()
-                            .allows_cluster(&sender)
-                            || sender.peer_capabilities()
-                                & crate::handshake::caps::MEMBERSHIP_GOSSIP
-                                == 0
-                        {
+                    let (records, legacy): (Vec<_>, Vec<_>) = targets
+                        .iter()
+                        .filter_map(|target| system.direct_sender_of(target))
+                        .filter(|sender| {
+                            system
+                                .config
+                                .security
+                                .control_policy()
+                                .allows_cluster(sender)
+                                && sender.peer_capabilities()
+                                    & crate::handshake::caps::MEMBERSHIP_GOSSIP
+                                    != 0
+                        })
+                        .partition(|sender| sender.membership_record_digest);
+                    drop(system);
+                    for (record_digest, recipients) in [(true, records), (false, legacy)] {
+                        if recipients.is_empty() {
                             continue;
                         }
-                        let outgoing = if sender.membership_record_digest {
-                            &frame
-                        } else {
-                            // Build one consistent snapshot for all legacy links in this round.
-                            match &mut legacy_frame {
-                                Some(cached) => cached,
-                                slot => {
-                                    let legacy = system.membership.lock().await.periodic_gossip(
-                                        &gossip.seen_from,
-                                        !gossip.events.is_empty(),
-                                        false,
-                                    );
-                                    slot.insert(Frame {
-                                        payload: crate::swim::encode_gossip(&legacy),
-                                        ..frame.clone()
-                                    })
-                                }
-                            }
+                        let gossip = {
+                            let members = swim.membership.lock().await;
+                            swim.periodic_gossip(&members, record_digest)
                         };
-                        let _ = sender.send_frame_sync(outgoing.clone());
+                        let outgoing = Frame {
+                            payload: crate::swim::encode_gossip(&gossip),
+                            ..frame.clone()
+                        };
+                        for sender in recipients {
+                            let _ = sender.send_frame_sync(outgoing.clone());
+                        }
                     }
                 }
             });

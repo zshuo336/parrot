@@ -201,7 +201,7 @@ impl PeerRoutes {
         true
     }
 
-    fn send(&self, routes: Vec<Route>, sender: &FrameSender, membership: &Frame) -> bool {
+    fn send(&self, routes: Vec<Route>, sender: &FrameSender, template: &Frame) -> bool {
         let mut sent = self.sent.lock().unwrap();
         if routes == sent.routes {
             return true;
@@ -219,7 +219,7 @@ impl PeerRoutes {
         bincode::serde::encode_into_std_write(&next, &mut payload, bincode::config::standard())
             .expect("serializing owned prefix routes into a Vec");
         debug_assert!(payload.len() <= MAX_BYTES + 1);
-        let mut frame = membership.clone();
+        let mut frame = template.clone();
         frame.payload = payload.into();
         if sender.send_frame_sync(frame).is_ok() {
             *sent = next;
@@ -322,7 +322,7 @@ impl RemoteActorSystem {
         self.learned_route(path).map(|(_, peer)| peer)
     }
 
-    pub(super) fn gossip_prefix_routes(&self, round: &mut PrefixGossip, membership: &Frame) {
+    pub(super) fn gossip_prefix_routes(&self, round: &mut PrefixGossip, template: &Frame) {
         if !self.is_relay_endpoint() || self.config.swim.gossip_fanout == 0 {
             return;
         }
@@ -356,7 +356,7 @@ impl RemoteActorSystem {
         for i in 0..fanout {
             let target = (start + i) % peers.len();
             if !round.sent_to.contains(&target)
-                && self.send_prefix_routes(&peers[target], membership, round, target)
+                && self.send_prefix_routes(&peers[target], template, round, target)
             {
                 round.sent_to.insert(target);
             }
@@ -367,7 +367,7 @@ impl RemoteActorSystem {
     fn send_prefix_routes(
         &self,
         sender: &FrameSender,
-        membership: &Frame,
+        template: &Frame,
         round: &PrefixGossip,
         target: usize,
     ) -> bool {
@@ -439,7 +439,7 @@ impl RemoteActorSystem {
             }
             routes.sort_unstable_by(|a, b| a.entry.prefix.cmp(&b.entry.prefix));
         }
-        state.send(routes, sender, membership)
+        state.send(routes, sender, template)
     }
 }
 
