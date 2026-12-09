@@ -114,10 +114,8 @@ impl RemoteActorSystem {
                         .allows_cluster(&sender)
                         && sender.peer_capabilities() & caps::RECEPTIONIST_SYNC != 0
                     {
-                        // A bounded full queue drops this attempt. The next periodic
-                        // complete snapshot repairs lost registration AND withdrawal.
                         let routed_payload;
-                        let payload = if sender.peer_capabilities() & caps::RECEPTIONIST_ROUTES != 0 {
+                        let (payload, empty) = if sender.peer_capabilities() & caps::RECEPTIONIST_ROUTES != 0 {
                             let mut projected = routed.clone();
                             projected.views.retain(|view| !view.path.iter().any(|node| node == sender.node_id()));
                             if sender.peer_capabilities() & caps::RECEPTIONIST_NATIVE_PATHS == 0 {
@@ -127,28 +125,22 @@ impl RemoteActorSystem {
                                 projected.views.retain(|view| !view.entries.is_empty());
                             }
                             routed_payload = routes::encode(&projected);
-                            &routed_payload
+                            (&routed_payload, projected.views.is_empty())
+                        } else if sender.peer_capabilities() & caps::RECEPTIONIST_NATIVE_PATHS != 0 {
+                            (&payload, snapshot.entries.is_empty())
                         } else {
-                            if sender.peer_capabilities() & caps::RECEPTIONIST_NATIVE_PATHS != 0 {
-                                &payload
-                            } else {
-                                legacy_payload.get_or_insert_with(|| {
-                                    encode_sync(&ReceptionistSync {
-                                        from: snapshot.from.clone(),
-                                        entries: snapshot
-                                            .entries
-                                            .iter()
-                                            .filter(|entry| {
-                                                crate::mirror::remote_shadow(&entry.remote_path)
-                                                    .is_some()
-                                            })
-                                            .cloned()
-                                            .collect(),
-                                    })
-                                })
-                            }
+                            let (encoded, empty) = legacy_payload.get_or_insert_with(|| {
+                                let projection = ReceptionistSync {
+                                    from: snapshot.from.clone(),
+                                    entries: snapshot.entries.iter().filter(|entry| {
+                                        crate::mirror::remote_shadow(&entry.remote_path).is_some()
+                                    }).cloned().collect(),
+                                };
+                                (encode_sync(&projection), projection.entries.is_empty())
+                            });
+                            (&*encoded, *empty)
                         };
-                        if let Err(error) = outgoing.send(&sender, payload) {
+                        if let Err(error) = outgoing.send_view(&sender, payload, empty) {
                             super::diagnostic(|| tracing::debug!(node = sender.node_id(), %error, "receptionist synchronization deferred"));
                         }
                     }

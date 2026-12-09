@@ -16,6 +16,7 @@ const MAX_CONNECTIONS: usize = 1024;
 const ASSEMBLY_TTL: Duration = Duration::from_secs(10);
 const FLIGHT_IDLE_TTL: Duration = Duration::from_secs(10);
 const FRAMES_PER_TICK: usize = 16;
+const EMPTY_REFRESH: Duration = Duration::from_secs(5);
 
 fn invalid(reason: &str) -> RemoteError {
     RemoteError::Codec(format!("receptionist segment: {reason}"))
@@ -195,6 +196,7 @@ struct Flight {
 #[derive(Default)]
 pub(super) struct Outgoing {
     flights: HashMap<usize, Flight>,
+    empty_views: HashMap<usize, (crate::transport::ConnectionIdentity, tokio::time::Instant)>,
     next_id: u64,
     reserved: usize,
 }
@@ -221,6 +223,7 @@ impl Drop for Outgoing {
 impl Outgoing {
     pub(super) fn prune(&mut self, current: &HashSet<usize>) -> RetiredFlights {
         let now = tokio::time::Instant::now();
+        self.empty_views.retain(|key, _| current.contains(key));
         let retired = self
             .flights
             .extract_if(|key, flight| {
@@ -235,6 +238,37 @@ impl Outgoing {
             .map(|(_, flight)| flight)
             .collect();
         RetiredFlights(retired)
+    }
+
+    pub(super) fn send_view(
+        &mut self,
+        back: &FrameSender,
+        payload: &Bytes,
+        empty: bool,
+    ) -> Result<(), RemoteError> {
+        let key = back.dispatch_key();
+        if !empty || self.flights.contains_key(&key) {
+            // An unfinished flight advances its own snapshot, even when the
+            // latest projection is empty. Its completion cannot count as a withdrawal.
+            self.empty_views.remove(&key);
+            return self.send(back, payload);
+        }
+        let now = tokio::time::Instant::now();
+        if self
+            .empty_views
+            .get(&key)
+            .is_some_and(|(_, sent)| now.duration_since(*sent) < EMPTY_REFRESH)
+        {
+            return Ok(());
+        }
+        let frame = super::frame(payload.clone());
+        if frame.validate_size(back.max_frame_len()).is_err() {
+            return self.send(back, payload);
+        }
+        back.send_frame_sync(frame)?;
+        // Retaining only the physical identity prevents address reuse without holding IO.
+        self.empty_views.insert(key, (back.retain_identity(), now));
+        Ok(())
     }
 
     /// Keep the same snapshot and cursor through bounded queue backpressure.
@@ -463,6 +497,29 @@ mod outgoing_liveness_contracts {
         let mut data = vec![7; bytes + 1];
         data[0] = crate::admin::sys_event_tag::RECEPTIONIST_SYNC;
         Bytes::from(data)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_repair_retries_a_full_queue_and_expires_on_schedule() {
+        let (p, mut rx) = peer(1);
+        let empty = Bytes::from_static(b"empty");
+        let mut outgoing = Outgoing::default();
+        outgoing.send_view(&p, &payload(12), false).unwrap();
+        assert!(outgoing.send_view(&p, &empty, true).is_err());
+        rx.try_recv().unwrap();
+        outgoing.send_view(&p, &empty, true).unwrap();
+        assert_eq!(rx.try_recv().unwrap().payload, empty);
+        tokio::time::advance(EMPTY_REFRESH - Duration::from_millis(1)).await;
+        outgoing.send_view(&p, &empty, true).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        outgoing.send_view(&p, &empty, true).unwrap();
+        assert_eq!(rx.try_recv().unwrap().payload, empty);
+        outgoing.prune(&HashSet::new());
+        assert!(outgoing.empty_views.is_empty());
     }
 
     #[derive(Default)]
