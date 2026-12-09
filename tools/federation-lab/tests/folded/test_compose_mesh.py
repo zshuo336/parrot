@@ -70,6 +70,36 @@ class MembershipSilenceTests(unittest.TestCase):
 
 
 class ReadbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_round_failure_drains_other_requests_before_returning(self):
+        for during_write in (True, False):
+            with self.subTest(during_write=during_write):
+                started = asyncio.Event()
+                retired = asyncio.Event()
+
+                async def blocked(*args, write=False):
+                    if write == during_write:
+                        started.set()
+                        try:
+                            await asyncio.Future()
+                        finally:
+                            await asyncio.sleep(0)
+                            retired.set()
+                    return True
+
+                async def failing(*args, write=False):
+                    if write == during_write:
+                        await started.wait()
+                        raise RuntimeError("original failure")
+                    return True
+
+                slow = SimpleNamespace(kv=blocked)
+                bad = SimpleNamespace(kv=failing)
+                with self.assertRaisesRegex(RuntimeError, "^original failure$"):
+                    await asyncio.wait_for(verify_writes(
+                        ["a", "b"], ["x", "y"], {"a": slow, "b": bad}, {"x": slow, "y": bad}
+                    ), 1)
+                self.assertTrue(retired.is_set(), "a sibling still owns its observer socket")
+
     async def test_idle_observer_acknowledges_heartbeat_before_any_ask(self):
         reader = asyncio.StreamReader()
         outgoing = asyncio.Queue()

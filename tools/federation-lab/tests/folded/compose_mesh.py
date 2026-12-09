@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from full_cluster import create_ca, profile
-from hub_mesh import CLUSTERS, KvConnection, verify_writes
+from hub_mesh import CLUSTERS, KvConnection, gather_requests, verify_writes
 from sessions import verify as verify_sessions
 
 
@@ -71,14 +71,14 @@ async def check_data(root, addresses, hubs, groups, fold):
             node, 9801 + logical % fold, tls, stack, host=addresses[service]), 10)
 
     async with AsyncExitStack() as entries_stack:
-        entries = dict(zip(hubs, await asyncio.gather(
+        entries = dict(zip(hubs, await gather_requests(
             *(link(hub, i, 0, entries_stack) for i, hub in enumerate(hubs)))))
         # Hold one target connection per cluster. Every nonlocal ingress writes
         # its own key, then the actual target reads the entire column back.
         verified = 0
         for logical, workers in enumerate(zip(*groups), 1):
             async with AsyncExitStack() as worker_stack:
-                direct = dict(zip(workers, await asyncio.gather(
+                direct = dict(zip(workers, await gather_requests(
                     *(link(worker, i, logical, worker_stack) for i, worker in enumerate(workers)))))
                 await asyncio.wait_for(verify_writes(hubs, workers, entries, direct), 120)
                 verified += len(workers) * (len(hubs) - 1)

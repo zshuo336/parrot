@@ -113,6 +113,18 @@ def wait_pairs(processes, required):
         time.sleep(0.1)
 
 
+async def gather_requests(*requests):
+    """Finish this phase's socket operations before the owning scope can close."""
+    tasks = [asyncio.create_task(request) for request in requests]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 async def verify_writes(hubs, workers, entries, direct):
     if (len(hubs) < 2 or len(workers) != len(hubs) or len(set(workers)) != len(workers)
             or len(set(hubs)) != len(hubs) or set(hubs).intersection(workers)):
@@ -134,8 +146,8 @@ async def verify_writes(hubs, workers, entries, direct):
         for i, hub in enumerate(hubs):
             if i != j and not await direct[node].kv(node, hub, value(hub, node)):
                 raise RuntimeError(f"failed destination readback for {hub} -> {node}")
-    await asyncio.gather(*(write_row(i) for i in range(len(hubs))))
-    await asyncio.gather(*(read_column(j) for j in range(len(workers))))
+    await gather_requests(*(write_row(i) for i in range(len(hubs))))
+    await gather_requests(*(read_column(j) for j in range(len(workers))))
     print(f"independently_verified_writes={expected_count}", flush=True)
 
 
@@ -148,12 +160,12 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
             port = int(endpoints[node].split(":")[-1])
             return await asyncio.wait_for(KvConnection.connect(node, port, tls, owner), 10)
 
-        entries = dict(zip(hubs, await asyncio.gather(*(connect(n) for n in hubs))))
+        entries = dict(zip(hubs, await gather_requests(*(connect(n) for n in hubs))))
         async def absent(i):
             worker = workers[(i + 1) % len(hubs)]
             if await entries[hubs[i]].kv(worker, "identity", worker):
                 raise RuntimeError(f"worker {worker} was reachable before attachment")
-        await asyncio.wait_for(asyncio.gather(*(absent(i) for i in range(len(hubs)))), 10)
+        await asyncio.wait_for(gather_requests(*(absent(i) for i in range(len(hubs)))), 10)
         print(f"unattached_route_refusals={len(hubs)}", flush=True)
 
         start = time.monotonic()
@@ -162,11 +174,11 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
                         worker_threads=worker_threads)
         for node in workers:
             endpoints[node] = ready(root, node, processes[node])
-        direct = dict(zip(workers, await asyncio.gather(*(connect(n) for n in workers))))
+        direct = dict(zip(workers, await gather_requests(*(connect(n) for n in workers))))
         async def prime(node):
             if not await direct[node].kv(node, "identity", node, write=True):
                 raise RuntimeError(f"could not initialize {node}")
-        await asyncio.gather(*(prime(node) for node in workers))
+        await gather_requests(*(prime(node) for node in workers))
         observed_ms = {}
 
         async def row(i):
@@ -184,7 +196,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
                 if pending:
                     await asyncio.sleep(0.1)
         try:
-            await asyncio.wait_for(asyncio.gather(*(row(i) for i in range(len(hubs)))),
+            await asyncio.wait_for(gather_requests(*(row(i) for i in range(len(hubs)))),
                                    max(0, start + LIMIT - time.monotonic()))
         except asyncio.TimeoutError as error:
             missing = {hub: [node for j, node in enumerate(workers)
@@ -205,7 +217,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
 
         for row_workers in worker_rows[:-1]:
             async with AsyncExitStack() as clients:
-                links = await asyncio.gather(*(connect(n, clients) for n in row_workers))
+                links = await gather_requests(*(connect(n, clients) for n in row_workers))
                 await asyncio.wait_for(verify_writes(hubs, row_workers, entries,
                                                      dict(zip(row_workers, links))), 120)
         await asyncio.wait_for(verify_writes(hubs, workers, entries, direct), 120)
@@ -227,7 +239,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
             live = workers[(i + 1) % len(affected)]
             if not await entry.kv(live, "identity", live):
                 raise RuntimeError(f"{affected[i]} lost healthy destination {live}")
-        await asyncio.wait_for(asyncio.gather(*(confirm_outage(i) for i in range(len(affected)))), LIMIT)
+        await asyncio.wait_for(gather_requests(*(confirm_outage(i) for i in range(len(affected)))), LIMIT)
         print(f"departed_worker_refusals={len(affected)} healthy_controls={len(affected)}", flush=True)
         directory = root / worker
 
@@ -250,7 +262,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
 
             remote_hubs = [hub for hub in hubs if hub != home]
             try:
-                await asyncio.wait_for(asyncio.gather(*(observe(hub) for hub in remote_hubs)),
+                await asyncio.wait_for(gather_requests(*(observe(hub) for hub in remote_hubs)),
                                        max(0, start + LIMIT - time.monotonic()))
             except asyncio.TimeoutError as error:
                 missing = sorted(set(remote_hubs) - times.keys())
@@ -282,7 +294,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
         async def write_from(hub):
             if not await entries[hub].kv(worker, hub, receipts[hub], write=True):
                 raise RuntimeError(f"lost moved route {hub} -> {worker}")
-        await asyncio.gather(*(write_from(hub) for hub in receipts))
+        await gather_requests(*(write_from(hub) for hub in receipts))
         for hub, value in receipts.items():
             if not await moved.kv(worker, hub, value):
                 raise RuntimeError(f"moved destination lost the write from {hub}")
