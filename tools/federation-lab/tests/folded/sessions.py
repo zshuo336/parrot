@@ -1,30 +1,68 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-import json, re, subprocess, sys
-project, compose_file = sys.argv[1:]
-compose = ['docker','compose','-p',project,'-f',compose_file]
-sockets = {}
-inspect = r"""
+"""Check the physical TCP graph of a folded Compose deployment on Linux."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
+import json
+import subprocess
+import sys
+
+
+INSPECT = r"""
+set -eu
 for proc in /proc/[0-9]*; do
   [[ $(cat "$proc/comm" 2>/dev/null) == parrot-node ]] || continue
-  node=$(tr '\0' '\n' <"$proc/environ" | sed -n 's/^PARROT_NODE_ID=//p')
-  for fd in "$proc"/fd/*; do
-    link=$(readlink "$fd") || continue
-    if [[ $link =~ ^socket:\[([0-9]+)\]$ ]]; then
-      awk -v id="$node" -v inode="${BASH_REMATCH[1]}" '$4=="01" && $10==inode {print id, $2, $3}' "$proc/net/tcp" "$proc/net/tcp6"
-    fi
-  done
+  # The healthcheck briefly runs a second executable with the same identity.
+  envlines=$(tr '\0' '\n' <"$proc/environ") || continue
+  [[ $envlines != *PARROT_HEALTHCHECK=1* ]] || continue
+  node=$(sed -n 's/^PARROT_NODE_ID=//p' <<<"$envlines")
+  echo "node $node"
+  ls -l "$proc/fd" 2>/dev/null | sed -n "s/.*socket:\[\([0-9]*\)\]$/fd $node \1/p"
 done
+awk '$4=="01" { print "tcp", $10, $2, $3 }' /proc/net/tcp /proc/net/tcp6
 """
-for cid in subprocess.check_output(compose+['ps','-q'],text=True).split():
-    for row in subprocess.check_output(['docker','exec',cid,'bash','-c',inspect],text=True).splitlines():
-        node,source,target=row.split()
-        assert re.fullmatch('fold-c[01]-n[0-2]',node)
-        sockets[(source,target)] = node
-pairs=set()
-for (a,b),node in sockets.items():
-    if (b,a) in sockets and sockets[(b,a)]!=node:
-        pairs.add(tuple(sorted((node,sockets[(b,a)]))))
-required={('fold-c0-n0','fold-c1-n0')}
-required.update((f'fold-c{c}-n0',f'fold-c{c}-n{i}') for c in range(2) for i in (1,2))
-print('established_node_pairs='+json.dumps(sorted(pairs)),flush=True)
-assert required<=pairs,required-pairs
+
+
+def inspect(cid):
+    records = subprocess.check_output(["docker", "exec", cid, "bash", "-c", INSPECT],
+                                      text=True).splitlines()
+    nodes = []
+    owners = {}
+    sockets = {}
+    for row in records:
+        fields = row.split()
+        if fields[0] == "node":
+            nodes.append(fields[1])
+        elif fields[0] == "fd":
+            owners[fields[2]] = fields[1]
+        elif fields[0] == "tcp" and fields[1] in owners:
+            sockets[fields[2], fields[3]] = owners[fields[1]]
+    return nodes, sockets
+
+
+def verify(project, compose_file, realm, clusters, nodes_per_cluster):
+    cids = subprocess.check_output(["docker", "compose", "-p", project, "-f", compose_file,
+                                    "ps", "-q"], text=True).split()
+    expected = [[f"{realm}-c{c}-n{n}" for n in range(nodes_per_cluster)] for c in range(clusters)]
+    required = {tuple(sorted(pair)) for pair in combinations([group[0] for group in expected], 2)}
+    for group in expected:
+        required.update(tuple(sorted((group[0], node))) for node in group[1:])
+    nodes = Counter()
+    sockets = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for members, endpoints in pool.map(inspect, cids):
+            nodes.update(members)
+            sockets.update(endpoints)
+    pairs = Counter(tuple(sorted((node, sockets[b, a]))) for (a, b), node in sockets.items()
+                    if a < b and (b, a) in sockets)
+    if nodes != Counter(n for group in expected for n in group):
+        raise RuntimeError(f"unexpected standard Node processes: {nodes}")
+    if pairs != Counter(required):
+        raise RuntimeError(f"missing sessions={Counter(required) - pairs}, extra={pairs - Counter(required)}")
+    print("established_node_pairs=" + json.dumps(sorted(pairs)), flush=True)
+
+
+if __name__ == "__main__":
+    project, file, *dimensions = sys.argv[1:]
+    realm, clusters, nodes = dimensions or ("fold", 2, 3)
+    verify(project, file, realm, int(clusters), int(nodes))

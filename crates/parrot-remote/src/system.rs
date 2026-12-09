@@ -76,7 +76,7 @@ pub struct RemoteConfig {
     pub bind: Option<SocketAddr>,
     pub seeds: Vec<NodeAddr>,
     /// Original configured seed sources, authoritative for bootstrap when nonempty.
-    /// `seeds` then contains the initial resolved snapshot. `with_seeds` replaces
+    /// `seeds` contains the numeric addresses available at construction. `with_seeds` replaces
     /// both forms; modifying the snapshot alone does not change these sources.
     pub seed_endpoints: Vec<parrot_config::endpoint::SeedEndpoint>,
     pub scheme: &'static str, // "tcp" | "quic" | "mem"
@@ -328,14 +328,7 @@ impl RemoteConfig {
                 )
             })?;
         let mut cfg = Self::resolved_base(r, credentials)?;
-        let endpoints = r
-            .remote
-            .node
-            .seeds
-            .iter()
-            .enumerate()
-            .map(|(index, value)| Self::seed_endpoint(value, cfg.scheme, index))
-            .collect::<Result<Vec<_>, _>>()?;
+        let endpoints = Self::configured_endpoints(r, cfg.scheme)?;
         if endpoints
             .iter()
             .any(|endpoint| endpoint.scheme != "mem" && endpoint.socket_addr().is_none())
@@ -344,6 +337,40 @@ impl RemoteConfig {
         }
         cfg.seeds = resolve_endpoints(endpoints, deadline, discovery::lookup_host).await?;
         Ok(cfg)
+    }
+
+    /// Configure continuous seed discovery. The node can listen while peer names
+    /// are still being registered. Numeric endpoints remain subject to immediate
+    /// address checks, and each later DNS answer is checked before dialing.
+    pub fn for_seed_discovery(
+        r: &parrot_config::Resolved,
+        credentials: Option<&crate::tls::TlsConfig>,
+    ) -> Result<Self, parrot_config::ConfigError> {
+        let mut cfg = Self::resolved_base(r, credentials)?;
+        let endpoints = Self::configured_endpoints(r, cfg.scheme)?;
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            if endpoint.scheme == "mem" || endpoint.socket_addr().is_some() {
+                cfg.seeds
+                    .push(NodeAddr::from_endpoint(endpoint).map_err(|reason| {
+                        config_error(format!("remote.node.seeds[{index}]"), reason)
+                    })?);
+            }
+        }
+        cfg.seed_endpoints = endpoints;
+        Ok(cfg)
+    }
+
+    fn configured_endpoints(
+        r: &parrot_config::Resolved,
+        scheme: &str,
+    ) -> Result<Vec<parrot_config::endpoint::SeedEndpoint>, parrot_config::ConfigError> {
+        r.remote
+            .node
+            .seeds
+            .iter()
+            .enumerate()
+            .map(|(index, value)| Self::seed_endpoint(value, scheme, index))
+            .collect()
     }
 
     fn seed_endpoint(

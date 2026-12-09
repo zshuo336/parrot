@@ -22,8 +22,9 @@
 //!   the complete unsafe ABI/dependency contract, not artifact authentication.
 //!   NodeSettings and safe default startup cannot grant native authority.
 //!
-//! Invalid configuration fails before startup. Seed DNS has a shared five-second
-//! deadline; initial connection failures retry in the remote bootstrap task.
+//! Invalid configuration fails before startup. Ordinary discovery seeds retry DNS
+//! and connections in the background. Directory voting routes resolve at startup
+//! under one five-second deadline.
 //! Readiness prints `PARROT_NODE_READY=<actual endpoint>` only after local startup
 //! and a successful requested readiness-file write. It does not imply all seeds
 //! are connected. For mem, the endpoint is mem://node rather than a TCP address.

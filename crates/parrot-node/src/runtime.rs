@@ -152,32 +152,21 @@ impl RunningNode {
         inboxes: Vec<parrot_remote::durable::TransactionalInbox>,
     ) -> Result<Self, NodeError> {
         settings.validate()?;
-        // Resolve discovery and fixed voting routes independently, under one
-        // startup deadline. Multi-address DNS does not add voting members.
-        let (mut cfg, peers) = tokio::time::timeout(Duration::from_secs(5), async {
-            let ordinary = RemoteConfig::from_resolved_with_credentials_async(
-                &settings.resolved,
+        let mut cfg = RemoteConfig::for_seed_discovery(&settings.resolved, credentials)?;
+        // Fixed voting routes must be resolved before preparing directory storage.
+        let peers = if let Some(directory) = &settings.resolved.remote.directory {
+            let mut resolved = settings.resolved.clone();
+            resolved.remote.node.seeds = directory.peers.clone();
+            RemoteConfig::from_resolved_with_credentials_async(
+                &resolved,
                 Duration::from_secs(5),
                 credentials,
-            );
-            let directory = async {
-                if let Some(directory) = &settings.resolved.remote.directory {
-                    let mut resolved = settings.resolved.clone();
-                    resolved.remote.node.seeds = directory.peers.clone();
-                    let config = RemoteConfig::from_resolved_with_credentials_async(
-                        &resolved,
-                        Duration::from_secs(5),
-                        credentials,
-                    )
-                    .await?;
-                    Ok::<_, parrot_config::ConfigError>(config.seeds)
-                } else {
-                    Ok(Vec::new())
-                }
-            };
-            tokio::try_join!(ordinary, directory)
-        })
-        .await??;
+            )
+            .await?
+            .seeds
+        } else {
+            Vec::new()
+        };
         if let Some(credentials) = credentials {
             parrot_remote::tls::validate_replacement(credentials, &cfg.node_id, cfg.topology_role)?;
         }

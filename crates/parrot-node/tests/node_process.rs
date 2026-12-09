@@ -318,6 +318,21 @@ async fn quic_node_executes_real_actor_calls_and_protocol_probe() {
     finish(&mut child).await;
 }
 #[tokio::test]
+async fn unavailable_discovery_name_allows_local_handshakes() {
+    let f = Fixture::new();
+    let mut child = f
+        .command()
+        .env("PARROT_SEEDS", "absent=seed-not-registered.invalid:9801")
+        .spawn()
+        .unwrap();
+    let endpoint = exited_or_ready(&mut child)
+        .await
+        .expect("listener is ready");
+    assert_eq!(handshake(&endpoint).await.node_id, "node-1");
+    child.kill().await.unwrap();
+    finish(&mut child).await;
+}
+#[tokio::test]
 async fn executable_bootstraps_late_dns_seed() {
     use parrot_remote::{RemoteActorSystem, RemoteConfig};
     use std::sync::Arc;

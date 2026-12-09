@@ -4,6 +4,7 @@
 Run with the directory containing the matching parrot-node and parrot-probe.
 Creates 201 processes on ephemeral loopback ports and one temporary test CA.
 """
+from collections import Counter
 import os
 from pathlib import Path
 import re
@@ -52,45 +53,60 @@ def connected_pairs(processes):
         fields = row.split()
         if fields[3] == "01" and fields[9] in owners:
             endpoints[fields[1], fields[2]] = owners[fields[9]]
-    return {tuple(sorted((node, endpoints[b, a]))) for (a, b), node in endpoints.items()
-            if (b, a) in endpoints}
+    # Count each established socket pair once, even when a node has two links
+    # to the same peer. Compare these multiplicities with the required topology.
+    return Counter(tuple(sorted((node, endpoints[b, a])))
+                   for (a, b), node in endpoints.items() if a < b and (b, a) in endpoints)
+
+
+def create_ca(root):
+    openssl(root, "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
+            "ec_paramgen_curve:P-256", "-days", "1", "-subj", "/CN=process-test-ca",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
+
+
+def launch_node(binaries, root, processes, node, role, seeds, prefixes):
+    config = root / node
+    args = [binaries / "parrot-node"]
+    for prefix in prefixes:
+        args.extend(["--publish-prefix", prefix])
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
+    env.update(PARROT_CONFIG=str(config / "node.toml"), PARROT_NODE_ID=node,
+               PARROT_BIND="127.0.0.1:0", PARROT_READY_FILE=str(config / "ready"),
+               PARROT_SEEDS=",".join(seeds), PARROT_TOPOLOGY_ROLE=role)
+    with (config / "node.log").open("wb") as log:
+        processes[node] = subprocess.Popen(args, cwd=config, stdout=log,
+                                          stderr=subprocess.STDOUT, env=env)
+
+
+def ready(root, node, proc):
+    config = root / node
+    deadline = time.monotonic() + 20
+    while not (config / "ready").is_file():
+        if proc.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError(f"{node} startup: " + (config / "node.log").read_text()[-2000:])
+        time.sleep(0.01)
+    return (config / "ready").read_text().strip()
 
 
 def run(binaries, root, processes):
     inlet, hub = "fold-c0-n0", "fold-c1-n0"
     workers = [f"fold-c1-n{i}" for i in range(1, 200)]
-    openssl(root, "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
-            "ec_paramgen_curve:P-256", "-days", "1", "-subj", "/CN=process-test-ca",
-            "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
+    create_ca(root)
     for serial, node in enumerate([inlet, hub, *workers, "fold-probe"], 1):
         profile(root, node, serial, node in (hub, inlet))
     addresses = {}
-    base_env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     for node in [inlet, hub, *workers]:
-        config = root / node
-        seeds = "" if node == inlet else addresses[inlet if node == hub else hub]
-        args = [binaries / "parrot-node"]
-        if node == hub:
-            for worker in workers:
-                args.extend(["--publish-prefix", f"parrot://{worker}/"])
-        env = base_env.copy()
-        env.update(PARROT_CONFIG=str(config / "node.toml"), PARROT_NODE_ID=node,
-                   PARROT_BIND="127.0.0.1:0", PARROT_READY_FILE=str(config / "ready"),
-                   PARROT_SEEDS=seeds, PARROT_TOPOLOGY_ROLE="hub" if node in (inlet, hub) else "normal")
-        with (config / "node.log").open("wb") as log:
-            proc = subprocess.Popen(args, cwd=config, stdout=log, stderr=subprocess.STDOUT, env=env)
-        processes[node] = proc
-        deadline = time.monotonic() + 20
-        while not (config / "ready").is_file():
-            if proc.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError(f"{node} startup: " + (config / "node.log").read_text()[-2000:])
-            time.sleep(0.01)
-        addresses[node] = f"{node}=" + (config / "ready").read_text().strip()
+        seeds = [] if node == inlet else [addresses[inlet if node == hub else hub]]
+        prefixes = [f"parrot://{w}/" for w in workers] if node == hub else []
+        launch_node(binaries, root, processes, node, "hub" if node in (hub, inlet) else "normal",
+                    seeds, prefixes)
+        addresses[node] = f"{node}=" + ready(root, node, processes[node])
     required = {tuple(sorted((hub, node))) for node in [inlet, *workers]}
     deadline = time.monotonic() + 10
-    while (pairs := connected_pairs(processes)) != required:
+    while (pairs := connected_pairs(processes)) != Counter(required):
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"missing sessions={required - pairs}, extra sessions={pairs - required}")
+            raise RuntimeError(f"missing sessions={Counter(required) - pairs}, extra sessions={pairs - Counter(required)}")
         time.sleep(0.05)
     print(f"standard_node_processes={len(processes)} established_tcp_pairs={len(pairs)}", flush=True)
     pss_kib = threads = 0
@@ -100,6 +116,7 @@ def run(binaries, root, processes):
         pss_kib += int(re.search(r"^Pss:\s+(\d+) kB$", (proc_dir / "smaps_rollup").read_text(),
                                  re.MULTILINE).group(1))
     print(f"node_threads={threads} node_pss_kib={pss_kib}", flush=True)
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     probe = root / "fold-probe"
     result = subprocess.run([binaries / "parrot-probe", "--smoke", f"--via={inlet}",
                              "--config=node.toml", addresses[inlet], *(addresses[n] for n in workers)],
@@ -113,12 +130,11 @@ def run(binaries, root, processes):
     print(f"verified_worker_destinations={len(deliveries)}", flush=True)
 
 
-if __name__ == "__main__":
-    binaries = Path(sys.argv[1]).resolve()
+def run_isolated(scenario, binaries):
     processes = {}
     with tempfile.TemporaryDirectory(prefix="parrot-full-cluster-") as temporary:
         try:
-            run(binaries, Path(temporary), processes)
+            scenario(binaries, Path(temporary), processes)
         finally:
             for proc in processes.values():
                 proc.terminate()
@@ -132,3 +148,7 @@ if __name__ == "__main__":
                     statuses.append(proc.wait())
             if any(statuses) and sys.exc_info()[0] is None:
                 raise RuntimeError(f"node shutdown: {statuses}")
+
+
+if __name__ == "__main__":
+    run_isolated(run, Path(sys.argv[1]).resolve())
