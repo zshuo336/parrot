@@ -51,6 +51,7 @@ pub mod actor_acl;
 pub mod directory;
 pub mod endpoint;
 pub mod receptionist;
+pub mod swim;
 pub mod topology;
 pub mod tracing;
 
@@ -65,6 +66,7 @@ pub mod tracing;
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParrotConfig {
+    pub swim: swim::SwimSection,
     pub tracing: tracing::TracingSection,
     pub topology: topology::TopologySection,
     pub mesh: topology::MeshSection,
@@ -411,6 +413,7 @@ fn num_cpus_default() -> usize {
 /// `build()` 产物：数值与策略默认值已折叠，可选身份、端点和服务保留 Option。
 #[derive(Debug, Clone)]
 pub struct Resolved {
+    pub swim_mode: swim::GossipMode,
     pub tracing: tracing::TracingResolved,
     pub topology: topology::TopologyResolved,
     pub thread: ThreadResolved,
@@ -682,6 +685,7 @@ impl ParrotConfig {
                 $(target.$field = target.$field.take().or(source.$field);)+
             }};
         }
+        merge!(self.swim, fallback.swim; mode);
         merge!(self.thread, fallback.thread; shared_pool_size, shared_burst_workers_max,
             shared_burst_backlog_threshold_ms, shared_burst_idle_timeout_ms,
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
@@ -947,6 +951,7 @@ impl ParrotConfig {
             .and_then(TopologyRoleValue::parse)
             .unwrap_or_default();
         let resolved = Resolved {
+            swim_mode: self.swim.mode.unwrap_or_default(),
             tracing,
             topology: self.topology.resolve(self.mesh),
             thread: ThreadResolved {
@@ -1113,6 +1118,10 @@ impl ParrotConfig {
     pub fn documented() -> BTreeMap<&'static str, &'static str> {
         let mut m = BTreeMap::new();
         m.insert("tracing.enabled", "Application runner recording/export switch; defaults to endpoint presence; false suppresses inherited tracing; replay does not activate it");
+        m.insert(
+            "swim.mode",
+            "Membership gossip mode: auto (default; full through 200 members), full, or digest",
+        );
         m.insert("tracing.otlp_endpoint", "Exact OTLP/HTTP JSON collector URL, at most 8192 bytes; HTTPS by default; validated by the application runner before owning resources");
         m.insert("tracing.allow_insecure_http", "Explicit plaintext collector permission (default false); does not affect actor transport authentication");
         m.insert(
@@ -1796,6 +1805,9 @@ mod tests {
         std::fs::write(
             &tmp,
             r#"
+[swim]
+mode = "digest"
+
 [tracing]
 enabled = true
 otlp_endpoint = "https://collector.example/v1/traces"
@@ -1955,6 +1967,7 @@ rpc_timeout_ms = 2400
             "documentation must enumerate exactly the exercised configuration keys"
         );
         let r = layer.build().unwrap();
+        assert_eq!(r.swim_mode, swim::GossipMode::Digest);
         assert!(r.tracing.enabled);
         assert_eq!(
             r.tracing.otlp_endpoint.as_deref(),

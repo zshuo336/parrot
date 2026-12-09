@@ -103,17 +103,7 @@ pub struct SwimConfig {
     pub gossip_mode: GossipMode,
 }
 
-/// S1 · gossip 两级模式（06 I6 digest 转正——n>200 触发）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GossipMode {
-    /// 自适应：成员 ≤ digest_threshold 用全量事件（兼容 DEV_02）；> 阈值切 digest。
-    #[default]
-    Auto,
-    /// 始终全量事件广播（DEV_02 语义）。
-    Full,
-    /// 始终 digest 探测 + 失配 push/pull。
-    Digest,
-}
+pub use parrot_config::swim::GossipMode;
 
 /// digest 模式切换阈值（07 §14.4 规模触发器）。
 pub const DIGEST_THRESHOLD: usize = 200;

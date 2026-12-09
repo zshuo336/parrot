@@ -8,6 +8,10 @@
 # 未知键、类型错误、非法角色/载体和不合法容量会报错，不会静默使用默认值。
 
 # ---------------------------------------------------------------------------
+[swim]
+# auto sends member records through 200 members and switches to digest above 200.
+mode = "auto"
+
 # [topology] -- originating business traffic; roles remain under remote.node
 # ---------------------------------------------------------------------------
 [topology]

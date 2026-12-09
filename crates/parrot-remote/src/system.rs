@@ -482,6 +482,7 @@ impl RemoteConfig {
         };
         cfg.topology_role = r.remote.node.topology_role.into();
         cfg.direct_addr = r.remote.node.direct_addr.clone();
+        cfg.swim.gossip_mode = r.swim_mode;
         cfg.topology.mode = r.topology.mode;
         cfg.topology.relay_fallback = r.topology.relay_fallback;
         cfg.topology.mesh_direct_min_qos = r.topology.mesh_direct_min_qos;

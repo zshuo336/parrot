@@ -65,6 +65,56 @@ fn resolved(scheme: &str, id: &str) -> parrot_config::Resolved {
     builder.build().unwrap()
 }
 #[test]
+fn file_gossip_modes_reach_runtime_and_respect_explicit_precedence() {
+    use parrot_remote::swim::{GossipMode, DIGEST_THRESHOLD};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("parrot.toml");
+    for (text, expected) in [
+        ("", GossipMode::Auto),
+        ("[swim]\nmode='auto'", GossipMode::Auto),
+        ("[swim]\nmode='full'", GossipMode::Full),
+        ("[swim]\nmode='digest'", GossipMode::Digest),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let source = ParrotConfig::builder()
+            .remote_node_id("swim-file")
+            .load_file(&file)
+            .unwrap();
+        let cfg = RemoteConfig::from_resolved(&source.build().unwrap()).unwrap();
+        assert_eq!(cfg.swim.gossip_mode, expected);
+        assert_eq!(
+            cfg.swim.effective_mode(DIGEST_THRESHOLD),
+            if expected == GossipMode::Auto {
+                GossipMode::Full
+            } else {
+                expected
+            }
+        );
+        assert_eq!(
+            cfg.swim.effective_mode(DIGEST_THRESHOLD + 1),
+            if expected == GossipMode::Auto {
+                GossipMode::Digest
+            } else {
+                expected
+            }
+        );
+    }
+    let mut explicit = ParrotConfig::builder();
+    explicit.swim.mode = Some(GossipMode::Full);
+    assert_eq!(
+        explicit
+            .load_file(&file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .swim_mode,
+        GossipMode::Full
+    );
+    std::fs::write(&file, "[swim]\nmode='digset'").unwrap();
+    assert!(ParrotConfig::builder().load_file(&file).is_err());
+}
+
+#[test]
 fn configured_transport_is_preserved() {
     for scheme in ["tcp", "mem", "quic"] {
         assert_eq!(
