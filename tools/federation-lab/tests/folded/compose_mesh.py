@@ -59,6 +59,9 @@ def service_addresses(containers, services, project):
 
 
 async def check_data(root, addresses, hubs, groups, fold):
+    if len(groups) != len(hubs) or not groups or not groups[0] or any(
+            len(group) != len(groups[0]) for group in groups):
+        raise ValueError("every cluster must supply the same nonzero number of worker destinations")
     tls = ssl.create_default_context(cafile=root / "ca.pem")
     tls.load_cert_chain(root / "fold-probe/cert.pem", root / "fold-probe/key.pem")
 

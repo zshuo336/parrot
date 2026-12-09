@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 from collections import Counter
-from contextlib import redirect_stdout
+import asyncio
+from contextlib import AsyncExitStack, redirect_stdout
 from io import StringIO
 from ipaddress import ip_address
 import os
@@ -12,11 +13,11 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from compose_mesh import check_bridge_capacity
+from compose_mesh import check_bridge_capacity, check_data
 from full_cluster import connected_pairs, create_ca, profile
-from hub_mesh import verify_writes
+from hub_mesh import KvConnection, verify_writes
 from sessions import verify
 from parrot_protocol.admin_v2 import put_str, put_varint
 from parrot_protocol import wire
@@ -69,6 +70,44 @@ class MembershipSilenceTests(unittest.TestCase):
 
 
 class ReadbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_observer_acknowledges_heartbeat_before_any_ask(self):
+        reader = asyncio.StreamReader()
+        outgoing = asyncio.Queue()
+        writer = SimpleNamespace(write=outgoing.put_nowait, drain=AsyncMock(), close=lambda: None)
+        def frame(kind, cid, body=b"", type_key=""):
+            return wire.build_frame(kind, cid, "", type_key, body)
+        reader.feed_data(frame(wire.FT_HANDSHAKE_ACK, 0, wire.handshake_ack_body("hub")))
+        async with AsyncExitStack() as stack:
+            with patch("asyncio.open_connection", new=AsyncMock(return_value=(reader, writer))):
+                conn = await KvConnection.connect("hub", 1, None, stack)
+            await outgoing.get()  # Client handshake.
+            reader.feed_data(frame(wire.FT_HEARTBEAT, 71))
+            self.assertEqual(await asyncio.wait_for(outgoing.get(), 1),
+                             frame(wire.FT_HEARTBEAT_ACK, 71))
+            query = asyncio.create_task(conn.kv("hub", "key", "value"))
+            await asyncio.wait_for(outgoing.get(), 1)
+            reader.feed_data(frame(wire.FT_REPLY, 1, b"\x01" + put_str("value"), "bin:deploy::NGot#v1"))
+            self.assertTrue(await asyncio.wait_for(query, 1))
+            reader.feed_data(frame(wire.FT_HEARTBEAT, 72))
+            self.assertEqual(await asyncio.wait_for(outgoing.get(), 1),
+                             frame(wire.FT_HEARTBEAT_ACK, 72))
+
+    async def test_incomplete_or_aliased_population_cannot_pass_a_write_round(self):
+        for hubs, workers in [
+            ([], []), (["a", "b"], ["x"]), (["a", "a"], ["x", "y"]),
+            (["a", "b"], ["x", "x"]), (["a", "b"], ["b", "x"]),
+        ]:
+            with self.subTest(hubs=hubs, workers=workers):
+                conn = SimpleNamespace(kv=AsyncMock(return_value=True))
+                with self.assertRaisesRegex(ValueError, "distinct hub and worker"):
+                    await verify_writes(hubs, workers, dict.fromkeys(hubs, conn),
+                                        dict.fromkeys(workers, conn))
+                conn.kv.assert_not_awaited()
+
+    async def test_rows_of_unequal_length_cannot_silently_skip_a_compose_worker(self):
+        with self.assertRaisesRegex(ValueError, "number of worker destinations"):
+            await check_data(Path("."), {}, ["a", "b"], [["x"], ["y", "z"]], 2)
+
     async def test_old_value_cannot_confirm_an_acknowledged_but_dropped_rewrite(self):
         stored = {}
         drop = False

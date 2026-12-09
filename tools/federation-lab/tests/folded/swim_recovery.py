@@ -270,18 +270,7 @@ async def readback_once(addresses, hub, victim, value):
     """Write through the hub and check the exact value on a separate destination socket."""
     async def open_peer(node, identity, stack):
         host, port = addresses[node].rsplit(":", 1)
-        reader, writer = await asyncio.open_connection(host, int(port))
-        stack.callback(writer.close)
-        conn = KvConnection(reader, writer)
-        writer.write(wire.build_frame(wire.FT_HANDSHAKE, 0, "", "", wire.handshake_body(identity, 1)))
-        await writer.drain()
-        ack = await conn.receive()
-        if ack.ft != wire.FT_HANDSHAKE_ACK:
-            raise RuntimeError(f"{node} refused observer handshake")
-        peer = wire.decode_handshake(ack.payload, acknowledgement=True)
-        if peer["node_id"] != node or peer["chosen_codec"] != "bin":
-            raise RuntimeError(f"unexpected observer peer {peer}")
-        return conn
+        return await KvConnection.connect(node, int(port), None, stack, host, identity)
 
     async with AsyncExitStack() as stack:
         source = await open_peer(hub, "write-observer", stack)

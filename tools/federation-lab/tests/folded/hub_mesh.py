@@ -4,6 +4,7 @@
 Linux, Python 3.10+, OpenSSL. Pass the directory containing parrot-node.
 Use PYTHONPATH=interop/python from the repository root.
 """
+import argparse
 import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack
@@ -12,7 +13,7 @@ import json
 from pathlib import Path
 import secrets
 import ssl
-import sys
+from functools import partial
 import time
 
 from parrot_protocol import wire
@@ -31,6 +32,7 @@ class KvConnection:
         self.writer = writer
         self.decoder = wire.FrameDecoder()
         self.cid = 0
+        self.incoming = None
 
     async def receive(self):
         while True:
@@ -47,12 +49,12 @@ class KvConnection:
                 return frame
 
     @classmethod
-    async def connect(cls, node, port, tls, stack, host="127.0.0.1"):
+    async def connect(cls, node, port, tls, stack, host="127.0.0.1", identity="fold-probe"):
         reader, writer = await asyncio.open_connection(host, port, ssl=tls,
-                                                       server_hostname=node)
+                                                       server_hostname=node if tls else None)
         stack.callback(writer.close)
         conn = cls(reader, writer)
-        writer.write(wire.build_frame(wire.FT_HANDSHAKE, 0, "", "", wire.handshake_body("fold-probe", 1)))
+        writer.write(wire.build_frame(wire.FT_HANDSHAKE, 0, "", "", wire.handshake_body(identity, 1)))
         await writer.drain()
         ack = await conn.receive()
         if ack.ft != wire.FT_HANDSHAKE_ACK:
@@ -60,9 +62,20 @@ class KvConnection:
         peer = wire.decode_handshake(ack.payload, acknowledgement=True)
         if peer["node_id"] != node or peer["chosen_codec"] != "bin":
             raise RuntimeError(f"unexpected peer {peer}")
+        # Keep consuming control frames while a different destination or an idle
+        # measurement occupies the test driver. Only one business reply is held.
+        conn.incoming = asyncio.create_task(conn.receive())
+        stack.push_async_callback(conn.close_reader)
         return conn
 
+    async def close_reader(self):
+        self.incoming.cancel()
+        await asyncio.gather(self.incoming, return_exceptions=True)
+
     async def kv(self, node, key, expected, *, write=False):
+        if self.incoming.done():
+            unexpected = self.incoming.result()
+            raise RuntimeError(f"unsolicited frame before ASK: {unexpected.ft}")
         self.cid += 1
         payload = put_str(key)
         operation = "NGet"
@@ -73,7 +86,8 @@ class KvConnection:
             wire.FT_ASK, self.cid, f"parrot://{node}/user/kv", f"bin:deploy::{operation}#v1",
             wire.with_reply_to_prefix("", payload)))
         await self.writer.drain()
-        reply = await self.receive()
+        reply = await self.incoming
+        self.incoming = asyncio.create_task(self.receive())
         if reply.cid != self.cid:
             raise RuntimeError(f"{node} unexpected correlation {reply.cid}")
         if reply.ft == wire.FT_REPLY_ERR:
@@ -97,7 +111,10 @@ def wait_pairs(processes, required):
 
 
 async def verify_writes(hubs, workers, entries, direct):
-    expected_count = len(hubs) * (len(workers) - 1)
+    if (len(hubs) < 2 or len(workers) != len(hubs) or len(set(workers)) != len(workers)
+            or len(set(hubs)) != len(hubs) or set(hubs).intersection(workers)):
+        raise ValueError("a write round requires one distinct hub and worker per cluster")
+    expected_count = len(hubs) * (len(hubs) - 1)
     # A previous pass may already have written every key on these live nodes.
     generation = secrets.token_hex(16)
 
@@ -119,13 +136,14 @@ async def verify_writes(hubs, workers, entries, direct):
     print(f"independently_verified_writes={expected_count}", flush=True)
 
 
-async def measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs):
+async def measure(binaries, root, processes, hubs, worker_rows, endpoints, established, worker_threads):
+    workers = worker_rows[-1]
     tls = ssl.create_default_context(cafile=root / "ca.pem")
     tls.load_cert_chain(root / "fold-probe/cert.pem", root / "fold-probe/key.pem")
     async with AsyncExitStack() as stack:
-        async def connect(node):
+        async def connect(node, owner=stack):
             port = int(endpoints[node].split(":")[-1])
-            return await asyncio.wait_for(KvConnection.connect(node, port, tls, stack), 10)
+            return await asyncio.wait_for(KvConnection.connect(node, port, tls, owner), 10)
 
         entries = dict(zip(hubs, await asyncio.gather(*(connect(n) for n in hubs))))
         async def absent(i):
@@ -137,7 +155,8 @@ async def measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs
 
         start = time.monotonic()
         for hub, worker in zip(hubs, workers):
-            launch_node(binaries, root, processes, worker, "normal", [f"{hub}={endpoints[hub]}"], [])
+            launch_node(binaries, root, processes, worker, "normal", [f"{hub}={endpoints[hub]}"], [],
+                        worker_threads=worker_threads)
         for node in workers:
             endpoints[node] = ready(root, node, processes[node])
         direct = dict(zip(workers, await asyncio.gather(*(connect(n) for n in workers))))
@@ -177,11 +196,17 @@ async def measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs
         if len(times) != expected_count or max(times) > LIMIT * 1000:
             raise RuntimeError(f"incomplete convergence: {len(times)} of {expected_count}")
         print(f"converged_directions={len(times)} last_observed_ms={max(times)}", flush=True)
-        required = hub_pairs | {tuple(sorted(pair)) for pair in zip(hubs, workers)}
+        required = established | {tuple(sorted(pair)) for pair in zip(hubs, workers)}
         wait_pairs(processes, required)
         print(f"node_tcp_pairs={len(required)}", flush=True)
 
-        await verify_writes(hubs, workers, entries, direct)
+        for row_workers in worker_rows[:-1]:
+            async with AsyncExitStack() as clients:
+                links = await asyncio.gather(*(connect(n, clients) for n in row_workers))
+                await asyncio.wait_for(verify_writes(hubs, row_workers, entries,
+                                                     dict(zip(row_workers, links))), 120)
+        await asyncio.wait_for(verify_writes(hubs, workers, entries, direct), 120)
+        print(f"verified_cross_cluster_writes_total={expected_count * len(worker_rows)}", flush=True)
 
         worker = workers[-1]
         affected = hubs[:-1]
@@ -207,7 +232,7 @@ async def measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs
             (directory / "ready").unlink()
             (directory / "node.log").rename(directory / f"before-{generation}.log")
             launch_node(binaries, root, processes, worker, "normal",
-                        [f"{home}={endpoints[home]}"], [])
+                        [f"{home}={endpoints[home]}"], [], worker_threads=worker_threads)
             endpoints[worker] = ready(root, worker, processes[worker])
             replacement = await connect(worker)
             marker = f"{worker}/{generation}/{secrets.token_hex(16)}"
@@ -264,29 +289,51 @@ async def measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs
               f"moved_write_readbacks={len(receipts)} node_tcp_pairs={len(moved_pairs)}", flush=True)
 
 
-def run(binaries, root, processes):
+def run(binaries, root, processes, *, nodes_per_cluster=2, worker_threads=None):
     hubs = [f"fold-c{i}-n0" for i in range(CLUSTERS)]
-    workers = [f"fold-c{i}-n1" for i in range(CLUSTERS)]
+    worker_rows = [[f"fold-c{i}-n{slot}" for i in range(CLUSTERS)]
+                   for slot in range(1, nodes_per_cluster)]
     create_ca(root)
-    for serial, node in enumerate([*hubs, *workers, "fold-probe"], 1):
+    for serial, node in enumerate([*hubs, *(n for row in worker_rows for n in row), "fold-probe"], 1):
         profile(root, node, serial, node in hubs)
     endpoints = {}
     start = time.monotonic()
     for i, hub in enumerate(hubs):
         seeds = [f"{peer}={endpoints[peer]}" for peer in hubs[:i]]
-        prefixes = [f"parrot://{workers[i]}/"]
+        prefixes = [f"parrot://{row[i]}/" for row in worker_rows]
         if i == 0:
             # Only a direct attachment makes this standby publication eligible.
-            prefixes.append(f"parrot://{workers[-1]}/")
-        launch_node(binaries, root, processes, hub, "hub", seeds, prefixes)
+            prefixes.append(f"parrot://{worker_rows[-1][-1]}/")
+        launch_node(binaries, root, processes, hub, "hub", seeds, prefixes, worker_threads=worker_threads)
         endpoints[hub] = ready(root, hub, processes[hub])
     hub_pairs = {tuple(sorted(pair)) for pair in combinations(hubs, 2)}
     wait_pairs(processes, hub_pairs)
     print(f"hub_tcp_pairs={len(hub_pairs)} mesh_start_to_observation_s={time.monotonic()-start:.3f}",
           flush=True)
-    asyncio.run(asyncio.wait_for(measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs),
-                                 timeout=120))
+    established = set(hub_pairs)
+    for row in worker_rows[:-1]:
+        for hub, worker in zip(hubs, row):
+            launch_node(binaries, root, processes, worker, "normal", [f"{hub}={endpoints[hub]}"], [],
+                        worker_threads=worker_threads)
+            established.add(tuple(sorted((hub, worker))))
+        for worker in row:
+            endpoints[worker] = ready(root, worker, processes[worker])
+        print(f"started_nodes={len(processes)}", flush=True)
+    if len(worker_rows) > 1:
+        wait_pairs(processes, established)
+    # Each extra full-mesh write/read round has its own deadline. The final
+    # attachment wave and worker handover retain their ten-second deadlines.
+    asyncio.run(asyncio.wait_for(measure(binaries, root, processes, hubs, worker_rows,
+                                         endpoints, established, worker_threads),
+                                 timeout=120 * len(worker_rows)))
 
 
 if __name__ == "__main__":
-    run_isolated(run, Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", type=Path)
+    parser.add_argument("--nodes-per-cluster", type=int, choices=range(2, 201),
+                        metavar="2..200", default=2)
+    parser.add_argument("--worker-threads", type=int)
+    args = parser.parse_args()
+    scenario = partial(run, nodes_per_cluster=args.nodes_per_cluster, worker_threads=args.worker_threads)
+    run_isolated(scenario, args.binaries.resolve())
