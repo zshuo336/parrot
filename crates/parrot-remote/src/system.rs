@@ -1861,9 +1861,10 @@ impl RemoteActorSystem {
             return;
         }
         self.nodes.project_members(
-            members.route_members().filter(|member| {
+            members,
+            |member| {
                 member.node_id != self.config.node_id && member.addr.scheme == self.config.scheme
-            }),
+            },
             |route| {
                 route
                     .address()

@@ -52,6 +52,14 @@ pub struct Member {
     pub metadata: Bytes,
 }
 
+impl Member {
+    fn advertises_route(&self) -> bool {
+        (self.addr.port != 0 || self.addr.scheme == "mem")
+            && self.status != MemberStatus::Dead
+            && self.node_id == self.addr.node_id
+    }
+}
+
 /// NodeAddr 的可序列化镜像（NodeAddr.addr 是 SocketAddr——serde 需 std 特性，
 /// 直接手写 wire 形态避免 feature 漂移）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,9 +432,9 @@ impl Membership {
 
     /// Direct map edits must obey the same identity binding as gossip upserts.
     pub(crate) fn route_members(&self) -> impl Iterator<Item = &Member> {
-        self.members
-            .iter()
-            .filter_map(|(id, member)| (id == &member.node_id).then_some(member))
+        self.members.iter().filter_map(|(id, member)| {
+            (member.advertises_route() && id == &member.node_id).then_some(member)
+        })
     }
 
     fn gossip_targets(&self, observer: &str, last: Option<&str>, fanout: usize) -> Vec<String> {
@@ -762,9 +770,7 @@ fn valid_gossip_member(member: &Member) -> bool {
 pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint> {
     use crate::node::NodeEndpoint;
     // Provisional and outbound-only network members have no listener to project.
-    if member.status == MemberStatus::Dead
-        || (member.addr.port == 0 && member.addr.scheme != "mem")
-        || member.node_id != member.addr.node_id
+    if !member.advertises_route()
         || parrot_config::endpoint::validate_node_id(&member.node_id).is_err()
     {
         return None;
@@ -807,7 +813,7 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
 /// connections keep their separate ownership when discovered routes retire.
 pub async fn sync_to_node_table(membership: &tokio::sync::Mutex<Membership>, table: &NodeTable) {
     let members = membership.lock().await;
-    table.project_members(members.route_members(), |_| true);
+    table.project_members(&members, |_| true, |_| true);
 }
 
 #[cfg(test)]

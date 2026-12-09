@@ -190,8 +190,14 @@ impl NodeRecord {
     }
 }
 #[derive(Default)]
+struct NodeRecords {
+    entries: HashMap<NodeId, NodeRecord>,
+    has_discoveries: bool,
+}
+
+#[derive(Default)]
 pub struct NodeTable {
-    nodes: Mutex<HashMap<NodeId, NodeRecord>>,
+    nodes: Mutex<NodeRecords>,
 }
 
 impl NodeTable {
@@ -203,6 +209,7 @@ impl NodeTable {
         self.nodes
             .lock()
             .unwrap()
+            .entries
             .entry(addr.node_id.clone())
             .or_default()
             .seed
@@ -215,6 +222,7 @@ impl NodeTable {
         self.nodes
             .lock()
             .unwrap()
+            .entries
             .entry(endpoint.node_id().to_owned())
             .or_default()
             .configured_dns
@@ -223,43 +231,46 @@ impl NodeTable {
 
     pub(crate) fn connected(&self, addr: NodeAddr) {
         let mut nodes = self.nodes.lock().unwrap();
-        let record = nodes.entry(addr.node_id.clone()).or_default();
+        let record = nodes.entries.entry(addr.node_id.clone()).or_default();
         record.connection = Some(addr);
         record.status.set(NodeState::Connected);
     }
 
     pub(crate) fn disconnected(&self, node: &str) {
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(record) = nodes.get_mut(node) {
+        if let Some(record) = nodes.entries.get_mut(node) {
             record.connection = None;
             record.status.set(NodeState::Disconnected);
             if record.address().is_none()
                 && record.discovered.is_none()
                 && record.configured_dns.is_none()
             {
-                nodes.remove(node);
+                nodes.entries.remove(node);
             }
         }
     }
 
     /// Apply a complete SWIM view under one table lock. Recheck the caller's
     /// admission policy even when a previously validated endpoint can be reused.
-    pub(crate) fn project_members<'a>(
+    pub(crate) fn project_members(
         &self,
-        members: impl Iterator<Item = &'a crate::swim::Member>,
+        membership: &crate::swim::Membership,
+        include: impl Fn(&crate::swim::Member) -> bool,
         admit: impl Fn(&NodeEndpoint) -> bool,
     ) {
-        use crate::swim::{member_route, MemberStatus};
+        use crate::swim::member_route;
+        let mut members = membership.route_members().filter(|m| include(m)).peekable();
+        // An idle cluster can contain only outbound or wildcard listeners.
+        // Scan those advertisements before taking the route table lock.
+        let empty = members.peek().is_none();
         let mut nodes = self.nodes.lock().unwrap();
+        if empty && !nodes.has_discoveries {
+            return;
+        }
+        let mut has_discoveries = false;
         for member in members {
             let wire = &member.addr;
-            if member.status == MemberStatus::Dead
-                || wire.node_id != member.node_id
-                || (wire.port == 0 && wire.scheme != "mem")
-            {
-                continue;
-            }
-            if let Some(record) = nodes.get_mut(&member.node_id) {
+            if let Some(record) = nodes.entries.get_mut(&member.node_id) {
                 if let Some(current) = record.discovered.as_ref().filter(|endpoint| {
                     record.discovery_state != DiscoveryState::Unchecked
                         && endpoint.matches_advertisement(wire)
@@ -271,13 +282,14 @@ impl NodeTable {
                 }
             }
             if let Some(route) = member_route(member).filter(&admit) {
-                let record = nodes.entry(member.node_id.clone()).or_default();
+                let record = nodes.entries.entry(member.node_id.clone()).or_default();
                 record.discovered = Some(route);
                 record.discovery_state = DiscoveryState::Seen;
             }
         }
-        nodes.retain(|_, record| {
+        nodes.entries.retain(|_, record| {
             if record.discovery_state == DiscoveryState::Seen {
+                has_discoveries = true;
                 record.discovery_state = DiscoveryState::Validated;
                 return true;
             }
@@ -285,21 +297,23 @@ impl NodeTable {
             record.discovered = None;
             record.seed.is_some() || record.connection.is_some() || record.configured_dns.is_some()
         });
+        nodes.has_discoveries = has_discoveries;
     }
 
     /// Replace this source's complete snapshot. Expiry/removal retires only
     /// discoveries, never caller-owned seeds or a still-active physical link.
     pub(crate) fn reconcile_membership(&self, routes: Vec<NodeEndpoint>) {
         let mut nodes = self.nodes.lock().unwrap();
-        for record in nodes.values_mut() {
+        nodes.has_discoveries = !routes.is_empty();
+        for record in nodes.entries.values_mut() {
             record.discovered = None;
             record.discovery_state = DiscoveryState::Unchecked;
         }
         for route in routes {
             let id = route.node_id().to_owned();
-            nodes.entry(id).or_default().discovered = Some(route);
+            nodes.entries.entry(id).or_default().discovered = Some(route);
         }
-        nodes.retain(|_, record| {
+        nodes.entries.retain(|_, record| {
             record.address().is_some()
                 || record.discovered.is_some()
                 || record.configured_dns.is_some()
@@ -307,23 +321,29 @@ impl NodeTable {
     }
 
     pub(crate) fn discovered(&self, node: &str) -> Option<NodeEndpoint> {
-        self.nodes.lock().unwrap().get(node)?.discovered.clone()
+        self.nodes
+            .lock()
+            .unwrap()
+            .entries
+            .get(node)?
+            .discovered
+            .clone()
     }
 
     /// Numeric discovery, seed, or active connection address; None for unresolved DNS.
     pub fn get(&self, node_id: &str) -> Option<(NodeAddr, Arc<NodeStatus>)> {
         let nodes = self.nodes.lock().unwrap();
-        let record = nodes.get(node_id)?;
+        let record = nodes.entries.get(node_id)?;
         Some((record.address()?.clone(), record.status.clone()))
     }
     /// Known identity, including an unresolved hostname. Use get for a socket.
     pub fn contains(&self, node_id: &str) -> bool {
-        self.nodes.lock().unwrap().contains_key(node_id)
+        self.nodes.lock().unwrap().entries.contains_key(node_id)
     }
     /// Preferred advertised endpoint, without performing DNS or opening a socket.
     pub fn endpoint(&self, node_id: &str) -> Option<NodeEndpoint> {
         let nodes = self.nodes.lock().unwrap();
-        let record = nodes.get(node_id)?;
+        let record = nodes.entries.get(node_id)?;
         record
             .discovered
             .clone()
@@ -335,6 +355,7 @@ impl NodeTable {
         self.nodes
             .lock()
             .unwrap()
+            .entries
             .values()
             .filter_map(|record| {
                 record
@@ -350,15 +371,16 @@ impl NodeTable {
         self.nodes
             .lock()
             .unwrap()
+            .entries
             .values()
             .filter_map(|record| record.address().cloned())
             .collect()
     }
     pub fn len(&self) -> usize {
-        self.nodes.lock().unwrap().len()
+        self.nodes.lock().unwrap().entries.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.nodes.lock().unwrap().is_empty()
+        self.nodes.lock().unwrap().entries.is_empty()
     }
     pub fn require(&self, node_id: &str) -> Result<(NodeAddr, Arc<NodeStatus>), RemoteError> {
         self.get(node_id).ok_or_else(|| {
@@ -382,6 +404,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejecting_a_membership_view_leaves_the_table_available_to_route_readers() {
+        use crate::swim::{Member, MemberStatus, Membership};
+        let table = NodeTable::new();
+        let seed = NodeAddr::tcp("seed", "127.0.0.1:9001".parse().unwrap());
+        table.add_seed(seed.clone());
+        let mut members = Membership::new(0);
+        let peer = NodeAddr::tcp("peer", "127.0.0.1:9002".parse().unwrap());
+        members.members.insert(
+            peer.node_id.clone(),
+            Member {
+                node_id: peer.node_id.clone(),
+                addr: (&peer).into(),
+                status: MemberStatus::Alive,
+                incarnation: 1,
+                status_until_ms: 0,
+                metadata: Default::default(),
+            },
+        );
+        table.reconcile_membership(vec![peer.clone().into()]);
+        let reject = |_: &Member| {
+            assert!(
+                table.nodes.try_lock().is_ok(),
+                "membership scan blocked seed lookups"
+            );
+            false
+        };
+        table.project_members(&members, reject, |_| {
+            panic!("rejected member reached admission")
+        });
+        assert_eq!(table.endpoint("seed"), Some(seed.into()));
+        assert!(
+            !table.contains("peer"),
+            "an empty view must withdraw the old discovery"
+        );
+        table.project_members(&members, |_| true, |_| true);
+        assert_eq!(table.endpoint("peer"), Some(peer.clone().into()));
+        members.members.get_mut("peer").unwrap().addr.port = 0;
+        table.project_members(&members, |_| true, |_| true);
+        assert!(
+            !table.contains("peer"),
+            "a withdrawn listener must retire its route"
+        );
+    }
+
+    #[test]
     fn warm_projection_rechecks_policy_and_replaces_changed_or_invalid_routes() {
         use crate::swim::{Member, MemberStatus, NodeAddrWire};
         let table = NodeTable::new();
@@ -401,9 +468,13 @@ mod tests {
             metadata: Default::default(),
         };
         let apply = |peer: &Member, allow_numeric: bool| {
-            table.project_members(std::iter::once(peer), |route| {
-                allow_numeric || route.address().is_none()
-            });
+            let mut members = crate::swim::Membership::new(0);
+            members.members.insert(peer.node_id.clone(), peer.clone());
+            table.project_members(
+                &members,
+                |_| true,
+                |route| allow_numeric || route.address().is_none(),
+            );
         };
         apply(&peer, true);
         let (_, status) = table.get("peer").unwrap();
