@@ -108,9 +108,16 @@ impl RemoteConfig {
     // Shared by seed configuration, direct dialing and durable admission. This
     // checks only local invariants; an offline peer is still a valid destination.
     pub(crate) fn validate_peer_address(&self, peer: &NodeAddr) -> Result<(), RemoteError> {
+        parrot_config::endpoint::validate_node_id(&peer.node_id)
+            .map_err(|reason| RemoteError::Transport(format!("invalid peer address: {reason}")))?;
+        self.validate_peer_transport(peer)
+    }
+
+    // A projected membership endpoint already has a validated node ID. Its
+    // transport and local security policy still apply on every projection.
+    fn validate_peer_transport(&self, peer: &NodeAddr) -> Result<(), RemoteError> {
         let invalid =
             |reason: String| RemoteError::Transport(format!("invalid peer address: {reason}"));
-        parrot_config::endpoint::validate_node_id(&peer.node_id).map_err(invalid)?;
         if peer.scheme != self.scheme {
             return Err(invalid(
                 "peer transport does not match node transport".into(),
@@ -1260,7 +1267,7 @@ impl RemoteActorSystem {
             ));
             let gossip_weak = Arc::downgrade(self);
             self.spawn_background(async move {
-                let mut prefix_cursor = 0usize;
+                let mut prefix_gossip = prefix_routes::PrefixGossip::default();
                 while let Some((gossip, targets)) = gossip_rx.recv().await {
                     let Some(system) = gossip_weak.upgrade() else {
                         break;
@@ -1280,7 +1287,7 @@ impl RemoteActorSystem {
                         type_key: String::new(),
                         payload: crate::swim::encode_gossip(&gossip),
                     };
-                    system.gossip_prefix_routes(&mut prefix_cursor, &frame);
+                    system.gossip_prefix_routes(&mut prefix_gossip, &frame);
                     let mut legacy_frame = None;
                     for target in targets {
                         let Some(sender) = system.direct_sender_of(&target) else {
@@ -1864,7 +1871,7 @@ impl RemoteActorSystem {
             |route| {
                 route
                     .address()
-                    .is_none_or(|address| self.config.validate_peer_address(address).is_ok())
+                    .is_none_or(|address| self.config.validate_peer_transport(address).is_ok())
             },
         );
     }

@@ -27,9 +27,10 @@ LIMIT = 10.0
 
 class KvConnection:
     """A client connected to exactly one authenticated node, with one outstanding ASK."""
-    def __init__(self, reader, writer):
+    def __init__(self, reader, writer, peer):
         self.reader = reader
         self.writer = writer
+        self.peer = peer
         self.decoder = wire.FrameDecoder()
         self.cid = 0
         self.incoming = None
@@ -53,7 +54,7 @@ class KvConnection:
         reader, writer = await asyncio.open_connection(host, port, ssl=tls,
                                                        server_hostname=node if tls else None)
         stack.callback(writer.close)
-        conn = cls(reader, writer)
+        conn = cls(reader, writer, node)
         writer.write(wire.build_frame(wire.FT_HANDSHAKE, 0, "", "", wire.handshake_body(identity, 1)))
         await writer.drain()
         ack = await conn.receive()
@@ -94,7 +95,9 @@ class KvConnection:
             code, detail = wire.decode_err_payload(reply.payload)
             if code == wire.ERR_ROUTE_UNREACHABLE:
                 return False
-            raise RuntimeError(f"{node} refused {operation}: {code}, {detail}")
+            raise RuntimeError(
+                f"{operation} via {self.peer} to {node} (cid={reply.cid}): {code}, {detail}"
+            )
         expected_payload = b"\x00" if expected is None else b"\x01" + put_str(expected)
         if (reply.ft != wire.FT_REPLY or reply.type_key != "bin:deploy::NGot#v1"
                 or reply.payload != expected_payload):

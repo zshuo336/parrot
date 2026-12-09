@@ -104,6 +104,23 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
                                         dict.fromkeys(workers, conn))
                 conn.kv.assert_not_awaited()
 
+    async def test_relay_loss_reports_the_observer_destination_and_write_id(self):
+        reader = asyncio.StreamReader()
+        sent = asyncio.Queue()
+        writer = SimpleNamespace(write=sent.put_nowait, drain=AsyncMock(), close=lambda: None)
+        reader.feed_data(wire.build_frame(wire.FT_HANDSHAKE_ACK, 0, "", "",
+                                          wire.handshake_ack_body("entry")))
+        async with AsyncExitStack() as stack:
+            with patch("asyncio.open_connection", new=AsyncMock(return_value=(reader, writer))):
+                conn = await KvConnection.connect("entry", 1, None, stack)
+            await sent.get()
+            request = asyncio.create_task(conn.kv("worker", "key", "value", write=True))
+            await asyncio.wait_for(sent.get(), 1)
+            payload = wire.encode_err_payload(wire.ERR_CONNECTION_LOST, "relay connection lost")
+            reader.feed_data(wire.build_frame(wire.FT_REPLY_ERR, 1, "", "", payload))
+            with self.assertRaisesRegex(RuntimeError, r"NPut via entry to worker \(cid=1\).*relay connection lost"):
+                await asyncio.wait_for(request, 1)
+
     async def test_rows_of_unequal_length_cannot_silently_skip_a_compose_worker(self):
         with self.assertRaisesRegex(ValueError, "number of worker destinations"):
             await check_data(Path("."), {}, ["a", "b"], [["x"], ["y", "z"]], 2)

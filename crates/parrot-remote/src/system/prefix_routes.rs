@@ -11,7 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
@@ -89,6 +89,54 @@ struct View {
     routes: Vec<Route>,
 }
 
+impl View {
+    fn routes_for_node(&self, root: &str) -> impl Iterator<Item = &Route> {
+        // Receive accepts only strictly ordered prefixes. Every route for one
+        // destination starts with the same slash-terminated node root.
+        let first = self
+            .routes
+            .partition_point(|r| r.entry.prefix.as_str() < root);
+        let routes = &self.routes[first..];
+        let count = routes.partition_point(|r| r.entry.prefix.starts_with(root));
+        routes[..count].iter()
+    }
+}
+
+/// Inputs shared by all views advertised during one gossip round. Each accepted
+/// view belongs to one physical peer and is immutable until its replacement.
+#[derive(Default)]
+pub(super) struct PrefixGossip {
+    cursor: usize,
+    direct: HashSet<String>,
+    publications: BTreeMap<String, u64>,
+    views: Vec<Arc<View>>,
+    sent_to: HashSet<usize>,
+}
+
+impl PrefixGossip {
+    fn refresh(
+        &mut self,
+        direct: HashSet<String>,
+        publications: &BTreeMap<String, u64>,
+        views: Vec<Arc<View>>,
+    ) {
+        if self.direct != direct
+            || self.publications != *publications
+            || self.views.len() != views.len()
+            || self
+                .views
+                .iter()
+                .zip(&views)
+                .any(|(a, b)| !Arc::ptr_eq(a, b))
+        {
+            self.sent_to.clear();
+            self.direct = direct;
+            self.publications.clone_from(publications);
+            self.views = views;
+        }
+    }
+}
+
 fn digest(routes: &[Route]) -> u64 {
     routes.iter().fold(0, |value, route| {
         value ^ route_digest(std::slice::from_ref(&route.entry))
@@ -97,7 +145,7 @@ fn digest(routes: &[Route]) -> u64 {
 
 pub(crate) struct PeerRoutes {
     max_routes: usize,
-    received: Mutex<View>,
+    received: Mutex<Arc<View>>,
     sent: Mutex<View>,
 }
 
@@ -139,21 +187,21 @@ impl PeerRoutes {
         }
         let mut previous = self.received.lock().unwrap();
         if view.sequence > previous.sequence {
-            *previous = view;
+            *previous = Arc::new(view);
         } else if view.sequence == previous.sequence && view.routes != previous.routes {
             return false;
         }
         true
     }
 
-    fn send(&self, routes: Vec<Route>, sender: &FrameSender, membership: &Frame) {
+    fn send(&self, routes: Vec<Route>, sender: &FrameSender, membership: &Frame) -> bool {
         let mut sent = self.sent.lock().unwrap();
         if routes == sent.routes {
-            return;
+            return true;
         }
         let Some(sequence) = sent.sequence.checked_add(1) else {
             sender.close();
-            return;
+            return false;
         };
         let next = View {
             sequence,
@@ -168,6 +216,9 @@ impl PeerRoutes {
         frame.payload = payload.into();
         if sender.send_frame_sync(frame).is_ok() {
             *sent = next;
+            true
+        } else {
+            false
         }
     }
 }
@@ -237,10 +288,12 @@ impl RemoteActorSystem {
     }
 
     fn learned_route(&self, path: &str) -> Option<(RouteEntry, FrameSender)> {
+        let node = crate::ingress::target_node(path)?;
+        let root = &path[.."parrot://".len() + node.len() + 1];
         let mut best: Option<(RouteEntry, FrameSender)> = None;
         for peer in self.prefix_peers().1 {
             let routes = peer.prefix_routes.as_ref()?.received.lock().unwrap();
-            for route in routes.routes.iter().filter(|r| r.matches(path)) {
+            for route in routes.routes_for_node(root).filter(|r| r.matches(path)) {
                 if best.as_ref().is_none_or(|(b, _)| {
                     route.entry.prefix.len() > b.prefix.len()
                         || (route.entry.prefix.len() == b.prefix.len()
@@ -262,49 +315,68 @@ impl RemoteActorSystem {
         self.learned_route(path).map(|(_, peer)| peer)
     }
 
-    pub(super) fn gossip_prefix_routes(&self, cursor: &mut usize, membership: &Frame) {
+    pub(super) fn gossip_prefix_routes(&self, round: &mut PrefixGossip, membership: &Frame) {
         if !self.is_relay_endpoint() || self.config.swim.gossip_fanout == 0 {
             return;
         }
         let (direct, mut peers) = self.prefix_peers();
         peers.retain(|peer| self.config.security.control_policy().allows_cluster(peer));
+        // A position identifies the same recipient only while the sorted vector
+        // contains the same physical views. Reconnection creates a fresh view.
+        peers.sort_unstable_by(|a, b| a.node_id().cmp(b.node_id()));
+        let views = peers
+            .iter()
+            .map(|p| {
+                p.prefix_routes
+                    .as_ref()
+                    .unwrap()
+                    .received
+                    .lock()
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        round.refresh(
+            direct,
+            &self.prefix_publications.lock().unwrap().prefixes,
+            views,
+        );
         if peers.is_empty() {
             return;
         }
-        // SWIM can know thousands of indirect members. A connection-scoped view
-        // only goes to a certified adjacent relay, so rotate over those links.
-        peers.sort_unstable_by(|a, b| a.node_id().cmp(b.node_id()));
         let fanout = peers.len().min(self.config.swim.gossip_fanout);
-        let start = *cursor % peers.len();
+        let start = round.cursor % peers.len();
         for i in 0..fanout {
-            self.send_prefix_routes(
-                &peers[(start + i) % peers.len()],
-                membership,
-                &direct,
-                &peers,
-            );
+            let target = (start + i) % peers.len();
+            if !round.sent_to.contains(&target)
+                && self.send_prefix_routes(&peers[target], membership, round, target)
+            {
+                round.sent_to.insert(target);
+            }
         }
-        *cursor = (start + fanout) % peers.len();
+        round.cursor = (start + fanout) % peers.len();
     }
 
     fn send_prefix_routes(
         &self,
         sender: &FrameSender,
         membership: &Frame,
-        direct: &HashSet<String>,
-        peers: &[FrameSender],
-    ) {
+        round: &PrefixGossip,
+        target: usize,
+    ) -> bool {
         let id = &self.config.node_id;
         let state = sender.prefix_routes.as_ref().unwrap();
         let mut routes = Vec::new();
         let mut budget = MAX_BYTES - 64;
         // Reserve space for our attached workers before offering transit paths.
         // A full mesh must still advertise every local worker to each neighbor.
-        for (prefix, version) in &self.prefix_publications.lock().unwrap().prefixes {
+        for (prefix, version) in &round.publications {
             if routes.len() == state.max_routes {
                 break;
             }
-            if destination(prefix).is_some_and(|n| direct.contains(n) && n != sender.node_id()) {
+            if crate::ingress::target_node(prefix)
+                .is_some_and(|n| round.direct.contains(n) && n != sender.node_id())
+            {
                 let route = Route {
                     entry: RouteEntry {
                         prefix: prefix.clone(),
@@ -322,22 +394,16 @@ impl RemoteActorSystem {
         let slots = state.max_routes - routes.len();
         if slots > 0 {
             let mut best = BTreeMap::<String, Route>::new();
-            for peer in peers
-                .iter()
-                .filter(|peer| peer.node_id() != sender.node_id())
-            {
-                let learned = peer
-                    .prefix_routes
-                    .as_ref()
-                    .unwrap()
-                    .received
-                    .lock()
-                    .unwrap();
+            for (index, learned) in round.views.iter().enumerate() {
+                if index == target {
+                    continue;
+                }
                 for route in &learned.routes {
                     let prefix = &route.entry.prefix;
                     if route.path.len() >= MAX_HOPS
                         || route.path.iter().any(|hop| hop == sender.node_id())
-                        || destination(prefix).is_some_and(|target| direct.contains(target))
+                        || crate::ingress::target_node(prefix)
+                            .is_some_and(|target| round.direct.contains(target))
                         || best
                             .get(prefix)
                             .is_some_and(|current| !route.entry.preferred_to(&current.entry))
@@ -366,7 +432,7 @@ impl RemoteActorSystem {
             }
             routes.sort_unstable_by(|a, b| a.entry.prefix.cmp(&b.entry.prefix));
         }
-        state.send(routes, sender, membership);
+        state.send(routes, sender, membership)
     }
 }
 
@@ -387,6 +453,95 @@ mod tests {
     }
 
     #[test]
+    fn sorted_lookup_keeps_all_subtrees_and_excludes_similarly_named_nodes() {
+        let mut view = View::default();
+        for prefix in [
+            "parrot://node-1/",
+            "parrot://node-1/user/a",
+            "parrot://node-10/",
+            "parrot://node/",
+            "parrot://node/user/a",
+            "parrot://node/user/ab",
+            "parrot://node/user/b",
+            "parrot://other/",
+        ] {
+            let mut r = route();
+            r.entry.prefix = prefix.to_owned();
+            view.routes.push(r);
+        }
+        view.routes
+            .sort_by(|a, b| a.entry.prefix.cmp(&b.entry.prefix));
+        for node in ["absent", "node", "node-1", "node-10", "other", "zzz"] {
+            let root = format!("parrot://{node}/");
+            for tail in ["", "user/a", "user/a/child", "user/abc", "user/b"] {
+                let path = format!("{root}{tail}");
+                let expected: Vec<_> = view.routes.iter().filter(|r| r.matches(&path)).collect();
+                let actual: Vec<_> = view
+                    .routes_for_node(&root)
+                    .filter(|r| r.matches(&path))
+                    .collect();
+                assert_eq!(actual, expected, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn gossip_reuses_only_the_same_publications_members_and_physical_peer_views() {
+        let mut round = PrefixGossip::default();
+        let mut direct = HashSet::from(["worker".to_owned(), "border".to_owned()]);
+        let mut published = BTreeMap::from([("parrot://worker/".to_owned(), 1)]);
+        let peer = PeerRoutes::new(true);
+        let initial = peer.received.lock().unwrap().clone();
+        round.refresh(direct.clone(), &published, vec![initial.clone()]);
+        assert!(round.sent_to.is_empty());
+        round.sent_to.insert(0);
+        round.refresh(direct.clone(), &published, vec![initial.clone()]);
+        assert!(round.sent_to.contains(&0));
+
+        direct.remove("worker");
+        direct.insert("replacement".to_owned());
+        round.refresh(direct.clone(), &published, vec![initial.clone()]);
+        assert!(round.sent_to.is_empty());
+        round.sent_to.insert(0);
+        published.clear();
+        round.refresh(direct.clone(), &published, vec![initial]);
+        assert!(round.sent_to.is_empty());
+
+        // Same node identity, but its replacement link starts with an empty view.
+        round.sent_to.insert(0);
+        let replacement = PeerRoutes::new(true);
+        round.refresh(
+            direct.clone(),
+            &published,
+            vec![replacement.received.lock().unwrap().clone()],
+        );
+        assert!(round.sent_to.is_empty());
+        round.sent_to.insert(0);
+        let routes = vec![route()];
+        let view = View {
+            sequence: 1,
+            digest: digest(&routes),
+            routes,
+        };
+        let body = bincode::serde::encode_to_vec(view, bincode::config::standard()).unwrap();
+        assert!(replacement.receive(&body, "border", "consumer"));
+        round.refresh(
+            direct.clone(),
+            &published,
+            vec![replacement.received.lock().unwrap().clone()],
+        );
+        assert!(round.sent_to.is_empty());
+        round.sent_to.insert(0);
+        assert!(replacement.receive(&body, "border", "consumer"));
+        round.refresh(
+            direct,
+            &published,
+            vec![replacement.received.lock().unwrap().clone()],
+        );
+        assert!(round.sent_to.contains(&0));
+    }
+
+    #[test]
     fn full_writer_retries_withdrawal_and_late_snapshot_cannot_resurrect_it() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let sender = FrameSender::new(tx, "consumer");
@@ -394,18 +549,18 @@ mod tests {
         let incoming = PeerRoutes::new(false);
         let template =
             crate::admin::reply_frame(0, "", &crate::admin::AdminReply::Stopped { req_id: 0 });
-        outgoing.send(vec![route()], &sender, &template);
+        assert!(outgoing.send(vec![route()], &sender, &template));
         // Leave the publication in the only queue slot during withdrawal.
-        outgoing.send(Vec::new(), &sender, &template);
+        assert!(!outgoing.send(Vec::new(), &sender, &template));
         let first = rx.try_recv().unwrap().payload;
         assert!(incoming.receive(&first[1..], "border", "consumer"));
         assert_eq!(incoming.received.lock().unwrap().routes, [route()]);
-        outgoing.send(Vec::new(), &sender, &template);
+        assert!(outgoing.send(Vec::new(), &sender, &template));
         let withdrawn = rx.try_recv().unwrap().payload;
         assert!(incoming.receive(&withdrawn[1..], "border", "consumer"));
         assert!(incoming.receive(&first[1..], "border", "consumer"));
         assert!(incoming.received.lock().unwrap().routes.is_empty());
-        outgoing.send(Vec::new(), &sender, &template);
+        assert!(outgoing.send(Vec::new(), &sender, &template));
         assert!(rx.try_recv().is_err());
     }
 
