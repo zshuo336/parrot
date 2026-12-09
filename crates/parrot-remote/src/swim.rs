@@ -479,11 +479,8 @@ impl Swim {
     ) {
         self.run_inner(
             probe,
-            move |swim, members, targets| {
-                if let Ok(slot) = gossip_out.try_reserve() {
-                    slot.send((swim.periodic_gossip(members, true), targets));
-                }
-            },
+            gossip_out,
+            |swim, members, targets| (swim.periodic_gossip(members, true), targets),
             shutdown,
             None,
         )
@@ -510,19 +507,19 @@ impl Swim {
     ) {
         self.run_inner(
             probe,
-            move |_, _, targets| {
-                let _ = gossip_out.try_send(targets);
-            },
+            gossip_out,
+            |_, _, targets| targets,
             shutdown,
             Some(uplink),
         )
         .await;
     }
 
-    async fn run_inner(
+    async fn run_inner<T>(
         self: Arc<Self>,
         mut probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
-        mut gossip_tick: impl FnMut(&Swim, &Membership, Vec<String>) + Send,
+        gossip_out: tokio::sync::mpsc::Sender<T>,
+        make_round: impl Fn(&Swim, &Membership, Vec<String>) -> T + Send,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
         uplink: Option<Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>>,
     ) {
@@ -596,6 +593,9 @@ impl Swim {
                 }
                 _ = gossip_ticker.tick() => {
                     let m = self.membership.lock().await;
+                    // Only an enqueued round consumes a recipient's turn. A
+                    // slow consumer still leaves probe and expiry ticks free.
+                    let Ok(slot) = gossip_out.try_reserve() else { continue };
                     // Keep retained dead peers eligible for reconciliation:
                     // after reconnect they must be able to refute stale death.
                     // The transport sends only to established direct links.
@@ -609,9 +609,7 @@ impl Swim {
                     }
                     let targets = candidates.iter().take(self.config.gossip_fanout)
                         .map(|&node| node.clone()).collect();
-                    // Periodic state is replaceable: a full consumer queue
-                    // must not stop probing, failure expiry or cancellation.
-                    gossip_tick(&self, &m, targets);
+                    slot.send(make_round(&self, &m, targets));
                 }
             }
         }
@@ -814,6 +812,53 @@ mod tests {
             status_until_ms: 0,
             metadata: Bytes::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_gossip_queues_preserve_the_next_recipients_turn() {
+        let mut members = Membership::new(0);
+        for peer in ["a", "b"] {
+            members.merge_event(&MemberEvent::Upsert(member(peer, MemberStatus::Alive, 1)));
+        }
+        let swim = Arc::new(Swim {
+            config: SwimConfig {
+                probe_interval: Duration::from_secs(10),
+                gossip_interval: Duration::from_millis(100),
+                gossip_fanout: 1,
+                ..SwimConfig::default()
+            },
+            membership: Arc::new(tokio::sync::Mutex::new(members)),
+            self_node: "self".into(),
+        });
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (messages, mut messages_rx) = tokio::sync::mpsc::channel(1);
+        let (targets, mut targets_rx) = tokio::sync::mpsc::channel(1);
+        let standalone = tokio::spawn(swim.clone().run(
+            Box::new(|_| Box::pin(async { true })),
+            messages,
+            stopped.clone(),
+        ));
+        let network = tokio::spawn(swim.run_observer(
+            Box::new(|_| Box::pin(async { true })),
+            Box::new(|| None),
+            targets,
+            stopped,
+        ));
+        // Drain halfway between ticks, once per two rounds. Each queue
+        // accepts one message and rejects the following tick while full.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for peer in ["a", "b", "a", "b"] {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (_, published) = messages_rx.try_recv().unwrap();
+            let observed = targets_rx.try_recv().unwrap();
+            assert_eq!(
+                (published, observed),
+                (vec![peer.to_owned()], vec![peer.to_owned()])
+            );
+        }
+        stop.send(true).unwrap();
+        standalone.await.unwrap();
+        network.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
