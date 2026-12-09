@@ -161,8 +161,11 @@ impl Actor for CounterActor {
 /// KV：NPut/NGet/NGetTotal(→size)。
 #[derive(Default)]
 pub struct KvActor {
-    map: std::collections::BTreeMap<String, String>,
+    map: std::collections::BTreeMap<Box<str>, Box<str>>,
 }
+
+#[cfg(test)]
+mod kv_tests;
 
 impl Actor for KvActor {
     type Config = EmptyConfig;
@@ -173,12 +176,19 @@ impl Actor for KvActor {
         _ctx: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
-            if let Some(p) = msg.downcast_ref::<NPut>() {
-                self.map.insert(p.0.clone(), p.1.clone());
-                return Ok(Box::new(NGot(Some(p.1.clone()))) as BoxedMessage);
-            }
+            let msg = match msg.downcast::<NPut>() {
+                Ok(put) => {
+                    let NPut(key, value) = *put;
+                    let reply = NGot(Some(value.clone()));
+                    self.map
+                        .insert(key.into_boxed_str(), value.into_boxed_str());
+                    return Ok(Box::new(reply) as BoxedMessage);
+                }
+                Err(msg) => msg,
+            };
             if let Some(g) = msg.downcast_ref::<NGet>() {
-                return Ok(Box::new(NGot(self.map.get(&g.0).cloned())) as BoxedMessage);
+                let value = self.map.get(g.0.as_str()).map(|v| v.to_string());
+                return Ok(Box::new(NGot(value)) as BoxedMessage);
             }
             if msg.downcast_ref::<NGetTotal>().is_some() {
                 return Ok(Box::new(NTotal(self.map.len() as u64)) as BoxedMessage);
