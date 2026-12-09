@@ -10,7 +10,7 @@ fn update(revision: u64) -> DirCmd {
     }
 }
 
-async fn wait_for_leader(client: &DirectoryClient, peer: &NodeAddr, query: &DirQuery) {
+pub(super) async fn wait_for_leader(client: &DirectoryClient, peer: &NodeAddr, query: &DirQuery) {
     tokio::time::timeout(Duration::from_secs(15), async {
         while client
             .query_linearizable(peer, query, Duration::from_secs(2))

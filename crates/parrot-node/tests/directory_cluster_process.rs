@@ -30,6 +30,8 @@ mod blocked_output;
 mod inbox_controller;
 #[path = "directory_cluster_process/membership.rs"]
 mod membership;
+#[path = "directory_cluster_process/million.rs"]
+mod million;
 #[path = "support/partition.rs"]
 mod network_partition;
 #[cfg(feature = "wasm")]
