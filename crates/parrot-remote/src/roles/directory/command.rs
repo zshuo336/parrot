@@ -1,4 +1,4 @@
-use super::{DirCmd, DirectorySm};
+use super::{DirCmd, DirectoryState};
 use crate::raft::LogEntry;
 use std::io::Write;
 
@@ -78,7 +78,7 @@ impl DirCmd {
         Ok(())
     }
 }
-impl DirectorySm {
+impl<N> DirectoryState<N> {
     // Decode every entry before changing business state. A malformed later entry
     // must not apply a prefix or consume the host's pending committed queue.
     pub(super) fn prepare(&self, entries: &[LogEntry]) -> Result<Vec<DirCmd>, DirectoryApplyError> {

@@ -158,7 +158,7 @@ fn full_legacy_checkpoint_retires_through_restart_without_losing_business_or_oth
         )
         .unwrap()
     };
-    let mut sizing = host.sm.clone();
+    let mut sizing = host.state_local().unwrap().clone();
     sizing.apply_validated(tail.clone());
     let room = checkpoint::MAX_BYTES - 128 - image(&sizing, &host).len();
     let DirCmd::Upsert { endpoints, .. } = &mut tail else {
@@ -169,8 +169,8 @@ fn full_legacy_checkpoint_retires_through_restart_without_losing_business_or_oth
         endpoints.push("p".repeat(room % 4099 - 3));
     }
     host.propose(&tail).unwrap();
-    let original = host.sm.clone();
-    let bytes = image(&host.sm, &host);
+    let original = host.state_local().unwrap().clone();
+    let bytes = image(&original, &host);
     assert!(bytes.len().abs_diff(checkpoint::MAX_BYTES - 128) < 8);
     // The pre-reserve Directory used the public Raft checkpoint writer here.
     // Every row and receipt above came through the real state machine.

@@ -881,7 +881,7 @@ impl NetworkDirectory {
                         }
                         reads
                             .watches
-                            .publish(owner.state_local().map_err(operation)?);
+                            .publish(owner.resident_state().map_err(operation)?);
                         finish_reads(
                             &mut owner,
                             &mut reads.pending,

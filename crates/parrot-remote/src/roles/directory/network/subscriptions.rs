@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{FrameSender, NetworkDirectoryError, Result};
-use crate::roles::directory::DirectorySm;
+use crate::roles::directory::{nodes::Nodes, DirectoryState};
 use std::time::{Duration, Instant};
 
 const MAX_SUBSCRIPTIONS: usize = 4096;
@@ -53,7 +53,7 @@ impl Subscriptions {
         Ok(())
     }
 
-    pub(super) fn publish(&mut self, state: &DirectorySm) {
+    pub(super) fn publish<N: Nodes>(&mut self, state: &DirectoryState<N>) {
         let now = Instant::now();
         if state.version == self.last_revision && self.next_sweep.is_some_and(|t| t > now) {
             return;
@@ -64,9 +64,9 @@ impl Subscriptions {
             if s.peer.is_closed() {
                 return false;
             }
-            let version = match state.nodes.get(&s.key) {
-                Some(entry) if entry.version == s.version && now < s.expires => return true,
-                Some(entry) => entry.version,
+            let version = match state.nodes.revision(&s.key) {
+                Some(version) if version == s.version && now < s.expires => return true,
+                Some(version) => version,
                 None => state.version,
             };
             // The disk owner never waits for a writer. Keep undelivered notices
@@ -91,7 +91,10 @@ impl Subscriptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{roles::directory::DirEntry, Frame};
+    use crate::{
+        roles::directory::{DirEntry, DirectorySm},
+        Frame,
+    };
     use tokio::sync::mpsc;
 
     #[test]

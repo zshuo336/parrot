@@ -4,7 +4,10 @@ use super::{
     request::{self, StoredCommand},
     DirectoryRequestStatus,
 };
-use super::{DirCmd, DirEntry, DirQuery, DirectoryApplyError, DirectorySm};
+use super::{
+    nodes::Nodes, CompactNodes, DirCmd, DirEntry, DirQuery, DirectoryApplyError, DirectorySm,
+    DirectoryState,
+};
 use crate::raft::{
     Clock, DurableRaft, LogIndex, LogReserve, NodeId, RaftRpc, RaftStorageError, Role, Term,
 };
@@ -21,7 +24,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
 };
 
@@ -109,7 +112,8 @@ pub struct DirectoryRead {
 /// the original propose API retains its instance-local receipt semantics.
 pub struct DurableDirectory {
     raft: DurableRaft,
-    sm: DirectorySm,
+    sm: DirectoryState<CompactNodes>,
+    state_view: OnceLock<DirectorySm>,
     applied: LogIndex,
     automatic_snapshots: bool,
     last_snapshot_attempt: LogIndex,
@@ -228,7 +232,8 @@ impl DurableDirectory {
         )?;
         let mut this = Self {
             raft,
-            sm: DirectorySm::default(),
+            sm: DirectoryState::default(),
+            state_view: OnceLock::new(),
             applied: 0,
             automatic_snapshots,
             last_snapshot_attempt: 0,
@@ -787,9 +792,26 @@ impl DurableDirectory {
             outcome: self.ownership.view(resource, view),
         }
     }
+    /// Materialize the complete map on explicit inspection. Normal reads and
+    /// subscription updates use the compact index directly.
     pub fn state_local(&self) -> Result<&DirectorySm, DurableDirectoryError> {
         self.check()?;
+        Ok(self.state_view.get_or_init(|| DirectorySm {
+            nodes: self.sm.nodes.materialize(),
+            borders: self.sm.borders.clone(),
+            key_index: self.sm.key_index.clone(),
+            version: self.sm.version,
+        }))
+    }
+    pub(super) fn resident_state(
+        &self,
+    ) -> Result<&DirectoryState<CompactNodes>, DurableDirectoryError> {
+        self.check()?;
         Ok(&self.sm)
+    }
+    fn apply_command(&mut self, command: DirCmd) {
+        self.state_view.take();
+        self.sm.apply_validated(command);
     }
     pub fn proposal_status(
         &self,
@@ -876,7 +898,23 @@ impl DurableDirectory {
                 }
             };
             let (index, term) = (snapshot.index, snapshot.term);
-            self.sm = restored.sm;
+            let DirectorySm {
+                nodes,
+                borders,
+                key_index,
+                version,
+            } = restored.sm;
+            let mut compact = CompactNodes::default();
+            for (node, entry) in nodes {
+                compact.upsert(node, entry.endpoints, entry.version);
+            }
+            self.state_view.take();
+            self.sm = DirectoryState {
+                nodes: compact,
+                borders,
+                key_index,
+                version,
+            };
             self.requests = restored.requests;
             self.floors = restored.floors;
             self.ownership = restored.ownership;
@@ -939,7 +977,7 @@ impl DurableDirectory {
                         self.ownership.apply(request, entry.index, entry.term);
                     }
                 }
-                StoredCommand::Plain(command) => self.sm.apply_validated(command),
+                StoredCommand::Plain(command) => self.apply_command(command),
                 StoredCommand::Request(request) => {
                     if self
                         .floors
@@ -952,6 +990,7 @@ impl DurableDirectory {
                         self.requests.entry(key)
                     {
                         let digest = super::directory_command_digest(&request.command)?;
+                        self.state_view.take();
                         self.sm.apply_validated(request.command);
                         slot.insert((
                             digest,

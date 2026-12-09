@@ -1,4 +1,6 @@
 use super::history::{Domain, Floors, Retirement};
+use super::nodes::{CompactNodes, PackedEntry};
+use super::DirectoryState;
 use super::{
     ownership, request, DirCmd, DirEntry, DirectoryApplyError, DirectoryRequestStatus, DirectorySm,
 };
@@ -54,10 +56,64 @@ impl<K: Ord + Serialize, V: Serialize> Serialize for Entries<'_, K, V> {
         }
     }
 }
-pub(super) fn encode(
+pub(super) trait CheckpointNodes {
+    fn serialize_entries<S: serde::Serializer>(
+        &self,
+        ordered: bool,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>;
+}
+impl CheckpointNodes for HashMap<String, DirEntry> {
+    fn serialize_entries<S: serde::Serializer>(
+        &self,
+        ordered: bool,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Entries { map: self, ordered }.serialize(serializer)
+    }
+}
+impl CheckpointNodes for CompactNodes {
+    fn serialize_entries<S: serde::Serializer>(
+        &self,
+        ordered: bool,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if ordered {
+            let mut entries: Vec<_> = self.entries().collect();
+            entries.sort_unstable_by_key(|(node, _)| *node);
+            serializer.collect_seq(entries)
+        } else {
+            serializer.collect_seq(self.entries())
+        }
+    }
+}
+impl Serialize for PackedEntry<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Endpoints<'a>(&'a str);
+        impl Serialize for Endpoints<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let endpoints = self.0.split_terminator('\0');
+                let mut seq = serializer.serialize_seq(Some(endpoints.clone().count()))?;
+                for endpoint in endpoints {
+                    seq.serialize_element(endpoint)?;
+                }
+                seq.end()
+            }
+        }
+        (Endpoints(self.endpoints), self.version, 3600u32).serialize(serializer)
+    }
+}
+struct NodeEntries<'a, N>(&'a N, bool);
+impl<N: CheckpointNodes> Serialize for NodeEntries<'_, N> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_entries(self.1, serializer)
+    }
+}
+pub(super) fn encode<N: CheckpointNodes>(
     index: u64,
     term: u64,
-    sm: &DirectorySm,
+    sm: &DirectoryState<N>,
     requests: &Requests,
     ownership: &ownership::State,
     floors: &Floors,
@@ -70,10 +126,7 @@ pub(super) fn encode(
             index,
             term,
             revision: sm.version,
-            nodes: Entries {
-                map: &sm.nodes,
-                ordered,
-            },
+            nodes: NodeEntries(&sm.nodes, ordered),
             borders: Entries {
                 map: &sm.borders,
                 ordered,

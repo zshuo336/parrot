@@ -46,6 +46,20 @@ fn every_directory_collection_retains_its_canonical_v1_and_v2_bytes() {
     sm.borders.extend(original.borders.iter().rev().cloned());
     sm.key_index.extend(original.keys.iter().rev().cloned());
     requests.extend(original.requests.iter().rev().cloned());
+    let mut compact = DirectoryState::<CompactNodes> {
+        borders: sm.borders.clone(),
+        key_index: sm.key_index.clone(),
+        version: sm.version,
+        ..Default::default()
+    };
+    for (node, entry) in &sm.nodes {
+        super::super::nodes::Nodes::upsert(
+            &mut compact.nodes,
+            node.clone(),
+            entry.endpoints.clone(),
+            entry.version,
+        );
+    }
     let config = bincode::config::standard();
     for version in [1, 2] {
         original.version = version;
@@ -63,6 +77,10 @@ fn every_directory_collection_retains_its_canonical_v1_and_v2_bytes() {
         };
         let actual = encode(42, 7, &sm, &requests, &ownership, &floors).unwrap();
         assert_eq!(actual, expected);
+        assert_eq!(
+            encode(42, 7, &compact, &requests, &ownership, &floors).unwrap(),
+            expected
+        );
         let restored = decode(&RaftSnapshot {
             index: 42,
             term: 7,
