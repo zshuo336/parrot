@@ -831,6 +831,33 @@ fn route_members() -> crate::swim::Membership {
 }
 
 #[test]
+fn zero_port_retires_a_tcp_discovery_and_still_identifies_a_memory_peer() {
+    let tcp = system(AclRules::permissive(), AclRules::permissive());
+    let memory = RemoteActorSystem::new(RemoteConfig::mem("local"), Arc::new(Empty)).unwrap();
+    let mut members = route_members();
+    let seed = crate::NodeAddr::tcp("d", "127.0.0.1:9100".parse().unwrap());
+    tcp.nodes.add_seed(seed.clone());
+    tcp.reconcile_membership_routes(&members);
+    assert_eq!(tcp.nodes.get("d").unwrap().0.addr.port(), 9000);
+
+    members.members.get_mut("d").unwrap().addr.port = 0;
+    tcp.reconcile_membership_routes(&members);
+    memory.reconcile_membership_routes(&members);
+    assert!(tcp.nodes.discovered("d").is_none());
+    assert_eq!(tcp.nodes.get("d").unwrap().0, seed);
+    assert!(memory.nodes.discovered("d").is_none());
+
+    members.members.get_mut("d").unwrap().addr.scheme = "mem".into();
+    tcp.reconcile_membership_routes(&members);
+    memory.reconcile_membership_routes(&members);
+    assert!(tcp.nodes.discovered("d").is_none());
+    assert_eq!(
+        memory.nodes.discovered("d"),
+        Some(crate::NodeAddr::mem("d").into())
+    );
+}
+
+#[test]
 fn membership_projection_cannot_repopulate_routes_after_system_close() {
     let system = system(AclRules::permissive(), AclRules::permissive());
     let members = route_members();

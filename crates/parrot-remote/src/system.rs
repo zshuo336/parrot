@@ -1860,10 +1860,15 @@ impl RemoteActorSystem {
         if self.is_closing() {
             return;
         }
+        // A network member with no listening port cannot supply a route.
+        // Skip it before following the per-member identity and scheme strings.
+        let in_memory = self.config.scheme == "mem";
         self.nodes.project_members(
             members,
             |member| {
-                member.node_id != self.config.node_id && member.addr.scheme == self.config.scheme
+                (member.addr.port != 0 || in_memory)
+                    && member.node_id != self.config.node_id
+                    && member.addr.scheme == self.config.scheme
             },
             |route| {
                 route

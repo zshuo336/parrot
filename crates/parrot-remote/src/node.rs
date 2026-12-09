@@ -264,7 +264,7 @@ impl NodeTable {
         skips.clear();
         let mut skipped = 0;
         for (id, member) in view.clone() {
-            if member.advertises_route() && id == &member.node_id && include(member) {
+            if include(member) && member.advertises_route() && id == &member.node_id {
                 skips.push(skipped);
                 skipped = 0;
             } else {
