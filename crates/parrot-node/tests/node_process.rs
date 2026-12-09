@@ -136,6 +136,16 @@ async fn malformed_seed_is_fatal() {
     rejects(cmd).await;
 }
 #[tokio::test]
+async fn invalid_runtime_worker_budget_is_rejected_before_readiness() {
+    let fixture = Fixture::new();
+    for value in ["0", "4097", "eight", ""] {
+        let mut cmd = fixture.command();
+        cmd.env("PARROT_NODE_WORKER_THREADS", value);
+        rejects(cmd).await;
+    }
+}
+
+#[tokio::test]
 async fn tcp_backlog_is_not_a_healthy_node() {
     let f = Fixture::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -217,7 +227,8 @@ async fn file_configuration_reaches_wire_healthcheck_and_env_override() {
             .env("PARROT_CONFIG", &path)
             .env("PARROT_READY_FILE", &ready);
         if let Some(id) = override_id {
-            cmd.env("PARROT_NODE_ID", id);
+            cmd.env("PARROT_NODE_ID", id)
+                .env("PARROT_NODE_WORKER_THREADS", "1");
         }
         let mut child = cmd.spawn().unwrap();
         let endpoint = exited_or_ready(&mut child)

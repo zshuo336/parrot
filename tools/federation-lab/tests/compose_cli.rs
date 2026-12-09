@@ -223,6 +223,10 @@ fn folded_deployment_assigns_every_logical_identity_once() {
         for (container, first, count) in [(0, 0, 4), (1, 4, 1)] {
             let svc = &services[&format!("fed-c{cluster}-n{container}")];
             assert_eq!(
+                svc["environment"]["PARROT_NODE_WORKER_THREADS"],
+                "${PARROT_NODE_WORKER_THREADS:-4}"
+            );
+            assert_eq!(
                 svc["entrypoint"],
                 serde_json::json!(["/usr/local/bin/parrot-fold"])
             );

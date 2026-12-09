@@ -220,6 +220,7 @@ impl ComposeGenConfig {
             }
             let mut service = json!({
                 "image": "${PARROT_NODE_IMAGE:-parrot-node:latest}", "init": true,
+                "environment": {"PARROT_NODE_WORKER_THREADS": "${PARROT_NODE_WORKER_THREADS:-4}"},
                 "entrypoint": ["/usr/local/bin/parrot-fold"], "command": args,
                 "volumes": volumes,
                 "healthcheck": {"test": health, "interval": "10s", "timeout": "15s", "start_period": "5s"}

@@ -5,9 +5,8 @@ use parrot_node::{
     runtime::{self, NodeError, RunningNode, ShutdownSignal},
 };
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> std::process::ExitCode {
-    match run().await {
+fn main() -> std::process::ExitCode {
+    match start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("[parrot-node] {error}");
@@ -15,7 +14,34 @@ async fn main() -> std::process::ExitCode {
         }
     }
 }
-async fn run() -> Result<(), NodeError> {
+
+fn start() -> Result<(), NodeError> {
+    let workers = match std::env::var_os("PARROT_NODE_WORKER_THREADS") {
+        None => 4,
+        Some(value) => value
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=parrot_config::ThreadResolved::MAX_WORKERS).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "PARROT_NODE_WORKER_THREADS must be in 1..={}",
+                    parrot_config::ThreadResolved::MAX_WORKERS
+                )
+            })?,
+    };
+    let healthcheck = std::env::var("PARROT_HEALTHCHECK").as_deref() == Ok("1");
+    let mut builder = if healthcheck {
+        // A one-shot handshake can drive I/O on the calling thread.
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(workers);
+        builder
+    };
+    builder.enable_all().build()?.block_on(run(healthcheck))
+}
+
+async fn run(healthcheck: bool) -> Result<(), NodeError> {
     let mut prefixes = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
@@ -73,7 +99,6 @@ async fn run() -> Result<(), NodeError> {
     };
     #[cfg(not(feature = "wasm"))]
     debug_assert!(service_policy_path.is_none());
-    let healthcheck = std::env::var("PARROT_HEALTHCHECK").as_deref() == Ok("1");
     let mut feed = credential_feed::Feed::load(&settings, healthcheck)?;
     let initial = match &feed {
         Some(feed) => Some(feed.fetch().await?.ok_or("missing initial credentials")?),
