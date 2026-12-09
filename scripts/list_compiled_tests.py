@@ -50,7 +50,10 @@ def inventory(messages):
     records = [json.loads(line) for line in messages]
     if not records or records[-1] != {"reason": "build-finished", "success": True}:
         raise ValueError("a successfully finished Cargo build is required")
+    if any(row["reason"] == "build-finished" for row in records[:-1]):
+        raise ValueError("expected the output of a single Cargo build")
     targets = []
+    seen_targets = set()
     for row in records:
         if row["reason"] != "compiler-artifact" or not row["profile"]["test"] or not row["executable"]:
             continue
@@ -58,6 +61,11 @@ def inventory(messages):
         if "bench" in row["target"]["kind"]:
             raise ValueError("use cargo test --no-run without --benches or --all-targets")
         binary = row["executable"]
+        identity = (row["package_id"], tuple(row["target"]["kind"]),
+                    row["target"]["name"], tuple(sorted(row["features"])))
+        if identity in seen_targets:
+            raise ValueError(f"duplicate compiled test target {identity!r}")
+        seen_targets.add(identity)
         cases = list_cases(binary)
         ignored = list_cases(binary, ignored=True)
         if not ignored.items() <= cases.items():
