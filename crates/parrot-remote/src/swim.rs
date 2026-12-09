@@ -311,24 +311,21 @@ impl Membership {
     pub fn tick_with_retention(&mut self, dead_retention: Duration) -> (Vec<Member>, Vec<String>) {
         let mut changed = Vec::new();
         let mut removed = Vec::new();
-        let ids: Vec<String> = self.members.keys().cloned().collect();
         let retention_ms = dead_retention.as_millis().min(u64::MAX as u128) as u64;
-        for id in ids {
-            if let Some(m) = self.members.get_mut(&id) {
-                match m.status {
-                    MemberStatus::Suspect if self.now_ms >= m.status_until_ms => {
-                        m.status = MemberStatus::Dead;
-                        m.status_until_ms = self.now_ms.saturating_add(retention_ms);
-                        changed.push(m.clone());
-                    }
-                    MemberStatus::Dead if self.now_ms >= m.status_until_ms => {
-                        self.members.remove(&id);
-                        removed.push(id.clone());
-                    }
-                    _ => {}
-                }
+        let now = self.now_ms;
+        self.members.retain(|id, member| match member.status {
+            MemberStatus::Suspect if now >= member.status_until_ms => {
+                member.status = MemberStatus::Dead;
+                member.status_until_ms = now.saturating_add(retention_ms);
+                changed.push(member.clone());
+                true
             }
-        }
+            MemberStatus::Dead if now >= member.status_until_ms => {
+                removed.push(id.clone());
+                false
+            }
+            _ => true,
+        });
         (changed, removed)
     }
 
@@ -700,8 +697,7 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
 /// connections keep their separate ownership when discovered routes retire.
 pub async fn sync_to_node_table(membership: &tokio::sync::Mutex<Membership>, table: &NodeTable) {
     let members = membership.lock().await;
-    let routes = members.members.values().filter_map(member_route).collect();
-    table.reconcile_membership(routes);
+    table.project_members(members.members.values(), |_| true);
 }
 
 #[cfg(test)]

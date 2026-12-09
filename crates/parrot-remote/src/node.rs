@@ -136,12 +136,37 @@ impl NodeEndpoint {
             Self::Dns { scheme, .. } => scheme,
         }
     }
+    // The caller has already matched the node ID and checked liveness. A DNS
+    // route retains the exact validated spelling. Numeric hosts can have
+    // several equivalent spellings, particularly IPv6.
+    fn matches_advertisement(&self, wire: &crate::swim::NodeAddrWire) -> bool {
+        if self.scheme() != wire.scheme {
+            return false;
+        }
+        match self {
+            Self::Dns { host, port, .. } => host == &wire.host && *port == wire.port,
+            Self::Address(address) if address.scheme == "mem" => true,
+            Self::Address(address) => {
+                address.addr.port() == wire.port && wire.host.parse() == Ok(address.addr.ip())
+            }
+        }
+    }
+
     pub fn address(&self) -> Option<&NodeAddr> {
         match self {
             Self::Address(a) => Some(a),
             Self::Dns { .. } => None,
         }
     }
+}
+
+// Only an endpoint previously produced by member_route may bypass parsing.
+#[derive(Default, PartialEq, Eq)]
+enum DiscoveryState {
+    #[default]
+    Unchecked,
+    Validated,
+    Seen,
 }
 
 /// Node routes retain separate ownership for configured seeds, active
@@ -152,6 +177,7 @@ struct NodeRecord {
     configured_dns: Option<NodeEndpoint>,
     connection: Option<NodeAddr>,
     discovered: Option<NodeEndpoint>,
+    discovery_state: DiscoveryState,
     status: Arc<NodeStatus>,
 }
 impl NodeRecord {
@@ -216,12 +242,58 @@ impl NodeTable {
         }
     }
 
+    /// Apply a complete SWIM view under one table lock. Recheck the caller's
+    /// admission policy even when a previously validated endpoint can be reused.
+    pub(crate) fn project_members<'a>(
+        &self,
+        members: impl Iterator<Item = &'a crate::swim::Member>,
+        admit: impl Fn(&NodeEndpoint) -> bool,
+    ) {
+        use crate::swim::{member_route, MemberStatus};
+        let mut nodes = self.nodes.lock().unwrap();
+        for member in members {
+            let wire = &member.addr;
+            if member.status == MemberStatus::Dead
+                || wire.node_id != member.node_id
+                || (wire.port == 0 && wire.scheme != "mem")
+            {
+                continue;
+            }
+            if let Some(record) = nodes.get_mut(&member.node_id) {
+                if let Some(current) = record.discovered.as_ref().filter(|endpoint| {
+                    record.discovery_state != DiscoveryState::Unchecked
+                        && endpoint.matches_advertisement(wire)
+                }) {
+                    if admit(current) {
+                        record.discovery_state = DiscoveryState::Seen;
+                    }
+                    continue;
+                }
+            }
+            if let Some(route) = member_route(member).filter(&admit) {
+                let record = nodes.entry(member.node_id.clone()).or_default();
+                record.discovered = Some(route);
+                record.discovery_state = DiscoveryState::Seen;
+            }
+        }
+        nodes.retain(|_, record| {
+            if record.discovery_state == DiscoveryState::Seen {
+                record.discovery_state = DiscoveryState::Validated;
+                return true;
+            }
+            record.discovery_state = DiscoveryState::Unchecked;
+            record.discovered = None;
+            record.seed.is_some() || record.connection.is_some() || record.configured_dns.is_some()
+        });
+    }
+
     /// Replace this source's complete snapshot. Expiry/removal retires only
     /// discoveries, never caller-owned seeds or a still-active physical link.
     pub(crate) fn reconcile_membership(&self, routes: Vec<NodeEndpoint>) {
         let mut nodes = self.nodes.lock().unwrap();
         for record in nodes.values_mut() {
             record.discovered = None;
+            record.discovery_state = DiscoveryState::Unchecked;
         }
         for route in routes {
             let id = route.node_id().to_owned();
@@ -308,6 +380,52 @@ pub fn node_of_path(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_projection_rechecks_policy_and_replaces_changed_or_invalid_routes() {
+        use crate::swim::{Member, MemberStatus, NodeAddrWire};
+        let table = NodeTable::new();
+        let seed = NodeAddr::tcp("peer", "127.0.0.1:1234".parse().unwrap());
+        table.add_seed(seed.clone());
+        let mut peer = Member {
+            node_id: "peer".into(),
+            addr: NodeAddrWire {
+                node_id: "peer".into(),
+                scheme: "tcp".into(),
+                host: "192.0.2.10".into(),
+                port: 9001,
+            },
+            status: MemberStatus::Alive,
+            incarnation: 1,
+            status_until_ms: 0,
+            metadata: Default::default(),
+        };
+        let apply = |peer: &Member, allow_numeric: bool| {
+            table.project_members(std::iter::once(peer), |route| {
+                allow_numeric || route.address().is_none()
+            });
+        };
+        apply(&peer, true);
+        let (_, status) = table.get("peer").unwrap();
+        assert_eq!(table.get("peer").unwrap().0.addr.port(), 9001);
+        apply(&peer, false);
+        assert_eq!(table.get("peer").unwrap().0, seed);
+        peer.addr.host = "worker.example".into();
+        apply(&peer, false);
+        assert!(
+            matches!(table.discovered("peer"), Some(NodeEndpoint::Dns { host, .. }) if host == "worker.example")
+        );
+        peer.addr.host = "other.example".into();
+        peer.addr.port = 9010;
+        apply(&peer, false);
+        assert!(
+            matches!(table.discovered("peer"), Some(NodeEndpoint::Dns { host, port: 9010, .. }) if host == "other.example")
+        );
+        peer.addr.node_id = "mismatch".into();
+        apply(&peer, true);
+        assert_eq!(table.endpoint("peer"), Some(seed.into()));
+        assert!(Arc::ptr_eq(&status, &table.get("peer").unwrap().1));
+    }
 
     #[test]
     fn node_table_lifecycle() {

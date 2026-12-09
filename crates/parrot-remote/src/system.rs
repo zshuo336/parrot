@@ -1833,19 +1833,16 @@ impl RemoteActorSystem {
         if self.is_closing() {
             return;
         }
-        let routes = members
-            .members
-            .values()
-            .filter_map(crate::swim::member_route)
-            .filter(|route| {
-                route.node_id() != self.config.node_id
-                    && route.scheme() == self.config.scheme
-                    && route
-                        .address()
-                        .is_none_or(|address| self.config.validate_peer_address(address).is_ok())
-            })
-            .collect();
-        self.nodes.reconcile_membership(routes);
+        self.nodes.project_members(
+            members.members.values().filter(|member| {
+                member.node_id != self.config.node_id && member.addr.scheme == self.config.scheme
+            }),
+            |route| {
+                route
+                    .address()
+                    .is_none_or(|address| self.config.validate_peer_address(address).is_ok())
+            },
+        );
     }
 
     pub fn remote_ref(self: &Arc<Self>, path: &str) -> Result<RemoteActorRef, RemoteError> {
