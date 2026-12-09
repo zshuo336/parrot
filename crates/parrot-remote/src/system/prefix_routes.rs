@@ -5,7 +5,7 @@ use crate::{
     error::RemoteError,
     frame::{Frame, BODY_FIXED_OVERHEAD},
     handshake::{caps, TopologyRole},
-    topology::{route_digest, RouteEntry},
+    topology::{digest_entries, RouteEntry},
     transport::FrameSender,
 };
 use serde::{Deserialize, Serialize};
@@ -121,24 +121,37 @@ pub(super) struct PrefixGossip {
 }
 
 impl PrefixGossip {
-    fn transit_routes(&self, target: usize, recipient: &str, slots: usize) -> Vec<&Route> {
+    fn transit_routes(
+        &self,
+        target: usize,
+        recipient: &str,
+        slots: usize,
+        after: Option<&str>,
+    ) -> Vec<&Route> {
         if slots == 0 {
             return Vec::new();
         }
         let mut best: Vec<&Route> = Vec::with_capacity(slots);
         let mut merged = Vec::with_capacity(slots);
         for (index, view) in self.views.iter().enumerate() {
-            if index == target || view.routes.is_empty() {
+            if index == target {
                 continue;
             }
-            // Both lists are ordered by prefix. An equal boundary may still
-            // supply a better path, even after all slots have been filled.
-            if best.len() == slots && view.routes[0].entry.prefix > best[slots - 1].entry.prefix {
+            let start = after.map_or(0, |prefix| {
+                view.routes
+                    .partition_point(|route| route.entry.prefix.as_str() <= prefix)
+            });
+            let candidates = &view.routes[start..];
+            let Some(first) = candidates.first() else {
+                continue;
+            };
+            // An equal boundary may still supply a better path at capacity.
+            if best.len() == slots && first.entry.prefix > best[slots - 1].entry.prefix {
                 continue;
             }
             let mut retained = best.iter().copied().peekable();
             merged.clear();
-            for route in &view.routes {
+            for route in candidates {
                 while retained
                     .peek()
                     .is_some_and(|r| r.entry.prefix < route.entry.prefix)
@@ -197,9 +210,7 @@ impl PrefixGossip {
 }
 
 fn digest(routes: &[Route]) -> u64 {
-    routes.iter().fold(0, |value, route| {
-        value ^ route_digest(std::slice::from_ref(&route.entry))
-    })
+    digest_entries(routes.iter().map(|route| &route.entry))
 }
 
 pub(crate) struct PeerRoutes {
@@ -450,18 +461,39 @@ impl RemoteActorSystem {
                 routes.push(route);
             }
         }
-        let slots = state.max_routes - routes.len();
-        if slots > 0 {
-            for selected in round.transit_routes(target, sender.node_id(), slots) {
-                let mut route = selected.clone();
-                route.path.push(id.clone());
-                route.entry.next_hop.clone_from(id);
-                route.entry.cost += 1;
-                if let Some(remaining) = budget.checked_sub(route.wire_budget()) {
-                    budget = remaining;
+        let local_count = routes.len();
+        let mut page_size = state.max_routes - local_count;
+        let mut after = None;
+        while routes.len() < state.max_routes && budget >= 64 {
+            let page = round.transit_routes(target, sender.node_id(), page_size, after);
+            let last = page.last().map(|route| route.entry.prefix.as_str());
+            let exhausted = page.len() < page_size;
+            for selected in page {
+                // Replace the old next hop and append the local ID to the path.
+                let size =
+                    selected.wire_budget() - selected.entry.next_hop.len() + 2 * id.len() + 9;
+                if let Some(remaining) = budget.checked_sub(size) {
+                    let mut route = selected.clone();
+                    route.path.push(id.clone());
+                    route.entry.next_hop.clone_from(id);
+                    route.entry.cost += 1;
+                    debug_assert_eq!(size, route.wire_budget());
                     routes.push(route);
+                    budget = remaining;
+                    if routes.len() == state.max_routes {
+                        break;
+                    }
                 }
             }
+            if exhausted {
+                break;
+            }
+            // An oversized route consumes no slot. Continue strictly after the
+            // last prefix examined, even if the entire page exceeded the budget.
+            after = last;
+            page_size = state.max_routes;
+        }
+        if routes.len() > local_count {
             routes.sort_unstable_by(|a, b| a.entry.prefix.cmp(&b.entry.prefix));
         }
         state.send(routes, sender, template)
@@ -482,6 +514,56 @@ mod tests {
             },
             path: vec!["border".into()],
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_transit_prefix_cannot_hide_a_later_route_that_fits() {
+        struct Empty;
+        #[async_trait::async_trait]
+        impl crate::ingress::LocalLookup for Empty {
+            async fn lookup(&self, _: &str) -> Option<parrot_api::types::BoxedActorRef> {
+                None
+            }
+        }
+        let system =
+            RemoteActorSystem::new(super::super::RemoteConfig::mem("hub"), Arc::new(Empty))
+                .unwrap();
+        let mut round = PrefixGossip::default();
+        round.direct.insert("attached".into());
+        for n in 0..63 {
+            let prefix = format!(
+                "parrot://attached/user/{n:02}/{}tail",
+                "segment/".repeat(115)
+            );
+            assert_eq!(destination(&prefix), Some("attached"));
+            round.publications.insert(prefix, n + 1);
+        }
+        let mut oversized = route();
+        oversized.entry.prefix = format!("parrot://a/user/{}tail", "segment/".repeat(250));
+        let short = route();
+        round.views.push(Arc::new(View::default()));
+        round.views.push(Arc::new(View {
+            routes: vec![oversized, short.clone()],
+            ..Default::default()
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut sender = FrameSender::new(tx, "consumer");
+        sender.prefix_routes = Some(Arc::new(PeerRoutes::new(false)));
+        let template =
+            crate::admin::reply_frame(0, "", &crate::admin::AdminReply::Stopped { req_id: 0 });
+        assert!(system.send_prefix_routes(&sender, &template, &round, 0));
+        let frame = rx.try_recv().unwrap();
+        assert!(frame.payload.len() <= MAX_BYTES + 1);
+        let peer = PeerRoutes::new(false);
+        assert!(peer.receive(&frame.payload[1..], "hub", "consumer"));
+        let view = peer.received.lock().unwrap();
+        assert!(
+            view.routes
+                .iter()
+                .any(|r| r.entry.prefix == short.entry.prefix),
+            "the small transit route must fill the remaining publication slot"
+        );
+        assert_eq!(view.routes.len(), LEGACY_ROUTE_PREFIXES);
     }
 
     #[test]
@@ -517,10 +599,13 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(round.transit_routes(3, "receiver", 0).is_empty());
-        assert_eq!(round.transit_routes(3, "receiver", 2), [&a, &better_b]);
+        assert!(round.transit_routes(3, "receiver", 0, None).is_empty());
+        assert_eq!(
+            round.transit_routes(3, "receiver", 2, None),
+            [&a, &better_b]
+        );
         round.views[1] = view(vec![]);
-        assert_eq!(round.transit_routes(3, "receiver", 256), [&a, &b]);
+        assert_eq!(round.transit_routes(3, "receiver", 256, None), [&a, &b]);
     }
 
     #[test]

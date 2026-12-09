@@ -330,3 +330,71 @@ async fn full_cluster_workers_deliver_withdraw_and_reconnect() {
     inlet.shutdown().await.unwrap();
     border.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn byte_limited_relay_keeps_reachable_short_subtrees() {
+    const LOCAL: &str = "local.test";
+    let ca = pki::Pki::new()
+        .with_hub(INLET)
+        .with_hub(MIDDLE)
+        .with_hub(BORDER);
+    let calls = Echo::default();
+    let make = |id: &str, hub: bool| {
+        let role = if hub {
+            TopologyRole::Hub
+        } else {
+            TopologyRole::Normal
+        };
+        let mut config = RemoteConfig::tcp(id, hub.then(|| "127.0.0.1:0".parse().unwrap()))
+            .with_role(role)
+            .with_mtls(ca.node(id), []);
+        config.topology.mode = TopologyMode::Hub;
+        config.topology.relay_fallback = false;
+        config.swim.gossip_interval = Duration::from_millis(25);
+        RemoteActorSystem::new(
+            config,
+            Arc::new(if id == WORKER {
+                calls.clone()
+            } else {
+                Echo::default()
+            }),
+        )
+        .unwrap()
+    };
+    let inlet = make(INLET, true);
+    let middle = make(MIDDLE, true);
+    let border = make(BORDER, true);
+    let local = make(LOCAL, false);
+    let worker = make(WORKER, false);
+    for node in [&inlet, &middle, &border, &local, &worker] {
+        node.start().await.unwrap();
+    }
+    // On the middle hub, these leave one route slot and 447 budgeted bytes.
+    for n in 0..255 {
+        let mut prefix = format!("parrot://{LOCAL}/user/{n:03}/");
+        prefix.push_str(&"x".repeat(160 - prefix.len()));
+        middle.publish_route_prefix(&prefix).unwrap();
+    }
+    let long = format!("parrot://{WORKER}/aaa/{}end", "segment/".repeat(120));
+    border.publish_route_prefix(&long).unwrap();
+    border.publish_route_prefix(PATH).unwrap();
+    multi_hub::connect(&local, &middle).await;
+    multi_hub::connect(&worker, &border).await;
+    multi_hub::connect(&middle, &border).await;
+    wait_route(&middle, Some(PATH)).await;
+    assert!(middle.learned_prefix_route(&long).is_some());
+    multi_hub::connect(&inlet, &middle).await;
+    wait_route(&inlet, Some(PATH)).await;
+    assert!(inlet.learned_prefix_route(&long).is_none());
+    let actor = inlet.remote_ref(PATH).unwrap();
+    multi_hub::exchange(&actor, &calls, 100).await;
+    assert!(border.withdraw_route_prefix(PATH));
+    wait_route(&inlet, None).await;
+    unreachable(&actor, 200).await;
+    let mut received = calls.1.lock().unwrap().clone();
+    received.sort_unstable();
+    assert_eq!(received, [100, 101, 102]);
+    for node in [&worker, &local, &border, &middle, &inlet] {
+        node.shutdown().await.unwrap();
+    }
+}
