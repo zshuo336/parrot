@@ -8,6 +8,7 @@
 //! See docs/SWIM_RUNTIME.md for the runtime contract and verification scope.
 
 pub(crate) mod probe;
+mod probe_schedule;
 pub use probe::{ProbeEvent, ProbeOutcome, ProbeReply, ProbeRequest};
 
 use std::collections::HashMap;
@@ -463,7 +464,7 @@ impl Swim {
         gossip_out: GossipOut,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(probe, gossip_out, shutdown, false).await;
+        self.run_inner(probe, gossip_out, shutdown, None).await;
     }
 
     /// Network observers distinguish target failure from unavailable helpers.
@@ -471,10 +472,12 @@ impl Swim {
     pub(crate) async fn run_observer(
         self: Arc<Self>,
         probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
+        uplink: Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>,
         gossip_out: GossipOut,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(probe, gossip_out, shutdown, true).await;
+        self.run_inner(probe, gossip_out, shutdown, Some(uplink))
+            .await;
     }
 
     async fn run_inner(
@@ -482,7 +485,7 @@ impl Swim {
         mut probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
         gossip_out: GossipOut,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
-        observer_timeout_is_unknown: bool,
+        uplink: Option<Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>>,
     ) {
         let probe_interval = self.config.probe_interval.max(Duration::from_millis(1));
         let gossip_interval = self.config.gossip_interval.max(Duration::from_millis(1));
@@ -508,6 +511,7 @@ impl Swim {
                 .saturating_add(clock_origin.elapsed().as_millis().min(u64::MAX as u128) as u64)
         };
         let mut probes = futures::stream::FuturesUnordered::new();
+        let mut schedule = probe_schedule::ProbeSchedule::default();
         let mut last_probe = self.self_node.clone();
         let mut gossip_cursor = 0usize;
         // Wait a full period before unsolicited gossip on newly started nodes.
@@ -520,20 +524,17 @@ impl Swim {
                 _ = shutdown.changed() => {},
                 _ = probe_ticker.tick(), if probes.is_empty() => {
                     let target = {
+                        let link = uplink.as_ref().and_then(|select| select());
                         let m = self.membership.lock().await;
-                        // Start after this observer, then walk the live identifiers in order.
-                        // A removed cursor still has an unambiguous successor.
-                        m.members.values()
-                            .filter(|member| member.status != MemberStatus::Dead && member.node_id != self.self_node)
-                            .min_by_key(|member| (member.node_id.as_str() <= last_probe.as_str(), member.node_id.as_str()))
-                            .cloned()
+                        schedule.next(&m, &self.self_node, &mut last_probe, link.as_ref(),
+                            &self.config, Instant::now()).cloned()
                     };
                     if let Some(target) = target {
-                        last_probe.clone_from(&target.node_id);
                         let future = probe(target.node_id.clone());
                         let timeout = self.config.probe_timeout;
                         // A pending probe must not hold up maintenance, gossip
                         // or shutdown. Only one probe is in flight at a time.
+                        let observer_timeout_is_unknown = uplink.is_some();
                         probes.push(async move {
                             (target, tokio::time::timeout(timeout, future).await.unwrap_or(observer_timeout_is_unknown))
                         });

@@ -1251,8 +1251,10 @@ impl RemoteActorSystem {
             })
         });
         if self.config.heartbeat_enabled {
+            let topology = Arc::downgrade(self);
             self.spawn_background(swim.clone().run_observer(
                 probe,
+                Box::new(move || topology.upgrade().and_then(|s| probes::sole_uplink(&s))),
                 gossip_tx,
                 self.shutdown_tx.subscribe(),
             ));

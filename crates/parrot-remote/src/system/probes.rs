@@ -19,6 +19,23 @@ fn eligible(system: &RemoteActorSystem, sender: &FrameSender) -> bool {
             .allows_cluster(sender)
 }
 
+pub(super) fn sole_uplink(system: &RemoteActorSystem) -> Option<FrameSender> {
+    use crate::handshake::TopologyRole;
+    if system.config.topology_role != TopologyRole::Normal
+        || system.config.swim.indirect_probes == 0
+    {
+        return None;
+    }
+    let links = system.links.read().unwrap();
+    let mut available = links.iter().filter(|link| eligible(system, &link.sender));
+    let first = available.next()?;
+    if matches!(first.role, TopologyRole::Hub | TopologyRole::Border) && available.next().is_none()
+    {
+        return Some(first.sender.clone());
+    }
+    None
+}
+
 fn is_helper(system: &RemoteActorSystem, target: &str, link: &super::Link) -> bool {
     link.node_id() != target
         && link.node_id() != system.config.node_id

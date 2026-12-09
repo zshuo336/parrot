@@ -386,6 +386,7 @@ mod tests {
         let (stop, stopped) = watch::channel(false);
         let driver = tokio::spawn(swim.run_observer(
             Box::new(|_| Box::pin(std::future::pending())),
+            Box::new(|| None),
             gossip,
             stopped,
         ));
