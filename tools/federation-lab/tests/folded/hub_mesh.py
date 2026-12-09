@@ -157,7 +157,8 @@ async def verify_writes(hubs, workers, entries, direct):
     print(f"independently_verified_writes={expected_count}", flush=True)
 
 
-async def measure(binaries, root, processes, hubs, worker_rows, endpoints, established, worker_threads):
+async def measure(binaries, root, processes, hubs, worker_rows, endpoints, established, worker_threads,
+                  idle_before_writes=0):
     workers = worker_rows[-1]
     tls = ssl.create_default_context(cafile=root / "ca.pem")
     tls.load_cert_chain(root / "fold-probe/cert.pem", root / "fold-probe/key.pem")
@@ -221,12 +222,18 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
         await wait_pairs(processes, required)
         print(f"node_tcp_pairs={len(required)}", flush=True)
 
-        for row_workers in worker_rows[:-1]:
+        for index, row_workers in enumerate(worker_rows):
             async with AsyncExitStack() as clients:
-                links = await gather_requests(*(connect(n, clients) for n in row_workers))
-                await asyncio.wait_for(verify_writes(hubs, row_workers, entries,
-                                                     dict(zip(row_workers, links))), 120)
-        await asyncio.wait_for(verify_writes(hubs, workers, entries, direct), 120)
+                observers = direct
+                if row_workers is not workers:
+                    links = await gather_requests(*(connect(n, clients) for n in row_workers))
+                    observers = dict(zip(row_workers, links))
+                if index == 0 and idle_before_writes:
+                    start_idle = time.monotonic()
+                    print(f"idle_before_writes_s={idle_before_writes}", flush=True)
+                    await asyncio.sleep(idle_before_writes)
+                    print(f"idle_elapsed_s={time.monotonic() - start_idle:.3f}", flush=True)
+                await asyncio.wait_for(verify_writes(hubs, row_workers, entries, observers), 120)
         print(f"verified_cross_cluster_writes_total={expected_count * len(worker_rows)}", flush=True)
 
         worker = workers[-1]
@@ -310,7 +317,9 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
               f"moved_write_readbacks={len(receipts)} node_tcp_pairs={len(moved_pairs)}", flush=True)
 
 
-def run(binaries, root, processes, *, nodes_per_cluster=2, worker_threads=None):
+def run(binaries, root, processes, *, nodes_per_cluster=2, worker_threads=None, idle_before_writes=0):
+    if idle_before_writes < 0:
+        raise ValueError("idle duration must be nonnegative")
     hubs = [f"fold-c{i}-n0" for i in range(CLUSTERS)]
     worker_rows = [[f"fold-c{i}-n{slot}" for i in range(CLUSTERS)]
                    for slot in range(1, nodes_per_cluster)]
@@ -345,8 +354,8 @@ def run(binaries, root, processes, *, nodes_per_cluster=2, worker_threads=None):
     # Each extra full-mesh write/read round has its own deadline. The final
     # attachment wave and worker handover retain their ten-second deadlines.
     asyncio.run(asyncio.wait_for(measure(binaries, root, processes, hubs, worker_rows,
-                                         endpoints, established, worker_threads),
-                                 timeout=120 * len(worker_rows)))
+                                         endpoints, established, worker_threads, idle_before_writes),
+                                 timeout=120 * len(worker_rows) + idle_before_writes))
 
 
 if __name__ == "__main__":
@@ -355,6 +364,11 @@ if __name__ == "__main__":
     parser.add_argument("--nodes-per-cluster", type=int, choices=range(2, 201),
                         metavar="2..200", default=2)
     parser.add_argument("--worker-threads", type=int)
+    parser.add_argument("--idle-before-writes", type=int, default=0, metavar="SECONDS",
+                        help="idle once with the observation sockets open before the first write round")
     args = parser.parse_args()
-    scenario = partial(run, nodes_per_cluster=args.nodes_per_cluster, worker_threads=args.worker_threads)
+    if args.idle_before_writes < 0:
+        parser.error("--idle-before-writes must be nonnegative")
+    scenario = partial(run, nodes_per_cluster=args.nodes_per_cluster, worker_threads=args.worker_threads,
+                       idle_before_writes=args.idle_before_writes)
     run_isolated(scenario, args.binaries.resolve())
