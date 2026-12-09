@@ -7,9 +7,11 @@ from datetime import datetime, timezone
 import hashlib
 from itertools import combinations
 import json
+import os
 from pathlib import Path
 import signal
 import ssl
+import stat
 import time
 
 from full_cluster import create_ca, launch_node, profile, ready, run_isolated
@@ -25,17 +27,53 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def disk_usage(root, descriptors):
+    allocated = {}
+    for path in root.rglob("*"):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            allocated[info.st_dev, info.st_ino] = info.st_blocks * 512
+
+    unlinked = {}
+    prefix = os.path.join(root.resolve(), "")
+    for descriptor in descriptors:
+        try:
+            name = os.readlink(descriptor)
+            if not (name.startswith(prefix) and name.endswith(" (deleted)")):
+                continue
+            # A node may close and reuse the FD while we sample it. Pin the
+            # object and check its location before attributing its blocks.
+            held = os.open(descriptor, os.O_PATH)
+        except FileNotFoundError:
+            continue
+        try:
+            info = os.fstat(held)
+            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 0
+                    and os.readlink(f"/proc/self/fd/{held}").startswith(prefix)):
+                unlinked[info.st_dev, info.st_ino] = info.st_blocks * 512
+        finally:
+            os.close(held)
+    allocated.update(unlinked)
+    return sum(allocated.values()), sum(unlinked.values())
+
+
 def sample(root, processes):
     metrics = {}
+    descriptors = []
     for name, proc in processes.items():
         if proc.poll() is not None:
             raise RuntimeError(f"{name} exited during load with status {proc.returncode}")
         path = Path("/proc") / str(proc.pid)
         rss = next(row for row in (path / "status").read_text().splitlines() if row.startswith("VmRSS:"))
-        metrics[name] = {"rss_kib": int(rss.split()[1]), "fds": len(list((path / "fd").iterdir())),
+        fds = list((path / "fd").iterdir())
+        metrics[name] = {"rss_kib": int(rss.split()[1]), "fds": len(fds),
                          "linux_tasks": len(list((path / "task").iterdir()))}
-    disk = sum(p.stat().st_blocks * 512 for p in root.rglob("*") if p.is_file())
-    return {"nodes": metrics, "node_files_allocated_bytes": disk}
+        descriptors.extend(fds)
+    disk, unlinked = disk_usage(root, descriptors)
+    return {"nodes": metrics, "node_files_allocated_bytes": disk, "open_unlinked_bytes": unlinked}
 
 
 def check_growth(initial, current):
@@ -146,6 +184,7 @@ def main():
             "maximum_start_lag_seconds": 10, "round_timeout_seconds": 45, "route_readiness_timeout_seconds": 10,
             "checkpoint_seconds": [3, 6] if args.smoke else [24 * HOUR, 72 * HOUR],
             "writes_per_round": clusters * (clusters - 1), "per_node_growth_limits": GROWTH,
+            "disk_accounting": "regular deployment inodes including open unlinked files held by nodes",
             "deployment_file_growth_limit_bytes": DISK_GROWTH, "utc": now(),
             "node_sha256": hashlib.sha256((binaries / "parrot-node").read_bytes()).hexdigest()}
     output = args.output.resolve()
