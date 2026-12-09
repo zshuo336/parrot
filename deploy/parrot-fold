@@ -47,11 +47,23 @@ fi
 
 children=()
 stopping=0
-signal_children() {
-  for pid in "${children[@]}"; do kill "-$1" "$pid" 2>/dev/null || true; done
+term_count=0
+terminate_children() {
+  # The shutdown trap may run during launch. Send once to each registered
+  # PID, including a child registered after the first signal.
+  local pid
+  while (( term_count < ${#children[@]} )); do
+    pid=${children[term_count]}
+    term_count=$((term_count + 1))
+    kill -TERM "$pid" 2>/dev/null || true
+  done
 }
-trap 'stopping=1; signal_children TERM' TERM INT
-trap 'signal_children HUP' HUP
+reload_children() {
+  local pid
+  for pid in "${children[@]}"; do kill -HUP "$pid" 2>/dev/null || true; done
+}
+trap 'if (( !stopping )); then stopping=1; terminate_children; fi' TERM INT
+trap 'if (( !stopping )); then reload_children; fi' HUP
 for ((slot=0; slot<count && !stopping; slot++)); do
   # A background subshell must exec the Node so its PID accepts TERM directly.
   node "$slot" &
@@ -75,7 +87,7 @@ if (( !stopping )); then
   fi
 fi
 trap '' TERM INT HUP
-signal_children TERM
+terminate_children
 for pid in "${children[@]}"; do
   [[ $pid != "${ended:-}" ]] || continue
   if wait "$pid"; then continue; else status=$?; fi
