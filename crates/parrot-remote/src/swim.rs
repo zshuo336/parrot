@@ -429,6 +429,30 @@ impl Membership {
             .filter_map(|(id, member)| (id == &member.node_id).then_some(member))
     }
 
+    fn gossip_targets(&self, observer: &str, last: Option<&str>, fanout: usize) -> Vec<String> {
+        if fanout == 0 {
+            return Vec::new();
+        }
+        // Order by identity after the last recipient, then wrap. Retained dead
+        // peers are eligible so they can refute stale death after reconnect.
+        let mut selected = std::collections::BinaryHeap::new();
+        for id in self.members.keys().filter(|id| id.as_str() != observer) {
+            let candidate = (last.is_some_and(|last| id.as_str() <= last), id);
+            if selected.len() < fanout {
+                selected.push(candidate);
+            } else if let Some(mut end) = selected.peek_mut() {
+                if candidate < *end {
+                    *end = candidate;
+                }
+            }
+        }
+        selected
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
     /// A suspect member keeps its discovery routes until death or removal.
     pub(crate) fn available_for_discovery(&self, node: &str) -> bool {
         self.members
@@ -549,7 +573,7 @@ impl Swim {
         let mut probes = futures::stream::FuturesUnordered::new();
         let mut schedule = probe_schedule::ProbeSchedule::default();
         let mut last_probe = self.self_node.clone();
-        let mut gossip_cursor = 0usize;
+        let mut last_recipient: Option<String> = None;
         // Wait a full period before unsolicited gossip on newly started nodes.
         gossip_ticker.tick().await;
         loop {
@@ -596,19 +620,11 @@ impl Swim {
                     // Only an enqueued round consumes a recipient's turn. A
                     // slow consumer still leaves probe and expiry ticks free.
                     let Ok(slot) = gossip_out.try_reserve() else { continue };
-                    // Keep retained dead peers eligible for reconciliation:
-                    // after reconnect they must be able to refute stale death.
-                    // The transport sends only to established direct links.
-                    let mut candidates: Vec<_> = m.members.keys()
-                        .filter(|&n| n != &self.self_node).collect();
-                    candidates.sort_unstable();
-                    if !candidates.is_empty() {
-                        let offset = gossip_cursor % candidates.len();
-                        candidates.rotate_left(offset);
-                        gossip_cursor = gossip_cursor.wrapping_add(self.config.gossip_fanout);
+                    let targets = m.gossip_targets(&self.self_node, last_recipient.as_deref(),
+                        self.config.gossip_fanout);
+                    if let Some(last) = targets.last() {
+                        last_recipient.get_or_insert_with(String::new).clone_from(last);
                     }
-                    let targets = candidates.iter().take(self.config.gossip_fanout)
-                        .map(|&node| node.clone()).collect();
                     slot.send(make_round(&self, &m, targets));
                 }
             }
@@ -859,6 +875,44 @@ mod tests {
         stop.send(true).unwrap();
         standalone.await.unwrap();
         network.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joining_and_leaving_peers_do_not_starve_a_stable_gossip_recipient() {
+        let mut members = Membership::new(0);
+        for id in ["a", "b"] {
+            members.merge_event(&MemberEvent::Upsert(member(id, MemberStatus::Alive, 1)));
+        }
+        let membership = Arc::new(tokio::sync::Mutex::new(members));
+        let swim = Arc::new(Swim {
+            config: SwimConfig {
+                gossip_fanout: 1,
+                ..Default::default()
+            },
+            membership: membership.clone(),
+            self_node: "self".into(),
+        });
+        let (out, mut rx) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let driver = tokio::spawn(swim.run(Box::new(|_| Box::pin(async { true })), out, stopped));
+        let mut delivered = Vec::new();
+        for transient in [None, Some("0"), None, Some("0"), None, Some("z")].repeat(2) {
+            {
+                let mut members = membership.lock().await;
+                for id in ["0", "z"] {
+                    members.merge_event(&MemberEvent::Remove(id.into()));
+                }
+                if let Some(id) = transient {
+                    members.merge_event(&MemberEvent::Upsert(member(id, MemberStatus::Alive, 1)));
+                }
+            }
+            let (_, targets) = rx.recv().await.unwrap();
+            assert_eq!(targets.len(), 1);
+            delivered.extend(targets);
+        }
+        stop.send(true).unwrap();
+        driver.await.unwrap();
+        assert_eq!(delivered, ["a", "b"].repeat(6));
     }
 
     #[tokio::test(start_paused = true)]
