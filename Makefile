@@ -573,7 +573,8 @@ test-python-delivery: ## Python mTLS receipts and bidirectional transactional cr
 	bash scripts/run_durable_interop.sh python $(CARGO)
 
 test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorization
-	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1
+	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1 --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py listener_enforces_identity_actor_and_admin_permissions registration_and_hints_bind_each_dial_to_its_peer
 
 check-jvm:
 	@if command -v mvn >/dev/null 2>&1; then \
@@ -693,10 +694,12 @@ test-jvm-apps: ## JVM 应用真实 actor 请求边界、失败恢复与排名存
 
 .PHONY: check-cpp-perf check-cpp-large-frames
 check-cpp-large-frames: ## 两分钟 C++ 大帧 ASK、业务配对与资源回收回归
-	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_LARGE_SOAK=1 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_large_ask -- --exact --nocapture
+	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_LARGE_SOAK=1 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_large_ask -- --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact cpp_large_ask
 
 check-cpp-perf: ## 独立release性能门禁（20k ASK/s、decoder 300ms；需记录运行环境）
-	PL_CPP_MIN_QPS=20000 PL_CPP_MAX_DECODE_MS=300 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_interop_ask -- --exact --nocapture
+	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_MIN_QPS=20000 PL_CPP_MAX_DECODE_MS=300 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_interop_ask -- --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact cpp_interop_ask
 
 .PHONY: check-akka-bench
 check-akka-bench: ## Akka Typed 正确性、失败传播及20个小规模场景

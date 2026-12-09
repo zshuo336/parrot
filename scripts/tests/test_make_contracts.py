@@ -458,6 +458,58 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         tests.mkdir()
         return tests
 
+    def test_cpp_gates_require_named_cases_and_a_working_network(self):
+        source = self.prepare_cargo_fixture() / 'test_cpp_interop.rs'
+        self.environment['PARROT_ALLOW_NETWORK_TEST_SKIP'] = '1'
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        for target, case, settings in [
+            ('check-cpp-large-frames', 'cpp_large_ask', {'PL_CPP_LARGE_SOAK': '1'}),
+            ('check-cpp-perf', 'cpp_interop_ask', {'PL_CPP_MIN_QPS': '20000', 'PL_CPP_MAX_DECODE_MS': '300'}),
+        ]:
+            with self.subTest(target=target):
+                source.write_text('#[test] fn unrelated() {}')
+                subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                               cwd=self.directory, env=self.environment, check=True)
+                result, _ = self.run_make(target)
+                self.failed(result)
+                self.assertIn('running 0 tests', result.stdout)
+
+                settings['PARROT_ALLOW_NETWORK_TEST_SKIP'] = '0'
+                checks = [f'assert_eq!(std::env::var("{k}").unwrap(), "{v}");' for k, v in settings.items()]
+                source.write_text(f'#[test] fn {case}() {{' + '\n'.join(checks) + '}')
+                result, _ = self.run_make(target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('    ' + case + '\n', result.stdout)
+
+                source.write_text(f'#[test] fn {case}() {{ panic!("C++ workload failed"); }}')
+                result, _ = self.run_make(target)
+                self.failed(result)
+                self.assertIn('C++ workload failed', result.stdout)
+
+    def test_ray_mtls_requires_both_parent_results(self):
+        source = self.prepare_cargo_fixture() / 'ray_gateway_mtls.rs'
+        (self.directory / 'Cargo.toml').write_text(
+            '[package]\nname="parrot-remote"\nversion="0.1.0"\nedition="2021"\n'
+        )
+        cases = ('listener_enforces_identity_actor_and_admin_permissions',
+                 'registration_and_hints_bind_each_dial_to_its_peer')
+        extra = '#[test] #[ignore] fn extra() { println!("successes:\\n    ' + '\\n    '.join(cases) + '"); }'
+        source.write_text(extra)
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        for missing in cases:
+            with self.subTest(missing=missing):
+                source.write_text(extra + ''.join(f'#[test] #[ignore] fn {case}() {{}}'
+                                                   for case in cases if case != missing))
+                result, _ = self.run_make('test-ray-mtls')
+                self.failed(result)
+                self.assertIn('Missing required libtest cases: ' + missing, result.stderr)
+        source.write_text(extra + ''.join(f'#[test] #[ignore] fn {case}() {{}}' for case in cases))
+        result, _ = self.run_make('test-ray-mtls')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('3 passed; 0 failed', result.stdout)
+
     def test_erlang_cpp_delivery_requires_the_callback_case(self):
         tests = self.prepare_cargo_fixture()
         callback = tests / 'test_lite_interop.rs'
