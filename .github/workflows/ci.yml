@@ -980,7 +980,9 @@ jobs:
       - name: Install TypeScript compiler for gateway and application interop
         run: cd interop/typescript-lite && npm ci
       - name: Mesh deployment generator contracts
-        run: python3 scripts/tests/test_mesh_generator.py
+        run: |
+          python3 scripts/tests/test_mesh_generator.py
+          PYTHONPATH=interop/python python3 tools/federation-lab/tests/folded/test_compose_mesh.py
       - name: Node process, runtime and JVM startup contracts
         run: cargo test --locked -p parrot-node --tests
       - name: Build and test real JVM gateway

@@ -20,18 +20,21 @@ from sessions import verify as verify_sessions
 
 
 def check_bridge_capacity(clusters, containers_per_cluster):
-    # Each hub namespace needs a live IPv4 neighbour for every other hub on
-    # the hub mesh. The node-to-hub entries also count on segmented bridges.
     limit_file = Path("/proc/sys/net/ipv4/neigh/default/gc_thresh3")
     if not limit_file.exists():
         return
     limit = int(limit_file.read_text())
     peers = clusters * (clusters - 1) + 2 * clusters * (containers_per_cluster - 1)
-    print(f"bridge_peer_neighbors={peers} host_gc_thresh3={limit}", flush=True)
-    if limit < peers:
+    # check_data visits every container from the host. Both ends learn a
+    # neighbour on its worker bridge, including the host-facing side of hubs.
+    probe = 2 * clusters * containers_per_cluster
+    required = peers + probe
+    print(f"bridge_peer_neighbors={peers} host_probe_neighbors={probe} "
+          f"planned_neighbors={required} host_gc_thresh3={limit}", flush=True)
+    if limit < required:
         raise RuntimeError(
-            f"IPv4 neighbour capacity is {limit}, below the {peers} inter-container "
-            f"entries for this topology. Provision the Docker "
+            f"IPv4 neighbour capacity is {limit}, below the {required} planned entries "
+            f"({peers} inter-container and {probe} for host probes). Provision the Docker "
             "host with headroom for its other neighbours before this run."
         )
 
