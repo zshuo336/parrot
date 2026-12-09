@@ -360,20 +360,35 @@ impl RemoteActorSystem {
     fn learned_route(&self, path: &str) -> Option<(RouteEntry, FrameSender)> {
         let node = crate::ingress::target_node(path)?;
         let root = &path[.."parrot://".len() + node.len() + 1];
-        let mut best: Option<(RouteEntry, FrameSender)> = None;
-        for peer in self.prefix_peers().1 {
-            let routes = peer.prefix_routes.as_ref()?.received.lock().unwrap();
-            for route in routes.routes_for_node(root).filter(|r| r.matches(path)) {
+        // A newer live generation shadows older ones, even if it did not
+        // negotiate prefix routes. Borrow IDs only while selecting links.
+        let peers: Vec<_> = {
+            let links = self.links.read().unwrap();
+            let mut seen = HashSet::with_capacity(links.len());
+            links
+                .iter()
+                .rev()
+                .filter(|link| !link.sender.is_closed() && seen.insert(link.node_id()))
+                .filter(|link| link.sender.prefix_routes.is_some())
+                .cloned()
+                .collect()
+        };
+        // A contended peer view must not hold up connection registration or retirement.
+        let mut best: Option<(RouteEntry, &FrameSender)> = None;
+        for link in &peers {
+            let state = link.sender.prefix_routes.as_ref().unwrap();
+            let view = state.received.lock().unwrap();
+            for route in view.routes_for_node(root).filter(|r| r.matches(path)) {
                 if best.as_ref().is_none_or(|(b, _)| {
                     route.entry.prefix.len() > b.prefix.len()
                         || (route.entry.prefix.len() == b.prefix.len()
                             && route.entry.preferred_to(b))
                 }) {
-                    best = Some((route.entry.clone(), peer.clone()));
+                    best = Some((route.entry.clone(), &link.sender));
                 }
             }
         }
-        best
+        best.map(|(entry, peer)| (entry, peer.clone()))
     }
 
     /// Inspect the live learned prefix used when there is no direct connection.
@@ -516,15 +531,68 @@ mod tests {
         }
     }
 
+    struct Empty;
+    #[async_trait::async_trait]
+    impl crate::ingress::LocalLookup for Empty {
+        async fn lookup(&self, _: &str) -> Option<parrot_api::types::BoxedActorRef> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn newest_live_connection_owns_its_prefix_view() {
+        let system =
+            RemoteActorSystem::new(super::super::RemoteConfig::mem("hub"), Arc::new(Empty))
+                .unwrap();
+        let add_link = |sender: &FrameSender| {
+            system
+                .links
+                .write()
+                .unwrap()
+                .push(Arc::new(super::super::Link {
+                    address: crate::node::NodeAddr::mem(sender.node_id()),
+                    sender: sender.clone(),
+                    status: Arc::default(),
+                    role: TopologyRole::Border,
+                    dial_addr: None,
+                    directory_route: None,
+                }));
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut first = FrameSender::new(tx.clone(), "border");
+        let state = Arc::new(PeerRoutes::new(false));
+        let routes = vec![route()];
+        let view = View {
+            sequence: 1,
+            digest: digest(&routes),
+            routes,
+        };
+        let bytes = bincode::serde::encode_to_vec(view, bincode::config::standard()).unwrap();
+        assert!(state.receive(&bytes, "border", "hub"));
+        first.prefix_routes = Some(state);
+        add_link(&first);
+        let path = "parrot://worker/echo/child";
+        assert!(system.prefix_sender(path).unwrap().same_connection(&first));
+
+        let mut newer = FrameSender::new(tx.clone(), "border");
+        newer.prefix_routes = Some(Arc::new(PeerRoutes::new(false)));
+        add_link(&newer);
+        assert!(system.prefix_sender(path).is_none());
+        newer.close();
+        assert!(system.prefix_sender(path).unwrap().same_connection(&first));
+
+        let legacy = FrameSender::new(tx, "border");
+        add_link(&legacy);
+        assert!(system.prefix_sender(path).is_none());
+        legacy.close();
+        assert!(system.prefix_sender(path).unwrap().same_connection(&first));
+        first.close();
+        assert!(system.prefix_sender(path).is_none());
+        system.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_long_transit_prefix_cannot_hide_a_later_route_that_fits() {
-        struct Empty;
-        #[async_trait::async_trait]
-        impl crate::ingress::LocalLookup for Empty {
-            async fn lookup(&self, _: &str) -> Option<parrot_api::types::BoxedActorRef> {
-                None
-            }
-        }
         let system =
             RemoteActorSystem::new(super::super::RemoteConfig::mem("hub"), Arc::new(Empty))
                 .unwrap();

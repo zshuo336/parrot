@@ -920,7 +920,7 @@ pub struct RemoteActorSystem {
     inbound_tx: mpsc::Sender<(Frame, FrameSender, String)>,
     inbound_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<(Frame, FrameSender, String)>>>,
     /// Established physical connections, in registration order.
-    links: std::sync::RwLock<Vec<Link>>,
+    links: std::sync::RwLock<Vec<Arc<Link>>>,
     /// Authorized hub/border connections, in registration order.
     uplinks: std::sync::RwLock<Vec<FrameSender>>,
     /// 对端直拨地址表（方案 A：hub 注入 ROUTE_HINT 的数据源；握手
@@ -1602,7 +1602,7 @@ impl RemoteActorSystem {
         self.set_link_address(&conn.node_id, Some(&link));
         // NodeTable 同步（remote_ref require 校验通过）
         self.nodes.connected(link.address.clone());
-        self.links.write().unwrap().push(link);
+        self.links.write().unwrap().push(Arc::new(link));
         if let Some((_, node_status)) = self.nodes.get(&conn.node_id) {
             node_status.set(NodeState::Connected);
         }
@@ -1667,7 +1667,7 @@ impl RemoteActorSystem {
                     .find(|link| link.node_id() == node_id && !link.sender.is_closed());
                 // An old connection closing must not remove a newer connection
                 // or mark its node disconnected.
-                this.set_link_address(&node_id, replacement);
+                this.set_link_address(&node_id, replacement.map(Arc::as_ref));
                 if let Some(link) = replacement {
                     this.nodes.connected(link.address.clone());
                 } else {

@@ -79,14 +79,14 @@ fn cohort(source: u8, throwing: u8) {
         let address = NodeAddr::tcp("shutdown-peer", "127.0.0.1:9".parse().unwrap());
         system.nodes.connected(address.clone());
         let node_status = system.nodes.get("shutdown-peer").unwrap().1;
-        system.links.write().unwrap().push(Link {
+        system.links.write().unwrap().push(Arc::new(Link {
             directory_route: None,
             address,
             sender: sender.clone(),
             status: status.clone(),
             role: crate::handshake::TopologyRole::Hub,
             dial_addr: Some("tcp://127.0.0.1:9".into()),
-        });
+        }));
         system.uplinks.write().unwrap().push(sender.clone());
         system
             .dial_addrs
@@ -258,14 +258,14 @@ fn public_waiters(source: u8, throwing: u8) {
         let sender = FrameSender::new(tx, "admin-peer");
         let status = Arc::new(NodeStatus::default());
         status.set(NodeState::Connected);
-        system.links.write().unwrap().push(Link {
+        system.links.write().unwrap().push(Arc::new(Link {
             directory_route: None,
             address: NodeAddr::mem("admin-peer"),
             sender,
             status,
             role: crate::handshake::TopologyRole::Normal,
             dial_addr: None,
-        });
+        }));
         let mut waiters: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::new();
         let mut probes = Vec::new();
         for req_id in 1..=40 {

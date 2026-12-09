@@ -16,14 +16,14 @@ fn system(name: &str) -> Arc<RemoteActorSystem> {
 fn link(sys: &RemoteActorSystem) -> (FrameSender, mpsc::Receiver<Frame>) {
     let (tx, rx) = mpsc::channel(1);
     let sender = FrameSender::new(tx, "peer");
-    sys.links.write().unwrap().push(Link {
+    sys.links.write().unwrap().push(Arc::new(Link {
         directory_route: None,
         address: NodeAddr::mem("peer"),
         sender: sender.clone(),
         status: Arc::new(NodeStatus::default()),
         role: crate::handshake::TopologyRole::Normal,
         dial_addr: None,
-    });
+    }));
     (sender, rx)
 }
 fn pending(sys: &RemoteActorSystem, v2: bool) -> usize {
