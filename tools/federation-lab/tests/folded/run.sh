@@ -8,6 +8,7 @@ generator=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd)
 export PARROT_NODE_IMAGE="$2"
 docker image inspect --format 'image={{.Id}}' "$PARROT_NODE_IMAGE"
+python3 "$here/supervision.py" "$PARROT_NODE_IMAGE"
 run=$(mktemp -d)
 project="parrot-fold-$(basename "$run" | tr '[:upper:].' '[:lower:]-')"
 compose=(docker compose -p "$project" -f compose.json)
@@ -77,7 +78,7 @@ fi
 cid=$("${compose[@]}" ps -q fold-c0-n0)
 docker exec "$cid" bash -ce 'for p in /proc/[0-9]*; do if [[ $(cat "$p/comm" 2>/dev/null) == parrot-node ]]; then kill -KILL "${p##*/}"; exit; fi; done; exit 1'
 exit_code=$(timeout 20 docker wait "$cid")
-test "$exit_code" -ne 0
+test "$exit_code" -eq 137
 echo "child_failure_container_exit=$exit_code"
 for service in fold-c0-n1 fold-c1-n0 fold-c1-n1; do
   id=$("${compose[@]}" ps -q "$service"); docker stop -t 15 "$id" >/dev/null

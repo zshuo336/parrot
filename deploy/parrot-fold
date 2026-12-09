@@ -58,6 +58,7 @@ for ((slot=0; slot<count && !stopping; slot++)); do
   children+=("$!")
 done
 result=0
+ended=''
 if (( !stopping )); then
   # A trapped HUP interrupts wait. Keep supervising after forwarding reload.
   while true; do
@@ -68,16 +69,16 @@ if (( !stopping )); then
   if (( !stopping )); then
     echo 'folded node exited unexpectedly; stopping sibling nodes' >&2
     if (( result == 0 )); then result=1; fi
-  else
+  elif [[ -z ${ended:-} ]]; then
+    # The shutdown signal interrupted wait before it collected a child.
     result=0
   fi
 fi
 trap '' TERM INT HUP
 signal_children TERM
 for pid in "${children[@]}"; do
+  [[ $pid != "${ended:-}" ]] || continue
   if wait "$pid"; then continue; else status=$?; fi
-  # wait -n already reaped the first child. During orderly shutdown surface
-  # any other child that failed to drain.
-  if (( stopping && status != 127 )); then result=$status; fi
+  if (( stopping && result == 0 )); then result=$status; fi
 done
 exit "$result"
