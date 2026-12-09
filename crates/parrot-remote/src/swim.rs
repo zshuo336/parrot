@@ -53,7 +53,7 @@ pub struct Member {
 }
 
 impl Member {
-    fn advertises_route(&self) -> bool {
+    pub(crate) fn advertises_route(&self) -> bool {
         (self.addr.port != 0 || self.addr.scheme == "mem")
             && self.status != MemberStatus::Dead
             && self.node_id == self.addr.node_id
@@ -428,13 +428,6 @@ impl Membership {
             d ^= h;
         }
         d
-    }
-
-    /// Direct map edits must obey the same identity binding as gossip upserts.
-    pub(crate) fn route_members(&self) -> impl Iterator<Item = &Member> {
-        self.members.iter().filter_map(|(id, member)| {
-            (member.advertises_route() && id == &member.node_id).then_some(member)
-        })
     }
 
     fn gossip_targets(&self, observer: &str, last: Option<&str>, fanout: usize) -> Vec<String> {

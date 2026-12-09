@@ -137,9 +137,12 @@ impl NodeEndpoint {
         }
     }
     // The caller has already matched the node ID and checked liveness. A DNS
-    // route retains the exact validated spelling. Numeric hosts can have
-    // several equivalent spellings, particularly IPv6.
-    fn matches_advertisement(&self, wire: &crate::swim::NodeAddrWire) -> bool {
+    // and numeric routes reuse the exact spelling that passed validation.
+    fn matches_advertisement(
+        &self,
+        wire: &crate::swim::NodeAddrWire,
+        numeric_host: Option<&str>,
+    ) -> bool {
         if self.scheme() != wire.scheme {
             return false;
         }
@@ -147,7 +150,7 @@ impl NodeEndpoint {
             Self::Dns { host, port, .. } => host == &wire.host && *port == wire.port,
             Self::Address(address) if address.scheme == "mem" => true,
             Self::Address(address) => {
-                address.addr.port() == wire.port && wire.host.parse() == Ok(address.addr.ip())
+                address.addr.port() == wire.port && numeric_host == Some(wire.host.as_str())
             }
         }
     }
@@ -160,15 +163,6 @@ impl NodeEndpoint {
     }
 }
 
-// Only an endpoint previously produced by member_route may bypass parsing.
-#[derive(Default, PartialEq, Eq)]
-enum DiscoveryState {
-    #[default]
-    Unchecked,
-    Validated,
-    Seen,
-}
-
 /// Node routes retain separate ownership for configured seeds, active
 /// connections, and replaceable membership discoveries.
 #[derive(Default)]
@@ -177,7 +171,9 @@ struct NodeRecord {
     configured_dns: Option<NodeEndpoint>,
     connection: Option<NodeAddr>,
     discovered: Option<NodeEndpoint>,
-    discovery_state: DiscoveryState,
+    // Only endpoints validated by member_route receive a projection stamp.
+    last_projection: Option<bool>,
+    numeric_host: Option<Box<str>>,
     status: Arc<NodeStatus>,
 }
 impl NodeRecord {
@@ -192,12 +188,14 @@ impl NodeRecord {
 #[derive(Default)]
 struct NodeRecords {
     entries: HashMap<NodeId, NodeRecord>,
-    has_discoveries: bool,
+    discovery_count: usize,
+    projection: bool,
 }
 
 #[derive(Default)]
 pub struct NodeTable {
     nodes: Mutex<NodeRecords>,
+    projection_skips: Mutex<Vec<usize>>,
 }
 
 impl NodeTable {
@@ -259,60 +257,89 @@ impl NodeTable {
         admit: impl Fn(&NodeEndpoint) -> bool,
     ) {
         use crate::swim::member_route;
-        let mut members = membership.route_members().filter(|m| include(m)).peekable();
-        // An idle cluster can contain only outbound or wildcard listeners.
-        // Scan those advertisements before taking the route table lock.
-        let empty = members.peek().is_none();
+        // Count gaps in a clone of the same immutable map iterator. Keeping
+        // the offsets lets us reuse storage without retaining member references.
+        let mut view = membership.members.iter();
+        let mut skips = self.projection_skips.lock().unwrap();
+        skips.clear();
+        let mut skipped = 0;
+        for (id, member) in view.clone() {
+            if member.advertises_route() && id == &member.node_id && include(member) {
+                skips.push(skipped);
+                skipped = 0;
+            } else {
+                skipped += 1;
+            }
+        }
         let mut nodes = self.nodes.lock().unwrap();
-        if empty && !nodes.has_discoveries {
+        if skips.is_empty() && nodes.discovery_count == 0 {
             return;
         }
-        let mut has_discoveries = false;
-        for member in members {
+        let stamp = !nodes.projection;
+        let mut retained = 0;
+        let mut published = 0;
+        for &skip in skips.iter() {
+            let (_, member) = view.nth(skip).expect("offset from this membership view");
             let wire = &member.addr;
             if let Some(record) = nodes.entries.get_mut(&member.node_id) {
                 if let Some(current) = record.discovered.as_ref().filter(|endpoint| {
-                    record.discovery_state != DiscoveryState::Unchecked
-                        && endpoint.matches_advertisement(wire)
+                    record.last_projection.is_some()
+                        && endpoint.matches_advertisement(wire, record.numeric_host.as_deref())
                 }) {
                     if admit(current) {
-                        record.discovery_state = DiscoveryState::Seen;
+                        record.last_projection = Some(stamp);
+                        retained += 1;
+                        published += 1;
                     }
                     continue;
                 }
             }
             if let Some(route) = member_route(member).filter(&admit) {
                 let record = nodes.entries.entry(member.node_id.clone()).or_default();
-                record.discovered = Some(route);
-                record.discovery_state = DiscoveryState::Seen;
+                record.numeric_host = route
+                    .address()
+                    .filter(|addr| addr.scheme != "mem")
+                    .map(|_| wire.host.as_str().into());
+                retained += usize::from(record.discovered.replace(route).is_some());
+                record.last_projection = Some(stamp);
+                published += 1;
             }
         }
-        nodes.entries.retain(|_, record| {
-            if record.discovery_state == DiscoveryState::Seen {
-                has_discoveries = true;
-                record.discovery_state = DiscoveryState::Validated;
-                return true;
-            }
-            record.discovery_state = DiscoveryState::Unchecked;
-            record.discovered = None;
-            record.seed.is_some() || record.connection.is_some() || record.configured_dns.is_some()
-        });
-        nodes.has_discoveries = has_discoveries;
+        // Each accepted ID occurs once in the membership map. Sweep only when
+        // an old discovery was absent or rejected, including one-for-one swaps.
+        if retained != nodes.discovery_count {
+            nodes.entries.retain(|_, record| {
+                if record.last_projection == Some(stamp) {
+                    return true;
+                }
+                record.numeric_host = None;
+                record.last_projection = None;
+                record.discovered = None;
+                record.seed.is_some()
+                    || record.connection.is_some()
+                    || record.configured_dns.is_some()
+            });
+        }
+        nodes.projection = stamp;
+        nodes.discovery_count = published;
     }
 
     /// Replace this source's complete snapshot. Expiry/removal retires only
     /// discoveries, never caller-owned seeds or a still-active physical link.
     pub(crate) fn reconcile_membership(&self, routes: Vec<NodeEndpoint>) {
         let mut nodes = self.nodes.lock().unwrap();
-        nodes.has_discoveries = !routes.is_empty();
         for record in nodes.entries.values_mut() {
             record.discovered = None;
-            record.discovery_state = DiscoveryState::Unchecked;
+            record.numeric_host = None;
+            record.last_projection = None;
         }
+        let mut published = 0;
         for route in routes {
             let id = route.node_id().to_owned();
-            nodes.entries.entry(id).or_default().discovered = Some(route);
+            let record = nodes.entries.entry(id).or_default();
+            published += usize::from(record.discovered.replace(route).is_none());
         }
+        nodes.discovery_count = published;
         nodes.entries.retain(|_, record| {
             record.address().is_some()
                 || record.discovered.is_some()
@@ -449,6 +476,81 @@ mod tests {
     }
 
     #[test]
+    fn mixed_membership_selection_keeps_route_readers_unblocked() {
+        use crate::swim::{Member, MemberStatus, Membership};
+        let table = NodeTable::new();
+        let mut members = Membership::new(0);
+        for id in ["seed", "peer", "filtered"] {
+            let addr = NodeAddr::tcp(id, "127.0.0.1:9000".parse().unwrap());
+            members.members.insert(
+                id.to_owned(),
+                Member {
+                    node_id: id.to_owned(),
+                    addr: (&addr).into(),
+                    status: MemberStatus::Alive,
+                    incarnation: 1,
+                    status_until_ms: 0,
+                    metadata: Default::default(),
+                },
+            );
+            if id == "seed" {
+                table.add_seed(addr);
+            }
+        }
+        table.project_members(
+            &members,
+            |member| {
+                let records = table
+                    .nodes
+                    .try_lock()
+                    .expect("route readers blocked during selection");
+                assert!(records.entries["seed"].seed.is_some());
+                member.node_id != "filtered"
+            },
+            |_| true,
+        );
+        assert!(table.discovered("seed").is_some());
+        assert!(table.discovered("peer").is_some());
+        assert!(!table.contains("filtered"));
+    }
+
+    #[test]
+    fn equal_size_membership_replacement_retires_old_ids_and_preserves_seed_ownership() {
+        use crate::swim::{Member, MemberStatus, Membership};
+        let table = NodeTable::new();
+        let endpoint = |id: &str| NodeAddr::tcp(id, "127.0.0.1:9000".parse().unwrap());
+        let seed = endpoint("old");
+        table.add_seed(seed.clone());
+        // A snapshot may report an ID repeatedly. Only one discovery is owned.
+        table.reconcile_membership(vec![seed.clone().into(), seed.clone().into()]);
+        let mut m = Membership::new(0);
+        for id in ["old", "new", "next", "old"] {
+            m.members.clear();
+            m.members.insert(
+                id.into(),
+                Member {
+                    node_id: id.into(),
+                    addr: (&endpoint(id)).into(),
+                    status: MemberStatus::Alive,
+                    incarnation: 1,
+                    status_until_ms: 0,
+                    metadata: Default::default(),
+                },
+            );
+            table.project_members(&m, |_| true, |_| true);
+            for peer in ["old", "new", "next"] {
+                assert_eq!(table.discovered(peer).is_some(), peer == id);
+            }
+            assert_eq!(table.get("old").unwrap().0, seed);
+        }
+        m.members.clear();
+        table.project_members(&m, |_| true, |_| true);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get("old").unwrap().0, seed);
+        assert!(table.discovered("old").is_none());
+    }
+
+    #[test]
     fn warm_projection_rechecks_policy_and_replaces_changed_or_invalid_routes() {
         use crate::swim::{Member, MemberStatus, NodeAddrWire};
         let table = NodeTable::new();
@@ -481,6 +583,17 @@ mod tests {
         assert_eq!(table.get("peer").unwrap().0.addr.port(), 9001);
         apply(&peer, false);
         assert_eq!(table.get("peer").unwrap().0, seed);
+        for host in ["2001:db8::1", "2001:0db8:0:0:0:0:0:1", "2001:db8::2"] {
+            peer.addr.host = host.into();
+            apply(&peer, true);
+            assert_eq!(
+                table.get("peer").unwrap().0.addr.ip(),
+                host.parse::<std::net::IpAddr>().unwrap()
+            );
+        }
+        peer.addr.host = "::".into();
+        apply(&peer, true);
+        assert!(table.discovered("peer").is_none());
         peer.addr.host = "worker.example".into();
         apply(&peer, false);
         assert!(
