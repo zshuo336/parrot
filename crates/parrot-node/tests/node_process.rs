@@ -820,6 +820,74 @@ admin_nodes = ["admin.test"]
     finish(&mut child).await;
 }
 
+#[tokio::test]
+async fn mtls_healthcheck_disconnect_preserves_the_live_owner_record() {
+    use parrot_remote::{NodeAddr, RemoteActorSystem, RemoteConfig};
+    use std::sync::Arc;
+
+    let f = Fixture::new();
+    let (ca, issuer) = certificate_authority(&f);
+    let name = "server.test";
+    let server = RemoteActorSystem::new(
+        RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap()))
+            .with_mtls(node_credentials(&f, &ca, &issuer, name, 1), []),
+        Arc::new(EmptyLookup),
+    )
+    .unwrap();
+    server.start().await.unwrap();
+    let endpoint = server.local_addr().unwrap();
+    let original = server.membership.lock().await.members[name].clone();
+    let file = f.config(
+        "[remote.node]\nnode_id='server.test'\n[remote.security]\nmode='mtls'\ncert_path='server.test.crt'\nkey_path='server.test.key'\nca_path='ca.pem'\n",
+    );
+    let mut health = f.command();
+    health
+        .env("PARROT_CONFIG", file)
+        .env("PARROT_BIND", endpoint.to_string());
+    assert!(probe(health).await);
+
+    // Drive a distinct peer through the same disconnect path. Its suspicion
+    // confirms that the server is still processing real membership failures.
+    let peer = RemoteActorSystem::new(
+        RemoteConfig::tcp("peer.test", None)
+            .with_mtls(node_credentials(&f, &ca, &issuer, "peer.test", 2), []),
+        Arc::new(EmptyLookup),
+    )
+    .unwrap();
+    peer.connect(&NodeAddr::tcp(name, endpoint)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server
+            .membership
+            .lock()
+            .await
+            .members
+            .contains_key("peer.test")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    peer.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let members = server.membership.lock().await;
+            assert_eq!(
+                members.members[name], original,
+                "healthcheck changed the owner record"
+            );
+            if members.members["peer.test"].status != parrot_remote::swim::MemberStatus::Alive {
+                break;
+            }
+            drop(members);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.shutdown().await.unwrap();
+}
+
 /// Real child process, Thread actors, TLS transport and the packaged probe CLI.
 /// This complements remote's executor spies with executable-level side effects.
 #[tokio::test]

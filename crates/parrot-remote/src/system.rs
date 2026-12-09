@@ -1683,7 +1683,9 @@ impl RemoteActorSystem {
             if cleared_uplink {
                 diagnostic(|| tracing::info!(node = %node_id, "uplink cleared"));
             }
-            if has_replacement || this.is_closing() {
+            // An mTLS healthcheck authenticates with the local node's certificate.
+            // Closing that link supplies no failure evidence about the running owner.
+            if has_replacement || this.is_closing() || node_id == this.config.node_id {
                 return;
             }
             let membership = this.membership.clone();
