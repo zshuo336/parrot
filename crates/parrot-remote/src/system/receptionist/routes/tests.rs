@@ -160,6 +160,15 @@ fn cohort_budget_rejection_preserves_all_owners_and_cached_source() {
 
 #[test]
 fn fallback_over_capacity_withdraws_dead_route_then_retries_without_losing_unrelated() {
+    check_over_capacity_fallback(false);
+}
+
+#[test]
+fn empty_publication_withdraws_route_when_its_alternate_cannot_fit() {
+    check_over_capacity_fallback(true);
+}
+
+fn check_over_capacity_fallback(withdraw: bool) {
     let (b, _b_rx) = sender("b");
     let (c, _c_rx) = sender("c");
     let mut routes = Routes::default();
@@ -190,7 +199,11 @@ fn fallback_over_capacity_withdraws_dead_route_then_retries_without_losing_unrel
             &mut table,
         )
         .unwrap();
-    let events = prune(&mut routes, &[&c], &mut table);
+    let events = if withdraw {
+        routes.replace(&b, Vec::new(), &mut table).unwrap()
+    } else {
+        prune(&mut routes, &[&c], &mut table)
+    };
     assert_eq!(events.len(), 1);
     assert!(matches!(events[0], ReceptionistEvent::Unregistered { .. }));
     assert!(table.snapshot("d").is_empty());
@@ -289,12 +302,22 @@ fn source_count_and_byte_limits_reject_atomically_and_cleanup_releases_capacity(
     let senders: Vec<_> = (0..MAX_SOURCES + 1)
         .map(|i| sender(&format!("source-{i}")))
         .collect();
-    for (back, _) in &senders[..MAX_SOURCES] {
+    for (back, _) in &senders {
         routes.replace(back, Vec::new(), &mut table).unwrap();
     }
-    assert!(routes
-        .replace(&senders[MAX_SOURCES].0, Vec::new(), &mut table)
-        .is_err());
+    assert!(routes.sources.is_empty());
+    for (back, _) in &senders[..MAX_SOURCES] {
+        let entry = view(&["d", back.node_id()], "edge/one", &["one"]);
+        routes.replace(back, vec![entry], &mut table).unwrap();
+    }
+    let extra = &senders[MAX_SOURCES].0;
+    let publish = || vec![view(&["d", extra.node_id()], "edge/one", &["one"])];
+    assert!(routes.replace(extra, publish(), &mut table).is_err());
+    assert_eq!(routes.sources.len(), MAX_SOURCES);
+    routes
+        .replace(&senders[0].0, Vec::new(), &mut table)
+        .unwrap();
+    routes.replace(extra, publish(), &mut table).unwrap();
     assert_eq!(routes.sources.len(), MAX_SOURCES);
     routes.prune(&HashSet::new(), &HashSet::new(), &mut table);
     assert!(routes.sources.is_empty());

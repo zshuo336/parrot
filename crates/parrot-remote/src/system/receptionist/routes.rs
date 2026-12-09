@@ -76,6 +76,10 @@ fn exhausted() -> parrot_api::errors::ActorError {
 }
 
 impl Routes {
+    pub(super) fn has_sources(&self) -> bool {
+        !self.sources.is_empty()
+    }
+
     fn select<'a>(
         sources: impl Iterator<Item = &'a Source>,
     ) -> HashMap<(String, ReceptionistKey), Advertisement> {
@@ -127,6 +131,16 @@ impl Routes {
         views: Vec<Advertisement>,
         table: &mut Receptionist,
     ) -> ActorResult<Vec<ReceptionistEvent>> {
+        if views.is_empty() {
+            let previous = self.sources.len();
+            self.sources
+                .retain(|_, source| source.node != back.node_id());
+            return if self.sources.len() == previous {
+                Ok(Vec::new())
+            } else {
+                Ok(self.commit_retained(table))
+            };
+        }
         let next = Source {
             identity: back.retain_identity(),
             node: back.node_id().into(),
@@ -173,8 +187,12 @@ impl Routes {
             source
                 .views
                 .retain(|view| view.path.iter().all(|node| available.contains(node)));
-            true
+            !source.views.is_empty()
         });
+        self.commit_retained(table)
+    }
+
+    fn commit_retained(&mut self, table: &mut Receptionist) -> Vec<ReceptionistEvent> {
         let mut selected = Self::select(self.sources.values());
         if let Ok(events) = self.commit(selected.clone(), table) {
             return events;

@@ -166,7 +166,7 @@ fn current_senders(system: &RemoteActorSystem) -> Vec<FrameSender> {
         .unwrap()
         .iter()
         .rev()
-        .filter(|link| !link.sender.is_closed() && seen.insert(link.node_id().to_owned()))
+        .filter(|link| !link.sender.is_closed() && seen.insert(link.node_id()))
         .map(|link| link.sender.clone())
         .collect()
 }
@@ -332,20 +332,23 @@ async fn receive_views(
     {
         return;
     }
+    system.reconcile_membership_routes(members);
+    system.receptionist_assemblies.lock().unwrap().discard(back);
+    let mut views = projected.unwrap();
+    if views.is_empty() && !system.receptionist_routes.lock().unwrap().has_sources() {
+        return;
+    }
     let available: HashSet<_> = members
         .members
         .values()
         .filter(|member| member.status != MemberStatus::Dead)
         .map(|member| member.node_id.clone())
         .collect();
-    let mut views = projected.unwrap();
     views.retain(|view| view.path.iter().all(|node| available.contains(node)));
     let senders = current_senders(system);
     let current = senders.iter().map(FrameSender::dispatch_key).collect();
-    system.reconcile_membership_routes(members);
     let mut routes = system.receptionist_routes.lock().unwrap();
     let mut table = system.receptionist.lock().unwrap();
-    system.receptionist_assemblies.lock().unwrap().discard(back);
     let mut events = routes.prune(&current, &available, &mut table);
     let replacement = routes.replace(back, views, &mut table);
     let admission_error = replacement.as_ref().err().map(ToString::to_string);
