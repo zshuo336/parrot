@@ -184,6 +184,45 @@ async fn a_connected_but_unresponsive_target_is_not_indirectly_reachable() {
     b.shutdown().await.unwrap();
 }
 #[tokio::test]
+async fn indirect_failure_cannot_condemn_a_new_direct_route() {
+    let mut cfg = config("route-observer");
+    cfg.swim.probe_timeout = Duration::from_secs(2);
+    let observer = RemoteActorSystem::new(cfg, Arc::new(Empty)).unwrap();
+    observer.start().await.unwrap();
+    let helper = node("route-helper").await;
+    let replacement = node("moving-target").await;
+    connect(&observer, &helper).await;
+    let mut old_target = raw_peer(&helper, "moving-target", caps::MEMBERSHIP_PROBES).await;
+    let pending = tokio::spawn({
+        let observer = observer.clone();
+        async move { observer.probe_member("moving-target").await }
+    });
+    // The helper's own periodic probes get at most 300 ms. Wait for the
+    // forwarded observation to reach the old endpoint before attaching the new one.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(next_probe(&mut old_target).await, ProbeEvent::Ping(r)
+                if r.target == "moving-target" && r.budget_ms > 300)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    connect(&replacement, &observer).await;
+    assert_eq!(
+        observer.probe_member("moving-target").await,
+        ProbeOutcome::Reachable
+    );
+    assert_eq!(pending.await.unwrap(), ProbeOutcome::Unavailable);
+    drop(old_target);
+    for system in [observer, helper, replacement] {
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn periodic_membership_detects_a_stalled_peer_on_a_live_tcp_link() {
     use parrot_remote::swim::MemberStatus;
 

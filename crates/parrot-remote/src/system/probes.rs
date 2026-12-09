@@ -20,16 +20,17 @@ fn eligible(system: &RemoteActorSystem, sender: &FrameSender) -> bool {
 }
 
 pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> ProbeOutcome {
-    let (state, direct, helpers, total, shutdown) = {
+    let (state, direct, can_probe_direct, helpers, total, shutdown) = {
         let Some(system) = weak.upgrade() else {
             return ProbeOutcome::Unavailable;
         };
         if system.is_closing() || !system.config.membership_gossip_enabled() {
             return ProbeOutcome::Unavailable;
         }
-        let direct = system
-            .direct_sender_of(&target)
-            .filter(|sender| eligible(&system, sender));
+        let direct = system.direct_sender_of(&target);
+        let can_probe_direct = direct
+            .as_ref()
+            .is_some_and(|sender| eligible(&system, sender));
         let mut seen = HashSet::new();
         let mut helpers = system
             .links
@@ -57,6 +58,7 @@ pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> Pr
         (
             system.probes.clone(),
             direct,
+            can_probe_direct,
             helpers,
             system.config.swim.probe_timeout,
             system.shutdown_tx.subscribe(),
@@ -64,7 +66,18 @@ pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> Pr
     };
     let deadline = Instant::now() + total;
     let mut failed = false;
-    if let Some(sender) = direct {
+    // The target can acquire a new direct route during either probe leg,
+    // even if it had no direct connection when the observation began.
+    let route_replaced = || {
+        weak.upgrade()
+            .and_then(|system| system.direct_sender_of(&target))
+            .is_some_and(|current| {
+                direct
+                    .as_ref()
+                    .is_none_or(|old| !current.same_connection(old))
+            })
+    };
+    if let Some(sender) = direct.as_ref().filter(|_| can_probe_direct) {
         let budget = if helpers.is_empty() { total } else { total / 2 };
         let result = state
             .clone()
@@ -79,12 +92,7 @@ pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> Pr
         if result == ProbeOutcome::Reachable {
             return result;
         }
-        // A connection replacement is not evidence that its new route failed.
-        let replaced = weak
-            .upgrade()
-            .and_then(|system| system.direct_sender_of(&target))
-            .is_some_and(|current| !current.same_connection(&sender));
-        failed = result == ProbeOutcome::Failed && !replaced;
+        failed = result == ProbeOutcome::Failed && !route_replaced();
     }
     let mut requests = FuturesUnordered::new();
     for (_, sender) in helpers {
@@ -107,7 +115,7 @@ pub(super) async fn observe(weak: Weak<RemoteActorSystem>, target: String) -> Pr
             ProbeOutcome::Unavailable => {}
         }
     }
-    if failed {
+    if failed && !route_replaced() {
         ProbeOutcome::Failed
     } else {
         ProbeOutcome::Unavailable

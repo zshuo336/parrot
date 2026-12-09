@@ -17,7 +17,8 @@ from compose_mesh import check_bridge_capacity
 from full_cluster import connected_pairs
 from hub_mesh import verify_writes
 from sessions import verify
-from swim_recovery import first_readback
+from parrot_protocol.admin_v2 import put_str, put_varint
+from swim_recovery import MembershipObservations, first_readback
 
 
 class ReadbackTests(unittest.IsolatedAsyncioTestCase):
@@ -58,6 +59,56 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "wrong receipt"):
                 await first_readback({}, "hub", "worker", time.monotonic(), "generation")
         probe.assert_awaited_once()
+
+
+class MembershipAgreementTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def digest(node, version):
+        return b"\x10\x00" + put_str(node) + put_varint(version) + b"\x00"
+
+    async def test_mixed_latest_digests_wait_for_agreement(self):
+        views = MembershipObservations()
+        with patch("swim_recovery.time") as clock:
+            clock.monotonic.return_value = 100
+            since = views.begin()
+            views.record("a", self.digest("a", 7))
+            async def advance(_):
+                clock.monotonic.return_value += 1
+                if clock.monotonic.return_value == 101:
+                    views.record("a", self.digest("a", 8))
+                    views.record("b", self.digest("b", 7))
+                else:
+                    views.record("b", self.digest("b", 8))
+                    views.record("a", self.digest("a", 8))
+            with patch("swim_recovery.asyncio.sleep", side_effect=advance):
+                result = await views.wait(["a", "b"], {7, 8}, since, [], timeout=3)
+        self.assertEqual(result, {"a": (8, 1), "b": (8, 2)})
+
+    async def test_new_phase_and_intervening_gossip_require_fresh_evidence(self):
+        views = MembershipObservations()
+        digest = self.digest("a", 7)
+        for message in (None, self.digest("other", 7), b"\x10\x01", digest[:-1] + b"\x01\x00"):
+            with self.subTest(message=message), patch("swim_recovery.time") as clock:
+                clock.monotonic.return_value = 10
+                since = views.begin()
+                views.record("a", digest)
+                if message is None:
+                    since = views.begin()
+                else:
+                    views.record("a", message)
+                clock.monotonic.return_value = 12
+                with self.assertRaisesRegex(RuntimeError, "agreement timed out"):
+                    await views.wait(["a"], {7}, since, [], timeout=1)
+
+    async def test_an_agreement_first_observed_after_deadline_fails(self):
+        views = MembershipObservations()
+        with patch("swim_recovery.time") as clock:
+            clock.monotonic.return_value = 10
+            since = views.begin()
+            clock.monotonic.return_value = 13
+            views.record("a", self.digest("a", 7))
+            with self.assertRaisesRegex(RuntimeError, "agreement timed out"):
+                await views.wait(["a"], {7}, since, [], timeout=2)
 
 
 class BridgeCapacityTests(unittest.TestCase):

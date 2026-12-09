@@ -35,17 +35,55 @@ def record_digest(node, address, incarnation=1, status=0):
     return int.from_bytes(h.digest()[:8], "little")
 
 
+class MembershipObservations:
+    """Track each sender's latest evidence and when its current digest first appeared."""
+
+    def __init__(self):
+        self.latest = {}
+
+    def begin(self):
+        self.latest.clear()
+        return time.monotonic()
+
+    def record(self, source, payload):
+        data = memoryview(payload)
+        events, offset = read_varint(data, 1)
+        if events == 0:
+            author, offset = read_str(data, offset)
+            digest, offset = read_varint(data, offset)
+            if author == source and data[offset:] == b"\x00":
+                if source not in self.latest or self.latest[source][0] != digest:
+                    self.latest[source] = (digest, time.monotonic())
+                return
+        # An event or full sync supersedes the previous digest-only observation.
+        self.latest.pop(source, None)
+
+    async def wait(self, nodes, accepted, since, errors, timeout=65):
+        while True:
+            if errors:
+                raise RuntimeError(f"membership relay errors: {errors[:3]}")
+            matching = {node: self.latest[node] for node in nodes
+                        if node in self.latest and self.latest[node][0] in accepted
+                        and since <= self.latest[node][1] <= since + timeout}
+            digests = {digest for digest, _ in matching.values()}
+            if len(matching) == len(nodes) and len(digests) == 1:
+                return {node: (digest, at - since) for node, (digest, at) in matching.items()}
+            if time.monotonic() - since >= timeout:
+                raise RuntimeError(f"membership agreement timed out: missing={set(nodes)-matching.keys()}, "
+                                   f"current matching digests={digests}")
+            await asyncio.sleep(.02)
+
+
 async def measure(binaries, root, processes, args):
     nodes = [f"bw-{i:03}" for i in range(args.nodes)]
     hub = nodes[0]
     expected = {}
-    correct = set()
     errors = []
     links = Counter()
     observed = {n: Counter() for n in nodes}
     classes = {n: defaultdict(Counter) for n in nodes}
     tasks = set()
-    latest = {}
+    views = MembershipObservations()
     proxy_ports = {}
     victim = nodes[-1]
     fault_started = False
@@ -62,18 +100,9 @@ async def measure(binaries, root, processes, args):
                 length = wire.BODY_FIXED_OVERHEAD + 4 + len(frame.path.encode()) + len(frame.type_key.encode()) + len(frame.payload)
                 gossip = frame.ft == wire.FT_SYSTEM_EVENT and frame.payload[:1] == b"\x10"
                 if gossip:
-                    events, _ = read_varint(memoryview(frame.payload), 1)
-                    if events == 0:
-                        data = memoryview(frame.payload)
-                        author, offset = read_str(data, 2)
-                        fingerprint, offset = read_varint(data, offset)
-                        if author == source and bytes(data[offset:]) == b"\x00":
-                            latest[source] = (fingerprint, time.monotonic())
-                    tail = expected.get(source)
-                    if tail is not None and frame.payload == b"\x10\x00" + tail:
-                        correct.add(source)
-                    elif sampling:
-                        errors.append(f"unexpected member view from {source}, events={events}")
+                    views.record(source, frame.payload)
+                    if sampling and frame.payload != expected[source]:
+                        errors.append(f"unexpected member view from {source}")
                 if sampling:
                     kind = f"wire-{frame.ft:02x}"
                     if frame.ft == wire.FT_SYSTEM_EVENT:
@@ -152,12 +181,9 @@ async def measure(binaries, root, processes, args):
             for node, addr in addresses.items():
                 digest ^= record_digest(node, addr)
             for node in nodes:
-                expected[node] = put_str(node) + put_varint(digest) + b"\0"
-            deadline = time.monotonic() + 150
-            while len(correct) != len(nodes):
-                if errors or time.monotonic() >= deadline:
-                    raise RuntimeError(f"did not see the expected full membership from {len(nodes)-len(correct)} nodes: {errors[:3]}")
-                await asyncio.sleep(.1)
+                expected[node] = b"\x10\x00" + put_str(node) + put_varint(digest) + b"\0"
+            initial_at = views.begin()
+            await views.wait(nodes, {digest}, initial_at, errors, timeout=150)
             if links != Counter(nodes[1:]) or connected_pairs(processes):
                 raise RuntimeError("links differ from the observed star")
             start_time = time.monotonic()
@@ -185,7 +211,7 @@ async def measure(binaries, root, processes, args):
             )), flush=True)
             if args.fault != "none":
                 fault_started = True
-                await recover(args.fault, nodes, hub, victim, addresses, processes, root, latest,
+                await recover(args.fault, nodes, hub, victim, addresses, processes, root, views,
                               proxy_ports[victim], start, digest, errors, links)
             if not within_budget:
                 raise RuntimeError(f"maximum idle TX {maxima['tx']:.2f} B/s exceeds {args.max_tx_bps} B/s")
@@ -241,20 +267,8 @@ async def first_readback(addresses, hub, victim, restart_at, generation):
     raise RuntimeError(f"replacement readback deadline: {attempts}")
 
 
-async def recover(fault, nodes, hub, victim, addresses, processes, root, latest,
+async def recover(fault, nodes, hub, victim, addresses, processes, root, views,
                   proxy_port, start, initial_digest, errors, links):
-    async def observe(wanted, accepted, since):
-        observed = {}
-        while len(observed) < len(wanted):
-            for node in wanted:
-                item = latest.get(node)
-                if item and item[0] in accepted and item[1] >= since:
-                    observed.setdefault(node, (item[0], item[1] - since))
-            if errors or time.monotonic() - since > 65:
-                raise RuntimeError(f"membership evidence missing for {set(wanted)-set(observed)}, {errors[:3]}")
-            await asyncio.sleep(.02)
-        return observed
-
     generation = secrets.token_hex(12)
     if not await asyncio.wait_for(readback_once(addresses, hub, victim, generation + "/before"), 8):
         raise RuntimeError("business readback failed on healthy topology")
@@ -262,11 +276,12 @@ async def recover(fault, nodes, hub, victim, addresses, processes, root, latest,
     # closed links leave version-zero tombstones in this fresh cluster.
     initial_digest ^= record_digest("write-observer", ":0", 0, 2)
     initial_digest ^= record_digest("read-observer", ":0", 0, 2)
-    baseline = await observe(nodes, {initial_digest}, time.monotonic())
+    baseline_at = views.begin()
+    baseline = await views.wait(nodes, {initial_digest}, baseline_at, errors)
     proc = processes[victim]
     old_address = addresses[victim]
     others = initial_digest ^ record_digest(victim, old_address)
-    fault_at = time.monotonic()
+    fault_at = views.begin()
     if fault == "stop":
         os.kill(proc.pid, signal.SIGSTOP)
     else:
@@ -274,9 +289,9 @@ async def recover(fault, nodes, hub, victim, addresses, processes, root, latest,
         if await asyncio.to_thread(proc.wait, 5) != -signal.SIGKILL:
             raise RuntimeError("old process did not exit with SIGKILL")
     dead = others ^ record_digest(victim, old_address, 1, 2)
-    views = {}
+    dead_views = {}
     if fault != "immediate":
-        views = await observe(set(nodes) - {victim}, {dead}, fault_at)
+        dead_views = await views.wait(set(nodes) - {victim}, {dead}, fault_at, errors)
     if fault == "stop":
         if proc.poll() is not None:
             raise RuntimeError("suspended node exited before replacement")
@@ -285,7 +300,7 @@ async def recover(fault, nodes, hub, victim, addresses, processes, root, latest,
             raise RuntimeError("old process did not exit with SIGKILL")
 
     (root / victim / "ready").unlink()
-    restart_at = time.monotonic()
+    restart_at = views.begin()
     addresses[victim] = await start(victim, [f"{hub}=127.0.0.1:{proxy_port}"])
     ready_at = time.monotonic()
     if processes[victim].pid == proc.pid or addresses[victim] == old_address:
@@ -293,19 +308,13 @@ async def recover(fault, nodes, hub, victim, addresses, processes, root, latest,
     versions = {others ^ record_digest(victim, addresses[victim], version, 0): version
                 for version in range(1, 33)}
 
-    async def business():
-        attempts = await first_readback(addresses, hub, victim, restart_at, generation)
-        print(json.dumps(dict(phase="business", fault=fault, attempts=attempts,
-                              first_business_after_restart_s=attempts[-1]["end_s"],
-                              first_business_after_fault_s=restart_at - fault_at + attempts[-1]["end_s"])), flush=True)
-        return attempts
-
-    attempts, alive = await asyncio.gather(
-        business(),
-        observe(nodes, versions, restart_at),
-    )
-    if len({item[0] for item in alive.values()}) != 1:
-        raise RuntimeError("nodes reported different restored memberships")
+    # The relays keep recording during the business probe. Check their current
+    # agreement after readback so a subsequent regression cannot be hidden.
+    attempts = await first_readback(addresses, hub, victim, restart_at, generation)
+    print(json.dumps(dict(phase="business", fault=fault, attempts=attempts,
+                          first_business_after_restart_s=attempts[-1]["end_s"],
+                          first_business_after_fault_s=restart_at - fault_at + attempts[-1]["end_s"])), flush=True)
+    alive = await views.wait(nodes, versions, restart_at, errors)
     expected_links = Counter(nodes[1:])
     expected_links[victim] += 1
     if links != expected_links or connected_pairs(processes) or errors:
@@ -313,8 +322,8 @@ async def recover(fault, nodes, hub, victim, addresses, processes, root, latest,
     print(json.dumps(dict(
         phase="recovered", fault=fault, old_pid=proc.pid, new_pid=processes[victim].pid,
         old_address=old_address, new_address=addresses[victim],
-        dead_nodes=len(views), hub_dead_s=views[hub][1] if views else None,
-        last_dead_s=max((x[1] for x in views.values()), default=None),
+        dead_nodes=len(dead_views), hub_dead_s=dead_views[hub][1] if dead_views else None,
+        last_dead_s=max((x[1] for x in dead_views.values()), default=None),
         restart_after_fault_s=restart_at - fault_at, ready_after_restart_s=ready_at - restart_at,
         observer_baseline_nodes=len(baseline), attempts=attempts, first_business_after_restart_s=attempts[-1]["end_s"],
         first_business_after_fault_s=restart_at - fault_at + attempts[-1]["end_s"],
