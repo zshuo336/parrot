@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -17,7 +18,7 @@ from unittest.mock import AsyncMock, patch
 
 from compose_mesh import check_bridge_capacity, check_data
 from full_cluster import connected_pairs, create_ca, profile
-from hub_mesh import KvConnection, verify_writes
+from hub_mesh import KvConnection, verify_writes, wait_pairs
 from sessions import verify
 from parrot_protocol.admin_v2 import put_str, put_varint
 from parrot_protocol import wire
@@ -99,6 +100,31 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
                         ["a", "b"], ["x", "y"], {"a": slow, "b": bad}, {"x": slow, "y": bad}
                     ), 1)
                 self.assertTrue(retired.is_set(), "a sibling still owns its observer socket")
+
+    async def test_observer_acks_heartbeat_during_socket_inventory(self):
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        ack = threading.Event()
+        heartbeat = wire.build_frame(wire.FT_HEARTBEAT, 71, "", "", b"")
+        expected = wire.build_frame(wire.FT_HEARTBEAT_ACK, 71, "", "", b"")
+
+        def write(payload):
+            self.assertEqual(payload, expected)
+            ack.set()
+
+        def scan(_processes):
+            loop.call_soon_threadsafe(reader.feed_data, heartbeat)
+            self.assertTrue(ack.wait(2), "socket inventory blocked the heartbeat ACK")
+            return Counter({("hub", "worker"): 1})
+
+        client = KvConnection(reader, SimpleNamespace(write=write, drain=AsyncMock()), "hub")
+        receiver = asyncio.create_task(client.receive())
+        try:
+            with patch("hub_mesh.connected_pairs", side_effect=scan):
+                await wait_pairs({}, {("hub", "worker")})
+        finally:
+            receiver.cancel()
+            await asyncio.gather(receiver, return_exceptions=True)
 
     async def test_idle_observer_acknowledges_heartbeat_before_any_ask(self):
         reader = asyncio.StreamReader()

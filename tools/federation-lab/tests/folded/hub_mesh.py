@@ -105,12 +105,18 @@ class KvConnection:
         return True
 
 
-def wait_pairs(processes, required):
+async def wait_pairs(processes, required):
     deadline = time.monotonic() + 30
-    while (observed := connected_pairs(processes)) != Counter(required):
+    expected = Counter(required)
+    while True:
+        observed = await asyncio.to_thread(connected_pairs, processes)
+        if observed == expected:
+            return
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"sessions missing={sum((Counter(required) - observed).values())} extra={sum((observed - Counter(required)).values())}")
-        time.sleep(0.1)
+            missing = sum((expected - observed).values())
+            extra = sum((observed - expected).values())
+            raise RuntimeError(f"sessions missing={missing} extra={extra}")
+        await asyncio.sleep(0.1)
 
 
 async def gather_requests(*requests):
@@ -173,7 +179,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
             launch_node(binaries, root, processes, worker, "normal", [f"{hub}={endpoints[hub]}"], [],
                         worker_threads=worker_threads)
         for node in workers:
-            endpoints[node] = ready(root, node, processes[node])
+            endpoints[node] = await asyncio.to_thread(ready, root, node, processes[node])
         direct = dict(zip(workers, await gather_requests(*(connect(n) for n in workers))))
         async def prime(node):
             if not await direct[node].kv(node, "identity", node, write=True):
@@ -212,7 +218,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
             raise RuntimeError(f"incomplete convergence: {len(times)} of {expected_count}")
         print(f"converged_directions={len(times)} last_observed_ms={max(times)}", flush=True)
         required = established | {tuple(sorted(pair)) for pair in zip(hubs, workers)}
-        wait_pairs(processes, required)
+        await wait_pairs(processes, required)
         print(f"node_tcp_pairs={len(required)}", flush=True)
 
         for row_workers in worker_rows[:-1]:
@@ -227,7 +233,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
         affected = hubs[:-1]
         stopped = processes[worker]
         stopped.terminate()
-        if stopped.wait(timeout=20) != 0:
+        if await asyncio.to_thread(stopped.wait, timeout=20) != 0:
             raise RuntimeError("worker did not drain on termination")
         direct.pop(worker).writer.close()
         # Each remote inlet must refuse this path, and its other worker must
@@ -248,7 +254,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
             (directory / "node.log").rename(directory / f"before-{generation}.log")
             launch_node(binaries, root, processes, worker, "normal",
                         [f"{home}={endpoints[home]}"], [], worker_threads=worker_threads)
-            endpoints[worker] = ready(root, worker, processes[worker])
+            endpoints[worker] = await asyncio.to_thread(ready, root, worker, processes[worker])
             replacement = await connect(worker)
             marker = f"{worker}/{generation}/{secrets.token_hex(16)}"
             if not await replacement.kv(worker, "identity", marker, write=True):
@@ -271,7 +277,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
                 print(f"{generation}_route_ms=" + json.dumps(times, sort_keys=True), flush=True)
             if max(times.values()) > LIMIT * 1000:
                 raise RuntimeError(f"{generation} exceeded {LIMIT:g} seconds")
-            wait_pairs(processes, expected_pairs)
+            await wait_pairs(processes, expected_pairs)
             return replacement, times
 
         same_home, recovered = await replace_at(hubs[-1], "restart", time.monotonic(), required)
@@ -285,7 +291,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
         moved_pairs.add(tuple(sorted((new_home, worker))))
         moved_at = time.monotonic()
         processes[worker].terminate()
-        if processes[worker].wait(timeout=LIMIT) != 0:
+        if await asyncio.to_thread(processes[worker].wait, timeout=LIMIT) != 0:
             raise RuntimeError("old attachment did not stop cleanly")
         same_home.writer.close()
         moved, times = await replace_at(new_home, "move", moved_at, moved_pairs)
@@ -298,7 +304,7 @@ async def measure(binaries, root, processes, hubs, worker_rows, endpoints, estab
         for hub, value in receipts.items():
             if not await moved.kv(worker, hub, value):
                 raise RuntimeError(f"moved destination lost the write from {hub}")
-        wait_pairs(processes, moved_pairs)
+        await wait_pairs(processes, moved_pairs)
         print(f"moved_worker={worker} old_home={old_home} new_home={new_home} "
               f"moved_directions={len(times)} last_moved_ms={max(times.values()):.3f} "
               f"moved_write_readbacks={len(receipts)} node_tcp_pairs={len(moved_pairs)}", flush=True)
@@ -322,7 +328,7 @@ def run(binaries, root, processes, *, nodes_per_cluster=2, worker_threads=None):
         launch_node(binaries, root, processes, hub, "hub", seeds, prefixes, worker_threads=worker_threads)
         endpoints[hub] = ready(root, hub, processes[hub])
     hub_pairs = {tuple(sorted(pair)) for pair in combinations(hubs, 2)}
-    wait_pairs(processes, hub_pairs)
+    asyncio.run(wait_pairs(processes, hub_pairs))
     print(f"hub_tcp_pairs={len(hub_pairs)} mesh_start_to_observation_s={time.monotonic()-start:.3f}",
           flush=True)
     established = set(hub_pairs)
@@ -335,7 +341,7 @@ def run(binaries, root, processes, *, nodes_per_cluster=2, worker_threads=None):
             endpoints[worker] = ready(root, worker, processes[worker])
         print(f"started_nodes={len(processes)}", flush=True)
     if len(worker_rows) > 1:
-        wait_pairs(processes, established)
+        asyncio.run(wait_pairs(processes, established))
     # Each extra full-mesh write/read round has its own deadline. The final
     # attachment wave and worker handover retain their ten-second deadlines.
     asyncio.run(asyncio.wait_for(measure(binaries, root, processes, hubs, worker_rows,
