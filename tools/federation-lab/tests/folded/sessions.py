@@ -100,6 +100,7 @@ class HealthcheckCapture:
         responses = root / "session-responses"
         responses.mkdir()
         self.files = {}
+        self.container_ids = {}
         overrides = {}
         inspect_script = self.control / "inspect.sh"
         inspect_script.write_text("# SPDX-License-Identifier: AGPL-3.0-only\n" + INSPECT)
@@ -140,6 +141,7 @@ exit 0
         self.override.write_text(json.dumps({"services": overrides}))
 
     def collect(self, project, deadline):
+        self.container_ids.clear()
         if deadline is None:
             deadline = time.monotonic() + 60
         request = self.control / "request"
@@ -180,6 +182,7 @@ exit 0
                     del pending[service]
                 if pending:
                     time.sleep(min(0.1, time_left(deadline)))
+            self.container_ids = containers
         finally:
             request.unlink()
 

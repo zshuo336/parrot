@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack
+from ipaddress import IPv4Interface
 import json
 import os
 from pathlib import Path
@@ -40,21 +41,44 @@ def check_bridge_capacity(clusters, containers_per_cluster):
         )
 
 
-def service_addresses(containers, services, project):
-    addresses = {}
+def service_addresses(services, project, captured_ids):
+    # Container names survive replacement. Bind the business probes to the
+    # same container IDs that produced the verified physical graph.
+    listing = subprocess.check_output([
+        "docker", "ps", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}",
+        "--format", '{{.ID}} {{.Label "com.docker.compose.service"}} {{.Networks}}',
+    ], text=True)
+    segments = {}
     memberships = Counter()
-    for container in containers:
-        service = container["Config"]["Labels"]["com.docker.compose.service"]
+    for row in listing.splitlines():
+        cid, service, attached = row.split()
+        if service in segments or service not in services or captured_ids.get(service) != cid:
+            raise RuntimeError(f"unexpected container for {service}: {cid}")
         declared = list(services[service].get("networks", ["default"]))
-        actual = container["NetworkSettings"]["Networks"]
-        if set(actual) != {f"{project}_{name}" for name in declared}:
-            raise RuntimeError(f"unexpected network attachments for {service}: {list(actual)}")
-        # Connect directly on the worker segment even for a dual-homed hub.
+        if set(attached.split(",")) != {f"{project}_{name}" for name in declared}:
+            raise RuntimeError(f"unexpected network attachments for {service}: {attached}")
         segment, = (name for name in declared if name != "hubs")
-        addresses[service] = actual[f"{project}_{segment}"]["IPAddress"]
+        segments[service] = f"{project}_{segment}"
         memberships.update(declared)
-    if set(addresses) != set(services):
+    if segments.keys() != services.keys():
         raise RuntimeError("running services differ from the generated deployment")
+
+    # A single bridge inspection supplies all endpoint IPs on that segment.
+    # Read each worker-facing bridge once, including those shared with hubs.
+    bridges = subprocess.check_output([
+        "docker", "network", "inspect", "--format", "{{.Name}} {{json .Containers}}",
+        *sorted(set(segments.values())),
+    ], text=True)
+    endpoints = {}
+    for row in bridges.splitlines():
+        name, records = row.split(" ", 1)
+        endpoints[name] = json.loads(records)
+    addresses = {}
+    for service, name in segments.items():
+        endpoint = (endpoints.get(name) or {}).get(captured_ids[service])
+        if not endpoint or not endpoint.get("IPv4Address"):
+            raise RuntimeError(f"missing bridge IPv4 endpoint for {service} on {name}")
+        addresses[service] = str(IPv4Interface(endpoint["IPv4Address"]).ip)
     print("bridge_memberships=" + json.dumps(memberships, sort_keys=True), flush=True)
     return addresses
 
@@ -161,12 +185,7 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold, startup_batch
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.25)
-        ids = subprocess.check_output([*compose, "ps", "-q"], text=True, env=env).split()
-        expected = clusters * containers_per_cluster
-        if len(ids) != expected:
-            raise RuntimeError(f"expected {expected} containers, got {len(ids)}")
-        containers = json.loads(subprocess.check_output(["docker", "inspect", *ids]))
-        addresses = service_addresses(containers, services, project)
+        addresses = service_addresses(services, project, capture.container_ids)
         asyncio.run(check_data(root, addresses, hubs, groups, fold))
     except Exception as error:
         print(f"folded deployment failed: {type(error).__name__}: {error}", file=sys.stderr, flush=True)

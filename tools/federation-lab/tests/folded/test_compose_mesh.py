@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack, redirect_stdout
 from io import StringIO
 from ipaddress import ip_address
 import os
+import json
 from pathlib import Path
 import socket
 import struct
@@ -16,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from compose_mesh import check_bridge_capacity, check_data
+from compose_mesh import check_bridge_capacity, check_data, service_addresses
 from full_cluster import connected_pairs, create_ca, profile
 from hub_mesh import KvConnection, verify_writes, wait_pairs
 from sessions import HealthcheckCapture, verify
@@ -303,6 +304,45 @@ class BridgeCapacityTests(unittest.TestCase):
                 check_bridge_capacity(6, 50)
 
 
+class BridgeAddressTests(unittest.TestCase):
+    def test_probes_use_recorded_containers_on_the_worker_bridge(self):
+        services = {"hub": {"networks": ["hubs", "segment-0"]}, "worker": {}}
+        identities = {"hub": "a" * 64, "worker": "b" * 64}
+        listing = [f"{identities['hub']} hub lab_hubs,lab_segment-0",
+                   f"{identities['worker']} worker lab_default"]
+        networks = {"lab_segment-0": {identities["hub"]: {"IPv4Address": "172.21.0.2/16"}},
+                    "lab_default": {identities["worker"]: {"IPv4Address": "172.22.0.3/16"}}}
+
+        for fault in ("none", "replaced", "extra network", "missing service", "duplicate service",
+                      "bridge replaced endpoint", "empty IP"):
+            with self.subTest(fault=fault):
+                rows = listing.copy()
+                endpoint = dict(networks["lab_default"])
+                if fault == "replaced":
+                    rows[1] = rows[1].replace(identities["worker"], "c" * 64)
+                if fault == "extra network":
+                    rows[0] += ",other"
+                if fault == "missing service":
+                    rows.pop()
+                if fault == "duplicate service":
+                    rows.append(rows[1])
+                if fault == "bridge replaced endpoint":
+                    endpoint["c" * 64] = endpoint.pop(identities["worker"])
+                if fault == "empty IP":
+                    endpoint[identities["worker"]] = {"IPv4Address": ""}
+                bridges = [f"lab_default {json.dumps(endpoint)}",
+                           f"lab_segment-0 {json.dumps(networks['lab_segment-0'])}"]
+                with patch("compose_mesh.subprocess.check_output",
+                           side_effect=["\n".join(rows), "\n".join(bridges)]) as docker:
+                    if fault == "none":
+                        actual = service_addresses(services, "lab", identities)
+                        self.assertEqual(actual, {"hub": "172.21.0.2", "worker": "172.22.0.3"})
+                        self.assertEqual(docker.call_args.args[0][-2:], ["lab_default", "lab_segment-0"])
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            service_addresses(services, "lab", identities)
+
+
 class SessionGraphTests(unittest.TestCase):
     def test_health_capture_requires_current_complete_records_from_each_running_container(self):
         cids = {"fold-c0-n0": "a" * 64, "fold-c1-n0": "b" * 64}
@@ -351,6 +391,7 @@ class SessionGraphTests(unittest.TestCase):
 
                         if fault == "none":
                             check()
+                            self.assertEqual(capture.container_ids, cids)
                         elif fault in ("stale", "partial", "replaced"):
                             with self.assertRaises(TimeoutError):
                                 check()
