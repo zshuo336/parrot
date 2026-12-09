@@ -1192,6 +1192,10 @@ impl ParrotConfig {
             "remote.directory.storage_dir",
             "现有私有目录；显式开启持久Directory宿主",
         );
+        m.insert(
+            "remote.directory.compressed_snapshots",
+            "写入分块压缩的 v3 节点快照，默认 false",
+        );
         m.insert("remote.directory.group", "固定Raft组身份，1–1011字节");
         m.insert(
             "remote.directory.automatic_snapshots",

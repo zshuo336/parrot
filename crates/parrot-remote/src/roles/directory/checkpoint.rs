@@ -1,10 +1,10 @@
 use super::history::{Domain, Floors, Retirement};
-use super::nodes::{CompactNodes, PackedEntry};
+use super::nodes::{CompactNodes, Nodes, PackedEntry};
+mod blocks;
 use super::DirectoryState;
-use super::{
-    ownership, request, DirCmd, DirEntry, DirectoryApplyError, DirectoryRequestStatus, DirectorySm,
-};
+use super::{ownership, request, DirCmd, DirEntry, DirectoryApplyError, DirectoryRequestStatus};
 use crate::raft::{LogEntry, RaftSnapshot};
+pub(super) use blocks::encode_compressed;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -17,7 +17,7 @@ type RequestResult = ([u8; 32], DirectoryRequestStatus);
 pub(super) type Requests = HashMap<RequestKey, RequestResult>;
 pub(super) struct Recovered {
     pub floors: Floors,
-    pub sm: DirectorySm,
+    pub sm: DirectoryState<CompactNodes>,
     pub requests: Requests,
     pub ownership: ownership::State,
 }
@@ -104,10 +104,13 @@ impl Serialize for PackedEntry<'_> {
         (Endpoints(self.endpoints), self.version, 3600u32).serialize(serializer)
     }
 }
-struct NodeEntries<'a, N>(&'a N, bool);
+struct NodeEntries<'a, N>(Option<&'a N>, bool);
 impl<N: CheckpointNodes> Serialize for NodeEntries<'_, N> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize_entries(self.1, serializer)
+        match self.0 {
+            Some(nodes) => nodes.serialize_entries(self.1, serializer),
+            None => serializer.collect_seq(std::iter::empty::<()>()),
+        }
     }
 }
 pub(super) fn encode<N: CheckpointNodes>(
@@ -118,6 +121,18 @@ pub(super) fn encode<N: CheckpointNodes>(
     ownership: &ownership::State,
     floors: &Floors,
 ) -> Result<Vec<u8>, DirectoryApplyError> {
+    encode_image(index, term, sm, requests, ownership, floors, true)
+}
+
+fn encode_image<N: CheckpointNodes>(
+    index: u64,
+    term: u64,
+    sm: &DirectoryState<N>,
+    requests: &Requests,
+    ownership: &ownership::State,
+    floors: &Floors,
+    include_nodes: bool,
+) -> Result<Vec<u8>, DirectoryApplyError> {
     let bounds = floors.capture();
     let ownership = ownership.capture();
     let write_image = |ordered, mut writer: &mut dyn Write| {
@@ -126,7 +141,7 @@ pub(super) fn encode<N: CheckpointNodes>(
             index,
             term,
             revision: sm.version,
-            nodes: NodeEntries(&sm.nodes, ordered),
+            nodes: NodeEntries(include_nodes.then_some(&sm.nodes), ordered),
             borders: Entries {
                 map: &sm.borders,
                 ordered,
@@ -162,6 +177,22 @@ fn ordered<K: Ord, V>(entries: &[(K, V)]) -> bool {
     entries.windows(2).all(|pair| pair[0].0 < pair[1].0)
 }
 pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryApplyError> {
+    if snapshot.data.len() > MAX_BYTES {
+        return Err(DirectoryApplyError::Capacity);
+    }
+    if snapshot.data.first() == Some(&3) {
+        blocks::decode_compressed(snapshot)
+    } else {
+        decode_image(snapshot.index, snapshot.term, &snapshot.data, true)
+    }
+}
+
+fn decode_image(
+    index: u64,
+    term: u64,
+    data: &[u8],
+    allow_nodes: bool,
+) -> Result<Recovered, DirectoryApplyError> {
     let limits = parrot_api::message::RemoteDecodeLimits {
         max_payload_bytes: MAX_BYTES,
         max_values: 2 * MAX_BYTES,
@@ -169,11 +200,11 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
     };
     use parrot_api::message::serde_remote_deserialize_with_limits as decode;
     let mut floors = Floors::default();
-    let image: Image = match snapshot.data.first() {
-        Some(1) => decode(&snapshot.data, limits).map_err(DirectoryApplyError::Invalid)?,
+    let image: Image = match data.first() {
+        Some(1) => decode(data, limits).map_err(DirectoryApplyError::Invalid)?,
         Some(2) => {
             let (image, bounds): (Image, Vec<Retirement>) =
-                decode(&snapshot.data, limits).map_err(DirectoryApplyError::Invalid)?;
+                decode(data, limits).map_err(DirectoryApplyError::Invalid)?;
             if bounds.is_empty()
                 || !bounds
                     .windows(2)
@@ -189,11 +220,12 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
         }
         _ => return Err(invalid()),
     };
-    if image.index != snapshot.index
-        || image.term != snapshot.term
+    if image.index != index
+        || image.term != term
         || image.index == 0
         || image.term == 0
         || image.revision > image.index
+        || (!allow_nodes && !image.nodes.is_empty())
         || !ordered(&image.nodes)
         || !ordered(&image.borders)
         || !ordered(&image.keys)
@@ -201,15 +233,9 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
     {
         return Err(invalid());
     }
-    for (node, entry) in &image.nodes {
-        DirCmd::Upsert {
-            node: node.clone(),
-            endpoints: entry.endpoints.clone(),
-        }
-        .encode()?;
-        if entry.version == 0 || entry.version > image.revision || entry.ttl_s != 3600 {
-            return Err(invalid());
-        }
+    let mut nodes = CompactNodes::default();
+    for (node, entry) in image.nodes {
+        restore_node(&mut nodes, node, entry, image.revision)?;
     }
     for (prefix, node) in &image.borders {
         DirCmd::BorderDeclare {
@@ -255,8 +281,8 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
     ownership.check_positions(&mut positions)?;
     Ok(Recovered {
         floors,
-        sm: DirectorySm {
-            nodes: image.nodes.into_iter().collect(),
+        sm: DirectoryState {
+            nodes,
             borders: image.borders.into_iter().collect(),
             key_index: image.keys.into_iter().collect(),
             version: image.revision,
@@ -265,6 +291,26 @@ pub(super) fn decode(snapshot: &RaftSnapshot) -> Result<Recovered, DirectoryAppl
         ownership,
     })
 }
+fn restore_node(
+    nodes: &mut CompactNodes,
+    node: String,
+    entry: DirEntry,
+    revision: u64,
+) -> Result<(), DirectoryApplyError> {
+    if entry.version == 0 || entry.version > revision || entry.ttl_s != 3600 {
+        return Err(invalid());
+    }
+    let cmd = DirCmd::Upsert {
+        node,
+        endpoints: entry.endpoints,
+    };
+    cmd.validate_encoded_size()?;
+    if let DirCmd::Upsert { node, endpoints } = cmd {
+        nodes.upsert(node, endpoints, entry.version);
+    }
+    Ok(())
+}
+
 pub(super) fn validate_replay(
     snapshot: Option<&RaftSnapshot>,
     entries: &[LogEntry],
@@ -321,6 +367,7 @@ impl Write for Counter {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DirectorySm;
     use super::*;
     use crate::raft::StateMachine;
 

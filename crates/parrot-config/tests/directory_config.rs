@@ -27,6 +27,7 @@ fn directory_defaults_are_explicit_and_separate_from_discovery() {
     let d = c.remote.directory.unwrap();
     assert!(d.peers.is_empty());
     assert!(d.automatic_snapshots);
+    assert!(!d.compressed_snapshots);
     assert_eq!(
         (d.election_ms, d.heartbeat_ms, d.rpc_timeout_ms),
         (2000, 150, 5000)
@@ -38,6 +39,12 @@ fn every_directory_field_merges_by_precedence_without_erasing_explicit_empty_pee
     let mut lower = config();
     lower.remote.directory.as_mut().unwrap().peers = Some(vec!["mem://b".into()]);
     lower.remote.directory.as_mut().unwrap().heartbeat_ms = Some(80);
+    lower
+        .remote
+        .directory
+        .as_mut()
+        .unwrap()
+        .compressed_snapshots = Some(true);
     lower.remote.directory.as_mut().unwrap().automatic_snapshots = Some(false);
     let mut higher = ParrotConfig::builder();
     higher.remote.directory = Some(DirectorySection {
@@ -58,6 +65,7 @@ fn every_directory_field_merges_by_precedence_without_erasing_explicit_empty_pee
     assert_eq!(d.election_ms, 1500);
     assert_eq!(d.heartbeat_ms, 80);
     assert!(!d.automatic_snapshots);
+    assert!(d.compressed_snapshots);
 }
 #[test]
 fn membership_security_storage_and_timing_errors_are_not_defaulted_away() {

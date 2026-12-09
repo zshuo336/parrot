@@ -226,6 +226,11 @@ probe_interval_ms = 500
 # heartbeat_ms = 150
 # rpc_timeout_ms = 5000
 # automatic_snapshots = true
+# Upgrade all voters and learners before enabling v3 writes. Older binaries
+# cannot reopen or install a v3 checkpoint. Keep a pre-upgrade backup for rollback.
+# The snapshot limit is 16 MiB on disk, with at most 64 MiB of expanded node
+# records and 1,048,576 nodes. Capacity depends on the actual encoded records.
+# compressed_snapshots = false
 
 # Application runner tracing. The same fields work under manifest.config_overlay.tracing.
 # Priority: manifest overlay > explicit code/CLI > this file > defaults.

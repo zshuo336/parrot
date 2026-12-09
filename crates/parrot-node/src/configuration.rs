@@ -179,6 +179,7 @@ impl NodeSettings {
             "PARROT_DIRECTORY_PEERS",
             "PARROT_DIRECTORY_INITIAL_VOTERS",
             "PARROT_DIRECTORY_AUTOMATIC_SNAPSHOTS",
+            "PARROT_DIRECTORY_COMPRESSED_SNAPSHOTS",
             "PARROT_DIRECTORY_ELECTION_MS",
             "PARROT_DIRECTORY_HEARTBEAT_MS",
             "PARROT_DIRECTORY_RPC_TIMEOUT_MS",
@@ -192,6 +193,13 @@ impl NodeSettings {
                     "PARROT_DIRECTORY_INITIAL_VOTERS" => {
                         section.initial_voters =
                             Some(value.split(',').map(|id| id.trim().to_owned()).collect());
+                    }
+                    "PARROT_DIRECTORY_COMPRESSED_SNAPSHOTS" => {
+                        section.compressed_snapshots = Some(
+                            value
+                                .parse()
+                                .map_err(|_| invalid(key, "expected true or false"))?,
+                        );
                     }
                     "PARROT_DIRECTORY_AUTOMATIC_SNAPSHOTS" => {
                         section.automatic_snapshots = Some(

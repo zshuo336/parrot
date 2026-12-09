@@ -1,3 +1,5 @@
+use super::network::DirectoryReplicaOptions;
+use super::nodes::Nodes;
 use super::{
     checkpoint::{self, Requests},
     history::{Domain, Floors, Retirement},
@@ -5,8 +7,7 @@ use super::{
     DirectoryRequestStatus,
 };
 use super::{
-    nodes::Nodes, CompactNodes, DirCmd, DirEntry, DirQuery, DirectoryApplyError, DirectorySm,
-    DirectoryState,
+    CompactNodes, DirCmd, DirEntry, DirQuery, DirectoryApplyError, DirectorySm, DirectoryState,
 };
 use crate::raft::{
     Clock, DurableRaft, LogIndex, LogReserve, NodeId, RaftRpc, RaftStorageError, Role, Term,
@@ -116,6 +117,7 @@ pub struct DurableDirectory {
     state_view: OnceLock<DirectorySm>,
     applied: LogIndex,
     automatic_snapshots: bool,
+    compressed_snapshots: bool,
     last_snapshot_attempt: LogIndex,
     applied_command_bytes: usize,
     failure: Option<String>,
@@ -184,9 +186,12 @@ impl DurableDirectory {
             cluster,
             id,
             peers,
-            None,
             clock,
-            automatic_snapshots,
+            DirectoryReplicaOptions {
+                initial_voters: None,
+                automatic_snapshots,
+                compressed_snapshots: false,
+            },
         )
     }
     /// Open a Directory replica with an immutable replication roster and
@@ -199,16 +204,26 @@ impl DurableDirectory {
         roster: Vec<NodeId>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DurableDirectoryError> {
-        Self::open_configured(directory, cluster, id, roster, Some(voters), clock, true)
+        Self::open_configured(
+            directory,
+            cluster,
+            id,
+            roster,
+            clock,
+            DirectoryReplicaOptions {
+                initial_voters: Some(voters),
+                automatic_snapshots: true,
+                compressed_snapshots: false,
+            },
+        )
     }
     pub(super) fn open_configured(
         directory: impl AsRef<Path>,
         cluster: impl Into<String>,
         id: impl Into<String>,
         peers: Vec<NodeId>,
-        voters: Option<Vec<NodeId>>,
         clock: Arc<dyn Clock>,
-        automatic_snapshots: bool,
+        options: DirectoryReplicaOptions,
     ) -> Result<Self, DurableDirectoryError> {
         let cluster = cluster.into();
         if cluster.is_empty() || cluster.chars().any(char::is_control) {
@@ -226,7 +241,7 @@ impl DurableDirectory {
             format!("directory-v1:{cluster}"),
             id,
             peers,
-            voters,
+            options.initial_voters,
             clock,
             Self::APPLICATION,
         )?;
@@ -235,7 +250,8 @@ impl DurableDirectory {
             sm: DirectoryState::default(),
             state_view: OnceLock::new(),
             applied: 0,
-            automatic_snapshots,
+            automatic_snapshots: options.automatic_snapshots,
+            compressed_snapshots: options.compressed_snapshots,
             last_snapshot_attempt: 0,
             applied_command_bytes: 0,
             failure: None,
@@ -354,6 +370,12 @@ impl DurableDirectory {
             decision,
         })
     }
+    /// Enable block-compressed node snapshots after upgrading every voter and learner.
+    /// All current replicas can read either format. Set this on every open to
+    /// select the format for future automatic and explicit publications.
+    pub fn set_compressed_snapshots(&mut self, enabled: bool) {
+        self.compressed_snapshots = enabled;
+    }
     /// Explicit maintenance: replace the applied log prefix with one durable
     /// checkpoint containing business state and all persistent request results.
     /// Request history remains bounded by the group's 16 MiB state budget.
@@ -365,7 +387,12 @@ impl DurableDirectory {
         let slot = (self.applied - self.raft.snapshot_index() - 1) as usize;
         let term = self.raft.log()[slot].term;
         self.ownership.prune(&self.floors);
-        let bytes = checkpoint::encode(
+        let encode = if self.compressed_snapshots {
+            checkpoint::encode_compressed
+        } else {
+            checkpoint::encode
+        };
+        let bytes = encode(
             self.applied,
             term,
             &self.sm,
@@ -898,23 +925,8 @@ impl DurableDirectory {
                 }
             };
             let (index, term) = (snapshot.index, snapshot.term);
-            let DirectorySm {
-                nodes,
-                borders,
-                key_index,
-                version,
-            } = restored.sm;
-            let mut compact = CompactNodes::default();
-            for (node, entry) in nodes {
-                compact.upsert(node, entry.endpoints, entry.version);
-            }
             self.state_view.take();
-            self.sm = DirectoryState {
-                nodes: compact,
-                borders,
-                key_index,
-                version,
-            };
+            self.sm = restored.sm;
             self.requests = restored.requests;
             self.floors = restored.floors;
             self.ownership = restored.ownership;
@@ -1032,7 +1044,14 @@ impl DurableDirectory {
     fn maybe_compact(&mut self, retired: bool) -> Result<(), DurableDirectoryError> {
         let image_bytes = self.raft.snapshot().map_or(0, |s| s.data.len());
         let byte_threshold = (checkpoint::MAX_BYTES - image_bytes) / 4;
-        if self.applied - self.last_snapshot_attempt >= 1024
+        // Large indexes amortize sorting and writing a complete image. Leave
+        // at least half the 65,536-entry journal for pending replication.
+        let entry_threshold = if self.compressed_snapshots {
+            (self.sm.nodes.node_count() / 8).clamp(1024, 32_768) as u64
+        } else {
+            1024
+        };
+        if self.applied - self.last_snapshot_attempt >= entry_threshold
             || self.applied_command_bytes >= byte_threshold
             || (retired && !self.raft.has_room(ROOM_FOR_NEXT_WRITE))
         {

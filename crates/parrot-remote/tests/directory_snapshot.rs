@@ -8,6 +8,8 @@ use parrot_remote::{
 };
 use std::sync::Arc;
 
+#[path = "directory_snapshot/compressed.rs"]
+mod compressed;
 #[path = "directory_snapshot/history.rs"]
 mod history;
 #[path = "directory_snapshot/maintenance_capacity.rs"]

@@ -34,12 +34,16 @@ impl DirCmd {
     }
     /// Encoding and decoding obey the same limits; reject before appending logs.
     pub fn encode(&self) -> Result<Vec<u8>, DirectoryApplyError> {
+        self.validate_encoded_size()?;
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .map_err(|e| DirectoryApplyError::Invalid(e.to_string()))
+    }
+    pub(super) fn validate_encoded_size(&self) -> Result<(), DirectoryApplyError> {
         self.validate()?;
         let mut counter = Counter(0);
         bincode::serde::encode_into_std_write(self, &mut counter, bincode::config::standard())
             .map_err(|_| DirectoryApplyError::Capacity)?;
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .map_err(|e| DirectoryApplyError::Invalid(e.to_string()))
+        Ok(())
     }
     fn validate(&self) -> Result<(), DirectoryApplyError> {
         let text = |s: &str, max: usize| {

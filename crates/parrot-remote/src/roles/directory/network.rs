@@ -46,6 +46,13 @@ pub struct DirectoryStorageOptions {
     pub initial_voters: Option<Vec<String>>,
 }
 
+/// Snapshot publication and membership settings applied before replaying the disk.
+pub struct DirectoryReplicaOptions {
+    pub initial_voters: Option<Vec<String>>,
+    pub automatic_snapshots: bool,
+    pub compressed_snapshots: bool,
+}
+
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum NetworkDirectoryError {
     #[error("invalid Directory request/configuration: {0}")]
@@ -767,6 +774,31 @@ impl NetworkDirectory {
         timing: DirectoryTiming,
         options: DirectoryStorageOptions,
     ) -> Result<Self> {
+        Self::prepare_with_snapshot_format(
+            directory,
+            group,
+            config,
+            peers,
+            fallback,
+            timing,
+            DirectoryReplicaOptions {
+                initial_voters: options.initial_voters,
+                automatic_snapshots: options.automatic_snapshots,
+                compressed_snapshots: false,
+            },
+        )
+        .await
+    }
+    /// Select v3 writing only after all participants support compressed node blocks.
+    pub async fn prepare_with_snapshot_format(
+        directory: impl Into<PathBuf>,
+        group: impl Into<String>,
+        config: RemoteConfig,
+        peers: Vec<NodeAddr>,
+        fallback: Arc<dyn LocalLookup>,
+        timing: DirectoryTiming,
+        options: DirectoryReplicaOptions,
+    ) -> Result<Self> {
         timing.validate().map_err(invalid)?;
         tokio::runtime::Handle::try_current().map_err(invalid)?;
         let directory = directory.into();
@@ -844,12 +876,11 @@ impl NetworkDirectory {
                         &group,
                         id,
                         roster,
-                        options.initial_voters,
                         Arc::new(RealClock {
                             election_ms: timing.election_ms,
                             heartbeat_ms: timing.heartbeat_ms,
                         }),
-                        options.automatic_snapshots,
+                        options,
                     )
                     .map_err(operation)?;
                     let replication_group = owner.replication_group(&group);

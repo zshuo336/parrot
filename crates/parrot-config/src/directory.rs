@@ -33,6 +33,7 @@ impl DirectoryTiming {
 #[serde(default, deny_unknown_fields)]
 pub struct DirectorySection {
     pub automatic_snapshots: Option<bool>,
+    pub compressed_snapshots: Option<bool>,
     pub storage_dir: Option<String>,
     pub group: Option<String>,
     pub peers: Option<Vec<String>>,
@@ -44,6 +45,7 @@ pub struct DirectorySection {
 #[derive(Debug, Clone)]
 pub struct DirectoryResolved {
     pub automatic_snapshots: bool,
+    pub compressed_snapshots: bool,
     pub storage_dir: String,
     pub group: String,
     pub peers: Vec<String>,
@@ -54,6 +56,7 @@ pub struct DirectoryResolved {
 }
 impl DirectorySection {
     pub(crate) fn with_fallback(mut self, fallback: Self) -> Self {
+        self.compressed_snapshots = self.compressed_snapshots.or(fallback.compressed_snapshots);
         self.automatic_snapshots = self.automatic_snapshots.or(fallback.automatic_snapshots);
         self.storage_dir = self.storage_dir.or(fallback.storage_dir);
         self.group = self.group.or(fallback.group);
@@ -129,6 +132,7 @@ impl DirectorySection {
         let defaults = DirectoryTiming::default();
         let result = DirectoryResolved {
             automatic_snapshots: self.automatic_snapshots.unwrap_or(true),
+            compressed_snapshots: self.compressed_snapshots.unwrap_or(false),
             storage_dir,
             group,
             peers,
