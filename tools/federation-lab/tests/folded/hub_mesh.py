@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack
 from itertools import combinations
 import json
 from pathlib import Path
+import secrets
 import ssl
 import sys
 import time
@@ -96,15 +97,21 @@ def wait_pairs(processes, required):
 
 async def verify_writes(hubs, workers, entries, direct):
     expected_count = len(hubs) * (len(workers) - 1)
+    # A previous pass may already have written every key on these live nodes.
+    generation = secrets.token_hex(16)
+
+    def value(hub, node):
+        return f"{hub}/{node}/{generation}"
+
     async def write_row(i):
         hub = hubs[i]
         for j, node in enumerate(workers):
-            if i != j and not await entries[hub].kv(node, hub, f"{hub}/{node}", write=True):
+            if i != j and not await entries[hub].kv(node, hub, value(hub, node), write=True):
                 raise RuntimeError(f"lost route {hub} -> {node}")
     async def read_column(j):
         node = workers[j]
         for i, hub in enumerate(hubs):
-            if i != j and not await direct[node].kv(node, hub, f"{hub}/{node}"):
+            if i != j and not await direct[node].kv(node, hub, value(hub, node)):
                 raise RuntimeError(f"failed destination readback for {hub} -> {node}")
     await asyncio.gather(*(write_row(i) for i in range(len(hubs))))
     await asyncio.gather(*(read_column(j) for j in range(len(workers))))

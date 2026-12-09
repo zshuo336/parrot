@@ -14,7 +14,33 @@ from unittest.mock import patch
 
 from compose_mesh import check_bridge_capacity
 from full_cluster import connected_pairs
+from hub_mesh import verify_writes
 from sessions import verify
+
+
+class ReadbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_old_value_cannot_confirm_an_acknowledged_but_dropped_rewrite(self):
+        stored = {}
+        drop = False
+
+        class Connection:
+            async def kv(self, node, key, expected, *, write=False):
+                if write:
+                    if not drop:
+                        stored[node, key] = expected
+                    return True
+                return stored.get((node, key)) == expected
+
+        hubs = ["hub-a", "hub-b"]
+        workers = ["worker-a", "worker-b"]
+        entries = {hub: Connection() for hub in hubs}
+        direct = {worker: Connection() for worker in workers}
+        with redirect_stdout(StringIO()):
+            await verify_writes(hubs, workers, entries, direct)
+            self.assertEqual(set(stored), {("worker-a", "hub-b"), ("worker-b", "hub-a")})
+            drop = True
+            with self.assertRaisesRegex(RuntimeError, "failed destination readback"):
+                await verify_writes(hubs, workers, entries, direct)
 
 
 class BridgeCapacityTests(unittest.TestCase):
