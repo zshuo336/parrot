@@ -94,6 +94,22 @@ fn mixed_membership() -> parrot_remote::swim::Membership {
 }
 
 #[test]
+fn unchanged_full_membership_sync_does_not_allocate_per_record() {
+    let mut membership = mixed_membership();
+    let full = MembershipGossip {
+        events: Vec::new(),
+        seen_from: "peer".into(),
+        digest: membership.digest(),
+        full_sync: Some(membership.members.values().cloned().collect()),
+    };
+    let (reply, largest) =
+        largest_allocation(|| parrot_remote::swim::handle_gossip(&mut membership, &full));
+    assert!(!reply);
+    assert_eq!(largest, 0, "unchanged full sync allocated");
+    assert_eq!(membership.digest(), full.digest);
+}
+
+#[test]
 fn unchanged_membership_projection_reuses_all_validated_routes() {
     use parrot_remote::swim::sync_to_node_table;
     let nodes = parrot_remote::NodeTable::new();

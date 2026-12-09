@@ -1865,7 +1865,7 @@ impl RemoteActorSystem {
             return;
         }
         self.nodes.project_members(
-            members.members.values().filter(|member| {
+            members.route_members().filter(|member| {
                 member.node_id != self.config.node_id && member.addr.scheme == self.config.scheme
             }),
             |route| {
@@ -3074,28 +3074,16 @@ impl crate::ingress::SysEventHook for AdminHook {
                     });
                     return;
                 };
-                let need_full = {
-                    let mut m = self.membership.lock().await;
-                    let need_full =
-                        crate::swim::handle_wire_gossip(&mut m, &g, back.membership_record_digest);
-                    let refuted = m.refute(&self.self_node).is_some();
-                    need_full || refuted
+                let reply = {
+                    let mut membership = self.membership.lock().await;
+                    crate::swim::gossip_reply(
+                        &mut membership,
+                        &g,
+                        &self.self_node,
+                        back.membership_record_digest,
+                    )
                 };
-                if need_full {
-                    // pull 半程：回定向 full_sync（对端 digest 落后——补齐）
-                    let (members, digest) = {
-                        let m = self.membership.lock().await;
-                        (
-                            m.members.values().cloned().collect(),
-                            m.wire_digest(back.membership_record_digest),
-                        )
-                    };
-                    let full = crate::swim::MembershipGossip {
-                        events: Vec::new(),
-                        seen_from: self.self_node.clone(),
-                        digest,
-                        full_sync: Some(members),
-                    };
+                if let Some(full) = reply {
                     let payload = crate::swim::encode_gossip(&full);
                     let _ = back.send_frame_sync(Frame {
                         header: crate::frame::FrameHeader {

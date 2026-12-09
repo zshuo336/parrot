@@ -180,11 +180,7 @@ impl Membership {
     }
 
     fn merge_owner(&mut self, incoming: &Member) -> bool {
-        let mut owner = self
-            .owner
-            .as_ref()
-            .expect("owner checked by caller")
-            .clone();
+        let owner = self.owner.as_ref().expect("owner checked by caller");
         let current = self.members.get(&owner.node_id);
         let incarnation =
             current.map_or(owner.incarnation, |m| m.incarnation.max(owner.incarnation));
@@ -197,7 +193,7 @@ impl Membership {
         let conflict = incoming.status != MemberStatus::Alive
             || incoming.addr != owner.addr
             || incoming.metadata != owner.metadata;
-        owner.incarnation = if conflict {
+        let next_incarnation = if conflict {
             let Some(next) = incoming.incarnation.checked_add(1) else {
                 tracing::warn!(node = %owner.node_id, "membership incarnation exhausted; refusing conflicting local view");
                 return false;
@@ -206,6 +202,11 @@ impl Membership {
         } else {
             incoming.incarnation
         };
+        if owner.incarnation == next_incarnation && current == Some(owner) {
+            return false;
+        }
+        let mut owner = owner.clone();
+        owner.incarnation = next_incarnation;
         let changed = current != Some(&owner);
         if changed {
             self.members.insert(owner.node_id.clone(), owner.clone());
@@ -251,30 +252,7 @@ impl Membership {
     /// 返回 true = 状态有变（需继续 gossip）。
     pub fn merge_event(&mut self, ev: &MemberEvent) -> bool {
         match ev {
-            MemberEvent::Upsert(m)
-                if self
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.node_id == m.node_id) =>
-            {
-                self.merge_owner(m)
-            }
-            MemberEvent::Upsert(m) => match self.members.get(&m.node_id) {
-                Some(cur) => {
-                    let cur_key = (cur.incarnation, status_rank(cur.status));
-                    let new_key = (m.incarnation, status_rank(m.status));
-                    if new_key > cur_key {
-                        self.members.insert(m.node_id.clone(), self.local_member(m));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => {
-                    self.members.insert(m.node_id.clone(), self.local_member(m));
-                    true
-                }
-            },
+            MemberEvent::Upsert(member) => self.merge_member(member),
             MemberEvent::Remove(id)
                 if self
                     .owner
@@ -285,6 +263,27 @@ impl Membership {
             }
             MemberEvent::Remove(id) => self.members.remove(id).is_some(),
         }
+    }
+
+    fn merge_member(&mut self, member: &Member) -> bool {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.node_id == member.node_id)
+        {
+            return self.merge_owner(member);
+        }
+        let version = (member.incarnation, status_rank(member.status));
+        if self
+            .members
+            .get(&member.node_id)
+            .is_some_and(|current| (current.incarnation, status_rank(current.status)) >= version)
+        {
+            return false;
+        }
+        self.members
+            .insert(member.node_id.clone(), self.local_member(member));
+        true
     }
 
     /// Suspect 超时 → Dead；Dead TTL 到期 → 移除（时钟驱动）。
@@ -421,6 +420,13 @@ impl Membership {
             d ^= h;
         }
         d
+    }
+
+    /// Direct map edits must obey the same identity binding as gossip upserts.
+    pub(crate) fn route_members(&self) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter_map(|(id, member)| (id == &member.node_id).then_some(member))
     }
 
     /// A suspect member keeps its discovery routes until death or removal.
@@ -626,28 +632,61 @@ pub(crate) fn authenticated_origin(gossip: &MembershipGossip, peer: &str) -> boo
 /// - 带 full_sync → 全量合并（对账修复完成）；
 /// - digest 与本地不符 → 返回 true（调用方回 full_sync = pull 半程）。
 pub fn handle_gossip(membership: &mut Membership, g: &MembershipGossip) -> bool {
-    handle_wire_gossip(membership, g, true)
+    merge_gossip_records(membership, g)
+        || (g.full_sync.is_none() && g.digest != membership.digest())
 }
 
-pub(crate) fn handle_wire_gossip(
+/// Apply a peer's view and build any repair from the same locked state.
+/// A local refutation must reach the peer even in response to a full sync.
+pub(crate) fn gossip_reply(
     membership: &mut Membership,
     g: &MembershipGossip,
+    local: &str,
     record_digest: bool,
-) -> bool {
-    for ev in &g.events {
-        if gossip_event_is_well_formed(ev) {
-            membership.merge_event(ev);
+) -> Option<MembershipGossip> {
+    let corrected = merge_gossip_records(membership, g);
+    let refuted = membership.refute(local).is_some() || corrected;
+    if g.full_sync.is_some() && !refuted {
+        return None;
+    }
+    let digest = membership.wire_digest(record_digest);
+    if !refuted && digest == g.digest {
+        return None;
+    }
+    Some(MembershipGossip {
+        events: Vec::new(),
+        seen_from: local.to_owned(),
+        digest,
+        full_sync: Some(membership.members.values().cloned().collect()),
+    })
+}
+
+/// Return whether a claim about this process advanced its canonical incarnation
+/// beyond the one sent by the peer.
+fn merge_gossip_records(membership: &mut Membership, g: &MembershipGossip) -> bool {
+    let mut corrected = false;
+    let mut upsert = |membership: &mut Membership, member: &Member| {
+        if valid_gossip_member(member) && membership.merge_member(member) {
+            corrected |= membership.owner.as_ref().is_some_and(|owner| {
+                owner.node_id == member.node_id && owner.incarnation > member.incarnation
+            });
+        }
+    };
+    for event in &g.events {
+        match event {
+            MemberEvent::Upsert(member) => upsert(membership, member),
+            MemberEvent::Remove(id) if parrot_config::endpoint::validate_node_id(id).is_ok() => {
+                membership.merge_event(event);
+            }
+            MemberEvent::Remove(_) => {}
         }
     }
     if let Some(full) = &g.full_sync {
         for member in full {
-            if valid_gossip_member(member) {
-                membership.merge_event(&MemberEvent::Upsert(member.clone()));
-            }
+            upsert(membership, member);
         }
-        return false; // 对账已完成
     }
-    g.digest != membership.wire_digest(record_digest)
+    corrected
 }
 
 /// Validate the semantic shape of a remote membership record before it enters
@@ -680,13 +719,6 @@ fn valid_gossip_member(member: &Member) -> bool {
             parrot_config::endpoint::is_valid_hostname(&member.addr.host)
         }
         _ => false,
-    }
-}
-
-fn gossip_event_is_well_formed(event: &MemberEvent) -> bool {
-    match event {
-        MemberEvent::Upsert(member) => valid_gossip_member(member),
-        MemberEvent::Remove(node_id) => parrot_config::endpoint::validate_node_id(node_id).is_ok(),
     }
 }
 
@@ -739,7 +771,7 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
 /// connections keep their separate ownership when discovered routes retire.
 pub async fn sync_to_node_table(membership: &tokio::sync::Mutex<Membership>, table: &NodeTable) {
     let members = membership.lock().await;
-    table.project_members(members.members.values(), |_| true);
+    table.project_members(members.route_members(), |_| true);
 }
 
 #[cfg(test)]
@@ -1239,6 +1271,68 @@ mod tests {
         assert_eq!(a.digest(), b.digest());
         b.mark_suspect("x");
         assert_ne!(a.digest(), b.digest());
+    }
+
+    #[test]
+    fn gossip_reply_uses_negotiated_digest_and_refutes_during_full_sync() {
+        for record_digest in [false, true] {
+            let mut view = Membership::new(0);
+            view.publish_local(member("local", MemberStatus::Alive, 1).addr);
+            let remote = member("remote", MemberStatus::Alive, 2);
+            let update = MemberEvent::Upsert(remote.clone());
+            let mut probe = MembershipGossip {
+                events: vec![update],
+                seen_from: "remote".into(),
+                digest: 0,
+                full_sync: None,
+            };
+            let mut expected = Membership::new(0);
+            expected.publish_local(member("local", MemberStatus::Alive, 1).addr);
+            expected.merge_member(&remote);
+            probe.digest = expected.wire_digest(record_digest);
+            assert!(gossip_reply(&mut view, &probe, "local", record_digest).is_none());
+            probe.digest ^= 1;
+            let repair = gossip_reply(&mut view, &probe, "local", record_digest).unwrap();
+            assert_eq!(repair.seen_from, "local");
+            assert_eq!(repair.digest, expected.wire_digest(record_digest));
+            let records = repair.full_sync.unwrap();
+            assert_eq!(records.len(), 2);
+            assert!(records.contains(&remote));
+            probe.full_sync = Some(records);
+            assert!(gossip_reply(&mut view, &probe, "local", record_digest).is_none());
+            // A local suspicion is corrected even when the incoming full view is stale.
+            probe.full_sync = Some(vec![remote]);
+            assert!(view.mark_suspect("local"));
+            let repair = gossip_reply(&mut view, &probe, "local", record_digest).unwrap();
+            assert_eq!(repair.digest, view.wire_digest(record_digest));
+            assert_eq!(view.members["local"].status, MemberStatus::Alive);
+            assert_eq!(view.members["local"].incarnation, 2);
+            assert!(repair.full_sync.unwrap().contains(&view.members["local"]));
+        }
+    }
+
+    #[test]
+    fn full_sync_correcting_local_owner_replies_once() {
+        for record_digest in [false, true] {
+            let mut membership = Membership::new(0);
+            membership.publish_local(member("local", MemberStatus::Alive, 1).addr);
+            let stale = MembershipGossip {
+                events: Vec::new(),
+                seen_from: "remote".into(),
+                digest: 0,
+                full_sync: Some(vec![member("local", MemberStatus::Dead, 3)]),
+            };
+            let reply = gossip_reply(&mut membership, &stale, "local", record_digest)
+                .expect("the peer that reported this live owner dead needs its correction");
+            assert_eq!(membership.members["local"].incarnation, 4);
+            assert_eq!(membership.members["local"].status, MemberStatus::Alive);
+            assert_eq!(
+                reply.full_sync.unwrap(),
+                vec![membership.members["local"].clone()]
+            );
+            assert_eq!(reply.digest, membership.wire_digest(record_digest));
+            assert!(gossip_reply(&mut membership, &stale, "local", record_digest).is_none());
+        }
     }
 
     // ===== S1（DEV_06）：digest 探测 → push/pull 对账 =====

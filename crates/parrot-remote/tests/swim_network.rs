@@ -153,7 +153,8 @@ async fn legacy_membership_probes_and_full_replies_use_the_original_digest() {
         });
     let system = RemoteActorSystem::new(config, Arc::new(Empty)).unwrap();
     system.start().await.unwrap();
-    let mut legacy = snapshot(&system).await.remove("current").unwrap();
+    let owner = snapshot(&system).await.remove("current").unwrap();
+    let mut legacy = owner.clone();
     legacy.node_id = "legacy".into();
     legacy.addr.node_id = legacy.node_id.clone();
     legacy.addr.port = 9082;
@@ -206,9 +207,33 @@ async fn legacy_membership_probes_and_full_replies_use_the_original_digest() {
             }
             gossip.seen_from = "legacy".into();
             gossip.digest = if requested { EXPECTED } else { EXPECTED ^ 1 };
+            if steady == 4 {
+                // A retained full view from before this owner recovered must get a
+                // direct correction, even with periodic probes in digest-only mode.
+                let mut stale = owner.clone();
+                stale.incarnation += 1;
+                stale.status = MemberStatus::Dead;
+                gossip.full_sync = Some(vec![stale]);
+            }
             frame.payload = encode_gossip(&gossip);
             wire.send(frame).await.unwrap();
             requested = true;
+        }
+        loop {
+            let frame = wire.next().await.unwrap().unwrap();
+            if frame.header.frame_type != frame_type::SYSTEM_EVENT
+                || frame.payload.first() != Some(&MEMBERSHIP_GOSSIP)
+            {
+                continue;
+            }
+            let reply = decode_gossip(&frame.payload[1..]).unwrap();
+            if let Some(records) = reply.full_sync {
+                let mut corrected = owner.clone();
+                corrected.incarnation += 2;
+                assert!(records.contains(&corrected));
+                assert_eq!(records.len(), 2);
+                break;
+            }
         }
     })
     .await

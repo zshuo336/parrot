@@ -7,7 +7,7 @@
     "DEV_03": {"path": "docs/DEV_03_P3_边缘与桥开发文档.md", "sha256": "9b29436886646fcf71de918c0741014963237cf03320bbc43a0eb8fbd1dfcdcf", "supplemental": ["EXIT"]},
     "DEV_04": {"path": "docs/DEV_04_P4_集群深化开发文档.md", "sha256": "ed86c3878e235d44f9cba17c27098c4906553740cb0bc778ccf167afdeeb054c", "supplemental": ["EXIT"]},
     "DEV_05": {"path": "docs/DEV_05_P5_联邦控制面开发文档.md", "sha256": "1eb50ca08c13949880ae09f5eb964fe7d62bf50c577eb782346a67e5892f5fca", "supplemental": ["EXIT"]},
-    "DEV_06": {"path": "docs/DEV_06_P6_规模化开发文档.md", "sha256": "ef3c7dbb7e9cbe47bee5862b33a7feec26a751bea96184823229022ea53d978c", "supplemental": ["EXIT"]},
+    "DEV_06": {"path": "docs/DEV_06_P6_规模化开发文档.md", "sha256": "0dcde47c59b15fa49b4177ccce2c2e7835ab439d7c364f02587ef485dec3f170", "supplemental": ["EXIT"]},
     "DEV_09": {"path": "docs/DEV_09_应用体系与多引擎统一编排开发文档.md", "sha256": "21f69773426fce64ca9df0d3cbfbe7b7ac825b11d4f2056f1614d937c673ca0c", "supplemental": ["MG", "CHAOS", "COVERAGE", "PERFORMANCE", "EXIT"]}
   },
   "contracts": {
@@ -45,7 +45,7 @@
       "anchor": "### 2.1 拓扑仿真", "owners": ["K17", "K23", "K26"],
       "implementation": ["tools/federation-lab/src/composegen.rs", "deploy/parrot-mesh/README.md"], "tests": ["tools/federation-lab/tests/compose_config.rs", "scripts/tests/test_mesh_generator.py"],
       "acceptance": ["single、pair-tcp/quic/ws、trio及K0认证、hub-relay、双集群、三模式和federation-50逐个build/run；折叠部署身份、端口、发现及安全真实接线。"],
-      "remaining": ["composegen目前为规划输出；须实现运行装配、故障剧本和40k逻辑节点部署，不能用生成器结构测试替代。"]
+      "remaining": ["已验证 500 容器、2,000 个实际节点的部署与业务读回。DEV_00 §2.1 的 10,000 容器、40,000 节点和对应故障剧本待验收。"]
     },
     "DEV_00/FAULTS": {
       "anchor": "### 2.2 故障注入器", "owners": ["K23", "K27"],
@@ -333,7 +333,7 @@
       "anchor": "## 5. S4 ·", "owners": ["K17", "K23", "K26"],
       "implementation": ["tools/federation-lab/src/composegen.rs", "tools/federation-lab/src/twin.rs"], "tests": ["tools/federation-lab/tests/twin_contract.rs", "tools/federation-lab/tests/compose_cli.rs"],
       "acceptance": ["真实50集群折叠部署的收敛/路由/故障，跨集群收敛≤10s、额外≤1跳/目录miss≤10ms；百万地址正确率100%且≤10min，带宽/驻留/RSS/缓存逐行测量。"],
-      "remaining": ["规划生成器不启动多supervisor；Twin每批≤512为本地分片遍历，不能抵扣百万驻留或网络规模；10集群缩减与50集群完整验收分开。"]
+      "remaining": ["已验证 10 集群 × 200 节点的折叠部署。DEV_06 的 50 集群 × 200 节点、2,500 容器，以及对应收敛、路由和故障验收仍待执行。"]
     },
     "DEV_06/EXIT": {
       "anchor": "## 6. DoD", "owners": ["K19", "K21", "K23", "K25", "K26", "K27"],
