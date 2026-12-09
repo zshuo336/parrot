@@ -434,24 +434,30 @@ impl Membership {
         if fanout == 0 {
             return Vec::new();
         }
-        // Order by identity after the last recipient, then wrap. Retained dead
-        // peers are eligible so they can refute stale death after reconnect.
-        let mut selected = std::collections::BinaryHeap::new();
-        for id in self.members.keys().filter(|id| id.as_str() != observer) {
-            let candidate = (last.is_some_and(|last| id.as_str() <= last), id);
-            if selected.len() < fanout {
-                selected.push(candidate);
-            } else if let Some(mut end) = selected.peek_mut() {
-                if candidate < *end {
-                    *end = candidate;
+        // Take the smallest eligible keys above the cursor. Only a round
+        // crossing the end of the table also needs keys below the cursor.
+        let smallest = |count, above: bool| {
+            let mut selected = std::collections::BinaryHeap::new();
+            for id in self.members.keys() {
+                if selected.len() == count && selected.peek().is_some_and(|&end| id >= end) {
+                    continue;
+                }
+                if last.is_none_or(|cursor| id.as_str() > cursor) != above || id == observer {
+                    continue;
+                }
+                if selected.len() < count {
+                    selected.push(id);
+                } else if let Some(mut end) = selected.peek_mut() {
+                    *end = id;
                 }
             }
+            selected.into_sorted_vec()
+        };
+        let mut targets = smallest(fanout, true);
+        if last.is_some() && targets.len() < fanout {
+            targets.extend(smallest(fanout - targets.len(), false));
         }
-        selected
-            .into_sorted_vec()
-            .into_iter()
-            .map(|(_, id)| id.clone())
-            .collect()
+        targets.into_iter().cloned().collect()
     }
 
     /// A suspect member keeps its discovery routes until death or removal.
@@ -502,14 +508,13 @@ impl Swim {
         gossip_out: GossipOut,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(
+        let driver = self.run_inner(
             probe,
             gossip_out,
             |swim, members, targets| (swim.periodic_gossip(members, true), targets),
-            shutdown,
             None,
-        )
-        .await;
+        );
+        Self::until_shutdown(shutdown, driver).await;
     }
 
     pub(crate) fn periodic_gossip(
@@ -530,14 +535,21 @@ impl Swim {
         gossip_out: tokio::sync::mpsc::Sender<Vec<String>>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(
-            probe,
-            gossip_out,
-            |_, _, targets| targets,
-            shutdown,
-            Some(uplink),
-        )
-        .await;
+        let driver = self.run_inner(probe, gossip_out, |_, _, targets| targets, Some(uplink));
+        Self::until_shutdown(shutdown, driver).await;
+    }
+
+    async fn until_shutdown(
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        driver: impl std::future::Future<Output = ()>,
+    ) {
+        // A caller can hold the public membership lock during shutdown.
+        // Cancel the entire driver, including initialization and pending probes.
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => {},
+            _ = driver => {},
+        }
     }
 
     async fn run_inner<T>(
@@ -545,7 +557,6 @@ impl Swim {
         mut probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
         gossip_out: tokio::sync::mpsc::Sender<T>,
         make_round: impl Fn(&Swim, &Membership, Vec<String>) -> T + Send,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
         uplink: Option<Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>>,
     ) {
         let probe_interval = self.config.probe_interval.max(Duration::from_millis(1));
@@ -578,11 +589,7 @@ impl Swim {
         // Wait a full period before unsolicited gossip on newly started nodes.
         gossip_ticker.tick().await;
         loop {
-            if *shutdown.borrow() || shutdown.has_changed().is_err() {
-                break;
-            }
             tokio::select! {
-                _ = shutdown.changed() => {},
                 _ = probe_ticker.tick(), if probes.is_empty() => {
                     let target = {
                         let link = uplink.as_ref().and_then(|select| select());
@@ -617,10 +624,10 @@ impl Swim {
                     let _ = m.tick_with_retention(self.config.dead_retention);
                 }
                 _ = gossip_ticker.tick() => {
-                    let m = self.membership.lock().await;
                     // Only an enqueued round consumes a recipient's turn. A
                     // slow consumer still leaves probe and expiry ticks free.
                     let Ok(slot) = gossip_out.try_reserve() else { continue };
+                    let m = self.membership.lock().await;
                     let targets = m.gossip_targets(&self.self_node, last_recipient.as_deref(),
                         self.config.gossip_fanout);
                     if let Some(last) = targets.last() {
@@ -826,6 +833,88 @@ mod tests {
             incarnation: inc,
             status_until_ms: 0,
             metadata: Bytes::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_membership_lock_waits() {
+        for initialized in [false, true] {
+            for close_channel in [false, true] {
+                let membership = Arc::new(tokio::sync::Mutex::new(Membership::new(0)));
+                let swim = Arc::new(Swim {
+                    config: SwimConfig::default(),
+                    membership: membership.clone(),
+                    self_node: "self".into(),
+                });
+                let (messages, _consumer) = tokio::sync::mpsc::channel(1);
+                let (stop, stopped) = tokio::sync::watch::channel(false);
+                let mut driver =
+                    Box::pin(swim.run(Box::new(|_| Box::pin(async { true })), messages, stopped));
+                if initialized {
+                    assert!(futures::poll!(&mut driver).is_pending());
+                }
+                let _held = membership.lock().await;
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(futures::poll!(&mut driver).is_pending());
+                stop.send(false).unwrap();
+                assert!(futures::poll!(&mut driver).is_pending());
+                if close_channel {
+                    drop(stop);
+                } else {
+                    stop.send(true).unwrap();
+                }
+                tokio::time::timeout(Duration::from_millis(10), driver)
+                    .await
+                    .expect("shutdown waited for the public membership lock");
+            }
+        }
+    }
+
+    #[test]
+    fn gossip_recipient_order_matches_a_full_sort_after_key_replacement() {
+        let mut table = Membership::new(0);
+        for id in ["", "a", "aa", "ab", "b", "c", "self", "z"] {
+            table
+                .members
+                .insert(id.into(), member(id, MemberStatus::Dead, 1));
+        }
+        for replacement in ["a0", "a00", "y"] {
+            table.members.remove("a");
+            table.members.insert(
+                replacement.into(),
+                member(replacement, MemberStatus::Alive, 1),
+            );
+            for observer in ["self", "absent", ""] {
+                for last in [
+                    None,
+                    Some(""),
+                    Some("a"),
+                    Some("aa"),
+                    Some("self"),
+                    Some("zzz"),
+                ] {
+                    let mut sorted: Vec<_> = table
+                        .members
+                        .keys()
+                        .filter(|id| *id != observer)
+                        .cloned()
+                        .collect();
+                    sorted.sort();
+                    let start = sorted.partition_point(|id| last.is_some_and(|s| id.as_str() <= s));
+                    sorted.rotate_left(start);
+                    for limit in [0, 1, 3, 8, usize::MAX] {
+                        assert_eq!(
+                            table.gossip_targets(observer, last, limit),
+                            sorted[..limit.min(sorted.len())],
+                            "observer={observer}, last={last:?}, limit={limit}"
+                        );
+                    }
+                }
+            }
+            table.members.remove(replacement);
+            table
+                .members
+                .insert("a".into(), member("a", MemberStatus::Suspect, 2));
         }
     }
 
