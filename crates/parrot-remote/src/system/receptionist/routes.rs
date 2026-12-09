@@ -177,16 +177,16 @@ impl Routes {
     pub(super) fn prune(
         &mut self,
         current: &HashSet<usize>,
-        available: &HashSet<String>,
+        available: impl Fn(&str) -> bool,
         table: &mut Receptionist,
     ) -> Vec<ReceptionistEvent> {
         self.sources.retain(|key, source| {
-            if !current.contains(key) || !available.contains(&source.node) {
+            if !current.contains(key) || !available(&source.node) {
                 return false;
             }
             source
                 .views
-                .retain(|view| view.path.iter().all(|node| available.contains(node)));
+                .retain(|view| view.path.iter().all(|node| available(node)));
             !source.views.is_empty()
         });
         self.commit_retained(table)

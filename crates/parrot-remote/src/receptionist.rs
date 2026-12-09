@@ -342,16 +342,14 @@ impl Receptionist {
     pub(crate) fn remove_unavailable(
         &mut self,
         local: &str,
-        available: &HashSet<String>,
+        available: impl Fn(&str) -> bool,
     ) -> Vec<ReceptionistEvent> {
         let mut events = Vec::new();
         let registrations = &mut self.registrations;
         self.entries.retain(|_, entries| {
             events.extend(
                 entries
-                    .extract_if(.., |entry| {
-                        entry.node != local && !available.contains(&entry.node)
-                    })
+                    .extract_if(.., |entry| entry.node != local && !available(&entry.node))
                     .map(|entry| {
                         registrations.remove(&entry);
                         ReceptionistEvent::Unregistered {
@@ -735,7 +733,7 @@ mod tests {
                     .filter(|entry| !retained_nodes.contains(entry.node.as_str()))
                     .map(|entry| (entry.key.as_str().to_owned(), entry.remote_path.clone()))
                     .collect();
-                let events = table.remove_unavailable("local", &available);
+                let events = table.remove_unavailable("local", |node| available.contains(node));
                 let actual: BTreeSet<_> = events
                     .iter()
                     .map(|event| match event {
@@ -764,7 +762,9 @@ mod tests {
                     assert_eq!(snapshot.len(), actual.len());
                     assert_eq!(actual, expected);
                 }
-                assert!(table.remove_unavailable("local", &available).is_empty());
+                assert!(table
+                    .remove_unavailable("local", |node| available.contains(node))
+                    .is_empty());
             }
         }
     }
@@ -791,7 +791,7 @@ mod tests {
             }
             let available = HashSet::from(["live".to_owned()]);
             let started = Instant::now();
-            let events = table.remove_unavailable("local", &available);
+            let events = table.remove_unavailable("local", |node| available.contains(node));
             eprintln!(
                 "RETIRE_SAMPLE nodes={size} nanoseconds={}",
                 started.elapsed().as_nanos()
@@ -814,7 +814,9 @@ mod tests {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].remote_path, format!("parrot://{node}/user/keep"));
             }
-            assert!(table.remove_unavailable("local", &available).is_empty());
+            assert!(table
+                .remove_unavailable("local", |node| available.contains(node))
+                .is_empty());
         }
     }
 

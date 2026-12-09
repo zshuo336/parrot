@@ -34,10 +34,7 @@ fn prune(
 ) -> Vec<ReceptionistEvent> {
     routes.prune(
         &senders.iter().map(|sender| sender.dispatch_key()).collect(),
-        &["a", "b", "c", "d", "x", "local"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+        |node| ["a", "b", "c", "d", "x", "local"].contains(&node),
         table,
     )
 }
@@ -235,7 +232,7 @@ fn dead_intermediate_retires_only_paths_containing_it() {
         .unwrap();
     routes.prune(
         &[b.dispatch_key()].into(),
-        &["d", "b", "x"].into_iter().map(String::from).collect(),
+        |node| ["d", "b", "x"].contains(&node),
         &mut table,
     );
     assert!(table.snapshot("d").is_empty());
@@ -319,7 +316,7 @@ fn source_count_and_byte_limits_reject_atomically_and_cleanup_releases_capacity(
         .unwrap();
     routes.replace(extra, publish(), &mut table).unwrap();
     assert_eq!(routes.sources.len(), MAX_SOURCES);
-    routes.prune(&HashSet::new(), &HashSet::new(), &mut table);
+    routes.prune(&HashSet::new(), |_| false, &mut table);
     assert!(routes.sources.is_empty());
     let entry = view(&["d", "b"], "edge/one", &["one"]);
     let mut large = entry.clone();

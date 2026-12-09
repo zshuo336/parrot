@@ -7,7 +7,6 @@ use crate::{
     frame::{frame_type, Frame, FrameHeader, PROTOCOL_VERSION, SEQ_NONE},
     handshake::caps,
     receptionist::{decode_sync, encode_sync, Notifications, ReceptionistFacade, ReceptionistSync},
-    swim::MemberStatus,
     transport::FrameSender,
 };
 use std::{
@@ -68,20 +67,16 @@ impl RemoteActorSystem {
                 if system.is_closing() { break; }
                 let senders = current_senders(system);
                 retired_assemblies.extend(system.receptionist_assemblies.lock().unwrap().prune(std::time::Instant::now()));
-                let available: HashSet<_> = members
-                    .members
-                    .values()
-                    .filter(|member| member.status != MemberStatus::Dead)
-                    .map(|member| member.node_id.clone())
-                    .collect();
+                let available = |node: &str| members.available_for_discovery(node);
+                let current = senders.iter().map(FrameSender::dispatch_key).collect();
                 let (snapshot, routed, notifications) = {
                     let mut routes = system.receptionist_routes.lock().unwrap();
                     let mut table = system.receptionist.lock().unwrap();
                     let mut notifications = Notifications::default();
-                    for event in routes.prune(&senders.iter().map(FrameSender::dispatch_key).collect(), &available, &mut table) {
+                    for event in routes.prune(&current, available, &mut table) {
                         notifications.extend(table.broadcast_deferred(&event));
                     }
-                    for event in table.remove_unavailable(&system.config.node_id, &available) {
+                    for event in table.remove_unavailable(&system.config.node_id, available) {
                         notifications.extend(table.broadcast_deferred(&event));
                     }
                     let snapshot = ReceptionistSync {
@@ -105,7 +100,7 @@ impl RemoteActorSystem {
                     senders.rotate_left(send_cursor % count);
                     send_cursor = send_cursor.wrapping_add(1);
                 }
-                outgoing.prune(&senders.iter().map(FrameSender::dispatch_key).collect());
+                outgoing.prune(&current);
                 for sender in senders {
                     if system
                         .config
@@ -309,11 +304,7 @@ async fn receive_views(
     }
     // Membership removal and snapshot merge are serialized under the same lock;
     // queued frames from dead or superseded connections cannot revive old services.
-    if members
-        .members
-        .get(back.node_id())
-        .is_none_or(|member| member.status == MemberStatus::Dead)
-    {
+    if !members.available_for_discovery(back.node_id()) {
         return;
     }
     let _gate = system.link_gate.lock().unwrap();
@@ -330,18 +321,13 @@ async fn receive_views(
     if views.is_empty() && !system.receptionist_routes.lock().unwrap().has_sources() {
         return;
     }
-    let available: HashSet<_> = members
-        .members
-        .values()
-        .filter(|member| member.status != MemberStatus::Dead)
-        .map(|member| member.node_id.clone())
-        .collect();
-    views.retain(|view| view.path.iter().all(|node| available.contains(node)));
+    let available = |node: &str| members.available_for_discovery(node);
+    views.retain(|view| view.path.iter().all(|node| available(node)));
     let senders = current_senders(system);
     let current = senders.iter().map(FrameSender::dispatch_key).collect();
     let mut routes = system.receptionist_routes.lock().unwrap();
     let mut table = system.receptionist.lock().unwrap();
-    let mut events = routes.prune(&current, &available, &mut table);
+    let mut events = routes.prune(&current, available, &mut table);
     let replacement = routes.replace(back, views, &mut table);
     let admission_error = replacement.as_ref().err().map(ToString::to_string);
     events.extend(replacement.unwrap_or_default());
@@ -392,10 +378,7 @@ pub(super) async fn receive_segment(
     }
     let gate = system.link_gate.lock().unwrap();
     if system.is_closing()
-        || members
-            .members
-            .get(back.node_id())
-            .is_none_or(|member| member.status == MemberStatus::Dead)
+        || !members.available_for_discovery(back.node_id())
         || system
             .direct_sender_of(back.node_id())
             .is_none_or(|current| !current.same_connection(back))

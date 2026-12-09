@@ -423,6 +423,13 @@ impl Membership {
         d
     }
 
+    /// A suspect member keeps its discovery routes until death or removal.
+    pub(crate) fn available_for_discovery(&self, node: &str) -> bool {
+        self.members
+            .get(node)
+            .is_some_and(|member| member.node_id == node && member.status != MemberStatus::Dead)
+    }
+
     /// 存活成员（probe/gossip 目标池）。
     pub fn alive_nodes(&self) -> Vec<String> {
         self.members
@@ -753,6 +760,28 @@ mod tests {
             status_until_ms: 0,
             metadata: Bytes::new(),
         }
+    }
+
+    #[test]
+    fn discovery_retains_suspects_until_death_or_removal() {
+        let mut membership = Membership::new(0);
+        assert!(!membership.available_for_discovery("peer"));
+        for (status, expected) in [
+            (MemberStatus::Alive, true),
+            (MemberStatus::Suspect, true),
+            (MemberStatus::Dead, false),
+        ] {
+            assert!(membership.merge_event(&MemberEvent::Upsert(member("peer", status, 1))));
+            assert_eq!(membership.available_for_discovery("peer"), expected);
+        }
+        assert!(membership.merge_event(&MemberEvent::Upsert(member(
+            "peer",
+            MemberStatus::Alive,
+            2
+        ))));
+        assert!(membership.available_for_discovery("peer"));
+        assert!(membership.merge_event(&MemberEvent::Remove("peer".into())));
+        assert!(!membership.available_for_discovery("peer"));
     }
 
     // swim_state_machine：Alive→Suspect→Dead→TTL 清理 + refute（注入时钟）
