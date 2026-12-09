@@ -11,6 +11,8 @@
 [swim]
 # auto sends member records through 200 members and switches to digest above 200.
 mode = "auto"
+# Cadence of periodic membership checks, in milliseconds.
+probe_interval_ms = 500
 
 # [topology] -- originating business traffic; roles remain under remote.node
 # ---------------------------------------------------------------------------

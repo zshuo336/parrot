@@ -83,6 +83,10 @@ fn file_gossip_modes_reach_runtime_and_respect_explicit_precedence() {
         let cfg = RemoteConfig::from_resolved(&source.build().unwrap()).unwrap();
         assert_eq!(cfg.swim.gossip_mode, expected);
         assert_eq!(
+            cfg.swim.probe_interval,
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
             cfg.swim.effective_mode(DIGEST_THRESHOLD),
             if expected == GossipMode::Auto {
                 GossipMode::Full
@@ -112,6 +116,31 @@ fn file_gossip_modes_reach_runtime_and_respect_explicit_precedence() {
     );
     std::fs::write(&file, "[swim]\nmode='digset'").unwrap();
     assert!(ParrotConfig::builder().load_file(&file).is_err());
+}
+
+#[test]
+fn proactive_probe_period_is_validated_and_reaches_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("parrot.toml");
+    std::fs::write(&file, "[swim]\nprobe_interval_ms=20000").unwrap();
+    for explicit in [None, Some(750)] {
+        let mut config = ParrotConfig::builder().remote_node_id("probe-period");
+        config.swim.probe_interval_ms = explicit;
+        let resolved = config.load_file(&file).unwrap().build().unwrap();
+        let runtime = RemoteConfig::from_resolved(&resolved).unwrap();
+        assert_eq!(
+            runtime.swim.probe_interval,
+            std::time::Duration::from_millis(explicit.unwrap_or(20000))
+        );
+    }
+    std::fs::write(&file, "[swim]\nprobe_interval_ms=0").unwrap();
+    assert!(ParrotConfig::builder()
+        .load_file(&file)
+        .unwrap()
+        .build()
+        .unwrap_err()
+        .to_string()
+        .contains("swim.probe_interval_ms"));
 }
 
 #[test]

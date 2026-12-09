@@ -111,7 +111,7 @@ pub const DIGEST_THRESHOLD: usize = 200;
 impl Default for SwimConfig {
     fn default() -> Self {
         Self {
-            probe_interval: Duration::from_millis(500),
+            probe_interval: Duration::from_millis(parrot_config::swim::DEFAULT_PROBE_INTERVAL_MS),
             probe_timeout: Duration::from_millis(500),
             indirect_probes: 3,
             suspect_timeout: Duration::from_secs(3),
@@ -508,7 +508,7 @@ impl Swim {
                 .saturating_add(clock_origin.elapsed().as_millis().min(u64::MAX as u128) as u64)
         };
         let mut probes = futures::stream::FuturesUnordered::new();
-        let mut probe_cursor = 0usize;
+        let mut last_probe = self.self_node.clone();
         let mut gossip_cursor = 0usize;
         // Wait a full period before unsolicited gossip on newly started nodes.
         gossip_ticker.tick().await;
@@ -521,18 +521,15 @@ impl Swim {
                 _ = probe_ticker.tick(), if probes.is_empty() => {
                     let target = {
                         let m = self.membership.lock().await;
-                        let mut targets = m.members.values()
-                            .filter(|member| member.status != MemberStatus::Dead
-                                && member.node_id != self.self_node).collect::<Vec<_>>();
-                        targets.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-                        if targets.is_empty() {
-                            None
-                        } else {
-                            Some(targets[probe_cursor % targets.len()].clone())
-                        }
+                        // Start after this observer, then walk the live identifiers in order.
+                        // A removed cursor still has an unambiguous successor.
+                        m.members.values()
+                            .filter(|member| member.status != MemberStatus::Dead && member.node_id != self.self_node)
+                            .min_by_key(|member| (member.node_id.as_str() <= last_probe.as_str(), member.node_id.as_str()))
+                            .cloned()
                     };
                     if let Some(target) = target {
-                        probe_cursor = probe_cursor.wrapping_add(1);
+                        last_probe.clone_from(&target.node_id);
                         let future = probe(target.node_id.clone());
                         let timeout = self.config.probe_timeout;
                         // A pending probe must not hold up maintenance, gossip

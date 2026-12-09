@@ -414,6 +414,7 @@ fn num_cpus_default() -> usize {
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub swim_mode: swim::GossipMode,
+    pub swim_probe_interval: std::time::Duration,
     pub tracing: tracing::TracingResolved,
     pub topology: topology::TopologyResolved,
     pub thread: ThreadResolved,
@@ -685,7 +686,7 @@ impl ParrotConfig {
                 $(target.$field = target.$field.take().or(source.$field);)+
             }};
         }
-        merge!(self.swim, fallback.swim; mode);
+        merge!(self.swim, fallback.swim; mode, probe_interval_ms);
         merge!(self.thread, fallback.thread; shared_pool_size, shared_burst_workers_max,
             shared_burst_backlog_threshold_ms, shared_burst_idle_timeout_ms,
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
@@ -950,7 +951,23 @@ impl ParrotConfig {
             .as_deref()
             .and_then(TopologyRoleValue::parse)
             .unwrap_or_default();
+        let swim_probe_interval = std::time::Duration::from_millis(
+            self.swim
+                .probe_interval_ms
+                .unwrap_or(swim::DEFAULT_PROBE_INTERVAL_MS),
+        );
+        if swim_probe_interval.is_zero()
+            || std::time::Instant::now()
+                .checked_add(swim_probe_interval)
+                .is_none()
+        {
+            return Err(ConfigError::Invalid {
+                key: "swim.probe_interval_ms".into(),
+                reason: "must be positive and fit the monotonic clock".into(),
+            });
+        }
         let resolved = Resolved {
+            swim_probe_interval,
             swim_mode: self.swim.mode.unwrap_or_default(),
             tracing,
             topology: self.topology.resolve(self.mesh),
@@ -1118,6 +1135,7 @@ impl ParrotConfig {
     pub fn documented() -> BTreeMap<&'static str, &'static str> {
         let mut m = BTreeMap::new();
         m.insert("tracing.enabled", "Application runner recording/export switch; defaults to endpoint presence; false suppresses inherited tracing; replay does not activate it");
+        m.insert("swim.probe_interval_ms", "Time between periodic membership probes in milliseconds (default 500); explicit and disconnect probes run immediately");
         m.insert(
             "swim.mode",
             "Membership gossip mode: auto (default; full through 200 members), full, or digest",
@@ -1807,6 +1825,7 @@ mod tests {
             r#"
 [swim]
 mode = "digest"
+probe_interval_ms = 700
 
 [tracing]
 enabled = true
@@ -1968,6 +1987,7 @@ rpc_timeout_ms = 2400
         );
         let r = layer.build().unwrap();
         assert_eq!(r.swim_mode, swim::GossipMode::Digest);
+        assert_eq!(r.swim_probe_interval, std::time::Duration::from_millis(700));
         assert!(r.tracing.enabled);
         assert_eq!(
             r.tracing.otlp_endpoint.as_deref(),
