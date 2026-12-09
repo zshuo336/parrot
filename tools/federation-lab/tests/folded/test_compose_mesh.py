@@ -126,6 +126,19 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
             receiver.cancel()
             await asyncio.gather(receiver, return_exceptions=True)
 
+    async def test_matching_process_graph_first_observed_after_deadline_fails(self):
+        required = {("hub", "worker")}
+        with patch("hub_mesh.time") as clock:
+            clock.monotonic.return_value = 10
+
+            def late_scan(_processes):
+                clock.monotonic.return_value = 41
+                return Counter(required)
+
+            with patch("hub_mesh.connected_pairs", side_effect=late_scan):
+                with self.assertRaisesRegex(TimeoutError, "session inventory"):
+                    await wait_pairs({}, required)
+
     async def test_idle_observer_acknowledges_heartbeat_before_any_ask(self):
         reader = asyncio.StreamReader()
         outgoing = asyncio.Queue()
@@ -285,7 +298,7 @@ class BridgeCapacityTests(unittest.TestCase):
 
 
 class SessionGraphTests(unittest.TestCase):
-    def check_pair(self, left, right, *, shared_namespace=False):
+    def check_pair(self, left, right, *, shared_namespace=False, clock=None):
         def proc(address, port):
             packed = ip_address(address).packed
             words = "".join(f"{word:08X}" for word, in struct.iter_unpack("=I", packed))
@@ -298,13 +311,26 @@ class SessionGraphTests(unittest.TestCase):
         b = row("fold-c1-n0", 13, proc(right[0], 9801), proc(right[1], 32100))
         captures = {"one": a + b} if shared_namespace else {"one": a, "two": b}
 
-        def output(command, *, text):
+        def output(command, *, text, timeout):
             if command[:2] == ["docker", "compose"]:
+                if clock:
+                    self.assertEqual(timeout, 60)
+                    clock.monotonic.return_value = 100
                 return "\n".join(captures)
+            if clock:
+                self.assertEqual(timeout, 20)
+                clock.monotonic.return_value = 121
             return captures[command[2]]
 
         with patch("sessions.subprocess.check_output", side_effect=output), redirect_stdout(StringIO()):
-            verify("project", "compose.yaml", "fold", 2, 1)
+            verify("project", "compose.yaml", "fold", 2, 1, deadline=120 if clock else None)
+
+    def test_late_matching_container_graph_exhausts_the_shared_budget(self):
+        with patch("sessions.time") as clock:
+            clock.monotonic.return_value = 60
+            pair = ("127.0.0.1", "127.0.0.1")
+            with self.assertRaisesRegex(TimeoutError, "session inventory"):
+                self.check_pair(pair, pair, shared_namespace=True, clock=clock)
 
     def test_loopback_requires_the_same_network_namespace(self):
         for addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):

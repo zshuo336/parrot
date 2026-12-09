@@ -3,11 +3,12 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from ipaddress import IPv6Address, ip_address
-from itertools import combinations
+from itertools import combinations, repeat
 import json
 import struct
 import subprocess
 import sys
+import time
 
 
 INSPECT = r"""
@@ -57,9 +58,18 @@ def connected_node_pairs(sockets):
                    if a < b and (b, a) in sockets)
 
 
-def inspect(cid):
+def time_left(deadline):
+    if deadline is None:
+        return None
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("session inventory deadline expired")
+    return seconds
+
+
+def inspect(cid, deadline=None):
     records = subprocess.check_output(["docker", "exec", cid, "bash", "-c", INSPECT],
-                                      text=True).splitlines()
+                                      text=True, timeout=time_left(deadline)).splitlines()
     nodes = []
     owners = {}
     sockets = {}
@@ -74,9 +84,9 @@ def inspect(cid):
     return nodes, sockets
 
 
-def verify(project, compose_file, realm, clusters, nodes_per_cluster):
+def verify(project, compose_file, realm, clusters, nodes_per_cluster, *, deadline=None):
     cids = subprocess.check_output(["docker", "compose", "-p", project, "-f", compose_file,
-                                    "ps", "-q"], text=True).split()
+                                    "ps", "-q"], text=True, timeout=time_left(deadline)).split()
     expected = [[f"{realm}-c{c}-n{n}" for n in range(nodes_per_cluster)] for c in range(clusters)]
     required = {tuple(sorted(pair)) for pair in combinations([group[0] for group in expected], 2)}
     for group in expected:
@@ -84,7 +94,7 @@ def verify(project, compose_file, realm, clusters, nodes_per_cluster):
     nodes = Counter()
     sockets = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for members, endpoints in pool.map(inspect, cids):
+        for members, endpoints in pool.map(inspect, cids, repeat(deadline)):
             nodes.update(members)
             sockets.update(endpoints)
     pairs = connected_node_pairs(sockets)
@@ -92,6 +102,7 @@ def verify(project, compose_file, realm, clusters, nodes_per_cluster):
         raise RuntimeError(f"unexpected standard Node processes: {nodes}")
     if pairs != Counter(required):
         raise RuntimeError(f"missing sessions={Counter(required) - pairs}, extra={pairs - Counter(required)}")
+    time_left(deadline)
     print("established_node_pairs=" + json.dumps(sorted(pairs)), flush=True)
 
 

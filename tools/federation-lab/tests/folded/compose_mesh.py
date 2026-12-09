@@ -151,7 +151,8 @@ def run(generator, image, root, clusters, nodes_per_cluster, fold, startup_batch
         deadline = time.monotonic() + 60
         while True:
             try:
-                verify_sessions(project, str(compose_file), "fold", clusters, nodes_per_cluster)
+                verify_sessions(project, str(compose_file), "fold", clusters, nodes_per_cluster,
+                                deadline=deadline)
                 break
             except RuntimeError:
                 if time.monotonic() >= deadline:

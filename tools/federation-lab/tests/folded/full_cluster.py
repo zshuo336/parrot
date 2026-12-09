@@ -113,9 +113,13 @@ def run(binaries, root, processes):
         addresses[node] = f"{node}=" + ready(root, node, processes[node])
     required = {tuple(sorted((hub, node))) for node in [inlet, *workers]}
     deadline = time.monotonic() + 10
-    while (pairs := connected_pairs(processes)) != Counter(required):
+    expected = Counter(required)
+    while True:
+        pairs = connected_pairs(processes)
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"missing sessions={Counter(required) - pairs}, extra sessions={pairs - Counter(required)}")
+            raise TimeoutError(f"session inventory deadline expired: missing={expected - pairs}, extra={pairs - expected}")
+        if pairs == expected:
+            break
         time.sleep(0.05)
     print(f"standard_node_processes={len(processes)} established_tcp_pairs={len(pairs)}", flush=True)
     pss_kib = threads = 0

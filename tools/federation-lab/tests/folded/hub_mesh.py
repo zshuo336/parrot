@@ -110,12 +110,12 @@ async def wait_pairs(processes, required):
     expected = Counter(required)
     while True:
         observed = await asyncio.to_thread(connected_pairs, processes)
-        if observed == expected:
-            return
         if time.monotonic() >= deadline:
             missing = sum((expected - observed).values())
             extra = sum((observed - expected).values())
-            raise RuntimeError(f"sessions missing={missing} extra={extra}")
+            raise TimeoutError(f"session inventory deadline expired: missing={missing} extra={extra}")
+        if observed == expected:
+            return
         await asyncio.sleep(0.1)
 
 
