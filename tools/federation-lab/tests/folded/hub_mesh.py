@@ -184,7 +184,7 @@ async def measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs
 
         worker = workers[-1]
         affected = hubs[:-1]
-        stopped = processes.pop(worker)
+        stopped = processes[worker]
         stopped.terminate()
         if stopped.wait(timeout=20) != 0:
             raise RuntimeError("worker did not drain on termination")
@@ -201,24 +201,66 @@ async def measure(binaries, root, processes, hubs, workers, endpoints, hub_pairs
         await asyncio.wait_for(asyncio.gather(*(confirm_outage(i) for i in range(len(affected)))), LIMIT)
         print(f"departed_worker_refusals={len(affected)} healthy_controls={len(affected)}", flush=True)
         directory = root / worker
-        (directory / "ready").unlink()
-        (directory / "node.log").rename(directory / "before-restart.log")
-        restart = time.monotonic()
-        launch_node(binaries, root, processes, worker, "normal", [f"{hubs[-1]}={endpoints[hubs[-1]]}"], [])
-        endpoints[worker] = ready(root, worker, processes[worker])
-        replacement = await connect(worker)
-        marker = worker + "/replacement"
-        if not await replacement.kv(worker, "identity", marker, write=True):
-            raise RuntimeError("replacement initialization failed")
 
-        async def restored(hub):
-            while not await entries[hub].kv(worker, "identity", marker):
-                await asyncio.sleep(0.05)
-            return (time.monotonic() - restart) * 1000
-        recovered = await asyncio.wait_for(asyncio.gather(*(restored(h) for h in affected)),
-                                           max(0, restart + LIMIT - time.monotonic()))
-        wait_pairs(processes, required)
-        print(f"restored_directions={len(recovered)} last_restored_ms={max(recovered):.3f}", flush=True)
+        async def replace_at(home, generation, start, expected_pairs):
+            (directory / "ready").unlink()
+            (directory / "node.log").rename(directory / f"before-{generation}.log")
+            launch_node(binaries, root, processes, worker, "normal",
+                        [f"{home}={endpoints[home]}"], [])
+            endpoints[worker] = ready(root, worker, processes[worker])
+            replacement = await connect(worker)
+            marker = f"{worker}/{generation}/{secrets.token_hex(16)}"
+            if not await replacement.kv(worker, "identity", marker, write=True):
+                raise RuntimeError("replacement initialization failed")
+
+            times = {}
+            async def observe(hub):
+                while not await entries[hub].kv(worker, "identity", marker):
+                    await asyncio.sleep(0.05)
+                times[hub] = (time.monotonic() - start) * 1000
+
+            remote_hubs = [hub for hub in hubs if hub != home]
+            try:
+                await asyncio.wait_for(asyncio.gather(*(observe(hub) for hub in remote_hubs)),
+                                       max(0, start + LIMIT - time.monotonic()))
+            except asyncio.TimeoutError as error:
+                missing = sorted(set(remote_hubs) - times.keys())
+                raise RuntimeError(f"{generation} to {home} exceeded {LIMIT:g}s; missing={missing}") from error
+            finally:
+                print(f"{generation}_route_ms=" + json.dumps(times, sort_keys=True), flush=True)
+            if max(times.values()) > LIMIT * 1000:
+                raise RuntimeError(f"{generation} exceeded {LIMIT:g} seconds")
+            wait_pairs(processes, expected_pairs)
+            return replacement, times
+
+        same_home, recovered = await replace_at(hubs[-1], "restart", time.monotonic(), required)
+        print(f"restored_directions={len(recovered)} last_restored_ms={max(recovered.values()):.3f}",
+              flush=True)
+
+        # Move the same certified identity to another live hub. Include the old
+        # process shutdown in the deadline. The old home must now route remotely.
+        old_home, new_home = hubs[-1], hubs[0]
+        moved_pairs = required - {tuple(sorted((old_home, worker)))}
+        moved_pairs.add(tuple(sorted((new_home, worker))))
+        moved_at = time.monotonic()
+        processes[worker].terminate()
+        if processes[worker].wait(timeout=LIMIT) != 0:
+            raise RuntimeError("old attachment did not stop cleanly")
+        same_home.writer.close()
+        moved, times = await replace_at(new_home, "move", moved_at, moved_pairs)
+
+        receipts = {hub: secrets.token_hex(16) for hub in hubs if hub != new_home}
+        async def write_from(hub):
+            if not await entries[hub].kv(worker, hub, receipts[hub], write=True):
+                raise RuntimeError(f"lost moved route {hub} -> {worker}")
+        await asyncio.gather(*(write_from(hub) for hub in receipts))
+        for hub, value in receipts.items():
+            if not await moved.kv(worker, hub, value):
+                raise RuntimeError(f"moved destination lost the write from {hub}")
+        wait_pairs(processes, moved_pairs)
+        print(f"moved_worker={worker} old_home={old_home} new_home={new_home} "
+              f"moved_directions={len(times)} last_moved_ms={max(times.values()):.3f} "
+              f"moved_write_readbacks={len(receipts)} node_tcp_pairs={len(moved_pairs)}", flush=True)
 
 
 def run(binaries, root, processes):
@@ -231,7 +273,11 @@ def run(binaries, root, processes):
     start = time.monotonic()
     for i, hub in enumerate(hubs):
         seeds = [f"{peer}={endpoints[peer]}" for peer in hubs[:i]]
-        launch_node(binaries, root, processes, hub, "hub", seeds, [f"parrot://{workers[i]}/"])
+        prefixes = [f"parrot://{workers[i]}/"]
+        if i == 0:
+            # Only a direct attachment makes this standby publication eligible.
+            prefixes.append(f"parrot://{workers[-1]}/")
+        launch_node(binaries, root, processes, hub, "hub", seeds, prefixes)
         endpoints[hub] = ready(root, hub, processes[hub])
     hub_pairs = {tuple(sorted(pair)) for pair in combinations(hubs, 2)}
     wait_pairs(processes, hub_pairs)
