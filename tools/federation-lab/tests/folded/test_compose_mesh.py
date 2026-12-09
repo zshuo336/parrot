@@ -1,10 +1,20 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-import tempfile
-import unittest
+from collections import Counter
+from contextlib import redirect_stdout
+from io import StringIO
+from ipaddress import ip_address
+import os
 from pathlib import Path
+import socket
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
 from unittest.mock import patch
 
 from compose_mesh import check_bridge_capacity
+from full_cluster import connected_pairs
+from sessions import verify
 
 
 class BridgeCapacityTests(unittest.TestCase):
@@ -19,6 +29,55 @@ class BridgeCapacityTests(unittest.TestCase):
                             check_bridge_capacity(6, 50)
                 limit.write_text("1218")
                 check_bridge_capacity(6, 50)
+
+
+class SessionGraphTests(unittest.TestCase):
+    def check_pair(self, left, right, *, shared_namespace=False):
+        def proc(address, port):
+            packed = ip_address(address).packed
+            words = "".join(f"{word:08X}" for word, in struct.iter_unpack("=I", packed))
+            return f"{words}:{port:04X}"
+
+        def row(node, inode, local, peer):
+            return f"node {node}\nfd {node} {inode}\ntcp {inode} {local} {peer}\n"
+
+        a = row("fold-c0-n0", 11, proc(left[0], 32100), proc(left[1], 9801))
+        b = row("fold-c1-n0", 13, proc(right[0], 9801), proc(right[1], 32100))
+        captures = {"one": a + b} if shared_namespace else {"one": a, "two": b}
+
+        def output(command, *, text):
+            if command[:2] == ["docker", "compose"]:
+                return "\n".join(captures)
+            return captures[command[2]]
+
+        with patch("sessions.subprocess.check_output", side_effect=output), redirect_stdout(StringIO()):
+            verify("project", "compose.yaml", "fold", 2, 1)
+
+    def test_loopback_requires_the_same_network_namespace(self):
+        for addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            with self.subTest(addr=addr):
+                pair = (addr, addr)
+                self.check_pair(pair, pair, shared_namespace=True)
+                with self.assertRaisesRegex(RuntimeError, "missing sessions"):
+                    self.check_pair(pair, pair)
+
+    def test_ipv4_client_pairs_with_dual_stack_server_on_another_bridge_endpoint(self):
+        self.check_pair(("10.23.0.2", "10.23.0.3"), ("::ffff:10.23.0.3", "::ffff:10.23.0.2"))
+
+    @unittest.skipUnless(Path("/proc/net/tcp6").is_file() and socket.has_dualstack_ipv6(),
+                         "requires the Linux dual-stack TCP tables")
+    def test_process_inventory_finds_both_ends_of_a_live_dual_stack_socket(self):
+        processes = {"fixture": SimpleNamespace(pid=os.getpid())}
+        baseline = connected_pairs(processes)
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as server:
+            server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            server.bind(("::ffff:127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            with socket.create_connection(("127.0.0.1", port), timeout=3):
+                accepted, _ = server.accept()
+                with accepted:
+                    self.assertEqual(connected_pairs(processes), baseline + Counter({("fixture", "fixture"): 1}))
 
 
 if __name__ == "__main__":

@@ -2,8 +2,10 @@
 """Check the physical TCP graph of a folded Compose deployment on Linux."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from ipaddress import IPv6Address, ip_address
 from itertools import combinations
 import json
+import struct
 import subprocess
 import sys
 
@@ -34,8 +36,25 @@ for proc in /proc/[0-9]*; do
     done <"$proc/fdinfo/${fd##*/}" || continue
   done
 done
-awk '$4=="01" { print "tcp", $10, $2, $3 }' /proc/net/tcp /proc/net/tcp6
+tables=(/proc/net/tcp)
+if [[ -e /proc/net/tcp6 ]]; then tables+=(/proc/net/tcp6); fi
+awk '$4=="01" { print "tcp", $10, $2, $3 }' "${tables[@]}"
 """
+
+
+def endpoint(encoded, namespace):
+    # /proc/net/tcp{,6} prints each network address as native-endian u32 words.
+    raw, port = encoded.split(":")
+    packed = b"".join(struct.pack("=I", int(raw[i:i + 8], 16)) for i in range(0, len(raw), 8))
+    address = ip_address(packed)
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return (namespace if address.is_loopback else "", address.packed, int(port, 16))
+
+
+def connected_node_pairs(sockets):
+    return Counter(tuple(sorted((node, sockets[b, a]))) for (a, b), node in sockets.items()
+                   if a < b and (b, a) in sockets)
 
 
 def inspect(cid):
@@ -51,7 +70,7 @@ def inspect(cid):
         elif fields[0] == "fd":
             owners[fields[2]] = fields[1]
         elif fields[0] == "tcp" and fields[1] in owners:
-            sockets[fields[2], fields[3]] = owners[fields[1]]
+            sockets[endpoint(fields[2], cid), endpoint(fields[3], cid)] = owners[fields[1]]
     return nodes, sockets
 
 
@@ -68,8 +87,7 @@ def verify(project, compose_file, realm, clusters, nodes_per_cluster):
         for members, endpoints in pool.map(inspect, cids):
             nodes.update(members)
             sockets.update(endpoints)
-    pairs = Counter(tuple(sorted((node, sockets[b, a]))) for (a, b), node in sockets.items()
-                    if a < b and (b, a) in sockets)
+    pairs = connected_node_pairs(sockets)
     if nodes != Counter(n for group in expected for n in group):
         raise RuntimeError(f"unexpected standard Node processes: {nodes}")
     if pairs != Counter(required):

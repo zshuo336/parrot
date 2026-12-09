@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+from sessions import connected_node_pairs, endpoint
+
 
 def openssl(directory, *args):
     subprocess.run(["openssl", *args], cwd=directory, stdout=subprocess.DEVNULL,
@@ -49,14 +51,15 @@ def connected_pairs(processes):
             if link.startswith("socket:["):
                 owners[link[8:-1]] = node
     endpoints = {}
-    for row in Path("/proc/net/tcp").read_text().splitlines()[1:]:
-        fields = row.split()
-        if fields[3] == "01" and fields[9] in owners:
-            endpoints[fields[1], fields[2]] = owners[fields[9]]
-    # Count each established socket pair once, even when a node has two links
-    # to the same peer. Compare these multiplicities with the required topology.
-    return Counter(tuple(sorted((node, endpoints[b, a])))
-                   for (a, b), node in endpoints.items() if a < b and (b, a) in endpoints)
+    for table in ("tcp", "tcp6"):
+        path = Path("/proc/net") / table
+        if table == "tcp6" and not path.exists():
+            continue
+        for row in path.read_text().splitlines()[1:]:
+            fields = row.split()
+            if fields[3] == "01" and fields[9] in owners:
+                endpoints[endpoint(fields[1], "host"), endpoint(fields[2], "host")] = owners[fields[9]]
+    return connected_node_pairs(endpoints)
 
 
 def create_ca(root):
