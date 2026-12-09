@@ -1874,8 +1874,11 @@ impl RemoteActorSystem {
     }
 
     pub fn remote_ref(self: &Arc<Self>, path: &str) -> Result<RemoteActorRef, RemoteError> {
-        let node = crate::node::node_of_path(path)
-            .ok_or_else(|| RemoteError::Transport(format!("not a parrot:// path: {path}")))?;
+        let (node, _) = crate::node::split_node_address(path)
+            .filter(|(_, suffix)| !suffix.is_empty())
+            .ok_or_else(|| {
+                RemoteError::Transport(format!("invalid remote actor address: {path}"))
+            })?;
         let has_uplink = self.has_live_uplink()
             && self.config.topology.mode != crate::topology::TopologyMode::Mesh
             && (self.config.topology.mode == crate::topology::TopologyMode::Hub

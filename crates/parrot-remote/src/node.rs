@@ -420,10 +420,17 @@ impl NodeTable {
     }
 }
 
-/// 从 `parrot://node/system/user/x` 提取 node 段；非 parrot:// 返回 None。
+/// Extract the validated node identity, also accepting a node-only URI.
 pub fn node_of_path(path: &str) -> Option<&str> {
+    split_node_address(path).map(|(node, _)| node)
+}
+
+/// Keep the leading slash of the actor path. An empty suffix denotes a node-only URI.
+pub(crate) fn split_node_address(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("parrot://")?;
-    rest.split('/').next()
+    let (node, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    parrot_config::endpoint::validate_node_id(node).ok()?;
+    Some((node, suffix))
 }
 
 #[cfg(test)]
@@ -634,7 +641,19 @@ mod tests {
     fn path_node_extraction() {
         assert_eq!(node_of_path("parrot://node-1/sys/user/x"), Some("node-1"));
         assert_eq!(node_of_path("/user/local"), None);
-        assert_eq!(node_of_path("parrot://"), Some(""));
+        assert_eq!(node_of_path("parrot://node-1"), Some("node-1"));
+        assert_eq!(
+            node_of_path("parrot://node-1/actix://Echo/42"),
+            Some("node-1")
+        );
+        for path in [
+            "parrot://",
+            "parrot:///echo",
+            "parrot://bad id/echo",
+            "parrot://peer?x/echo",
+        ] {
+            assert_eq!(node_of_path(path), None, "{path}");
+        }
     }
     #[test]
     fn dns_identity_is_known_without_a_fabricated_socket_and_retires_independently() {

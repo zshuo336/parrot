@@ -104,6 +104,18 @@ async fn run(mode: TopologyMode) {
             connect(spoke, hub).await;
         }
     }
+    // Neither a known direct peer nor a fallback hub supplies a missing actor address.
+    for path in [
+        "parrot://north.test",
+        "parrot://",
+        "parrot:///echo",
+        "parrot://bad id/echo",
+    ] {
+        assert!(
+            source.remote_ref(path).is_err(),
+            "accepted invalid actor address {path:?}"
+        );
+    }
     let a = source.remote_ref("parrot://one.test/echo").unwrap();
     let b = source.remote_ref("parrot://two.test/echo").unwrap();
     let h = source.remote_ref("parrot://north.test/echo").unwrap();
