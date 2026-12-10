@@ -39,7 +39,9 @@ async fn wasm_guest_observes_handler_under_host_sampling() {
     let uri = url::Url::from_file_path(path).unwrap().to_string();
     exercise(
         ArtifactRef::Wasm { digest, uri },
-        &[],
+        // Exercise trace propagation even when the host process is descheduled
+        // during a guest call. The Wasm deadline suite covers preemption.
+        &["--wasm-epoch-ticks", "1000"],
         "parent",
         |key, bytes| WasmAsk {
             type_key: key.into(),

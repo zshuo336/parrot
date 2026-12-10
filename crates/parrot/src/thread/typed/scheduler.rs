@@ -131,6 +131,41 @@ impl Drop for CancelOnDrop {
         self.0.cancel_processing();
     }
 }
+// The host owns admission and cancellation on runtime shutdown. Once admitted,
+// the worker reports directly to the independent retirement runtime: the host
+// thread may be synchronously joining the shard that needs this receipt.
+pub(super) async fn native_completion(
+    runtime: tokio::runtime::Handle,
+    cancel: CancelOnDrop,
+    result: oneshot::Receiver<OwnedPayload<Outcome>>,
+    schedule: impl FnOnce() -> Result<(), SystemError> + Send + 'static,
+) -> Outcome {
+    let (ready, mut registration) = watch::channel(());
+    let host = runtime.spawn(async move {
+        let _cancel = cancel;
+        schedule()?;
+        ready.send_replace(());
+        ready.closed().await;
+        Ok::<(), SystemError>(())
+    });
+
+    let received = async {
+        // A fast worker can finish before schedule records its registration.
+        // If admission fails the host task returns the original error below.
+        let _ = registration.changed().await;
+        result.await?.take()
+    };
+    tokio::pin!(received);
+    tokio::select! {
+        biased;
+        outcome = &mut received => outcome,
+        stopped = host => {
+            stopped??;
+            received.await
+        }
+    }
+}
+
 impl Driver {
     pub(super) fn new(
         future: impl Future<Output = Outcome> + Send + 'static,

@@ -1119,26 +1119,25 @@ impl ThreadActorSystem {
                             run_typed_actor(inputs, task_control, batch_size, runtime).await
                 };
                 let (execution, driver) = if matches!(mode, crate::thread::config::SchedulingMode::SharedPool { .. }) && !group.shared_placement {
-                    (execution_runtime.spawn(async move {
+                    let task = execution_runtime.spawn(async move {
                         let permit = slots.clone().acquire_owned().await?;
                         crate::thread::scheduler::shared::poll_isolated_with_retirement(
                             work, permit, slots, Arc::new(tokio::sync::Notify::new()), retirement_runtime
                         ).await
-                    }), None)
+                    });
+                    (futures::future::Either::Left(async move { task.await? }), None)
                 } else {
                     let (driver, result) = scheduler::Driver::new(work, retirement_runtime, cleanup_slots.clone(), &mode);
-                    let cancel = scheduler::CancelOnDrop(driver.clone());
                     let task_driver = driver.clone();
                     let scheduled_control = control.clone();
                     let group = group.clone();
                     let path = path.clone();
                     let mode = mode.clone();
-                    let execution = execution_runtime.spawn(async move {
-                        let _cancel = cancel;
-                        task_driver.schedule(&group, &path, &mode, &scheduled_control)?;
-                        result.await?.take()
-                    });
-                    (execution, Some(driver))
+                    let execution = scheduler::native_completion(
+                        execution_runtime, scheduler::CancelOnDrop(driver.clone()), result,
+                        move || task_driver.schedule(&group, &path, &mode, &scheduled_control),
+                    );
+                    (futures::future::Either::Right(execution), Some(driver))
                 };
                 let (execution, mut timed_out) = control.join_until_expired(execution, || {
                     control.request_stop(control.deadline());
@@ -1162,7 +1161,7 @@ impl ThreadActorSystem {
                     retired
                 } else { Ok(()) };
                 let (result, mut reason, cleanup_failed, failure) = match execution {
-                    Ok(Ok(exit)) => (exit.result, Some(exit.reason), exit.cleanup_failed, exit.failure),
+                    Ok(exit) => (exit.result, Some(exit.reason), exit.cleanup_failed, exit.failure),
                     error => (Err(SystemError::ActorCreationError(format!("typed actor {path} execution failed without a disposal receipt: {error:?}"))), None, false, None),
                 };
                 if let Err(error) = &native_retirement {

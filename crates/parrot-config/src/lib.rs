@@ -1935,6 +1935,7 @@ group = "services"
 peers = ["tcp://voter@127.0.0.1:9801"]
 initial_voters = ["hub-1", "voter"]
 automatic_snapshots = false
+compressed_snapshots = true
 election_ms = 1800
 heartbeat_ms = 90
 rpc_timeout_ms = 2400
@@ -2087,6 +2088,7 @@ rpc_timeout_ms = 2400
         let directory = r.remote.directory.unwrap();
         assert_eq!(directory.initial_voters.unwrap(), ["hub-1", "voter"]);
         assert!(!directory.automatic_snapshots);
+        assert!(directory.compressed_snapshots);
         assert_eq!(directory.storage_dir, "/private/directory");
         assert_eq!(directory.group, "services");
         assert_eq!(directory.peers, ["tcp://voter@127.0.0.1:9801"]);

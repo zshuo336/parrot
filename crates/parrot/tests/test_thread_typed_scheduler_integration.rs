@@ -354,8 +354,26 @@ async fn dedicated_timeout_keeps_path_and_worker_until_real_disposal_and_join() 
     system.shutdown_internal().await.unwrap();
 }
 
-#[tokio::test]
-async fn shard_exit_cancels_static_work_and_preserves_its_actual_retirement() {
+#[path = "support/isolated.rs"]
+mod isolated;
+
+#[test]
+fn shard_exit_cancels_static_work_and_preserves_its_actual_retirement() {
+    isolated::run(
+        "shard_exit_cancels_static_work_and_preserves_its_actual_retirement",
+        "PARROT_SHARD_JOIN_CASE",
+        Duration::from_secs(12),
+        || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(join_from_host_thread());
+        },
+    );
+}
+
+async fn join_from_host_thread() {
     let system = system(sharded());
     let drops = Arc::new(Drops::default());
     let actor = system
@@ -373,8 +391,16 @@ async fn shard_exit_cancels_static_work_and_preserves_its_actual_retirement() {
         .sharded()
         .shutdown_result()
         .unwrap();
-    empty(&system).await;
-    assert!(actor.stop().await.is_err());
+    assert_eq!(
+        system.actor_count(),
+        0,
+        "join returned before registry retirement"
+    );
+    assert!(matches!(
+        actor.retirement_status(),
+        parrot_api::address::RetirementStatus::Retired(Ok(()))
+    ));
+    actor.stop().await.unwrap();
     assert_eq!(*drops.owners.lock().unwrap(), [owner]);
     assert!(!actor.is_alive());
     system.shutdown_internal().await.unwrap();
