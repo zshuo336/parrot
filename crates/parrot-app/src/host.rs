@@ -917,6 +917,8 @@ pub struct ProcessGatewayFactory {
     pub procs: Arc<GatewayProcesses>,
     startup_timeout: std::time::Duration,
     jvm_classpath: Option<std::ffi::OsString>,
+    jvm_environment: Vec<(String, String)>,
+    node_ids: std::collections::HashMap<String, String>,
     beam_sources: std::collections::HashMap<String, PathBuf>,
     application_limits: ApplicationLimits,
 }
@@ -950,6 +952,8 @@ impl ProcessGatewayFactory {
             }),
             startup_timeout: std::time::Duration::from_secs(90),
             jvm_classpath: std::env::var_os("PARROT_JVM_CLASSPATH"),
+            jvm_environment: Vec::new(),
+            node_ids: Default::default(),
             beam_sources: Default::default(),
             application_limits: ApplicationLimits::default(),
         }
@@ -966,6 +970,24 @@ impl ProcessGatewayFactory {
     }
     pub fn with_jvm_classpath(mut self, classpath: impl Into<std::ffi::OsString>) -> Self {
         self.jvm_classpath = Some(classpath.into());
+        self
+    }
+    /// Environment entries for a spawned JVM gateway. Later calls override
+    /// earlier values for the same key.
+    pub fn with_jvm_environment(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let key = key.into();
+        self.jvm_environment.retain(|(existing, _)| existing != &key);
+        self.jvm_environment.push((key, value.into()));
+        self
+    }
+    /// Stable node identity for one component. A certificate-backed gateway
+    /// requires its certificate CN to equal this node ID.
+    pub fn with_node_id(mut self, component: impl Into<String>, node: impl Into<String>) -> Self {
+        self.node_ids.insert(component.into(), node.into());
         self
     }
     /// Compile an explicitly selected component source with the target OTP.
@@ -1068,6 +1090,9 @@ impl ProcessGatewayFactory {
                     .arg(&registration)
                     .arg(format!("node={node_id}"))
                     .arg("7200");
+                for (key, value) in &self.jvm_environment {
+                    cmd.env(key, value);
+                }
                 cmd
             }
             EngineKind::Ray => {
@@ -1413,12 +1438,14 @@ impl ProcessGatewayFactory {
             ));
         }
         static NEXT_NODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let node_id = format!(
-            "{}-{}-{}",
-            comp.engine.as_str(),
-            std::process::id(),
-            NEXT_NODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        let node_id = self.node_ids.get(&comp.name).cloned().unwrap_or_else(|| {
+            format!(
+                "{}-{}-{}",
+                comp.engine.as_str(),
+                std::process::id(),
+                NEXT_NODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )
+        });
         let (mut child, compiled_uri) = self.spawn_gateway_process(comp, &node_id).await?;
         if let Some(selected) = compiled_uri {
             if let parrot_remote::admin_v2::AdminArtifactRef::Beam { uri, .. } =

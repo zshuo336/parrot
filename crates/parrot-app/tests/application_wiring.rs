@@ -441,6 +441,150 @@ async fn real_rust_process_deploys_and_calls_a_scheme_component() {
     remote.shutdown().await.unwrap();
     engine.shutdown_internal().await.unwrap();
 }
+
+struct TestPki {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    ca: Vec<u8>,
+}
+
+impl TestPki {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let ca = params.self_signed(&key).unwrap().pem().into_bytes();
+        Self {
+            issuer: rcgen::Issuer::new(params, key),
+            ca,
+        }
+    }
+
+    fn node(&self, name: &str) -> parrot_remote::tls::TlsConfig {
+        let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        parrot_remote::tls::TlsConfig {
+            cert_pem: cert.pem().into_bytes(),
+            key_pem: key.serialize_pem().into_bytes(),
+            ca_pem: self.ca.clone(),
+        }
+    }
+}
+
+/// The same Rust deployment path as the plaintext test, with both peers
+/// authenticated by mTLS. The Rust process acts as administrator and caller,
+/// the JVM gateway registers with a certificate whose CN is its node ID.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires built JVM gateway and Scheme runtime; run make test-app-host"]
+async fn real_rust_mtls_gateway_deploys_and_calls_a_scheme_component() {
+    use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
+    let directory = tempfile::tempdir().unwrap();
+    let pki = TestPki::new();
+    let jvm_credentials = pki.node("scheme-mtls");
+    let rust_credentials = pki.node("rust.test");
+    let paths = [
+        ("ca.pem", &jvm_credentials.ca_pem),
+        ("cert.pem", &jvm_credentials.cert_pem),
+        ("key.pem", &jvm_credentials.key_pem),
+    ];
+    for (name, contents) in paths {
+        std::fs::write(directory.path().join(name), contents).unwrap();
+    }
+    let routes = Arc::new(GatewayRoutes::default());
+    let engine = ThreadActorSystem::shared(Default::default());
+    let remote = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("rust.test", Some("127.0.0.1:0".parse().unwrap()))
+            .with_mtls(rust_credentials, ["rust.test".to_string()]),
+        Arc::new(ApplicationLookup {
+            ts: engine.clone(),
+            routes: routes.clone(),
+        }),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    let gateway = ProcessGatewayFactory::new_with_routes(
+        repo_root(),
+        remote.clone(),
+        routes.clone(),
+    )
+    .with_jvm_classpath(jvm_classpath())
+    .with_startup_timeout(Duration::from_secs(30))
+    .with_node_id("scheme", "scheme-mtls")
+    .with_jvm_environment("PARROT_SECURITY_MODE", "mtls")
+    .with_jvm_environment("PARROT_TLS_CA", directory.path().join("ca.pem").to_str().unwrap())
+    .with_jvm_environment("PARROT_TLS_CERT", directory.path().join("cert.pem").to_str().unwrap())
+    .with_jvm_environment("PARROT_TLS_KEY", directory.path().join("key.pem").to_str().unwrap())
+    .with_jvm_environment("PARROT_TLS_PEER", "rust.test")
+    .with_jvm_environment("PARROT_ADMIN_NODES", "rust.test");
+    let source = "(import (parrot actor))\n\
+        (define handle-message\n\
+        \x20 (lambda (m) (message \"bin:parrot.test.SchemeEcho#v1\" (message-payload m))))\n";
+    let mut component = jvm_component("scheme", 1);
+    component.artifact = parrot_app::ArtifactRef::Jvm {
+        main_class: "parrot.protocol.jvm.SchemeComponentSpi".into(),
+        coords: None,
+        uri: None,
+    };
+    component.config = Some(toml::Table::from_iter([(
+        "source".into(),
+        toml::Value::String(source.into()),
+    )]));
+    let actors = gateway
+        .start_gateway(&component, &["/user/scheme-0".into()], "1.0.0")
+        .await
+        .unwrap();
+    let reply = actors[0]
+        .send_with_timeout(
+            Box::new(SchemeText(b"hello over mtls".to_vec())),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.downcast_ref::<SchemeEcho>().unwrap().0,
+        b"hello over mtls"
+    );
+    actors[0]
+        .deliver(Box::new(SchemeText(b"once".to_vec())))
+        .await
+        .unwrap();
+    let gateway_node = gateway.component_node("scheme").unwrap();
+    assert_eq!(gateway_node, "scheme-mtls");
+    let status = remote
+        .component_status(&gateway_node, "/user/scheme")
+        .await
+        .unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].state, "running");
+    gateway.stop_gateway(&component).await.unwrap();
+    gateway.procs().kill_all().await.unwrap();
+    let mismatched = ProcessGatewayFactory::new_with_routes(
+        repo_root(),
+        remote.clone(),
+        Arc::new(GatewayRoutes::default()),
+    )
+    .with_jvm_classpath(jvm_classpath())
+    .with_startup_timeout(Duration::from_secs(15))
+    .with_node_id("scheme", "other-identity")
+    .with_jvm_environment("PARROT_SECURITY_MODE", "mtls")
+    .with_jvm_environment("PARROT_TLS_CA", directory.path().join("ca.pem").to_str().unwrap())
+    .with_jvm_environment("PARROT_TLS_CERT", directory.path().join("cert.pem").to_str().unwrap())
+    .with_jvm_environment("PARROT_TLS_KEY", directory.path().join("key.pem").to_str().unwrap());
+    assert!(
+        mismatched
+            .start_gateway(&component, &["/user/scheme-0".into()], "1.0.0")
+            .await
+            .is_err(),
+        "a certificate whose CN differs from the node ID must be rejected"
+    );
+    mismatched.procs().kill_all().await.unwrap();
+    remote.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
 async fn verify_wire_config(actor: &BoxedActorRef, config: &toml::Table) {
     let result = actor
         .send_with_timeout(
