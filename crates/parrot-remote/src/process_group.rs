@@ -265,10 +265,9 @@ worker = r'''import os,sys,socket,time,json
 from pathlib import Path
 os.setpgrp()
 s=socket.socket();s.bind(('127.0.0.1',0));s.listen()
-parent=os.getppid()
 record=Path(sys.argv[1]);temporary=record.with_suffix('.tmp');temporary.write_text(json.dumps({'pid':os.getpid(),'port':s.getsockname()[1]}));temporary.replace(record)
-while os.getppid()==parent:time.sleep(.01)
-time.sleep(.3)
+# Keep serving if the leader alone is retired. Bound the fixture on a test failure.
+time.sleep(20)
 '''
 subprocess.Popen([sys.executable,'-c',worker,sys.argv[1]])
 while True:time.sleep(.1)
@@ -285,6 +284,13 @@ while True:time.sleep(.1)
             serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
         let port = value["port"].as_u64().unwrap() as u16;
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+        let guardian = process.child.as_ref().unwrap().id();
+        let groups = liveness::session_groups(guardian, deadline).unwrap();
+        assert!(groups.contains(&guardian), "missing guardian group");
+        assert!(
+            groups.contains(&(value["pid"].as_u64().unwrap() as u32)),
+            "missing worker group"
+        );
         assert_eq!(process.retire(Duration::from_secs(5)), Ok(()));
         assert!(
             std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
