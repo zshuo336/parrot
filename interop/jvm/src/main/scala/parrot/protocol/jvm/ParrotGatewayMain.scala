@@ -100,7 +100,14 @@ object ParrotGatewayMain {
       // B5（DEV_09）：admin-v2 AdminPort（deploy/drain/stop/status）
       val admin = ctx.spawn(AdminPort(ctx.system), "admin-port")
       val ext = new ParrotTransportExtension(ctx.system, bridge, nodeId, Some(admin), traceContext = true, tls = tls)
+      val schemePort = new ParrotSchemePort(ctx.system, bridge, Some(ext), nodeId)
+      SchemeGatewayBridge(ctx.system).configure(schemePort, nodeId)
       if (tls.isDefined) onReload(nodeId, ext, ctx.system)
+      akka.actor.CoordinatedShutdown(ctx.system).addTask(
+        akka.actor.CoordinatedShutdown.PhaseBeforeServiceUnbind, "parrot-scheme-port-retirement") { () =>
+        schemePort.close()
+        scala.concurrent.Future.successful(akka.Done)
+      }
       akka.actor.CoordinatedShutdown(ctx.system).addTask(
         akka.actor.CoordinatedShutdown.PhaseServiceUnbind, "parrot-netty-retirement") { () =>
         import scala.jdk.FutureConverters._

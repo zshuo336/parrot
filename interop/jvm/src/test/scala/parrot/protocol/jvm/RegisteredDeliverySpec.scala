@@ -12,7 +12,7 @@ class RegisteredDeliverySpec extends AnyFunSuite {
     channel.attr(WireFrame.PeerFrameLimit).set(1024L)
     new RegisteredDelivery(channel, GatewayAskLimits(connectionRequests = count))
   }
-  private def rejected(f: CompletableFuture[Void], code: Int): Unit = {
+  private def rejected(f: CompletableFuture[_], code: Int): Unit = {
     val error = intercept[ExecutionException](f.get(2, TimeUnit.SECONDS)).getCause
     assert(error.isInstanceOf[DeliveryException] && error.asInstanceOf[DeliveryException].code == code)
   }
@@ -107,6 +107,24 @@ class RegisteredDeliverySpec extends AnyFunSuite {
       rejected(send(), ErrCode.Overloaded)
       channel.close().sync()
       rejected(pending, ErrCode.ConnectionLost)
+    } finally channel.finishAndReleaseAll()
+  }
+
+  test("a TELL does not accept a business reply and an ASK does not accept a completion receipt") {
+    val channel = new EmbeddedChannel()
+    try {
+      val client = sender(channel, 2)
+      client.activate()
+      val tell = client.send("/tell", "in.tell", Array[Byte](1), 5000)
+      val tellId = channel.readOutbound[Frame]().correlationId
+      client.receive(Frame(1, FrameType.REPLY, 0, tellId, 0, 8, "/reply", "out.value", Array[Byte](2)))
+      rejected(tell, ErrCode.ProtocolViolation)
+
+      val ask = client.ask("/ask", "in.ask", Array[Byte](3), 5000, None)
+      val askId = channel.readOutbound[Frame]().correlationId
+      client.receive(Frame(1, FrameType.REPLY, 0, askId, 0, 8, "/reply",
+        WireFrame.CompletionKey, Array.emptyByteArray))
+      rejected(ask, ErrCode.ProtocolViolation)
     } finally channel.finishAndReleaseAll()
   }
 }

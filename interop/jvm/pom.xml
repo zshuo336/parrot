@@ -30,6 +30,7 @@
         <parrot.junitxml>.</parrot.junitxml>
         <scalatest.version>3.2.19</scalatest.version>
         <opentelemetry.version>1.67.0</opentelemetry.version>
+        <parrot.scheme.version>0.2.8</parrot.scheme.version>
     </properties>
 
     <dependencies>
@@ -62,6 +63,23 @@
             <groupId>io.opentelemetry</groupId>
             <artifactId>opentelemetry-api</artifactId>
             <version>${opentelemetry.version}</version>
+        </dependency>
+        <!-- Optional execution substrate for a deployed Scheme actor. -->
+        <dependency>
+            <groupId>parrot.lang.scheme</groupId>
+            <artifactId>parrot-scheme-jvm-akka-runtime</artifactId>
+            <version>${parrot.scheme.version}</version>
+        </dependency>
+        <!-- akka-api and core complete the Scheme runtime's published API. -->
+        <dependency>
+            <groupId>parrot.lang.scheme</groupId>
+            <artifactId>parrot-scheme-jvm</artifactId>
+            <version>${parrot.scheme.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>parrot.lang.scheme</groupId>
+            <artifactId>parrot-scheme-jvm-akka-api</artifactId>
+            <version>${parrot.scheme.version}</version>
         </dependency>
         <!-- Hosts supply their SDK when opting into Parrot sampling or batch receipts. -->
         <dependency>

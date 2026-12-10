@@ -161,7 +161,7 @@ object AdminV2Executor {
     private val parentFirstPrefixes = Array(
       "java.", "javax.", "jdk.", "sun.", "scala.", "akka.", "com.typesafe.",
       "io.netty.", "io.opentelemetry.api.", "io.opentelemetry.context.",
-      "org.slf4j.", "ch.qos.", "parrot.protocol.jvm."
+      "org.slf4j.", "ch.qos.", "parrot.protocol.jvm.", "parrot.lang.scheme."
     )
     override def loadClass(name: String, resolve: Boolean): Class[_] = {
       val loaded = findLoadedClass(name)

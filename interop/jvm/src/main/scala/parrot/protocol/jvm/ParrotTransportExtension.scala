@@ -69,6 +69,26 @@ final class ParrotTransportExtension(
     else sender.send(path, typeKey, payload, timeoutMillis)
   }
 
+  /** Outbound ASK over the registered Parrot connection. */
+  def askRemote(path: String, typeKey: String, payload: Array[Byte], timeoutMillis: Long,
+                parent: Option[CausalTrace.Parent]): java.util.concurrent.CompletableFuture[OutboundReply] = {
+    val sender = outbound
+    if (stopped.get() || sender == null)
+      java.util.concurrent.CompletableFuture.failedFuture(
+        new DeliveryException(WireFrame.ErrCode.ConnectionLost, "registration not ready"))
+    else sender.ask(path, typeKey, payload, timeoutMillis, parent)
+  }
+
+  /** Outbound TELL with a delivery receipt over the registered Parrot connection. */
+  def tellRemote(path: String, typeKey: String, payload: Array[Byte], timeoutMillis: Long,
+                 parent: Option[CausalTrace.Parent]): java.util.concurrent.CompletableFuture[Void] = {
+    val sender = outbound
+    if (stopped.get() || sender == null)
+      java.util.concurrent.CompletableFuture.failedFuture(
+        new DeliveryException(WireFrame.ErrCode.ConnectionLost, "registration not ready"))
+    else sender.tell(path, typeKey, payload, timeoutMillis, parent)
+  }
+
   private def startGroup(): NioEventLoopGroup = {
     require(group == null && !stopped.get(), "transport already started or stopped")
     group = new NioEventLoopGroup(1, new DefaultThreadFactory("parrot-jvm-netty"))
