@@ -25,7 +25,7 @@ from parrot_protocol import admin_v2, wire
 from parrot_protocol.ray_gw import ParrotDispatcher, RayAdminExecutor, serve
 
 VECTORS = json.loads(
-    (pathlib.Path(__file__).resolve().parents[3] / "docs" / "vectors" / "admin_v2.json").read_text()
+    (pathlib.Path(__file__).resolve().parents[3] / "protocol" / "vectors" / "admin_v2.json").read_text()
 )
 
 
