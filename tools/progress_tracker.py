@@ -268,7 +268,8 @@ def load_state(root):
         raise ValueError("限定成果或可选增强编号重复")
     current = re.search(r"^## 当前[：:]([^\n]+)\n(.*?)(?=^## |\Z)", text, re.M | re.S)
     now = datetime.now(timezone.utc).isoformat()
-    return dict(schema_version=1, project_name=config["project_name"], phases=config["phases"],
+    return dict(schema_version=1, project_name=config["project_name"],
+                source_path=config.get("source_path", str(root)), phases=config["phases"],
                 all_states=list(STATES), total=len(tasks), states=dict(Counter(t["status"] for t in tasks)),
                 tasks=tasks, remaining_person_days=[sum(t["remaining_person_days"][i] for t in tasks) for i in (0, 1)],
                 effort_is_uncalibrated=True, completed_scope_receipts=len(receipts), optional_enhancements=len(optional),

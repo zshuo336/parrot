@@ -19,6 +19,8 @@ apps/crawler-lab/deploy/run-lab.sh --hub-dylib /absolute/path/libcrawler_lab_dyl
 
 请将 HEX64 替换为实际制品 SHA-256。原生代码需要操作者显式摘要授权；manifest 自己声明 digest 不授予执行信任。原生依赖也在进程内的信任边界中。Wasm 沿用相同业务协议，网络 I/O 由应用宿主执行。
 
+仓内的 `apps/crawler-lab/wasm/crawler-hub.wasm` 由 `make build-crawler-business` 生成。使用仓库指定的 Rust 工具链、锁定依赖、wasm-tools 1.261.0 和默认发布参数重建后，可运行 `git diff --exit-code HEAD -- apps/crawler-lab/wasm/crawler-hub.wasm` 核对发布字节。修改 guest、WIT 或锁文件时，将重建的组件与源码一起提交。
+
 在 Linux 和 macOS 上，原生插件动态链接构建工具链的 Rust 标准库。构建会把目标标准库目录写进插件的运行时搜索路径，宿主将插件复制到临时目录后仍可加载。部署到另一台机器时，需要让系统动态加载器能找到同一版本、架构和文件名的标准库，或在目标机器上重新构建插件并使用新的摘要。
 
 标准入口使用 `AssemblingContext`、`LocalDeployer`、`ProcessGatewayFactory` 和 `ThreadPropsSpawner`。manifest 中的相对制品路径以该文件所在目录解析，转换为真实的 `file:///` URI；也接受绝对本地文件 URI。所有组件都由标准宿主拥有。业务配置放在 crawler 组件的 `[components.config].settings` JSON 中；`config_overlay` 仅接受框架配置，其优先级高于 CLI bind。

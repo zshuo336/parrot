@@ -1161,6 +1161,7 @@ jobs:
           bash scripts/build_wasm_messaging_fixture.sh
           bash scripts/build_wasm_services_fixture.sh
           make build-crawler-components build-ts build-crawler-business
+          git diff --exit-code HEAD -- apps/crawler-lab/wasm/crawler-hub.wasm
       - name: Tests (debug)
         run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
       - name: Isolated C++ release throughput gate
