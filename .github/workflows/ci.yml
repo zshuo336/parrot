@@ -30,8 +30,6 @@ jobs:
           PYTHONPATH: interop/python
         run: python3 -B -m unittest discover -s interop/python/tests -p test_sdk_annotations.py -v
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - name: Actual Git, submodule, byte integrity and cross-directory compiler contracts
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_project_inputs.py -v
@@ -119,8 +117,6 @@ jobs:
         with:
           otp-version: '27'
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Fixed SDK, actual TCP, serial handlers and guest retirement
         env:
@@ -145,8 +141,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -209,8 +203,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -227,8 +219,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Original Flume suite and Parrot notification regressions
         run: |
@@ -296,8 +286,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -315,8 +303,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -334,8 +320,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -373,8 +357,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Real engine measurement contracts in debug and release
         run: |
@@ -388,8 +370,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - name: Explore mailbox handoffs with Loom
         env:
           LOOM_LOG: loom::model=info
@@ -529,8 +509,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Source workspace lockfile discovery and clean-checkout contracts
@@ -660,8 +638,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install owned broker for the explicit integration gate
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mosquitto
@@ -681,8 +657,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Native fixtures, scanner and ABI contracts
         run: cargo test --locked -p parrot-abi --no-fail-fast
@@ -699,8 +673,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -731,8 +703,6 @@ jobs:
           python3 -O scripts/tests/postgres_inbox.py > "$RUNNER_TEMP/postgres-inbox.json"
           jq -e 'select(.pre_restart == [22,2,3] and .post_restart == [22,2,3] and .max_sequence == ["t","f"] and .replay_after_restart == "f")' "$RUNNER_TEMP/postgres-inbox.json"
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/checkout@v4
         with:
           ref: 13b9bb9840dad523b03fa8a8636a2fc9734b1ae6
@@ -768,8 +738,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: actions/checkout@v4
         with:
           ref: 80fc9de179ed53f84b592b9dd70a8b054e0ed384
@@ -802,8 +770,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Make recipe failure propagation
         run: make check-make check-business-artifacts
@@ -920,8 +886,6 @@ jobs:
           cache: maven
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
-          components: clippy, rustfmt
-        with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - name: Prepare native musl and JVM business artifacts
@@ -960,8 +924,6 @@ jobs:
           java-version: '21'
           cache: maven
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
@@ -1144,14 +1106,14 @@ jobs:
 
   reference-performance:
     name: Reference-host performance gates (manual)
-    if: github.event_name == 'workflow_dispatch'
+    # Hardware thresholds are only meaningful on the named reference host.
+    # Set the repository variable PARROT_REFERENCE_RUNNER=true to enrol it.
+    if: github.event_name == 'workflow_dispatch' && vars.PARROT_REFERENCE_RUNNER == 'true'
     runs-on: [self-hosted, macOS, parrot-reference]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install native toolchain
         run: |
