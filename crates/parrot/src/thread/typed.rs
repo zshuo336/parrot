@@ -1125,7 +1125,7 @@ impl ThreadActorSystem {
                             work, permit, slots, Arc::new(tokio::sync::Notify::new()), retirement_runtime
                         ).await
                     });
-                    (futures::future::Either::Left(async move { task.await? }), None)
+                    (futures::future::Either::Left(task), None)
                 } else {
                     let (driver, result) = scheduler::Driver::new(work, retirement_runtime, cleanup_slots.clone(), &mode);
                     let task_driver = driver.clone();
@@ -1161,7 +1161,7 @@ impl ThreadActorSystem {
                     retired
                 } else { Ok(()) };
                 let (result, mut reason, cleanup_failed, failure) = match execution {
-                    Ok(exit) => (exit.result, Some(exit.reason), exit.cleanup_failed, exit.failure),
+                    Ok(Ok(exit)) => (exit.result, Some(exit.reason), exit.cleanup_failed, exit.failure),
                     error => (Err(SystemError::ActorCreationError(format!("typed actor {path} execution failed without a disposal receipt: {error:?}"))), None, false, None),
                 };
                 if let Err(error) = &native_retirement {

@@ -139,30 +139,32 @@ pub(super) async fn native_completion(
     cancel: CancelOnDrop,
     result: oneshot::Receiver<OwnedPayload<Outcome>>,
     schedule: impl FnOnce() -> Result<(), SystemError> + Send + 'static,
-) -> Outcome {
-    let (ready, mut registration) = watch::channel(());
-    let host = runtime.spawn(async move {
+) -> Result<Outcome, tokio::task::JoinError> {
+    let (ready, registration) = oneshot::channel();
+    let (report_missing, missing_receipt) = oneshot::channel::<oneshot::error::RecvError>();
+    let mut host = runtime.spawn(async move {
         let _cancel = cancel;
         schedule()?;
-        ready.send_replace(());
-        ready.closed().await;
-        Ok::<(), SystemError>(())
+        let _ = ready.send(());
+        Err(missing_receipt.await?.into())
     });
 
-    let received = async {
-        // A fast worker can finish before schedule records its registration.
-        // If admission fails the host task returns the original error below.
-        let _ = registration.changed().await;
-        result.await?.take()
-    };
-    tokio::pin!(received);
+    // The host task owns the admission error, including cancellation before
+    // its first poll. A fast worker can publish before admission returns.
+    if registration.await.is_err() {
+        return host.await;
+    }
     tokio::select! {
-        biased;
-        outcome = &mut received => outcome,
-        stopped = host => {
-            stopped??;
-            received.await
-        }
+        stopped = &mut host => stopped,
+        receipt = result => match receipt {
+            Ok(outcome) => Ok(outcome.take()),
+            Err(error) => {
+                // Host shutdown also drops the worker's sender. Join the host
+                // to distinguish its cancellation from a missing worker result.
+                let _ = report_missing.send(error);
+                host.await
+            }
+        },
     }
 }
 
