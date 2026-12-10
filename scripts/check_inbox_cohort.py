@@ -34,7 +34,7 @@ class Sender:
             "application_inbox::cross_host::interrupted_upload_and_return", "--nocapture"],
             stdout=sys.stderr, env={**os.environ, "TMPDIR": str(self.root),
                 "VERSIONED_INBOX_EXAMPLE": str(args.local), "PARROT_TEST_CROSSHOST_SOCKET": address,
-                "PARROT_TEST_CROSSHOST_INITIAL": "19" if args.old_runner and name == "remote" else "11",
+                "PARROT_TEST_CROSSHOST_INITIAL": "19" if name == "remote" else "11",
                 "PARROT_TEST_CROSSHOST_NODE": f"{name}.test"})
         stack.callback(terminate, self.proc)
         sock, _ = listener.accept()
@@ -57,6 +57,13 @@ class Sender:
 def stop_linux(inside):
     run(inside("sh", "-ec", 'p=$(cat pid); kill -TERM "$p"; timeout 10 sh -c '
         + shlex.quote('while kill -0 "$1" 2>/dev/null; do sleep .05; done') + ' stop "$p"'))
+
+
+def verify_readback(member, event):
+    # The two receivers apply 31 and 5 to distinct opening balances (11 and 19).
+    expected = {"local": 47, "remote": 55}[member]
+    require(event == dict(stage="verified", balance=expected, revision=3, streams=1, acked=3),
+            f"{member} expected balance {expected} at revision 3, got {event}")
 
 
 def joint_return(args, root, stack, plan, base, senders, inside, upload, remote, name, ssh):
@@ -159,8 +166,7 @@ def joint_return(args, root, stack, plan, base, senders, inside, upload, remote,
         Path(readback[key]["file"]).write_bytes(data)
         s.reply("copied")
         final[key] = s.event("verified")
-        require(final[key] == dict(stage="verified", balance=47 if key=="local" else 55,
-            revision=3, streams=1, acked=3), final)
+        verify_readback(key, final[key])
         s.reply("done")
         require(s.proc.wait(timeout=15) == 0, key)
     return final, dict(decision=json.loads((journal/"cohort.json").read_text())["decision"],
@@ -323,7 +329,7 @@ def check(args, root, stack):
         s = senders[key]
         s.reply(response[1].split(" ", 1)[1])
         final[key] = s.event("verified")
-        require(final[key] == dict(stage="verified", balance=47, revision=3, streams=1, acked=3), final)
+        verify_readback(key, final[key])
         s.reply("done")
         require(s.proc.wait(timeout=15) == 0, key)
     return dict(report, final=final)
