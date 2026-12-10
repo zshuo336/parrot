@@ -2,6 +2,7 @@
 **
 !LICENSE
 !deploy
+deploy/**
 !deploy/parrot-fold
 !Cargo.toml
 !Cargo.lock

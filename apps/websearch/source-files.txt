@@ -315,6 +315,7 @@
 644 crates/parrot-config/src/input.rs
 644 crates/parrot-config/src/lib.rs
 644 crates/parrot-config/src/receptionist.rs
+644 crates/parrot-config/src/swim.rs
 644 crates/parrot-config/src/topology.rs
 644 crates/parrot-config/src/tracing.rs
 644 crates/parrot-cpp-tls/Cargo.toml
@@ -342,6 +343,7 @@
 644 crates/parrot-node/src/executor_v2/wiring.rs
 644 crates/parrot-node/src/host_options.rs
 644 crates/parrot-node/src/inboxes.rs
+644 crates/parrot-node/src/kv_tests.rs
 644 crates/parrot-node/src/lib.rs
 644 crates/parrot-node/src/main.rs
 644 crates/parrot-node/src/native.rs
@@ -481,6 +483,8 @@
 644 crates/parrot-remote/src/resolve.rs
 644 crates/parrot-remote/src/roles/directory.rs
 644 crates/parrot-remote/src/roles/directory/checkpoint.rs
+644 crates/parrot-remote/src/roles/directory/checkpoint/blocks.rs
+644 crates/parrot-remote/src/roles/directory/checkpoint_encoding_tests.rs
 644 crates/parrot-remote/src/roles/directory/client.rs
 644 crates/parrot-remote/src/roles/directory/command.rs
 644 crates/parrot-remote/src/roles/directory/durable.rs
@@ -493,6 +497,7 @@
 644 crates/parrot-remote/src/roles/directory/network/diagnostic_contracts.rs
 644 crates/parrot-remote/src/roles/directory/network/pending_contracts.rs
 644 crates/parrot-remote/src/roles/directory/network/subscriptions.rs
+644 crates/parrot-remote/src/roles/directory/nodes.rs
 644 crates/parrot-remote/src/roles/directory/ownership.rs
 644 crates/parrot-remote/src/roles/directory/ownership/checkpoint.rs
 644 crates/parrot-remote/src/roles/directory/ownership/cluster.rs
@@ -511,6 +516,7 @@
 644 crates/parrot-remote/src/swim.rs
 644 crates/parrot-remote/src/swim/probe.rs
 644 crates/parrot-remote/src/swim/probe/notification_contracts.rs
+644 crates/parrot-remote/src/swim/probe_schedule.rs
 644 crates/parrot-remote/src/system.rs
 644 crates/parrot-remote/src/system/admin_contract_tests.rs
 644 crates/parrot-remote/src/system/admin_shutdown_contracts.rs
@@ -1170,6 +1176,7 @@
 644 interop/python/tests/test_wire_vectors.py
 644 parrot.toml.example
 644 rust-toolchain.toml
+644 scripts/check_jvm_tests.py
 644 scripts/fixtures/websearch_corpus.py
 644 scripts/image_license.py
 644 scripts/verify_jvm_source.py
@@ -1183,6 +1190,18 @@
 644 tools/federation-lab/src/twin_cli.rs
 644 tools/federation-lab/tests/compose_cli.rs
 644 tools/federation-lab/tests/compose_config.rs
+644 tools/federation-lab/tests/folded/compose_mesh.py
+644 tools/federation-lab/tests/folded/cross_host_mesh.py
+644 tools/federation-lab/tests/folded/cross_host_side.py
+644 tools/federation-lab/tests/folded/full_cluster.py
+644 tools/federation-lab/tests/folded/hub_mesh.py
+755 tools/federation-lab/tests/folded/run.sh
+644 tools/federation-lab/tests/folded/sessions.py
+644 tools/federation-lab/tests/folded/soak.py
+644 tools/federation-lab/tests/folded/supervision.py
+644 tools/federation-lab/tests/folded/swim_recovery.py
+644 tools/federation-lab/tests/folded/test_compose_mesh.py
+644 tools/federation-lab/tests/folded/test_soak.py
 644 tools/federation-lab/tests/twin_cli.rs
 644 tools/federation-lab/tests/twin_contract.rs
 644 tools/parrot-obs/Cargo.toml

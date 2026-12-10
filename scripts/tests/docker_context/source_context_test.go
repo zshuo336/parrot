@@ -45,6 +45,14 @@ func TestNodeContextExcludesLocalInputs(t *testing.T) {
 	}
 }
 
+func TestNodeContextIncludesFoldLauncher(t *testing.T) {
+	m := matcher(t, "deploy/Dockerfile")
+	excluded, err := m.MatchesOrParentMatches("deploy/parrot-fold")
+	if err != nil || excluded {
+		t.Fatalf("fold launcher excluded from node context: %v", err)
+	}
+}
+
 func TestNodeContextExcludesUnrelatedSources(t *testing.T) {
 	m := matcher(t, "deploy/Dockerfile")
 	for _, path := range []string{".git/config", "docs/review/execution.log", "docs/review/evidence.tar.gz",

@@ -132,7 +132,7 @@ gateway(Kind) ->
         Entry=entry(Kind,7),
         Bad= <<0:32/little,2:32/little,Entry/binary>>,
         ok=gen_tcp:send(S,parrot_gw:build_frame(16#10,2,<<"/frontier">>,key(Kind,push),Bad)),
-        {16#12,2,<<12:16/little,0:16/little,_/binary>>}=recv(S),
+        {16#12,2,<<5:16/little,0:16/little,"malformed_frontier_push">>}=recv(S),
         []=next(Kind,100),
         %% A valid request on the same socket still completes with actual state.
         Valid= <<0:32/little,1:32/little,Entry/binary>>,

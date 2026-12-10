@@ -499,7 +499,6 @@ py: build-python
 	cd $(PY_DIR) && python3 -m pytest tests/ -q
 
 jvm: build-jvm
-	cd $(JVM_DIR) && mvn -q -s settings-central.xml test
 
 ERL_RUN := erl -noshell -pa . -eval '{ok,parrot_test_vectors}=c:c(parrot_test_vectors), {ok,parrot_trace}=c:c(parrot_trace), {ok,parrot_beam_snapshot}=c:c(parrot_beam_snapshot), {ok,parrot_beam_guest}=c:c(parrot_beam_guest), {ok,parrot_beam_host}=c:c(parrot_beam_host), {ok,parrot_component_runtime}=c:c(parrot_component_runtime), {ok,parrot_gw}=c:c(parrot_gw), {ok,test_wire}=c:c(test_wire), {ok,test_admin_v2}=c:c(test_admin_v2), {ok,test_measured}=c:c(test_measured), ok=test_wire:run(), ok=test_admin_v2:run(), ok=test_measured:run(), {ok,test_component_routes}=c:c(test_component_routes), ok=test_component_routes:run(), {ok,test_endpoints}=c:c(test_endpoints), ok=test_endpoints:run(), halt().'
 
@@ -576,13 +575,8 @@ test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorizatio
 	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1 --format=pretty --color=never --show-output | \
 	  python3 scripts/require_libtest_cases.py listener_enforces_identity_actor_and_admin_permissions registration_and_hints_bind_each_dial_to_its_peer
 
-check-jvm:
-	@if command -v mvn >/dev/null 2>&1; then \
-		echo "==> [mvn] JVM 协议测试"; \
-		(cd $(JVM_DIR) && mvn -q -s settings-central.xml test); \
-	else \
-		echo "==> [mvn] ERROR：未安装 mvn" >&2; exit 1; \
-	fi
+jvm check-jvm:
+	python3 scripts/check_jvm_tests.py "$(JVM_DIR)"
 
 check-erl: check-erl-compile
 	@if command -v erl >/dev/null 2>&1; then \
