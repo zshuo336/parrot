@@ -10,6 +10,12 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
 
+# A superseded pull-request push should not keep an obsolete 50-job matrix in
+# the queue. Default-branch runs are never cancelled once started.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   project-input-contracts:
     name: Validation source export (${{ matrix.os }}, Python ${{ matrix.python }})
