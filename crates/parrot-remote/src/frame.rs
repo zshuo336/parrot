@@ -1226,7 +1226,7 @@ pub struct GoldenVector {
     pub bytes: &'static [u8],
 }
 
-/// 冻结向量集：`docs/vectors/wire1.json` 的唯一事实源（只增不改——
+/// 冻结向量集：`protocol/vectors/wire1.json` 的唯一事实源（只增不改——
 /// 修改 = 协议 break，必须走 version 协商）。dump-vectors 二进制从此导出。
 /// OnceLock 惰性构造（Frame 含 String 非 const-constructible；向量内容仍是冻结字面量）。
 pub fn golden_vectors() -> &'static [GoldenVector] {

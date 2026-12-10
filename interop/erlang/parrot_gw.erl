@@ -410,7 +410,7 @@ client_handshake(Sock, ExpectedNode) ->
 %% bincode varint：值≤250 单字节；0xFB+u16LE / 0xFC+u32LE / 0xFD+u64LE。
 %% serde 形态：enum = [varint 变体索引][字段序体]（externally tagged）；
 %% Option = 0/1+体；String/Vec = varint len + 元素。
-%% 冻结事实源：docs/vectors/admin_v2.json（六向量逐字节互锁）。
+%% 冻结事实源：protocol/vectors/admin_v2.json（六向量逐字节互锁）。
 
 -define(FT_SYSTEM_EVENT, 16#20).  %% B4 对齐修正：Rust frame_type::SYSTEM_EVENT（0x05 是 HEARTBEAT_ACK 段——错值会静默丢帧）
 -define(TAG_ADMIN_CMD_V2, 16#03).

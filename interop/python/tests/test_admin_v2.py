@@ -1,7 +1,7 @@
 """B3（DEV_09）：admin-v2 ray 方言契约测试。
 
 三段：
-  1. wire 编解码：docs/vectors/admin_v2.json 冻结向量逐字节 roundtrip
+  1. wire 编解码：protocol/vectors/admin_v2.json 冻结向量逐字节 roundtrip
      （四方言共享事实源——Rust bincode ↔ Python 重实现互锁）
   2. 契约（无 ray 集群——桩替换 ray API）：网关帧级四命令全弧
      Deploy{PyModule} → parrot_entry 起命名 actor → Status/Stop/Drain

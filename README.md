@@ -2,7 +2,7 @@
 
 Parrot's own code, examples, tests and documentation are licensed under
 [AGPL-3.0-only](LICENSE). Third-party components retain their original licenses;
-see the [license scope and distribution policy](docs/LICENSE_POLICY.md).
+see the [license scope and distribution policy](protocol/contracts/LICENSE_POLICY.md).
 
 Parrot is a Rust actor framework with a shared API, Actix and thread runtime implementations, a remote protocol stack, and application orchestration across Rust, JVM, Erlang, and Python gateways.
 

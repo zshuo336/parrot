@@ -10,7 +10,7 @@ import scala.util.control.NonFatal
 /** The same independent corpus exercises both public and production decoders. */
 class NettyWireSpec extends AnyFunSuite {
   private def hex(text: String): Array[Byte] = text.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray
-  private val corpus = Using.resource(Source.fromFile("../../docs/vectors/wire1-boundaries.tsv")) { source =>
+  private val corpus = Using.resource(Source.fromFile("../../protocol/vectors/wire1-boundaries.tsv")) { source =>
     source.getLines().filterNot(_.startsWith("#")).map(_.split("\t", -1)).toVector
   }
 

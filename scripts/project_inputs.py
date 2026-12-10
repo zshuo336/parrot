@@ -18,7 +18,12 @@ import sys
 import tarfile
 
 
+# Product inputs must be complete without the private evidence repository. Only
+# the documentation submodule may stay uninitialized, and its omission is
+# recorded in the manifest so a release receipt cannot be mistaken for a full
+# evidence export.
 EXCLUSIONS = ('docs/review',)
+OPTIONAL_SUBMODULES = ('docs',)
 SCHEMA = 'parrot-project-inputs-v1'
 
 
@@ -62,9 +67,16 @@ def regular_file(root, name):
     return current
 
 
-def discover(root):
+def discover(root, omitted=None):
+    """Return selected input paths.
+
+    Omits an uninitialized optional submodule and records its prefix in
+    ``omitted``. Other uninitialized submodules remain errors.
+    """
     root = Path(root).resolve()
     selected = set()
+    if omitted is None:
+        omitted = []
 
     def repository(directory, prefix=''):
         top = Path(os.fsdecode(git(directory, 'rev-parse', '--show-toplevel')).rstrip('\n')).resolve()
@@ -94,6 +106,16 @@ def discover(root):
             if name in submodules:
                 child = directory / name
                 if child.is_symlink() or not child.is_dir():
+                    if full in OPTIONAL_SUBMODULES:
+                        omitted.append(full)
+                        continue
+                    raise InputError('uninitialized or invalid Git submodule: ' + full)
+                initialized = Path(os.fsdecode(
+                    git(child, 'rev-parse', '--show-toplevel')).rstrip('\n')).resolve()
+                if initialized != child:
+                    if full in OPTIONAL_SUBMODULES:
+                        omitted.append(full)
+                        continue
                     raise InputError('uninitialized or invalid Git submodule: ' + full)
                 repository(child, full + '/')
             else:
@@ -103,6 +125,7 @@ def discover(root):
     repository(root)
     if not selected:
         raise InputError('no project input files found')
+    omitted.sort()
     return sorted(selected)
 
 
@@ -131,6 +154,10 @@ def load_manifest(path):
         manifest = json.load(source, object_pairs_hook=no_duplicate_keys)
     if (not isinstance(manifest, dict) or manifest.get('schema') != SCHEMA
             or manifest.get('exclusions') != list(EXCLUSIONS)
+            or not isinstance(manifest.get('omitted_submodules'), list)
+            or any(not isinstance(name, str) or name not in OPTIONAL_SUBMODULES
+                   for name in manifest['omitted_submodules'])
+            or len(set(manifest['omitted_submodules'])) != len(manifest['omitted_submodules'])
             or not isinstance(manifest.get('files'), dict) or not manifest['files']):
         raise InputError('invalid input manifest schema or selection policy')
     for name, item in manifest['files'].items():
@@ -150,7 +177,12 @@ def verify(root, manifest, selection=False, exact=False):
     root = Path(root).resolve()
     files = manifest['files']
     if selection:
-        actual = set(discover(root))
+        omitted = []
+        actual = set(discover(root, omitted))
+        if omitted != manifest['omitted_submodules']:
+            raise InputError('optional submodule state changed; manifest says='
+                             + repr(manifest['omitted_submodules'])
+                             + ', current=' + repr(omitted))
     elif exact:
         actual = set()
         for current, directories, names in os.walk(root, followlinks=False):
@@ -171,7 +203,8 @@ def verify(root, manifest, selection=False, exact=False):
 
 def export(root, output):
     root, output = Path(root).resolve(), Path(output).absolute()
-    names = discover(root)
+    omitted = []
+    names = discover(root, omitted)
     # A fresh directory avoids merging an old checkout into the new snapshot.
     output.mkdir(parents=True, exist_ok=False)
     source = output / 'source'
@@ -187,7 +220,8 @@ def export(root, output):
         if identity(destination) != expected:
             raise InputError('input changed during export: ' + name)
         files[name] = expected
-    manifest = {'schema': SCHEMA, 'exclusions': list(EXCLUSIONS), 'files': files}
+    manifest = {'schema': SCHEMA, 'exclusions': list(EXCLUSIONS),
+                'omitted_submodules': omitted, 'files': files}
     # Detect selection, byte or executable changes during the whole copy.
     verify(root, manifest, selection=True)
     verify(source, manifest, exact=True)

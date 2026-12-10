@@ -7,7 +7,7 @@ import { LosslessNumber, parse as parseLossless } from 'lossless-json';
 const parser = JSONBigInt({ strict: true, alwaysParseAsBig: true,
   protoAction: 'error', constructorAction: 'error' });
 const budget = 64 * 1024 * 1024;
-const defaultPath = fileURLToPath(new URL('../../../../docs/vectors/wire1.json', import.meta.url));
+const defaultPath = fileURLToPath(new URL('../../../../protocol/vectors/wire1.json', import.meta.url));
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
@@ -77,7 +77,7 @@ export function loadSharedVectors(options = {}) {
   if (Object.hasOwn(environment, 'PARROT_REPO')) {
     const root = environment.PARROT_REPO;
     requireValue(typeof root === 'string' && root.length > 0, 'empty configured fixture repository');
-    path = resolve(root, 'docs/vectors/wire1.json');
+    path = resolve(root, 'protocol/vectors/wire1.json');
   }
   const metadata = statSync(path);
   requireValue(metadata.isFile(), `fixture is not a file: ${path}`);

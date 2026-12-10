@@ -230,7 +230,7 @@ async fn measured_metrics_preserve_network_admin_authorization() {
 #[test]
 fn measured_metrics_matches_independent_frozen_vectors() {
     let document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../docs/vectors/measured_metrics.json"
+        "../../../../protocol/vectors/measured_metrics.json"
     ))
     .unwrap();
     let metrics = MeasuredMetrics {

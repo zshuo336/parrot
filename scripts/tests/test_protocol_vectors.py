@@ -19,7 +19,7 @@ class ProtocolVectors(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix='parrot-vector-json-')
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / 'fixture.json'
-        self.wire = json.loads((ROOT / 'docs/vectors/wire1.json').read_text(encoding='utf-8'))
+        self.wire = json.loads((ROOT / 'protocol/vectors/wire1.json').read_text(encoding='utf-8'))
 
     def load(self, value, kind='wire'):
         self.path.write_text(json.dumps(value, ensure_ascii=True), encoding='utf-8')
@@ -28,7 +28,7 @@ class ProtocolVectors(unittest.TestCase):
     def test_shared_documents_load_all_rows(self):
         for kind, filename in [('wire', 'wire1.json'), ('admin', 'admin_v2.json')]:
             with self.subTest(kind=kind):
-                path = ROOT / 'docs/vectors' / filename
+                path = ROOT / 'protocol/vectors' / filename
                 document = json.loads(path.read_text(encoding='utf-8'))
                 expected = document['vectors']
                 actual = vectors.load(kind, path)

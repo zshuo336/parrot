@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,8 +22,6 @@ jobs:
         python: ['3.9', '3.11']
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -70,8 +69,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -95,8 +92,6 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -115,8 +110,6 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -147,8 +140,6 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
@@ -180,8 +171,6 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -213,8 +202,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
@@ -231,8 +218,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Original Flume suite and Parrot notification regressions
@@ -252,8 +237,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -273,11 +256,9 @@ jobs:
           - platform: Linux
             runner: [ubuntu-24.04]
           - platform: macOS
-            runner: [self-hosted, macOS]
+            runner: [macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
@@ -304,8 +285,6 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
@@ -323,8 +302,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
@@ -342,8 +319,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
@@ -360,8 +335,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
@@ -383,8 +356,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Real engine measurement contracts in debug and release
@@ -420,8 +391,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
@@ -448,8 +417,6 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
@@ -525,8 +492,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install --locked cargo-fuzz --version 0.13.1
       - run: cargo fetch --locked --manifest-path poc/envelope-safety/Cargo.toml
@@ -543,8 +508,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-audit --version 0.22.2 --locked
@@ -561,8 +524,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
@@ -601,8 +562,6 @@ jobs:
         working-directory: interop/typescript-lite
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -631,15 +590,13 @@ jobs:
           - platform: Linux
             runner: [ubuntu-24.04]
           - platform: macOS
-            runner: [self-hosted, macOS]
+            runner: [macos-14]
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy
@@ -680,8 +637,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Install owned broker for the explicit integration gate
@@ -701,8 +656,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Native fixtures, scanner and ABI contracts
@@ -719,8 +672,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
@@ -746,8 +697,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - name: Verify PostgreSQL inbox commit and replay across a crash
         run: |
           docker pull postgres:17
@@ -788,8 +737,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/checkout@v4
         with:
@@ -822,8 +769,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Make recipe failure propagation
@@ -901,8 +846,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -936,8 +879,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -977,8 +918,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -1111,12 +1050,10 @@ jobs:
 
   test:
     name: Test (debug)
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-14
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
@@ -1164,10 +1101,24 @@ jobs:
           git diff --exit-code HEAD -- apps/crawler-lab/wasm/crawler-hub.wasm
       - name: Tests (debug)
         run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
-      - name: Isolated C++ release throughput gate
-        run: make check-cpp-perf
       - name: C++ mutual TLS and actor authorization
         run: make test-cpp-mtls
+
+  reference-performance:
+    name: Reference-host performance gates (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, macOS, parrot-reference]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native toolchain
+        run: |
+          npm ci --prefix interop/typescript-lite
+          python3 -m pip install --no-deps -e './interop/python'
+      - name: Isolated C++ release throughput gate
+        run: make check-cpp-perf
       - name: Release-only threshold tests
         run: make check-thread-perf
       - name: M4 paired cross-thread release performance gate
@@ -1175,12 +1126,10 @@ jobs:
 
   macro-hygiene:
     name: Derive source checks and executable quickstart
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-14
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy

@@ -110,7 +110,7 @@ class LicenseContracts(unittest.TestCase):
         self.replace('interop/python/LICENSE', 'GNU AFFERO', 'ALTERED')
         with self.assertRaisesRegex(ValueError, 'nonstandard or stale license text'):
             self.check()
-        self.selection.remove('docs/LICENSE.md')
+        self.selection.remove('protocol/contracts/LICENSE.md')
         with self.assertRaisesRegex(ValueError, 'required license input not selected'):
             self.check()
 
@@ -178,6 +178,7 @@ class LicenseContracts(unittest.TestCase):
         self.addCleanup(manifest.unlink, missing_ok=True)
         manifest.write_text(json.dumps({
             'schema': project_inputs.SCHEMA, 'exclusions': list(project_inputs.EXCLUSIONS),
+                           'omitted_submodules': [],
             'files': {name: project_inputs.identity(self.root / name) for name in self.selection}}))
         arguments = ['check_licenses', '--root', str(self.root), '--manifest', str(manifest)]
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(sys, 'argv', arguments):
@@ -193,6 +194,7 @@ class LicenseContracts(unittest.TestCase):
         self.addCleanup(manifest.unlink, missing_ok=True)
         manifest.write_text(json.dumps({
             'schema': project_inputs.SCHEMA, 'exclusions': list(project_inputs.EXCLUSIONS),
+                           'omitted_submodules': [],
             'files': {name: project_inputs.identity(self.root / name) for name in self.selection}}))
         self.replace('crates/parrot/Cargo.toml', 'name = "parrot"', 'name = "tampered"')
         with contextlib.redirect_stderr(io.StringIO()) as errors:

@@ -1,14 +1,14 @@
 {
   "schema": "parrot-implementation-contracts-v1",
   "documents": {
-    "DEV_00": {"path": "docs/DEV_00_总体测试与验收计划.md", "sha256": "007d8b4f9c0014cc49b2ac5d0298ff817b8e389fb40066d2fc4656466b07bd3c", "supplemental": ["TOPOLOGY", "FAULTS", "REGRESSION", "PROCESS", "METRICS"]},
-    "DEV_01": {"path": "docs/DEV_01_P1_远程实现开发文档.md", "sha256": "253fddb856c6cb0a1871c00c5271ae2d21481e8186b76bc24ed4b0403803aecb", "supplemental": ["EXIT"]},
-    "DEV_02": {"path": "docs/DEV_02_P2_集群核心开发文档.md", "sha256": "8350837351d004a1185a7b5bea8ceeff2321b1d89c608fec21ae0d74b5b4c392", "supplemental": ["EXIT"]},
-    "DEV_03": {"path": "docs/DEV_03_P3_边缘与桥开发文档.md", "sha256": "9b29436886646fcf71de918c0741014963237cf03320bbc43a0eb8fbd1dfcdcf", "supplemental": ["EXIT"]},
-    "DEV_04": {"path": "docs/DEV_04_P4_集群深化开发文档.md", "sha256": "ed86c3878e235d44f9cba17c27098c4906553740cb0bc778ccf167afdeeb054c", "supplemental": ["EXIT"]},
-    "DEV_05": {"path": "docs/DEV_05_P5_联邦控制面开发文档.md", "sha256": "1eb50ca08c13949880ae09f5eb964fe7d62bf50c577eb782346a67e5892f5fca", "supplemental": ["EXIT"]},
-    "DEV_06": {"path": "docs/DEV_06_P6_规模化开发文档.md", "sha256": "0dcde47c59b15fa49b4177ccce2c2e7835ab439d7c364f02587ef485dec3f170", "supplemental": ["EXIT"]},
-    "DEV_09": {"path": "docs/DEV_09_应用体系与多引擎统一编排开发文档.md", "sha256": "21f69773426fce64ca9df0d3cbfbe7b7ac825b11d4f2056f1614d937c673ca0c", "supplemental": ["MG", "CHAOS", "COVERAGE", "PERFORMANCE", "EXIT"]}
+    "DEV_00": {"path": "protocol/contracts/DEV_00_总体测试与验收计划.md", "sha256": "2e27e200ce2fedd7dc6ed37df39065f41daa04a4f9abbf54f770b2caee9dde54", "supplemental": ["TOPOLOGY", "FAULTS", "REGRESSION", "PROCESS", "METRICS"]},
+    "DEV_01": {"path": "protocol/contracts/DEV_01_P1_远程实现开发文档.md", "sha256": "7e6a5337a663b6d3d79e567199d48ae2bed37aaad5bb6e5de3406785a9fbfbfa", "supplemental": ["EXIT"]},
+    "DEV_02": {"path": "protocol/contracts/DEV_02_P2_集群核心开发文档.md", "sha256": "a3f20d85c1b4108ff7d0daadb1d6bfed24efb63ddfdc9cdffb4106f9edeed72d", "supplemental": ["EXIT"]},
+    "DEV_03": {"path": "protocol/contracts/DEV_03_P3_边缘与桥开发文档.md", "sha256": "9b29436886646fcf71de918c0741014963237cf03320bbc43a0eb8fbd1dfcdcf", "supplemental": ["EXIT"]},
+    "DEV_04": {"path": "protocol/contracts/DEV_04_P4_集群深化开发文档.md", "sha256": "9e75f3afa37bc327a52b02567d50473196748919896a8a437da05d45546924d5", "supplemental": ["EXIT"]},
+    "DEV_05": {"path": "protocol/contracts/DEV_05_P5_联邦控制面开发文档.md", "sha256": "1eb50ca08c13949880ae09f5eb964fe7d62bf50c577eb782346a67e5892f5fca", "supplemental": ["EXIT"]},
+    "DEV_06": {"path": "protocol/contracts/DEV_06_P6_规模化开发文档.md", "sha256": "0dcde47c59b15fa49b4177ccce2c2e7835ab439d7c364f02587ef485dec3f170", "supplemental": ["EXIT"]},
+    "DEV_09": {"path": "protocol/contracts/DEV_09_应用体系与多引擎统一编排开发文档.md", "sha256": "21f69773426fce64ca9df0d3cbfbe7b7ac825b11d4f2056f1614d937c673ca0c", "supplemental": ["MG", "CHAOS", "COVERAGE", "PERFORMANCE", "EXIT"]}
   },
   "contracts": {
     "DEV_00/L0": {
@@ -55,7 +55,7 @@
     },
     "DEV_00/REGRESSION": {
       "anchor": "## 3. 回归保障体系", "owners": ["K12", "K19", "K21", "K25", "K27"],
-      "implementation": ["docs/vectors/wire1.json", "Makefile"], "tests": ["crates/parrot/tests/test_remote_semantics.rs", "interop/cpp-lite/test_vectors.cpp"],
+      "implementation": ["protocol/vectors/wire1.json", "Makefile"], "tests": ["crates/parrot/tests/test_remote_semantics.rs", "interop/cpp-lite/test_vectors.cpp"],
       "acceptance": ["冻结向量、错误码、C ABI及性能基线；RC1–RC8环境从双节点到带gossip三节点再到中继加严，X1–X8双引擎永久回归；里程碑重跑此前所有阶段。"],
       "remaining": ["核对每种环境真实执行与断言，补ABI兼容和里程碑CI；冻结件存在和同名测试不证明回归覆盖完整。"]
     },
@@ -73,7 +73,7 @@
     },
     "DEV_01/T1": {
       "anchor": "### 3.1 frame.rs", "owners": ["K01", "K12", "K19", "K21"],
-      "implementation": ["crates/parrot-remote/src/frame.rs", "crates/parrot-remote/src/handshake.rs"], "tests": ["crates/parrot-remote/tests/frame_boundaries.rs", "docs/vectors/wire1.json"],
+      "implementation": ["crates/parrot-remote/src/frame.rs", "crates/parrot-remote/src/handshake.rs"], "tests": ["crates/parrot-remote/tests/frame_boundaries.rs", "protocol/vectors/wire1.json"],
       "acceptance": ["各帧逐字节golden、全截断不消费、长度/版本/UTF-8/reserved/hop拒绝；TLV未知跳过、重复/必填拒绝和完整协商。"],
       "remaining": ["基础有历史修复；继续核对协议扩展、全部错误映射、跨语言与混合版本，不把帧层预算扩展为节点总预算。"]
     },
@@ -337,7 +337,7 @@
     },
     "DEV_06/EXIT": {
       "anchor": "## 6. DoD", "owners": ["K19", "K21", "K23", "K25", "K26", "K27"],
-      "implementation": ["docs/vectors/wire1.json", "docs/SCALE_REPORT.md"], "tests": ["crates/parrot-remote/src/bin/dump_vectors.rs", "tools/federation-lab/tests/twin_contract.rs"],
+      "implementation": ["protocol/vectors/wire1.json", "protocol/contracts/SCALE_REPORT.md"], "tests": ["crates/parrot-remote/src/bin/dump_vectors.rs", "tools/federation-lab/tests/twin_contract.rs"],
       "acceptance": ["workspace与真实三剧本全过；§5.2规模参数逐行达标并归档；相对P1冻结向量wire零变更，P6/G5签收。"],
       "remaining": ["向量格式等价只证明冻结字段，不证明全部状态机未变；新规模能力须在兼容协商与真实部署中验收。"]
     },

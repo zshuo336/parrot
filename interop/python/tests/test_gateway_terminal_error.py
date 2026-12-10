@@ -132,7 +132,7 @@ class GatewayTerminalErrorTests(unittest.TestCase):
         self.assertFalse(session.driver.is_alive(), 'terminal ERROR left driver alive')
 
     def test_payload_vectors_always_retire(self):
-        vectors = Path(__file__).resolve().parents[3] / 'docs/vectors/error-payloads.tsv'
+        vectors = Path(__file__).resolve().parents[3] / 'protocol/vectors/error-payloads.tsv'
         rows = [line.split('\t') for line in vectors.read_text().splitlines() if line and not line.startswith('#')]
         self.assertEqual(len(rows), 30)
         for initiator in (False, True):

@@ -5,7 +5,7 @@ import AdminV2Codec._
 
 class MeasuredSpec extends AnyFunSuite {
   private def hex(s: String): Array[Byte] = s.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray
-  private val vectors = scala.util.Using.resource(scala.io.Source.fromFile("../../docs/vectors/measured_metrics.json")) { in =>
+  private val vectors = scala.util.Using.resource(scala.io.Source.fromFile("../../protocol/vectors/measured_metrics.json")) { in =>
     "\"payload_hex\"\\s*:\\s*\"([0-9a-f]+)\"".r.findAllMatchIn(in.mkString).map(m => hex(m.group(1))).toVector
   }
   test("independent Rust measured request is byte-exact") {

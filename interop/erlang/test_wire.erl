@@ -169,7 +169,7 @@ t_header_pipeline() ->
     ok.
 
 t_header_rejection() ->
-    {ok,Corpus}=file:read_file("../../docs/vectors/wire1-boundaries.tsv"),
+    {ok,Corpus}=file:read_file("../../protocol/vectors/wire1-boundaries.tsv"),
     [begin
         Bytes=hex_to_bin(Hex),
         {more,Bytes}=parrot_gw:parse_frame_full(Bytes)
@@ -317,7 +317,7 @@ hex_to_bin([A, B | Rest], Acc) ->
     hex_to_bin(Rest, [list_to_integer([A, B], 16) | Acc]).
 
 boundary_cases() ->
-    {ok, Corpus} = file:read_file("../../docs/vectors/wire1-boundaries.tsv"),
+    {ok, Corpus} = file:read_file("../../protocol/vectors/wire1-boundaries.tsv"),
     [{"shared boundary " ++ binary_to_list(Name), fun() ->
         Bytes = hex_to_bin(binary_to_list(Hex)),
         case Expected of
@@ -333,7 +333,7 @@ boundary_cases() ->
         [Name, Expected, Hex] <- [binary:split(Line, <<"\t">>, [global])]].
 
 error_payload_cases() ->
-    {ok, Corpus} = file:read_file("../../docs/vectors/error-payloads.tsv"),
+    {ok, Corpus} = file:read_file("../../protocol/vectors/error-payloads.tsv"),
     Accept = [{"shared error encoder " ++ binary_to_list(Name), fun() ->
         Expected = hex_to_bin(PayloadHex),
         Expected = parrot_gw:err_payload(binary_to_integer(Code), hex_to_bin(DetailHex))

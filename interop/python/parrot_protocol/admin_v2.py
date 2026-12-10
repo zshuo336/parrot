@@ -3,7 +3,7 @@
 payload 布局：`[u8 tag][bincode standard config(body)]`
   tag 0x03 = AdminCommandV2 / 0x04 = AdminReplyV2
 
-bincode standard varint（Python 侧重实现——经 docs/vectors/admin_v2.json
+bincode standard varint（Python 侧重实现——经 protocol/vectors/admin_v2.json
 冻结向量逐字节验证）：
   值 ≤ 250          → 单字节
   0xFB + u16 LE     （251 ..= 65535）

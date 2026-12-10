@@ -1,8 +1,8 @@
 //! dump-vectors：GOLDEN_VECTORS 导出 JSON（stdout）——冻结件
-//! `docs/vectors/wire1.json` 的事实源（只增不改；DEV_00 §6 断言用）。
+//! `protocol/vectors/wire1.json` 的事实源（只增不改；DEV_00 §6 断言用）。
 //! B1（DEV_09）：追加 admin-v2 vectors（--admin-v2 开关——wire1.json 主体
 //! 保持 wire 1.0 四向量不变；admin-v2 冻结件独立文档
-//! `docs/vectors/admin_v2.json` 由 MG11 四方言共享）。
+//! `protocol/vectors/admin_v2.json` 由 MG11 四方言共享）。
 
 use parrot_remote::golden_vectors;
 
@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn wire_export_matches_shared_frozen_objects() {
         let shared: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../docs/vectors/wire1.json")).unwrap();
+            serde_json::from_str(include_str!("../../../../protocol/vectors/wire1.json")).unwrap();
         assert_eq!(wire_document(), shared);
     }
 }

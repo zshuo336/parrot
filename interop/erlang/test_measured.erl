@@ -18,7 +18,7 @@ reject(F) ->
     case Result of rejected -> ok; _ -> erlang:error(Result) end.
 
 frozen() ->
-    {ok, Json} = file:read_file("../../docs/vectors/measured_metrics.json"),
+    {ok, Json} = file:read_file("../../protocol/vectors/measured_metrics.json"),
     {match, Matches} = re:run(Json, <<"\"payload_hex\":\\s*\"([0-9a-f]+)\"">>, [global, {capture, [1], binary}]),
     [Cmd, Reply] = [binary:decode_hex(string:uppercase(Hex)) || [Hex] <- Matches],
     {Cmd, Reply}.

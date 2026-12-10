@@ -15,6 +15,7 @@ import sys
 
 SCHEMA = 'parrot-implementation-contracts-v1'
 CATALOG = Path(__file__).with_name('implementation_contracts.json')
+CONTRACT_DIR = 'protocol/contracts'
 TASK_FIELDS = {'anchor', 'owners', 'implementation', 'tests', 'acceptance', 'remaining'}
 
 
@@ -92,7 +93,7 @@ def evaluate(catalog, root):
     if not isinstance(documents, dict) or not documents or not isinstance(contracts, dict):
         raise ValueError('missing documents or contracts')
     actual = {p.relative_to(root).as_posix()
-              for p in (root / 'docs').glob('DEV_[0-9][0-9]_*.md')}
+              for p in (root / CONTRACT_DIR).glob('DEV_[0-9][0-9]_*.md')}
     registered = []
     sources = {}
     expected = set()
@@ -102,7 +103,8 @@ def evaluate(catalog, root):
                 or set(doc) != {'path', 'sha256', 'supplemental'}):
             raise ValueError('invalid document record: ' + namespace)
         name = doc['path']
-        if not isinstance(name, str) or not name.startswith('docs/' + namespace + '_'):
+        if (not isinstance(name, str)
+                or not name.startswith(CONTRACT_DIR + '/' + namespace + '_')):
             raise ValueError('document namespace mismatch: ' + namespace)
         raw = file_in(root, name).read_bytes()
         if hashlib.sha256(raw).hexdigest() != doc['sha256']:

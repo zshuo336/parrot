@@ -127,8 +127,8 @@
                                 <include>interop/jvm/src/main/scala/**/*.scala</include>
                                 <include>interop/jvm/src/main/resources/**</include>
                                 <include>interop/jvm/src/test/scala/**/*.scala</include>
-                                <include>docs/vectors/*.tsv</include>
-                                <include>docs/vectors/*.json</include>
+                                <include>protocol/vectors/*.tsv</include>
+                                <include>protocol/vectors/*.json</include>
                             </includes>
                         </configuration>
                     </execution>

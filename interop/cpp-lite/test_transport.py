@@ -131,7 +131,7 @@ class TransportContracts(unittest.TestCase):
 
     def test_terminal_error_payload_vectors_still_close(self):
         rows = [line.split('\t') for line in
-                (HERE.parent.parent/'docs/vectors/error-payloads.tsv').read_text().splitlines()
+                (HERE.parent.parent/'protocol/vectors/error-payloads.tsv').read_text().splitlines()
                 if not line.startswith('#')]
         self.assertEqual(len(rows), 30)
         for name, _, payload, _, _ in rows:
@@ -864,7 +864,7 @@ class TransportContracts(unittest.TestCase):
 
     def test_shared_error_payload_rejections_close_real_connection(self):
         rows = [line.split('\t') for line in
-                (HERE.parent.parent/'docs/vectors/error-payloads.tsv').read_text().splitlines()
+                (HERE.parent.parent/'protocol/vectors/error-payloads.tsv').read_text().splitlines()
                 if not line.startswith('#')]
         self.assertEqual(len(rows), 30)
         for name, result, payload, _, _ in rows:
@@ -874,7 +874,7 @@ class TransportContracts(unittest.TestCase):
 
     def test_shared_valid_errors_preserve_code_and_connection(self):
         rows = [line.split('\t') for line in
-                (HERE.parent.parent/'docs/vectors/error-payloads.tsv').read_text().splitlines()
+                (HERE.parent.parent/'protocol/vectors/error-payloads.tsv').read_text().splitlines()
                 if not line.startswith('#')]
         self.assertEqual(sum(row[1] == 'accept' for row in rows), 16)
         for name, result, payload, code, _ in rows:

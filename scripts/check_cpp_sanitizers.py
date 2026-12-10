@@ -83,10 +83,10 @@ def suite_expectations(repo):
         count = unittest.TestLoader().loadTestsFromModule(module).countTestCases()
         require(count > 0, 'empty C++ test discovery: ' + name)
         expected[name] = count
-    vectors = json.loads((repo / 'docs/vectors/wire1.json').read_text())['vectors']
+    vectors = json.loads((repo / 'protocol/vectors/wire1.json').read_text())['vectors']
     require(isinstance(vectors, list) and len(vectors) > 0, 'empty vector corpus')
     expected['vectors'] = len(vectors)
-    boundaries = (repo / 'docs/vectors/wire1-boundaries.tsv').read_text().splitlines()
+    boundaries = (repo / 'protocol/vectors/wire1-boundaries.tsv').read_text().splitlines()
     expected['boundaries'] = sum(bool(line) and not line.startswith('#') for line in boundaries)
     require(expected['boundaries'] > 0, 'empty boundary corpus')
     return expected
@@ -118,7 +118,7 @@ def validate_suite(log, artifacts, expected):
 
 def source_inputs(repo, fixtures):
     paths = [repo / 'Makefile']
-    for directory in ['interop/cpp-lite', 'interop/tests', 'docs/vectors']:
+    for directory in ['interop/cpp-lite', 'interop/tests', 'protocol/vectors']:
         paths.extend(path for path in (repo / directory).rglob('*')
                      if path.is_file() and '__pycache__' not in path.parts)
     return dict(repository={path.relative_to(repo).as_posix(): sha(path) for path in sorted(paths)},

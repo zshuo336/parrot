@@ -73,7 +73,7 @@ test('production JVM CPU matches Rust bincode boundaries and rejects malformed p
   const peer=await gateway();let client;
   try {
     client=await ParrotLite.connect({url:peer.url,nodeId:'ts-cpu-contract',codec:'bin'});
-    const rows=readFileSync(new URL('../../../../docs/vectors/jvm-codecs.tsv',import.meta.url),'utf8')
+    const rows=readFileSync(new URL('../../../../protocol/vectors/jvm-codecs.tsv',import.meta.url),'utf8')
       .trimEnd().split('\n').filter(line=>line.startsWith('cpu\t')).map(line=>line.split('\t'));
     assert.equal(rows.length,32);
     await assert.rejects(client.ask('/jvm/user/cpu','pb:wrong',Buffer.from([41])),/^Error: remote err 6:/);

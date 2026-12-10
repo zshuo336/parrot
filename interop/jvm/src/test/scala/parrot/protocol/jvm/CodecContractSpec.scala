@@ -6,7 +6,7 @@ import scala.io.Source
 
 class CodecContractSpec extends AnyFunSuite {
   private def hex(text: String): Array[Byte] = text.grouped(2).map(Integer.parseInt(_,16).toByte).toArray
-  private val corpus = Using.resource(Source.fromFile("../../docs/vectors/jvm-codecs.tsv")) { source =>
+  private val corpus = Using.resource(Source.fromFile("../../protocol/vectors/jvm-codecs.tsv")) { source =>
     source.getLines().filterNot(_.startsWith("#")).map(_.split("\t",-1)).filter(_(0)=="pb").toVector
   }
   corpus.foreach { row =>

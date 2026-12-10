@@ -2,7 +2,7 @@
 mod corpus;
 #[test]
 fn jvm_shared_vectors_match_production_rust_codecs() {
-    let expected = include_str!("../../../docs/vectors/jvm-codecs.tsv");
+    let expected = include_str!("../../../protocol/vectors/jvm-codecs.tsv");
     assert_eq!(
         corpus::generate(),
         expected,

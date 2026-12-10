@@ -246,7 +246,7 @@ fn lost(value: ReplyPayload) {
 
 #[tokio::test]
 async fn terminal_error_payload_vectors_retire_pending_connection() {
-    let vectors = include_str!("../../../../../docs/vectors/error-payloads.tsv");
+    let vectors = include_str!("../../../../../protocol/vectors/error-payloads.tsv");
     let rows: Vec<_> = vectors
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))

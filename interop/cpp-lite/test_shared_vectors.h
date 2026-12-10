@@ -105,7 +105,7 @@ inline std::vector<Vector> parse(const std::string &input) {
 }
 
 inline fs::path resolve(const std::optional<std::string> &root, const fs::path &cwd) {
-  const fs::path relative("docs/vectors/wire1.json");
+  const fs::path relative("protocol/vectors/wire1.json");
   if (root) {
     require(!root->empty(), "empty configured fixture repository");
     const auto path = fs::absolute(cwd / *root / relative).lexically_normal();

@@ -124,7 +124,7 @@ class BridgeEchoSpec extends AnyFunSuite {
       implicit val sch: akka.actor.typed.Scheduler = sys.scheduler
       import akka.actor.typed.scaladsl.AskPattern._
       def hex(text: String): Array[Byte] = text.grouped(2).map(Integer.parseInt(_,16).toByte).toArray
-      val rows = scala.util.Using.resource(scala.io.Source.fromFile("../../docs/vectors/jvm-codecs.tsv")) { source =>
+      val rows = scala.util.Using.resource(scala.io.Source.fromFile("../../protocol/vectors/jvm-codecs.tsv")) { source =>
         source.getLines().filterNot(_.startsWith("#")).map(_.split("\t",-1)).filter(_(0)=="cpu").toVector
       }
       Await.result(bridge.ask[BridgeReply](ref => Ask(999,"cpu","pb:wrong",Array[Byte](41),ref)),3.seconds) match {

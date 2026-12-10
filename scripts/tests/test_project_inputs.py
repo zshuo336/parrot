@@ -88,7 +88,7 @@ class ProjectInputs(unittest.TestCase):
 
     def test_new_source_roots_vectors_vendor_and_ci_are_discovered(self):
         for name in ['new-tool/input.txt', 'bench/actix-bench/src/oracle.rs',
-                     'docs/vectors/jvm-codecs.tsv', 'vendor/local/src/lib.rs',
+                     'protocol/vectors/jvm-codecs.tsv', 'vendor/local/src/lib.rs',
                      '.github/workflows/ci.yml', '.cargo/config.toml']:
             self.write(name, name + '\n')
         manifest = self.exported()
@@ -127,10 +127,19 @@ class ProjectInputs(unittest.TestCase):
         self.submodule('nested', parent=docs)
         self.assertIn('docs/nested/vectors/jvm-codecs.tsv', self.exported()['files'])
 
-    def test_uninitialized_submodule_is_an_error(self):
+    def test_uninitialized_optional_evidence_submodule_is_recorded(self):
         docs = self.submodule()
         self.git('submodule', 'deinit', '-f', 'docs')
         self.assertTrue(docs.is_dir())
+        manifest = self.exported()
+        self.assertEqual(manifest['omitted_submodules'], ['docs'])
+        self.assertNotIn('docs/vectors/jvm-codecs.tsv', manifest['files'])
+        self.assertEqual(self.verify('--selection', root=self.root).returncode, 0)
+
+    def test_uninitialized_required_submodule_is_an_error(self):
+        vendor = self.submodule('vendor-data')
+        self.git('submodule', 'deinit', '-f', 'vendor-data')
+        self.assertTrue(vendor.is_dir())
         result = self.export()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('uninitialized or invalid Git submodule', result.stderr)
@@ -571,12 +580,12 @@ class ProjectInputs(unittest.TestCase):
                 self.assertNotIn('Traceback', result.stderr)
 
     def test_cross_directory_rust_inputs_compile_in_gitless_export(self):
-        self.submodule()
+        self.write('protocol/vectors/jvm-codecs.tsv', 'golden-vector\n')
         self.write('bench/actix-bench/src/oracle.rs', 'pub const ANSWER: usize = 42;\n')
         self.write('crates/fixture/src/main.rs',
                    '#[path="../../../bench/actix-bench/src/oracle.rs"] mod oracle;\n'
                    'fn main() { assert_eq!(oracle::ANSWER, 42);\n'
-                   'assert_eq!(include_str!("../../../docs/vectors/jvm-codecs.tsv"), '
+                   'assert_eq!(include_str!("../../../protocol/vectors/jvm-codecs.tsv"), '
                    '"golden-vector\\n"); }\n')
         self.exported()
         source = self.bundle / 'source'
@@ -589,7 +598,7 @@ class ProjectInputs(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for missing in ['bench/actix-bench/src/oracle.rs', 'docs/vectors/jvm-codecs.tsv']:
+        for missing in ['bench/actix-bench/src/oracle.rs', 'protocol/vectors/jvm-codecs.tsv']:
             path = source / missing
             saved = path.read_bytes()
             path.unlink()

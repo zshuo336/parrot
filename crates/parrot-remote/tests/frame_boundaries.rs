@@ -5,7 +5,7 @@ use parrot_remote::frame::Frame;
 use std::{fs, path::PathBuf};
 
 fn corpus() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/vectors/wire1-boundaries.tsv")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../protocol/vectors/wire1-boundaries.tsv")
 }
 
 #[test]
