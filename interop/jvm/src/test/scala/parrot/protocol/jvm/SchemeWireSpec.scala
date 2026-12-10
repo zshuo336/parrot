@@ -201,4 +201,97 @@ final class SchemeWireSpec extends AnyFunSuite {
       Await.result(system.whenTerminated, 10.seconds)
     }
   }
+
+  test("a disconnected peer settles pending ASK and delivery exactly once and rejects new calls") {
+    val system = ActorSystem[Any](Behaviors.empty, "scheme-wire-disconnect")
+    val bridge = system.systemActorOf(BridgeActor(_ => None), "bridge")
+    val transport = new ParrotTransportExtension(system, bridge, "jvm", None,
+      GatewayAskLimits(), traceContext = true)
+    val hub = new ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress)
+    hub.setSoTimeout(10000)
+    val scheme = new ParrotSchemePort(system, bridge, Some(transport), "jvm")
+    try {
+      transport.registerTo("127.0.0.1", hub.getLocalPort)
+      val socket = hub.accept()
+      socket.setSoTimeout(10000)
+      val input = new DataInputStream(socket.getInputStream)
+      def read(): WireFrame.Frame = {
+        val prefix = new Array[Byte](4)
+        input.readFully(prefix)
+        val size = ByteBuffer.wrap(prefix).order(ByteOrder.LITTLE_ENDIAN).getInt
+        val body = new Array[Byte](size)
+        input.readFully(body)
+        WireFrame.decode(prefix ++ body).get._1
+      }
+      assert(read().frameType == WireFrame.FrameType.HANDSHAKE)
+      socket.getOutputStream.write(WireFrame.Frame(1, WireFrame.FrameType.HANDSHAKE_ACK, 0, 0, 0, 8,
+        "", "", WireFrame.handshakeAckBody("hub", WireFrame.CAPS_BIN_ONLY |
+          WireFrame.CAPS_TELL_COMPLETION | WireFrame.CAPS_TRACE_CONTEXT)).encode())
+      socket.getOutputStream.flush()
+      assert(eventually(transport.deliveryReady))
+
+      val ask = scheme.ask("parrot://other/jvm/user/echo",
+        new SchemeMessage("in.echo", Array[Byte](1)), java.time.Duration.ofSeconds(30),
+        java.util.Optional.empty()).toCompletableFuture
+      assert(read().frameType == WireFrame.FrameType.ASK)
+      val delivery = scheme.deliver("parrot://other/jvm/user/sink",
+        new SchemeMessage("in.deliver", Array[Byte](2)), java.time.Duration.ofSeconds(30),
+        java.util.Optional.empty()).toCompletableFuture
+      assert(read().frameType == WireFrame.FrameType.TELL)
+      assert(!ask.isDone)
+      assert(!delivery.isDone)
+
+      socket.close()
+      val askError = intercept[java.util.concurrent.ExecutionException] {
+        ask.get(5, TimeUnit.SECONDS)
+      }
+      assert(askError.getCause.isInstanceOf[DeliveryException])
+      assert(WireFrame.ErrCode.ConnectionLost ==
+        askError.getCause.asInstanceOf[DeliveryException].code)
+      val deliveryError = intercept[java.util.concurrent.ExecutionException] {
+        delivery.get(5, TimeUnit.SECONDS)
+      }
+      assert(WireFrame.ErrCode.ConnectionLost ==
+        deliveryError.getCause.asInstanceOf[DeliveryException].code)
+      assert(ask.isCompletedExceptionally)
+      assert(delivery.isCompletedExceptionally)
+
+      val rejected = scheme.ask("parrot://other/jvm/user/echo",
+        new SchemeMessage("in.echo", Array[Byte](3)), java.time.Duration.ofSeconds(2),
+        java.util.Optional.empty()).toCompletableFuture
+      val failure = intercept[java.util.concurrent.ExecutionException] {
+        rejected.get(5, TimeUnit.SECONDS)
+      }
+      assert(WireFrame.ErrCode.ConnectionLost ==
+        failure.getCause.asInstanceOf[DeliveryException].code)
+    } finally {
+      scheme.close()
+      hub.close()
+      transport.shutdown().get(10, TimeUnit.SECONDS)
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
+    }
+  }
+
+  test("a remote ASK times out once and ignores a late reply") {
+    session { peer =>
+      val port = new ParrotSchemePort(peer.system, peer.bridge, Some(peer.transport), "jvm")
+      try {
+        val pending = port.ask("parrot://other/jvm/user/slow",
+          new SchemeMessage("in.slow", Array[Byte](1)), java.time.Duration.ofMillis(80),
+          java.util.Optional.empty()).toCompletableFuture
+        val request = peer.read()
+        assert(WireFrame.FrameType.ASK == request.frameType)
+        val failure = intercept[java.util.concurrent.ExecutionException] {
+          pending.get(5, TimeUnit.SECONDS)
+        }
+        assert(failure.getCause.isInstanceOf[java.util.concurrent.TimeoutException],
+          String.valueOf(failure.getCause))
+        val replyTo = WireFrame.splitReplyTo(request.payload).get._1
+        peer.reply(request.correlationId, replyTo, "out.late", Array[Byte](9))
+        Thread.sleep(50)
+        assert(pending.isCompletedExceptionally)
+      } finally port.close()
+    }
+  }
 }

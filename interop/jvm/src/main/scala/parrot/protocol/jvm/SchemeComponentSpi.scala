@@ -67,12 +67,15 @@ final class SchemeComponentSpi extends ComponentSpi {
     envelope
   }
 
-  override def parrotDrain(): CompletableFuture[_] = ready.thenApply { instance =>
-    if (closed.compareAndSet(false, true)) {
-      instance.behavior.closeQuietly()
-      instance.system.close()
-    }
-    instance
+  override def parrotDrain(): CompletableFuture[_] = ready.thenCompose { instance =>
+    if (!closed.compareAndSet(false, true)) CompletableFuture.completedFuture(instance)
+    else instance.system.drain(instance.handle,
+      java.time.Duration.ofSeconds(10)).thenApply[SchemeComponentInstance](_ => instance)
+  }.exceptionallyCompose { error =>
+    // A deadline or runtime failure leaves no usable route either. Retire the
+    // owned system so the AdminPort can decide between aborted and stopped.
+    ready.thenAccept(instance => instance.system.close())
+    CompletableFuture.failedFuture(error)
   }
 
   private def trace(parent: Option[CausalTrace.Parent]): Optional[parrot.lang.scheme.akka.TraceParent] =

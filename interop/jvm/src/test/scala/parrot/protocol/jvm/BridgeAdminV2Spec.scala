@@ -243,6 +243,24 @@ class BridgeAdminV2Spec extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
+  test("admin port drain withdraws the route before the drain hook returns") {
+    val port = sys.systemActorOf(AdminPort(sys), s"admin-drain-fence-${System.nanoTime()}")
+    askAdmin(port, encodeCommand(Deploy(41, ComponentDeploy(
+      "fenced", "1.0.0", ArtifactRef.Jvm(classOf[BridgeAdminV2Spec.LocalSlowSpi].getName, None),
+      InstancePolicy.Singleton, None)))) match {
+      case Deployed(41, paths) => assert(paths == Vector("/user/fenced"))
+      case other => fail(s"unexpected: $other")
+    }
+    assert(ComponentRoutes(sys).get("fenced").isDefined)
+    askAdmin(port, encodeCommand(Drain(42, "/user/fenced", 2000))) match {
+      case Drained(42, 1, 0) => // ok
+      case other => fail(s"unexpected: $other")
+    }
+    assert(ComponentRoutes(sys).get("fenced").isEmpty,
+      "a completed drain must not leave a routable component")
+    assert(askAdmin(port, encodeCommand(Status(43, "/user/fenced"))).isInstanceOf[Failed])
+  }
+
   test("admin port prefix matching '-' rule") {
     val port = sys.systemActorOf(AdminPort(sys), s"admin-pm-${System.nanoTime()}")
     List("idx", "idx2").foreach { n =>

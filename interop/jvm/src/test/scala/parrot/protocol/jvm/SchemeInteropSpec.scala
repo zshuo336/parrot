@@ -112,6 +112,12 @@ final class SchemeInteropSpec extends AnyFunSuite {
       admin ! AdminPort.CmdIn(2, "/_admin", encodeCommand(Drain(2, "/user/scheme-echo", 5000)),
         (_, _, bytes) => drained.success(decodeReply(bytes)))
       assert(Await.result(drained.future, 8.seconds).isInstanceOf[Drained])
+      assert(AdminV2Executor.ComponentRoutes(system).get("scheme-echo").isEmpty,
+        "a drained route must no longer be published")
+      val rejected = Await.result(routed.ask[BridgeActor.BridgeReply](ref =>
+        BridgeActor.Ask(3, "scheme-echo", "in.echo", Array[Byte](9), ref)), 8.seconds)
+      assert(rejected.isInstanceOf[BridgeActor.ReplyErr])
+      assert(rejected.asInstanceOf[BridgeActor.ReplyErr].code == WireFrame.ErrCode.ActorNotFound)
       port.close()
     } finally { system.terminate() }
   }
@@ -184,6 +190,43 @@ final class SchemeInteropSpec extends AnyFunSuite {
       assert(event.key() == "parrot/workers" && event.path() == "parrot://gw/jvm/user/registered-worker")
       port.close()
       Await.result(closed.future, 5.seconds)
+    } finally { system.terminate() }
+  }
+
+  test("Scheme receptionist publisher reports deregistration") {
+    val system = ActorSystem(Behaviors.empty[Any], "scheme-receptionist-deregister")
+    try {
+      val bridge = system.systemActorOf(BridgeActor(_ => None), "bridge")
+      val port = new ParrotSchemePort(system, bridge, None, "gw")
+      val publisher = port.subscribe("parrot/deregister")
+      val events = new java.util.concurrent.LinkedBlockingQueue[parrot.lang.scheme.akka.ReceptionEvent]()
+      publisher.subscribe(new java.util.concurrent.Flow.Subscriber[parrot.lang.scheme.akka.ReceptionEvent] {
+        override def onSubscribe(subscription: java.util.concurrent.Flow.Subscription): Unit = {
+          subscription.request(Long.MaxValue); ()
+        }
+        override def onNext(item: parrot.lang.scheme.akka.ReceptionEvent): Unit = { events.add(item); () }
+        override def onError(error: Throwable): Unit = { () }
+        override def onComplete(): Unit = { () }
+      })
+      val key = akka.actor.typed.receptionist.ServiceKey[Any]("parrot/deregister")
+      val worker = system.systemActorOf(Behaviors.empty[Any], "deregistered-worker")
+      system.receptionist.tell(akka.actor.typed.receptionist.Receptionist.register(key, worker))
+      def await(kind: parrot.lang.scheme.akka.ReceptionEvent.Kind): parrot.lang.scheme.akka.ReceptionEvent = {
+        val deadline = System.nanoTime() + 5L * 1000 * 1000 * 1000
+        var found: parrot.lang.scheme.akka.ReceptionEvent = null
+        while (found == null && System.nanoTime() < deadline) {
+          val next = events.poll(20, TimeUnit.MILLISECONDS)
+          if (next != null && next.kind() == kind) found = next
+        }
+        assert(found != null, "missing reception event: " + kind)
+        found
+      }
+      assert(await(parrot.lang.scheme.akka.ReceptionEvent.Kind.REGISTERED).path() ==
+        "parrot://gw/jvm/user/deregistered-worker")
+      system.receptionist.tell(akka.actor.typed.receptionist.Receptionist.deregister(key, worker))
+      val removed = await(parrot.lang.scheme.akka.ReceptionEvent.Kind.UNREGISTERED)
+      assert(removed.key() == "parrot/deregister")
+      port.close()
     } finally { system.terminate() }
   }
 
@@ -260,6 +303,86 @@ final class SchemeInteropSpec extends AnyFunSuite {
       Await.result(reply.future, 8.seconds) match {
         case BridgeActor.BridgeReplyOk(_, payload) => assert(payload.toVector == Vector[Byte](0))
         case other => fail("unexpected lookup reply: " + other)
+      }
+      port.close()
+    } finally { system.terminate() }
+  }
+
+  test("BridgeActor resolves a deployed child route and reports a missing descendant") {
+    val system = ActorSystem(Behaviors.empty[Any], "scheme-dynamic-child")
+    try {
+      val bridge = system.systemActorOf(BridgeActor(_ => None), "bridge")
+      val port = new ParrotSchemePort(system, bridge, None, "gw")
+      SchemeGatewayBridge(system).configure(port, "gw")
+      val wrapper = Behaviors.setup[Any] { ctx =>
+        ctx.spawn(Behaviors.setup[Any] { inner =>
+          inner.spawn(Behaviors.receiveMessage[Any] {
+            case BridgeActor.BridgeAsk(key, payload, replyTo) =>
+              replyTo ! BridgeActor.BridgeReplyOk("out.child", payload)
+              Behaviors.same
+            case _ => Behaviors.same
+          }, "child")
+          Behaviors.empty[Any]
+        }, "impl")
+        Behaviors.empty[Any]
+      }
+      val ready = Promise[ActorRef[Any]]()
+      system.systemActorOf(Behaviors.setup[Any] { ctx =>
+        ready.success(ctx.spawn(wrapper, "component-wrapper"))
+        Behaviors.empty
+      }, "child-holder")
+      val ref = Await.result(ready.future, 5.seconds)
+      val routes = AdminV2Executor.ComponentRoutes(system)
+      assert(routes.put("scheme-parent", ref))
+      import system.executionContext
+      val routed = system.systemActorOf(BridgeActor(_ => None,
+        routes.resolveChild), "child-bridge")
+      implicit val timeout: akka.util.Timeout = akka.util.Timeout(5.seconds)
+      implicit val scheduler = system.scheduler
+      import akka.actor.typed.scaladsl.AskPattern._
+      val reply = Await.result(routed.ask[BridgeActor.BridgeReply](replyTo =>
+        BridgeActor.Ask(9, "scheme-parent/child", "in.echo", Array[Byte](4), replyTo)), 8.seconds)
+      reply match {
+        case BridgeActor.Replied(9, key, payload) =>
+          assert(key == "out.child" && payload.toVector == Vector[Byte](4))
+        case other => fail("unexpected child route reply: " + other)
+      }
+      val missing = Await.result(routed.ask[BridgeActor.BridgeReply](replyTo =>
+        BridgeActor.Ask(10, "scheme-parent/missing", "in.echo", Array[Byte](4), replyTo)), 8.seconds)
+      assert(missing.isInstanceOf[BridgeActor.ReplyErr])
+      assert(missing.asInstanceOf[BridgeActor.ReplyErr].code == WireFrame.ErrCode.ActorNotFound)
+      port.close()
+    } finally { system.terminate() }
+  }
+
+  test("a Wire ASK trace parent reaches the Scheme handler unchanged") {
+    val system = ActorSystem(Behaviors.empty[Any], "scheme-trace-chain")
+    try {
+      val bridge = system.systemActorOf(BridgeActor(_ => None), "bridge")
+      val port = new ParrotSchemePort(system, bridge, None, "gw")
+      SchemeGatewayBridge(system).configure(port, "gw")
+      val source = "(import (parrot actor))\n(define handle-message (lambda (m) " +
+        "(actor-reply (message \"out.trace\" " +
+        "(string->utf8 (string-append (message-trace-id m) \"|\" (message-trace-span-id m)))))))\n"
+      val spi = new SchemeComponentSpi
+      val behavior = spi.behavior(ComponentContext("/user/scheme-trace", "1", Some(source.getBytes("UTF-8"))))
+      val ready = Promise[ActorRef[Any]]()
+      system.systemActorOf(Behaviors.setup[Any] { ctx =>
+        ready.success(ctx.spawn(behavior, "impl"))
+        Behaviors.empty
+      }, "trace-holder")
+      val parent = CausalTrace.Parent("33" * 16, "44" * 8)
+      val ref = Await.result(ready.future, 5.seconds)
+      val reply = Promise[Any]()
+      val replyActor = system.systemActorOf(Behaviors.receiveMessage[Any] { value =>
+        reply.trySuccess(value); Behaviors.stopped
+      }, "trace-reply")
+      ref ! BridgeActor.BridgeAsk("in.trace", Array.emptyByteArray, replyActor, Some(parent))
+      Await.result(reply.future, 8.seconds) match {
+        case BridgeActor.BridgeReplyOk(key, payload) =>
+          assert(key == "out.trace")
+          assert(new String(payload, "UTF-8") == parent.traceId + "|" + parent.spanId)
+        case other => fail("unexpected trace reply: " + other)
       }
       port.close()
     } finally { system.terminate() }
