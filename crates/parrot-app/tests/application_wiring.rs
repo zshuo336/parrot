@@ -9,6 +9,7 @@ use parrot_api::{
     message::{MessageOptions, MessagePriority},
     types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
 };
+use parrot_api::address::ActorRef as _;
 use parrot_app::{
     assemble::{effective_config, AssemblingContext, DeployError, GatewayFactory, LocalDeployer},
     host::{ThreadPropsFactory, ThreadPropsSpawner},
