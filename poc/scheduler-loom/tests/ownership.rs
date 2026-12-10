@@ -99,6 +99,44 @@ fn retiring_owner_transfers_a_registration_wake_once() {
 }
 
 #[test]
+fn retiring_worker_observes_every_coalesced_publication() {
+    loom::model(|| {
+        let slot = Arc::new(ScheduleState::default());
+        assert!(slot.try_enqueue());
+        let messages = Arc::new([
+            atomic::AtomicBool::new(false),
+            atomic::AtomicBool::new(false),
+        ]);
+        let publish = |index: usize| {
+            let messages = messages.clone();
+            let slot = slot.clone();
+            thread::spawn(move || {
+                messages[index].store(true, Ordering::Relaxed);
+                slot.wake_if_owned()
+            })
+        };
+        let first = publish(0);
+        let second = publish(1);
+        let pending = slot.release_pending_wake();
+        // A thread join would make its publication visible independently of the slot.
+        let visible = messages
+            .each_ref()
+            .map(|message| message.load(Ordering::Relaxed));
+        let coalesced = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(pending, coalesced.contains(&true));
+        for (woke_owner, delivered) in coalesced.into_iter().zip(visible) {
+            if woke_owner {
+                assert!(delivered, "a coalesced wake did not publish its message");
+            }
+        }
+        assert!(
+            slot.try_enqueue(),
+            "the next worker must be able to claim the slot"
+        );
+    });
+}
+
+#[test]
 fn terminal_release_discards_only_the_old_turn() {
     loom::model(|| {
         let slot = Arc::new(ScheduleState::default());

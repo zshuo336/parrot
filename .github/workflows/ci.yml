@@ -402,7 +402,17 @@ jobs:
       - name: Explore mailbox handoffs with Loom
         env:
           LOOM_LOG: loom::model=info
-        run: cargo test --locked --release --manifest-path poc/scheduler-loom/Cargo.toml --test ownership -- --test-threads=1 --nocapture
+        run: |
+          set -o pipefail
+          cargo test --locked --release --manifest-path poc/scheduler-loom/Cargo.toml --test ownership -- --test-threads=1 --show-output |
+            python3 scripts/require_libtest_cases.py \
+              backlog_retains_exclusive_ownership_while_a_producer_wakes \
+              concurrent_producers_coalesce_without_duplicating_queue_entries \
+              release_or_producer_takes_exactly_one_turn \
+              retiring_owner_transfers_a_registration_wake_once \
+              retiring_worker_observes_every_coalesced_publication \
+              terminal_release_discards_only_the_old_turn \
+              two_publishers_and_worker_drain_both_messages
 
   core-poc-memory-safety:
     name: Production and POC allocation Miri
