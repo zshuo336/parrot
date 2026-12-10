@@ -126,6 +126,62 @@ object SchemeComponentSpi {
       val json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(text)
       Option(json.get("source")).map(_.asText()).getOrElse(
         throw new IllegalArgumentException("Scheme component config requires source"))
-    } else text
+    } else if (tomlAssignment(text, "source").isDefined) tomlAssignment(text, "source").get
+    else text
+  }
+
+  /** Rust `ComponentSpec.config` is encoded as a TOML table. Accept the
+    * single `source` string used by app manifests alongside raw Scheme and
+    * the older JSON form. Only one top-level assignment is interpreted.
+    */
+  private def tomlAssignment(text: String, key: String): Option[String] = {
+    val quote = java.util.regex.Pattern.quote(key)
+    val pattern = ("(?s)^\\s*" + quote +
+      "\\s*=\\s*((?:\"\"\"[\\s\\S]*?\"\"\")|(?:'''[\\s\\S]*?''')|(?:\"(?:[^\"\\\\]|\\\\.)*\")|(?:'[^']*'))\\s*$").r
+    pattern.findFirstMatchIn(text).flatMap { matched =>
+      decodeTomlString(matched.group(1))
+    }
+  }
+
+  private def decodeTomlString(value: String): Option[String] = {
+    if (value.length < 2) return None
+    val quote = 34.toChar
+    val apostrophe = 39.toChar
+    val backslash = 92.toChar
+    def isTriple(mark: Char): Boolean = value.length >= 8 &&
+      value.charAt(0) == mark && value.charAt(1) == mark && value.charAt(2) == mark &&
+      value.endsWith(mark.toString * 3)
+    if (isTriple(quote) || isTriple(apostrophe))
+      return Some(value.substring(3, value.length - 3).stripPrefix("\n"))
+    if (value.charAt(0) == apostrophe && value.charAt(value.length - 1) == apostrophe)
+      return Some(value.substring(1, value.length - 1))
+    if (value.charAt(0) != quote || value.charAt(value.length - 1) != quote) return None
+    val body = value.substring(1, value.length - 1)
+    val out = new StringBuilder(body.length)
+    var index = 0
+    while (index < body.length) {
+      val current = body.charAt(index)
+      if (current != backslash) { out.append(current); index += 1 }
+      else {
+        if (index + 1 >= body.length) throw new IllegalArgumentException("truncated TOML escape")
+        body.charAt(index + 1) match {
+          case 'b' => out.append('\b'); index += 2
+          case 't' => out.append('\t'); index += 2
+          case 'n' => out.append('\n'); index += 2
+          case 'f' => out.append('\f'); index += 2
+          case 'r' => out.append('\r'); index += 2
+          case quote => out.append(quote); index += 2
+          case backslash => out.append(backslash); index += 2
+          case 'u' =>
+            out.appendAll(Character.toChars(Integer.parseInt(body.substring(index + 2, index + 6), 16)))
+            index += 6
+          case 'U' =>
+            out.appendAll(Character.toChars(Integer.parseInt(body.substring(index + 2, index + 10), 16)))
+            index += 10
+          case other => throw new IllegalArgumentException("unsupported TOML escape: " + other)
+        }
+      }
+    }
+    Some(out.toString())
   }
 }

@@ -14,6 +14,18 @@ import scala.concurrent.duration._
 final class SchemeInteropSpec extends AnyFunSuite {
   private def await[T](future: CompletableFuture[T]): T = future.get(8, TimeUnit.SECONDS)
 
+  test("a deployed Rust TOML component config carries the Scheme source") {
+    val source = "(import (parrot actor))\n(define handle-message (lambda (m) #t))\n"
+    val toml = "source = \"" + source
+      .replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"\n"
+    assert(SchemeComponentSpi.source(Some(toml.getBytes("UTF-8"))) == source)
+    assert(SchemeComponentSpi.source(Some("source = '''\n" .concat(source).concat("'''\n")
+      .getBytes("UTF-8"))) == source)
+    val json = "{\"source\":\"(define handle-message (lambda (m) #t))\"}"
+    assert(SchemeComponentSpi.source(Some(json.getBytes("UTF-8")))
+      == "(define handle-message (lambda (m) #t))")
+  }
+
   test("Scheme port routes local BridgeActor ASK and TELL") {
     val system = ActorSystem(Behaviors.empty[Any], "scheme-port-local")
     try {

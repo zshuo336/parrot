@@ -374,6 +374,72 @@ fn jvm_component(name: &str, count: usize) -> ComponentSpec {
     component.instances = parrot_app::InstancePolicy::Pool(count);
     component
 }
+#[derive(Debug)]
+struct SchemeText(Vec<u8>);
+#[derive(Debug)]
+struct SchemeEcho(Vec<u8>);
+parrot_api::message::inventory::submit! {
+    parrot_api::message::CodecRegistration {
+        type_key: "bin:parrot.test.SchemeText#v1",
+        type_id: std::any::TypeId::of::<SchemeText>(),
+        encode: |message: &BoxedMessage| Ok(message.downcast_ref::<SchemeText>().ok_or("SchemeText")?.0.clone()),
+        decode: |bytes: &[u8]| Ok(Box::new(SchemeText(bytes.to_vec())) as BoxedMessage),
+    }
+}
+parrot_api::message::inventory::submit! {
+    parrot_api::message::CodecRegistration {
+        type_key: "bin:parrot.test.SchemeEcho#v1",
+        type_id: std::any::TypeId::of::<SchemeEcho>(),
+        encode: |message: &BoxedMessage| Ok(message.downcast_ref::<SchemeEcho>().ok_or("SchemeEcho")?.0.clone()),
+        decode: |bytes: &[u8]| Ok(Box::new(SchemeEcho(bytes.to_vec())) as BoxedMessage),
+    }
+}
+
+/// A real Rust process sends bytes to a Scheme handler over the production
+/// Wire path, then observes the Scheme reply and delivery receipt.
+#[tokio::test]
+#[ignore = "requires built JVM gateway and Scheme runtime; run make test-app-host"]
+async fn real_rust_process_deploys_and_calls_a_scheme_component() {
+    use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
+    let routes = Arc::new(GatewayRoutes::default());
+    let engine = ThreadActorSystem::shared(Default::default());
+    let remote = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("scheme-process", Some("127.0.0.1:0".parse().unwrap())),
+        Arc::new(ApplicationLookup { ts: engine.clone(), routes: routes.clone() }),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    let gateway = ProcessGatewayFactory::new_with_routes(
+        repo_root(), remote.clone(), routes.clone())
+        .with_jvm_classpath(jvm_classpath())
+        .with_startup_timeout(Duration::from_secs(30));
+    let source = "(import (parrot actor))\n\
+        (define handle-message\n\
+        \x20 (lambda (m) (message \"bin:parrot.test.SchemeEcho#v1\" (message-payload m))))\n";
+    let mut component = jvm_component("scheme", 1);
+    component.artifact = parrot_app::ArtifactRef::Jvm {
+        main_class: "parrot.protocol.jvm.SchemeComponentSpi".into(),
+        coords: None,
+        uri: None,
+    };
+    component.config = Some(toml::Table::from_iter([
+        ("source".into(), toml::Value::String(source.into()))]));
+    let actors = gateway.start_gateway(&component, &["/user/scheme-0".into()], "1.0.0")
+        .await.unwrap();
+    let reply = actors[0].send_with_timeout(
+        Box::new(SchemeText(b"hello scheme".to_vec())), Some(Duration::from_secs(5)))
+        .await.unwrap();
+    assert_eq!(reply.downcast_ref::<SchemeEcho>().unwrap().0, b"hello scheme");
+    actors[0].deliver(Box::new(SchemeText(b"once".to_vec()))).await.unwrap();
+    let gateway_node = gateway.component_node("scheme").unwrap();
+    let status = remote.component_status(&gateway_node, "/user/scheme").await.unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].state, "running");
+    gateway.stop_gateway(&component).await.unwrap();
+    gateway.procs().kill_all().await.unwrap();
+    remote.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
 async fn verify_wire_config(actor: &BoxedActorRef, config: &toml::Table) {
     let result = actor
         .send_with_timeout(
@@ -391,7 +457,6 @@ async fn verify_wire_config(actor: &BoxedActorRef, config: &toml::Table) {
 #[tokio::test]
 #[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
 async fn real_jvm_components_preserve_config_version_instances_and_stop_isolation() {
-    use parrot_api::address::ActorRef as _;
     use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
     use parrot_remote::LocalLookup;
     let routes = Arc::new(GatewayRoutes::default());
