@@ -141,4 +141,64 @@ final class SchemeWireSpec extends AnyFunSuite {
       } finally port.close()
     }
   }
+
+  test("the Scheme port recovers remote ASK after the peer connection is replaced") {
+    val system = ActorSystem[Any](Behaviors.empty, "scheme-wire-reconnect")
+    val bridge = system.systemActorOf(BridgeActor(_ => None), "bridge")
+    val transport = new ParrotTransportExtension(system, bridge, "jvm", None,
+      GatewayAskLimits(), traceContext = true)
+    val hub = new ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress)
+    hub.setSoTimeout(10000)
+    def read(input: DataInputStream): WireFrame.Frame = {
+      val prefix = new Array[Byte](4)
+      input.readFully(prefix)
+      val size = ByteBuffer.wrap(prefix).order(ByteOrder.LITTLE_ENDIAN).getInt
+      val body = new Array[Byte](size)
+      input.readFully(body)
+      WireFrame.decode(prefix ++ body).get._1
+    }
+    def accept(): (Socket, DataInputStream, java.io.OutputStream) = {
+      val socket = hub.accept()
+      socket.setSoTimeout(10000)
+      val input = new DataInputStream(socket.getInputStream)
+      assert(read(input).frameType == WireFrame.FrameType.HANDSHAKE)
+      val ack = WireFrame.handshakeAckBody("hub", WireFrame.CAPS_BIN_ONLY |
+        WireFrame.CAPS_TELL_COMPLETION | WireFrame.CAPS_TRACE_CONTEXT)
+      socket.getOutputStream.write(
+        WireFrame.Frame(1, WireFrame.FrameType.HANDSHAKE_ACK, 0, 0, 0, 8, "", "", ack).encode())
+      socket.getOutputStream.flush()
+      (socket, input, socket.getOutputStream)
+    }
+    def ask(port: ParrotSchemePort, input: DataInputStream, output: java.io.OutputStream): String = {
+      val pending = port.ask("parrot://other/jvm/user/echo",
+        new SchemeMessage("in.echo", Array[Byte](1)), java.time.Duration.ofSeconds(10),
+        java.util.Optional.empty()).toCompletableFuture
+      val request = read(input)
+      assert(request.frameType == WireFrame.FrameType.ASK, request.toString)
+      val replyTo = WireFrame.splitReplyTo(request.payload).get._1
+      val reply = WireFrame.Frame(1, WireFrame.FrameType.REPLY, 0, request.correlationId,
+        0, 8, replyTo, "out.answer", Array[Byte](1))
+      output.write(reply.encode())
+      output.flush()
+      pending.get(5, TimeUnit.SECONDS).typeKey
+    }
+    val scheme = new ParrotSchemePort(system, bridge, Some(transport), "jvm")
+    try {
+      transport.registerTo("127.0.0.1", hub.getLocalPort)
+      val (first, firstInput, firstOutput) = accept()
+      assert(eventually(transport.deliveryReady), "first registration never became ready")
+      assert(ask(scheme, firstInput, firstOutput) == "out.answer")
+      first.close()
+      val (second, secondInput, secondOutput) = accept()
+      assert(eventually(transport.deliveryReady), "reconnect never became ready")
+      assert(ask(scheme, secondInput, secondOutput) == "out.answer")
+      second.close()
+    } finally {
+      scheme.close()
+      hub.close()
+      transport.shutdown().get(10, TimeUnit.SECONDS)
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
+    }
+  }
 }
