@@ -26,9 +26,10 @@ from .wire import (
 )
 from .trace import TraceParent, TraceActor, AsyncTraceActor, current_parent, capture_parent, parent_scope, transferred_scope
 from .delivery import DeliveryError, delivery_session
+from . import sexpr
 
 __all__ = [
-    "DeliveryError", "delivery_session",
+    "DeliveryError", "delivery_session", "sexpr",
     "FT_ASK",
     "FT_HANDSHAKE",
     "FT_HANDSHAKE_ACK",

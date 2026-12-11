@@ -1,0 +1,23 @@
+;; Parrot S-Expr 1.0 Shared Cross-Language Golden Vectors
+;; Verified identically across JVM (parrot-scheme-jvm), Python, Erlang, and Rust.
+#| Nested #| block comment |# support check |#
+((spec . "parrot-sexpr-1.0")
+ (scalars . ((bool-t . #t)
+             (bool-f . #f)
+             (int-pos . 42)
+             (int-neg . -1024)
+             (float-val . 3.14159)
+             (str-esc . "line1\nline2\t\"quoted\"\\slash")
+             (sym-val . risk-check)
+             (null-val . null)))
+ (collections . ((list-val . (1 2 3))
+                 (empty-list . ())
+                 (vec-val . #(10 20 30))
+                 (bytes-val . #vu8(0 127 255))))
+ (fsm-fire . ((machine . "order-flow")
+              (instanceId . "ord-9001")
+              (event . "PAY")
+              (payload . ((amount . 199) (currency . "USD")))))
+ (eval-run . ((profile . "L1-COMPUTE")
+              (program . "(import (rnrs base)) (+ 20 22)")
+              (timeoutMs . 200))))

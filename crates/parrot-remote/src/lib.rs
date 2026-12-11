@@ -44,6 +44,7 @@ pub mod resolve;
 pub mod roles;
 pub mod routed_wire;
 pub mod security;
+pub mod sexpr;
 pub mod sharding;
 pub mod singleton;
 pub mod swim;
