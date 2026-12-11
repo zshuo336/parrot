@@ -233,8 +233,9 @@ object AdminPort {
       paths.foreach { path =>
         val ready = Promise[ComponentSpi](); val canceled = new AtomicBoolean(false)
         val alive = new AtomicBoolean(true)
+        val outbound = SchemeGatewayBridge(context.system).current.map(_.port)
         val ref = context.spawn(wrappingBehavior(() => constructor.newInstance().asInstanceOf[ComponentSpi],
-          ComponentContext(path, component.version, component.config), ready, canceled, alive, context.self),
+          ComponentContext(path, component.version, component.config, outbound), ready, canceled, alive, context.self),
           "component-" + java.util.UUID.randomUUID(), DispatcherSelector.default())
         // A timed-out waiter leaves the SPI's work running. All retries for
         // this instance await the same result, including a terminal failure.

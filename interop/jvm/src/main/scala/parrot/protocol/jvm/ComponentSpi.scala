@@ -20,5 +20,29 @@ trait ComponentSpi {
   def parrotDrain(): java.util.concurrent.CompletableFuture[_] = null
 }
 
-/** 部署上下文：实例路径（/user/{name}[-{i}]）、版本、可选 config overlay。 */
-final case class ComponentContext(path: String, version: String, config: Option[Array[Byte]])
+/** 部署上下文：实例路径（/user/{name}[-{i}]）、版本、可选 config overlay 与可选出站端口（G2）。 */
+final case class ComponentContext(
+    path: String,
+    version: String,
+    config: Option[Array[Byte]],
+    outboundPort: Option[parrot.lang.scheme.akka.SchemeParrotPort] = None) {
+  def this(path: String, version: String, config: Option[Array[Byte]]) =
+    this(path, version, config, None)
+
+  /** Java-friendly accessor for optional config bytes. */
+  def configJava(): java.util.Optional[Array[Byte]] = config match {
+    case Some(bytes) => java.util.Optional.of(bytes)
+    case None => java.util.Optional.empty()
+  }
+
+  /** Java-friendly accessor for optional outbound Parrot port. */
+  def outboundPortJava(): java.util.Optional[parrot.lang.scheme.akka.SchemeParrotPort] = outboundPort match {
+    case Some(port) => java.util.Optional.of(port)
+    case None => java.util.Optional.empty()
+  }
+}
+
+object ComponentContext {
+  def apply(path: String, version: String, config: Option[Array[Byte]]): ComponentContext =
+    new ComponentContext(path, version, config, None)
+}

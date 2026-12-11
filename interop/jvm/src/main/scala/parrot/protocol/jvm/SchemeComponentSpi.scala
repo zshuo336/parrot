@@ -23,6 +23,7 @@ final class SchemeComponentSpi extends ComponentSpi {
     val system = AkkaSchemeActorSystem.attach(context.system)
     val scheme = new SchemeEngineBehavior(component.path, SchemeComponentSpi.source(component.config),
       RuntimeSettings.defaults()).withSystem(system).withParrot(gateway.port, gateway.localNode)
+      .withNativeLibraries(gateway.extraLibraries)
     var created: ActorHandle = null
 
     val envelope = Behaviors.setup[Any] { inner =>
