@@ -35,11 +35,29 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 const WAIT: Duration = Duration::from_secs(10);
+#[cfg(feature = "postgres")]
+#[path = "shard_router/competition.rs"]
+mod competition;
 #[path = "shard_router/concurrency.rs"]
 mod concurrency;
+#[cfg(all(unix, feature = "postgres"))]
+#[path = "shard_router/directory_failover.rs"]
+mod directory_failover;
 #[cfg(unix)]
 #[path = "shard_router/example.rs"]
 mod example;
+#[cfg(feature = "postgres")]
+#[path = "support/partition.rs"]
+mod network_partition;
+#[cfg(feature = "postgres")]
+#[path = "shard_router/partition.rs"]
+mod partition;
+#[cfg(feature = "postgres")]
+#[path = "shard_router/postgres.rs"]
+mod postgres;
+#[cfg(feature = "postgres")]
+#[path = "shard_router/swim_partition.rs"]
+mod swim_partition;
 struct Empty;
 #[async_trait::async_trait]
 impl LocalLookup for Empty {
@@ -50,6 +68,7 @@ impl LocalLookup for Empty {
 
 struct Control {
     router: ShardRouter,
+    remote: Arc<RemoteActorSystem>,
     members: Vec<NodeAddr>,
     events: Arc<Events>,
 }
@@ -65,6 +84,25 @@ impl Actor for Control {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if let Some(NGet(key)) = message.downcast_ref::<NGet>() {
+                if let Some(id) = key.strip_prefix("swim/") {
+                    let view = self.remote.membership.lock().await;
+                    let status = view
+                        .members
+                        .get(id)
+                        .map(|m| format!("{:?}:{}", m.status, m.incarnation));
+                    return Ok(Box::new(NGot(status)) as BoxedMessage);
+                }
+                let created = self
+                    .events
+                    .created
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(entity, _, _)| entity == key)
+                    .count();
+                return Ok(Box::new(NTotal(created as u64)) as BoxedMessage);
+            }
             if message.is::<NGetTotal>() {
                 return Ok(
                     Box::new(NTotal(self.events.dropped.load(Ordering::SeqCst) as u64))
@@ -101,6 +139,7 @@ async fn shard_worker() {
     let config = std::env::var_os("SHARD_WORKER_CONFIG").expect("worker config");
     let settings = NodeSettings::from_environment(|key| match key {
         "PARROT_CONFIG" => Some(config.clone()),
+        "PARROT_SEEDS" => std::env::var_os("SHARD_TEST_SWIM_SEED"),
         "PARROT_ACTORS" => Some("".into()),
         _ => None,
     })
@@ -110,28 +149,27 @@ async fn shard_worker() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
-    let authority: NodeAddr = std::env::var("SHARD_WORKER_AUTHORITY")
+    let authorities = std::env::var("SHARD_WORKER_AUTHORITY")
         .unwrap()
-        .parse()
-        .unwrap();
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
     let node = RunningNode::start(&settings).await.unwrap();
     let events = new_events();
-    let router = node
-        .install_shards(
-            ShardConfig::new(
-                "process",
-                members.clone(),
-                "router-process",
-                vec![authority],
-            ),
-            factory(&events),
-        )
-        .await
-        .unwrap();
+    let config = ShardConfig::new("process", members.clone(), "router-process", authorities);
+    #[cfg(feature = "postgres")]
+    let router = if std::env::var_os("SHARD_TEST_FENCE").is_some() {
+        postgres::install(&node, config, events.clone()).await
+    } else {
+        node.install_shards(config, factory(&events)).await.unwrap()
+    };
+    #[cfg(not(feature = "postgres"))]
+    let router = node.install_shards(config, factory(&events)).await.unwrap();
     node.thread
         .spawn(
             Box::new(Control {
                 router,
+                remote: node.remote.clone(),
                 members,
                 events: events.clone(),
             }),
@@ -154,6 +192,9 @@ async fn shard_worker() {
 }
 
 fn certificates(root: &std::path::Path, names: &[&str]) {
+    certificates_with_voters(root, names, &[]);
+}
+fn certificates_with_voters(root: &std::path::Path, names: &[&str], voters: &[&str]) {
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let key = rcgen::KeyPair::generate().unwrap();
@@ -166,6 +207,12 @@ fn certificates(root: &std::path::Path, names: &[&str]) {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, *name);
+        if voters.contains(name) {
+            params.distinguished_name.push(
+                rcgen::DnType::OrganizationalUnitName,
+                "parrot-role:directory",
+            );
+        }
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, &issuer).unwrap();
         std::fs::write(root.join(format!("{name}.pem")), cert.pem()).unwrap();
@@ -183,20 +230,54 @@ struct Process {
     child: tokio::process::Child,
     output: tokio::task::JoinHandle<String>,
 }
-async fn process(config: &std::path::Path, members: &[NodeAddr], authority: &NodeAddr) -> Process {
-    let addresses = members
-        .iter()
-        .map(|m| format!("tcp://{}@{}", m.node_id, m.addr))
-        .collect::<Vec<_>>()
-        .join(",");
-    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+async fn process(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authority: &NodeAddr,
+    postgres: bool,
+) -> Process {
+    process_with_authorities(config, members, std::slice::from_ref(authority), postgres).await
+}
+async fn process_with_authorities(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+    postgres: bool,
+) -> Process {
+    worker(config, members, authorities, postgres, None).await
+}
+async fn worker(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+    postgres: bool,
+    swim_seed: Option<&NodeAddr>,
+) -> Process {
+    let addresses = |nodes: &[NodeAddr]| {
+        nodes
+            .iter()
+            .map(|m| format!("tcp://{}@{}", m.node_id, m.addr))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+    cmd.env_remove("SHARD_TEST_SWIM_SEED")
+        .env_remove("SHARD_TEST_FENCE")
+        .env_remove("PARROT_TEST_PG_ADMIN");
+    if postgres {
+        cmd.env("SHARD_TEST_FENCE", "1");
+    }
+    if let Some(seed) = swim_seed {
+        cmd.env(
+            "SHARD_TEST_SWIM_SEED",
+            addresses(std::slice::from_ref(seed)),
+        );
+    }
+    let child = cmd
         .args(["--ignored", "--exact", "shard_worker", "--nocapture"])
         .env("SHARD_WORKER_CONFIG", config)
-        .env("SHARD_WORKER_MEMBERS", addresses)
-        .env(
-            "SHARD_WORKER_AUTHORITY",
-            format!("tcp://{}@{}", authority.node_id, authority.addr),
-        )
+        .env("SHARD_WORKER_MEMBERS", addresses(members))
+        .env("SHARD_WORKER_AUTHORITY", addresses(authorities))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -218,7 +299,10 @@ async fn collect_process(mut child: tokio::process::Child) -> Process {
             if output.read_line(&mut line).await.unwrap() == 0 {
                 break;
             }
-            if line.contains("SHARD_READY") || line.contains("SHARDED_REGISTER_READY=") {
+            if line.contains("SHARD_READY")
+                || line.contains("SHARDED_REGISTER_READY=")
+                || line.starts_with("PARROT_NODE_READY=")
+            {
                 if let Some(tx) = tx.take() {
                     let _ = tx.send(());
                 }
@@ -275,6 +359,27 @@ async fn control(remote: &Arc<RemoteActorSystem>, node: &str, command: &str, val
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover() {
+    process_contract(Scenario::Graceful).await;
+}
+#[derive(Clone, Copy)]
+enum Scenario {
+    Graceful,
+    #[cfg(feature = "postgres")]
+    FenceOrder,
+    #[cfg(feature = "postgres")]
+    CrashRejoin,
+    #[cfg(feature = "postgres")]
+    Partition,
+    #[cfg(feature = "postgres")]
+    SwimPartition,
+    #[cfg(feature = "postgres")]
+    SuccessorLoss,
+    #[cfg(feature = "postgres")]
+    Competition {
+        seed_owner: bool,
+    },
+}
+async fn process_contract(scenario: Scenario) {
     use parrot_remote::sharding::HashRing;
     use std::net::TcpListener;
     let root = tempfile::tempdir().unwrap();
@@ -284,23 +389,50 @@ async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover(
         "router-dir.test",
         "router-client.test",
     ];
-    certificates(root.path(), &names);
-    let mut sockets: Vec<_> = (0..3)
+    let postgres = !matches!(scenario, Scenario::Graceful);
+    #[cfg(feature = "postgres")]
+    let third = matches!(
+        scenario,
+        Scenario::CrashRejoin
+            | Scenario::Partition
+            | Scenario::SwimPartition
+            | Scenario::SuccessorLoss
+            | Scenario::Competition { .. }
+    );
+    #[cfg(not(feature = "postgres"))]
+    let third = false;
+    let c_name = "router-c.test";
+    certificates(
+        root.path(),
+        &[
+            names[0],
+            names[1],
+            names[2],
+            names[3],
+            c_name,
+            "router-witness.test",
+        ],
+    );
+    let mut sockets: Vec<_> = (0..3 + usize::from(third))
         .map(|_| Some(TcpListener::bind("127.0.0.1:0").unwrap()))
         .collect();
     let addresses: Vec<_> = sockets
         .iter()
         .map(|s| s.as_ref().unwrap().local_addr().unwrap())
         .collect();
-    let members = vec![
+    let mut members = vec![
         NodeAddr::tcp(names[0], addresses[0]),
         NodeAddr::tcp(names[1], addresses[1]),
     ];
+    if third {
+        members.push(NodeAddr::tcp(c_name, addresses[3]));
+    }
     let peer = NodeAddr::tcp(names[2], addresses[2]);
     let mut configs = Vec::new();
-    for i in 0..2 {
+    for (i, member) in members.iter().enumerate() {
         let path = root.path().join(format!("node{i}.toml"));
-        let text = format!("[remote.node]\nnode_id={:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n", names[i], addresses[i].to_string(), root.path().join(format!("{}.pem", names[i])), root.path().join(format!("{}.key", names[i])), root.path().join("ca.pem"));
+        let name = &member.node_id;
+        let text = format!("[remote.node]\nnode_id={name:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n", member.addr.to_string(), root.path().join(format!("{name}.pem")), root.path().join(format!("{name}.key")), root.path().join("ca.pem"));
         std::fs::write(&path, text).unwrap();
         configs.push(path);
     }
@@ -311,7 +443,10 @@ async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover(
         "router-process",
         RemoteConfig::tcp(names[2], Some(addresses[2])).with_mtls(
             tls(root.path(), names[2]),
-            vec![names[0].into(), names[1].into(), names[3].into()],
+            members
+                .iter()
+                .map(|m| m.node_id.clone())
+                .chain([names[3].into()]),
         ),
         vec![],
         Arc::new(Empty),
@@ -338,12 +473,63 @@ async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover(
     remote.start().await.unwrap();
     let authority =
         OwnershipClusterClient::new(remote.clone(), "router-process", vec![peer.clone()]).unwrap();
+    #[cfg(feature = "postgres")]
+    if matches!(scenario, Scenario::SwimPartition) {
+        drop(sockets);
+        swim_partition::exercise(root.path(), &remote, &authority, &members, &peer, &configs).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
+    #[cfg(feature = "postgres")]
+    if let Scenario::Competition { seed_owner } = scenario {
+        drop(sockets);
+        competition::exercise(&remote, &authority, &members, &peer, &configs, seed_owner).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
+    #[cfg(feature = "postgres")]
+    if matches!(scenario, Scenario::Partition | Scenario::SuccessorLoss) {
+        drop(sockets);
+        partition::exercise(
+            &remote,
+            &authority,
+            &members,
+            &peer,
+            &configs,
+            matches!(scenario, Scenario::SuccessorLoss),
+        )
+        .await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
     drop(sockets[0].take());
-    let a = process(&configs[0], &members, &peer).await;
+    let a = process(&configs[0], &members, &peer, postgres).await;
     drop(sockets[1].take());
-    let b = process(&configs[1], &members, &peer).await;
+    let b = process(&configs[1], &members, &peer, postgres).await;
+    #[cfg(feature = "postgres")]
+    if third {
+        drop(sockets[3].take());
+        let c = process(&configs[2], &members, &peer, true).await;
+        remote.connect(&members[2]).await.unwrap();
+        postgres::crash_rejoin(&remote, &authority, &members, &peer, &configs[0], a).await;
+        finish(b, false).await;
+        finish(c, false).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
     for member in &members {
         remote.connect(member).await.unwrap();
+    }
+    #[cfg(feature = "postgres")]
+    if postgres {
+        postgres::exercise(&remote, &authority, &names, a, b).await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
     }
     let ring = HashRing::new(
         &names[..2].iter().map(|n| n.to_string()).collect::<Vec<_>>(),
@@ -468,7 +654,7 @@ async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover(
             .as_deref(),
         Some(names[0])
     );
-    let restarted = process(&configs[0], &members, &peer).await;
+    let restarted = process(&configs[0], &members, &peer, false).await;
     remote.connect(&members[0]).await.unwrap();
     // Same node identity is not proof that its previous generation retired.
     control(&remote, names[0], "members", names[0]).await;
@@ -686,11 +872,50 @@ async fn echo(actor: &dyn ActorRef, value: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
+    let mut settings = NodeSettings::from_environment(|key| match key {
+        "PARROT_NODE_ID" => Some("router-local".into()),
+        "PARROT_SCHEME" => Some("mem".into()),
+        "PARROT_ACTORS" => Some("".into()),
+        _ => None,
+    })
+    .unwrap();
+    settings.resolved.thread.shutdown_timeout_ms = 1000;
+    settings.resolved.thread.default_mailbox_capacity = 1;
+    let node = RunningNode::start(&settings).await.unwrap();
+    let routes = vec![NodeAddr::mem("router-authority")];
+    let members = vec![NodeAddr::mem("router-local")];
+    let authority =
+        OwnershipClusterClient::new(node.remote.clone(), "router-test", routes.clone()).unwrap();
+    let config = |name| ShardConfig::new(name, members.clone(), "router-test", routes.clone());
+    let recovery_events = new_events();
+    let mut offline = config("activation-recovery");
+    offline.authority_timeout = Duration::from_secs(2);
+    let recovering = node
+        .install_shards(offline, factory(&recovery_events))
+        .await
+        .unwrap();
+    let resource = recovering.path("late-directory").unwrap();
+    let actor = reference(&node, &recovering, "late-directory").await;
+    let first = actor
+        .send_with_timeout(Box::new(NGetTotal), Some(WAIT))
+        .await
+        .err()
+        .expect("activation succeeded without its Directory");
+    assert!(
+        matches!(first, ActorError::MessageHandlingError(ref text)
+        if text.contains(&format!("shard pre-claim observation for {resource}"))
+            && text.contains("Directory deadline elapsed")),
+        "{first:?}"
+    );
+    assert!(recovery_events.created.lock().unwrap().is_empty());
+
+    use parrot_remote::capture::{CaptureDirection, FrameCapture};
+    let (capture, mut frames) = FrameCapture::channel(Default::default()).unwrap();
     let data = tempfile::tempdir().unwrap();
     let mut directory = NetworkDirectory::start_with_timing(
         data.path(),
         "router-test",
-        RemoteConfig::mem("router-authority"),
+        RemoteConfig::mem("router-authority").with_capture(capture.clone()),
         vec![],
         Arc::new(Empty),
         DirectoryTiming {
@@ -708,21 +933,46 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
     })
     .await
     .unwrap();
-    let mut settings = NodeSettings::from_environment(|key| match key {
-        "PARROT_NODE_ID" => Some("router-local".into()),
-        "PARROT_SCHEME" => Some("mem".into()),
-        "PARROT_ACTORS" => Some("".into()),
-        _ => None,
-    })
-    .unwrap();
-    settings.resolved.thread.shutdown_timeout_ms = 1000;
-    settings.resolved.thread.default_mailbox_capacity = 1;
-    let node = RunningNode::start(&settings).await.unwrap();
-    let routes = vec![NodeAddr::mem("router-authority")];
-    let members = vec![NodeAddr::mem("router-local")];
-    let authority =
-        OwnershipClusterClient::new(node.remote.clone(), "router-test", routes.clone()).unwrap();
-    let config = |name| ShardConfig::new(name, members.clone(), "router-test", routes.clone());
+    // The public observe call supplies the expected wire request for this resource.
+    assert!(owner(&authority, &resource).await.is_none());
+    let activation_start = capture.stats().queued;
+    let activated = generation(actor.as_ref()).await;
+    capture.close();
+    let (reference_reads, activation_requests): (Vec<_>, Vec<_>) =
+        tokio::task::spawn_blocking(move || {
+            let mut requests = Vec::new();
+            while let Some(event) = frames.blocking_recv() {
+                if event.direction == CaptureDirection::Rx
+                    && event.frame.type_key == parrot_remote::roles::directory::ownership::KEY
+                {
+                    requests.push((event.seq, event.frame.split_reply_to().unwrap().1));
+                }
+            }
+            assert_eq!(frames.final_stats().lost, 0);
+            requests
+                .into_iter()
+                .partition(|(seq, _)| *seq < activation_start)
+        })
+        .await
+        .unwrap();
+    let (_, observed) = reference_reads
+        .last()
+        .expect("missing reference owner query");
+    let (_, first_query) = activation_requests
+        .first()
+        .expect("missing cold activation query");
+    assert_eq!(
+        first_query, observed,
+        "cold activation must read ownership before claiming"
+    );
+    let held = owner(&authority, &resource).await.unwrap();
+    assert_eq!(held.holder.as_deref(), Some("router-local"));
+    assert_eq!(held.generation, activated);
+    assert_eq!(recovery_events.created.lock().unwrap().len(), 1);
+    recovering.close().await.unwrap();
+    let released = owner(&authority, &resource).await.unwrap();
+    assert!(released.holder.is_none() && released.generation > activated);
+
     concurrency::run(&node, &members, &routes, &authority).await;
     let events = new_events();
     let router = node
@@ -1100,6 +1350,18 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
         "aborted drain released its generation"
     );
     audit_remote.shutdown().await.unwrap();
+    // The public timeout can precede background retirement. The Stopped
+    // observation includes scheduler joins and disposal of actor instances.
+    tokio::time::timeout(WAIT, async {
+        while ActorSystem::status(node.thread.as_ref()).state
+            != parrot_api::system::SystemState::Stopped
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed-out node did not finish actor retirement");
+    assert_eq!(ActorSystem::status(node.thread.as_ref()).active_actors, 0);
     assert_eq!(
         stalled_events.created.lock().unwrap().len(),
         stalled_events.dropped.load(Ordering::SeqCst)

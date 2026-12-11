@@ -642,6 +642,44 @@ async fn next_snapshot(peer: &mut RawPeer) -> ReceptionistSync {
 }
 
 #[tokio::test]
+async fn idle_peer_receives_first_view_and_prompt_registration_and_withdrawal() {
+    let (server, _) = node(config("quiet-server")).await;
+    let gateway = server.receptionist_gateway();
+    let mut peer = snapshot_only_peer(&server).await;
+    assert!(next_snapshot(&mut peer).await.entries.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(160), next_snapshot(&mut peer))
+            .await
+            .is_err(),
+        "idle connection received another empty snapshot within eight gossip ticks"
+    );
+    gateway.register(key(), "/user/echo".into()).await.unwrap();
+    let update = tokio::time::timeout(Duration::from_secs(2), next_snapshot(&mut peer))
+        .await
+        .unwrap();
+    assert_eq!(update.entries.len(), 1);
+    assert_eq!(
+        update.entries[0].remote_path,
+        "parrot://quiet-server/user/echo"
+    );
+    gateway
+        .deregister(key(), "/user/echo".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !next_snapshot(&mut peer).await.entries.is_empty() {}
+    })
+    .await
+    .expect("withdrawal waited for the idle refresh");
+    let mut replacement = snapshot_only_peer(&server).await;
+    let first = tokio::time::timeout(Duration::from_secs(2), next_snapshot(&mut replacement))
+        .await
+        .unwrap();
+    assert!(first.entries.is_empty());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn snapshot_only_peer_keeps_canonical_services_without_receiving_native_addresses() {
     use futures::SinkExt;
     let (server, _) = node(config("compatible-server")).await;

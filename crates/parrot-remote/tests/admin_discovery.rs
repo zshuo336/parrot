@@ -300,6 +300,11 @@ impl Pki {
     fn node(&self, name: &str) -> parrot_remote::tls::TlsConfig {
         let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
+        if name == "secure-hub" {
+            params
+                .distinguished_name
+                .push(rcgen::DnType::OrganizationalUnitName, "parrot-role:hub");
+        }
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);

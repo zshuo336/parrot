@@ -127,7 +127,7 @@ async fn prepared(state: &Arc<State>, host: &TestHost) -> AssemblingContext {
         )
         .await
         .unwrap();
-    context.registry.get_mut("a").unwrap()[0] = Box::new(RetiringRef(state.clone()));
+    context.register_instances("a", vec![Box::new(RetiringRef(state.clone()))]);
     context.hook_targets.insert(
         ("a".into(), 0, "/user/a".into()),
         Box::new(RetiringRef(state.clone())),

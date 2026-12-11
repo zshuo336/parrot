@@ -16,13 +16,14 @@ fn system(name: &str) -> Arc<RemoteActorSystem> {
 fn link(sys: &RemoteActorSystem) -> (FrameSender, mpsc::Receiver<Frame>) {
     let (tx, rx) = mpsc::channel(1);
     let sender = FrameSender::new(tx, "peer");
-    sys.links.write().unwrap().push(Link {
+    sys.links.write().unwrap().push(Arc::new(Link {
+        directory_route: None,
         address: NodeAddr::mem("peer"),
         sender: sender.clone(),
         status: Arc::new(NodeStatus::default()),
         role: crate::handshake::TopologyRole::Normal,
         dial_addr: None,
-    });
+    }));
     (sender, rx)
 }
 fn pending(sys: &RemoteActorSystem, v2: bool) -> usize {
@@ -734,7 +735,7 @@ async fn admin_deadline_covers_discovery_gate_slots_and_real_handshake() {
             let result = tokio::time::timeout(Duration::from_secs(1), async {
                 if v2 {
                     sys.admin_exchange(
-                        "peer",
+                        AdminTarget::Node("peer"),
                         &sys.admin_pending_v2,
                         1,
                         bytes::Bytes::new(),
@@ -745,7 +746,7 @@ async fn admin_deadline_covers_discovery_gate_slots_and_real_handshake() {
                     .map(|_| ())
                 } else {
                     sys.admin_exchange(
-                        "peer",
+                        AdminTarget::Node("peer"),
                         &sys.admin_pending,
                         1,
                         bytes::Bytes::new(),

@@ -83,6 +83,13 @@ unsafe extern "C" fn message(ptr: *mut (), msg: AbiMsg, out: *mut AbiReplyBuf) -
             "echo" => unsafe { msg.bytes() }.to_vec(),
             "config" => state.raw.as_bytes().to_vec(),
             "messages" => state.messages.to_le_bytes().to_vec(),
+            "record" => {
+                let Ok([id]) = <[u8; 1]>::try_from(unsafe { msg.bytes() }) else {
+                    return ABI_ERR_STATE;
+                };
+                state.log(&format!("record-{id}"));
+                Vec::new()
+            }
             "trace-parent" => Vec::new(), // Legacy hosts provide no context.
             "trace-parent-set" => {
                 state.saved_parent.clear();

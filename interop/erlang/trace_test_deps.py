@@ -1,4 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Build fixed, checksum-verified OpenTelemetry dependencies for the explicit test gate."""
+import argparse
+import errno
 import hashlib
 import io
 import json
@@ -22,18 +25,32 @@ def require(condition, message):
 
 
 def main():
-    root = Path(__file__).resolve().parent / 'target/trace-deps'
-    root.mkdir(parents=True, exist_ok=True)
+    cache = Path(__file__).resolve().parent / 'target/trace-deps'
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, help='build the SDK in a new private directory')
+    args = parser.parse_args()
+    root = args.output.resolve() if args.output else cache
+    root.mkdir(parents=True, exist_ok=args.output is None)
     manifests = {}
     for name, version, digest in PACKAGES:
-        package = root / (name + '-' + version + '.tar')
+        package = cache / (name + '-' + version + '.tar')
         if not package.exists():
             with urllib.request.urlopen('https://repo.hex.pm/tarballs/' + package.name, timeout=30) as response:
                 data = response.read(2 * 1024 * 1024 + 1)
             require(len(data) <= 2 * 1024 * 1024 and hashlib.sha256(data).hexdigest() == digest,
                     'dependency download checksum differs')
-            with package.open('xb') as output:
-                output.write(data)
+            # Publish only a complete, verified archive for other offline runs.
+            try:
+                cache.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                    staged = Path(tmp) / package.name
+                    staged.write_bytes(data)
+                    staged.replace(package)
+            except OSError as error:
+                if root == cache or error.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                    raise
+                package = root / package.name
+                package.write_bytes(data)
         require(hashlib.sha256(package.read_bytes()).hexdigest() == digest, 'cached package checksum differs')
         destination = root / name
         with tempfile.TemporaryDirectory(prefix=name + '-', dir=root) as temp:

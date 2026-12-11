@@ -207,12 +207,22 @@ class Launcher:
             self.ts = 'unavailable-in-registry'
             print('TS query requires direct mode; registry completed four runtimes.', flush=True)
         else:
+            prefix = 'PARROT_CRAWLER_EXPECTED_HITS='
+            predictions = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+            if len(predictions) != 1:
+                raise RunFailure('expected one search ranking from the crawler')
+            expected = json.loads(predictions[0])
+            if not isinstance(expected, list):
+                raise RunFailure('crawler search ranking must be an array')
             build = self.spawn('typescript-build', ['npm', 'run', 'build'], cwd=ROOT / 'interop/typescript-lite')
             self.completed(build, required=gateways)
             port = next(child.port for child in gateways if child.name == 'jvm')
             query = self.spawn('typescript-query', ['node', '--test', '--test-reporter=spec',
                                'tests/integration/crawler_client.test.mjs'],
-                               cwd=ROOT / 'interop/typescript-lite', environment={'LAB_JVM': f'127.0.0.1:{port}'})
+                               cwd=ROOT / 'interop/typescript-lite',
+                               environment={'LAB_JVM': f'127.0.0.1:{port}', 'LAB_SEARCH_PATH': '/jvm/user/search',
+                                            'LAB_EMPTY': '0' if expected else '1',
+                                            'LAB_EXPECTED_HITS': json.dumps(expected)})
             self.completed(query, required=gateways)
             output = query.text()
             print(output, end='', flush=True)

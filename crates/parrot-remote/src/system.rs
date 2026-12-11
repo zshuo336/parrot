@@ -4,8 +4,13 @@
 //! CallbackRegistry + 连接管理。facade 集成走 RemoteGateway trait 倒置
 //! （parrot crate 只认接口——E5.2）。
 
+mod component_peer;
+mod directory_routes;
+use component_peer::AdminTarget;
+pub use component_peer::{ComponentPeer, ComponentRetirement};
 mod discovery;
 mod dispatch;
+pub(crate) mod prefix_routes;
 mod probes;
 mod receptionist;
 mod seeds;
@@ -46,13 +51,21 @@ use crate::transport::{ConnectionHandle, FrameSender, OnDisconnect, OwnedTranspo
 /// P1 配置（静态节点表；P2 增 gossip/集群字段——接口预留位）。
 #[derive(Clone)]
 pub struct RemoteConfig {
+    /// Exclusive local WAL directory for retirement, dispatch intents and bound target receipts.
+    pub mirror_receipt_dir: Option<std::path::PathBuf>,
     pub node_id: String,
     /// Optional bounded frame capture; disabled by default.
     pub capture: Option<crate::capture::FrameCapture>,
+    pub wire_protection: Option<crate::wire_protection::WirePair>,
     pub security: crate::security::RemoteSecurity,
     /// Node identity to service-key grants for local and incoming discovery.
     /// Denies all registrations/subscriptions unless explicitly configured.
     pub receptionist_acl: crate::acl::AclRules,
+    /// Exact local actor address to allowed mTLS source nodes. An empty policy
+    /// denies all incoming application messages. None preserves legacy access.
+    pub actor_acl: Option<parrot_config::actor_acl::ActorAcl>,
+    /// Authenticated peers allowed to attest the source of ordinary relayed ASK and TELL.
+    pub actor_relays: std::collections::BTreeSet<String>,
     /// Additional relay/key grants for third-party service advertisements.
     /// These delegate provenance to the authenticated relay, not to a claimed path.
     pub receptionist_relay_acl: crate::acl::AclRules,
@@ -63,7 +76,7 @@ pub struct RemoteConfig {
     pub bind: Option<SocketAddr>,
     pub seeds: Vec<NodeAddr>,
     /// Original configured seed sources, authoritative for bootstrap when nonempty.
-    /// `seeds` then contains the initial resolved snapshot. `with_seeds` replaces
+    /// `seeds` contains the numeric addresses available at construction. `with_seeds` replaces
     /// both forms; modifying the snapshot alone does not change these sources.
     pub seed_endpoints: Vec<parrot_config::endpoint::SeedEndpoint>,
     pub scheme: &'static str, // "tcp" | "quic" | "mem"
@@ -82,6 +95,12 @@ pub struct RemoteConfig {
     pub direct_addr: Option<String>,
     /// Connection settings; None selects the current bounded defaults.
     pub knobs: Option<crate::transport::RuntimeKnobs>,
+    /// Authenticated relays permitted to preserve third-party ordered origins.
+    pub ordered_relays: std::collections::BTreeSet<String>,
+    /// Opt-in local-filesystem receiver ownership; opened and synced by `new`.
+    pub ordered_receiver_state: Option<parrot_config::OrderedReceiverState>,
+    /// Persist outbound ordered tickets under the receiver state's exclusive lock.
+    pub persist_sender_sessions: bool,
     pub swim: crate::swim::SwimConfig,
 }
 
@@ -89,9 +108,16 @@ impl RemoteConfig {
     // Shared by seed configuration, direct dialing and durable admission. This
     // checks only local invariants; an offline peer is still a valid destination.
     pub(crate) fn validate_peer_address(&self, peer: &NodeAddr) -> Result<(), RemoteError> {
+        parrot_config::endpoint::validate_node_id(&peer.node_id)
+            .map_err(|reason| RemoteError::Transport(format!("invalid peer address: {reason}")))?;
+        self.validate_peer_transport(peer)
+    }
+
+    // A projected membership endpoint already has a validated node ID. Its
+    // transport and local security policy still apply on every projection.
+    fn validate_peer_transport(&self, peer: &NodeAddr) -> Result<(), RemoteError> {
         let invalid =
             |reason: String| RemoteError::Transport(format!("invalid peer address: {reason}"));
-        parrot_config::endpoint::validate_node_id(&peer.node_id).map_err(invalid)?;
         if peer.scheme != self.scheme {
             return Err(invalid(
                 "peer transport does not match node transport".into(),
@@ -120,8 +146,11 @@ impl RemoteConfig {
         Self {
             node_id: node_id.into(),
             capture: None,
+            wire_protection: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
+            actor_acl: None,
+            actor_relays: Default::default(),
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -129,6 +158,7 @@ impl RemoteConfig {
             seeds: Vec::new(),
             seed_endpoints: Vec::new(),
             scheme: "tcp",
+            mirror_receipt_dir: None,
             callback_capacity: 65536,
             heartbeat_enabled: true,
             extra_caps: 0,
@@ -136,6 +166,9 @@ impl RemoteConfig {
             topology: Default::default(),
             direct_addr: None,
             knobs: None,
+            ordered_relays: Default::default(),
+            ordered_receiver_state: None,
+            persist_sender_sessions: false,
             swim: Default::default(),
         }
     }
@@ -171,6 +204,21 @@ impl RemoteConfig {
         self
     }
 
+    pub fn with_ordered_relays(mut self, nodes: impl IntoIterator<Item = String>) -> Self {
+        self.ordered_relays = nodes.into_iter().collect();
+        self
+    }
+    /// Enable cooperative restart recovery in one stable local state directory.
+    /// Configure before accepting sessions; copying a live directory/volume or
+    /// using distributed filesystem locks cannot certify old worker retirement.
+    pub fn with_ordered_receiver_state(
+        mut self,
+        state: parrot_config::OrderedReceiverState,
+    ) -> Self {
+        self.ordered_receiver_state = Some(state);
+        self
+    }
+
     /// 声明可直拨地址（方案 A：spoke 有 listen 端口时设置——hub 会把它
     /// 以 ROUTE_HINT 注入给通信对端，促成 spoke 两两直连）。
     pub fn with_direct_addr(mut self, addr: impl Into<String>) -> Self {
@@ -182,8 +230,11 @@ impl RemoteConfig {
         Self {
             node_id: node_id.into(),
             capture: None,
+            wire_protection: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
+            actor_acl: None,
+            actor_relays: Default::default(),
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -191,6 +242,7 @@ impl RemoteConfig {
             seeds: Vec::new(),
             seed_endpoints: Vec::new(),
             scheme: "mem",
+            mirror_receipt_dir: None,
             callback_capacity: 65536,
             heartbeat_enabled: true,
             extra_caps: 0,
@@ -198,6 +250,9 @@ impl RemoteConfig {
             topology: Default::default(),
             direct_addr: None,
             knobs: None,
+            ordered_relays: Default::default(),
+            ordered_receiver_state: None,
+            persist_sender_sessions: false,
             swim: Default::default(),
         }
     }
@@ -207,8 +262,11 @@ impl RemoteConfig {
         Self {
             node_id: node_id.into(),
             capture: None,
+            wire_protection: None,
             security: Default::default(),
             receptionist_acl: Default::default(),
+            actor_acl: None,
+            actor_relays: Default::default(),
             receptionist_relay_acl: Default::default(),
             receptionist_subscriptions: Default::default(),
             receptionist_registrations: Default::default(),
@@ -216,6 +274,7 @@ impl RemoteConfig {
             seeds: Vec::new(),
             seed_endpoints: Vec::new(),
             scheme: "quic",
+            mirror_receipt_dir: None,
             callback_capacity: 65536,
             heartbeat_enabled: true,
             extra_caps: 0,
@@ -223,6 +282,9 @@ impl RemoteConfig {
             topology: Default::default(),
             direct_addr: None,
             knobs: None,
+            ordered_relays: Default::default(),
+            ordered_receiver_state: None,
+            persist_sender_sessions: false,
             swim: Default::default(),
         }
     }
@@ -236,7 +298,7 @@ impl RemoteConfig {
     /// Convert numeric or memory endpoints without performing DNS. Hostnames
     /// require `from_resolved_async`; no configured endpoint is silently dropped.
     pub fn from_resolved(r: &parrot_config::Resolved) -> Result<Self, parrot_config::ConfigError> {
-        let mut cfg = Self::resolved_base(r)?;
+        let mut cfg = Self::resolved_base(r, None)?;
         for (index, value) in r.remote.node.seeds.iter().enumerate() {
             let endpoint = Self::seed_endpoint(value, cfg.scheme, index)?;
             cfg.seeds.push(
@@ -254,6 +316,15 @@ impl RemoteConfig {
         r: &parrot_config::Resolved,
         timeout: Duration,
     ) -> Result<Self, parrot_config::ConfigError> {
+        Self::from_resolved_with_credentials_async(r, timeout, None).await
+    }
+
+    /// Use an already authenticated provisioning snapshot in place of PEM files.
+    pub async fn from_resolved_with_credentials_async(
+        r: &parrot_config::Resolved,
+        timeout: Duration,
+        credentials: Option<&crate::tls::TlsConfig>,
+    ) -> Result<Self, parrot_config::ConfigError> {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .filter(|_| !timeout.is_zero())
@@ -263,15 +334,8 @@ impl RemoteConfig {
                     "DNS deadline must be positive and representable",
                 )
             })?;
-        let mut cfg = Self::resolved_base(r)?;
-        let endpoints = r
-            .remote
-            .node
-            .seeds
-            .iter()
-            .enumerate()
-            .map(|(index, value)| Self::seed_endpoint(value, cfg.scheme, index))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut cfg = Self::resolved_base(r, credentials)?;
+        let endpoints = Self::configured_endpoints(r, cfg.scheme)?;
         if endpoints
             .iter()
             .any(|endpoint| endpoint.scheme != "mem" && endpoint.socket_addr().is_none())
@@ -280,6 +344,40 @@ impl RemoteConfig {
         }
         cfg.seeds = resolve_endpoints(endpoints, deadline, discovery::lookup_host).await?;
         Ok(cfg)
+    }
+
+    /// Configure continuous seed discovery. The node can listen while peer names
+    /// are still being registered. Numeric endpoints remain subject to immediate
+    /// address checks, and each later DNS answer is checked before dialing.
+    pub fn for_seed_discovery(
+        r: &parrot_config::Resolved,
+        credentials: Option<&crate::tls::TlsConfig>,
+    ) -> Result<Self, parrot_config::ConfigError> {
+        let mut cfg = Self::resolved_base(r, credentials)?;
+        let endpoints = Self::configured_endpoints(r, cfg.scheme)?;
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            if endpoint.scheme == "mem" || endpoint.socket_addr().is_some() {
+                cfg.seeds
+                    .push(NodeAddr::from_endpoint(endpoint).map_err(|reason| {
+                        config_error(format!("remote.node.seeds[{index}]"), reason)
+                    })?);
+            }
+        }
+        cfg.seed_endpoints = endpoints;
+        Ok(cfg)
+    }
+
+    fn configured_endpoints(
+        r: &parrot_config::Resolved,
+        scheme: &str,
+    ) -> Result<Vec<parrot_config::endpoint::SeedEndpoint>, parrot_config::ConfigError> {
+        r.remote
+            .node
+            .seeds
+            .iter()
+            .enumerate()
+            .map(|(index, value)| Self::seed_endpoint(value, scheme, index))
+            .collect()
     }
 
     fn seed_endpoint(
@@ -299,7 +397,21 @@ impl RemoteConfig {
         Ok(endpoint)
     }
 
-    fn resolved_base(r: &parrot_config::Resolved) -> Result<Self, parrot_config::ConfigError> {
+    fn resolved_base(
+        r: &parrot_config::Resolved,
+        credentials: Option<&crate::tls::TlsConfig>,
+    ) -> Result<Self, parrot_config::ConfigError> {
+        if credentials.is_some()
+            && !matches!(
+                r.remote.security,
+                parrot_config::RemoteSecurityResolved::MutualTls { .. }
+            )
+        {
+            return Err(config_error(
+                "remote.security",
+                "provisioned credentials require mtls mode",
+            ));
+        }
         let scheme = parrot_config::endpoint::transport_scheme(&r.remote.node.scheme)
             .map_err(|e| config_error("remote.node.scheme", e))?;
         let node_id = r
@@ -349,25 +461,44 @@ impl RemoteConfig {
                 cert_path,
                 key_path,
                 ca_path,
+                require_crl,
                 admin_nodes,
-            } => crate::RemoteSecurity::MutualTls {
-                credentials: crate::tls::TlsConfig::from_paths(cert_path, key_path, ca_path)
-                    .map_err(|e| config_error("remote.security", e.to_string()))?,
-                admin_nodes: admin_nodes.iter().cloned().collect(),
-            },
-        };
-        cfg.topology_role = match r.remote.node.topology_role {
-            parrot_config::TopologyRoleValue::Normal => crate::handshake::TopologyRole::Normal,
-            parrot_config::TopologyRoleValue::Hub => crate::handshake::TopologyRole::Hub,
-            parrot_config::TopologyRoleValue::Border => crate::handshake::TopologyRole::Border,
-            parrot_config::TopologyRoleValue::Directory => {
-                crate::handshake::TopologyRole::Directory
+                actor_acl,
+                actor_relays,
+            } => {
+                cfg.actor_acl = actor_acl.clone();
+                cfg.actor_relays = actor_relays.clone();
+                crate::RemoteSecurity::MutualTls {
+                    credentials: credentials
+                        .cloned()
+                        .map_or_else(
+                            || crate::tls::TlsConfig::from_paths(cert_path, key_path, ca_path),
+                            Ok,
+                        )
+                        .and_then(|tls| {
+                            if *require_crl {
+                                tls.require_crls()
+                            } else {
+                                Ok(tls)
+                            }
+                        })
+                        .map_err(|e| config_error("remote.security", e.to_string()))?,
+                    admin_nodes: admin_nodes.iter().cloned().collect(),
+                }
             }
         };
+        cfg.topology_role = r.remote.node.topology_role.into();
         cfg.direct_addr = r.remote.node.direct_addr.clone();
+        cfg.swim.gossip_mode = r.swim_mode;
+        cfg.swim.probe_interval = r.swim_probe_interval;
         cfg.topology.mode = r.topology.mode;
         cfg.topology.relay_fallback = r.topology.relay_fallback;
+        cfg.topology.mesh_direct_min_qos = r.topology.mesh_direct_min_qos;
         cfg.extra_caps = r.remote.extra_caps;
+        cfg.ordered_relays = r.remote.reorder.ordered_relays.iter().cloned().collect();
+        cfg.ordered_receiver_state = r.remote.reorder.receiver_state.clone();
+        cfg.mirror_receipt_dir = r.remote.node.mirror_receipt_dir.as_ref().map(Into::into);
+        cfg.persist_sender_sessions = r.remote.reorder.persist_sender_sessions;
         cfg.knobs = Some(crate::transport::RuntimeKnobs {
             connection_capacity: r.remote.transport.connection_capacity,
             handshake_capacity: r.remote.transport.handshake_capacity,
@@ -375,13 +506,29 @@ impl RemoteConfig {
             heartbeat_interval: Duration::from_millis(r.remote.transport.heartbeat_interval_ms),
             heartbeat_max_loss: r.remote.transport.heartbeat_max_loss,
             outbound_queue: r.remote.transport.outbound_queue,
+            outbound_frames: r.remote.transport.outbound_frames,
+            outbound_bytes: r.remote.transport.outbound_bytes,
+            decode_bytes: r.remote.transport.decode_bytes,
+            resolve_cache_capacity: r.remote.transport.resolve_cache_capacity,
+            direct_sequence_capacity: r.remote.transport.direct_sequence_capacity,
+            resolve_cache_bytes: r.remote.transport.resolve_cache_bytes,
+            resolve_cache_stale_window: Duration::from_secs(
+                r.remote.transport.resolve_cache_stale_window_s,
+            ),
             inbound_ask_capacity: r.remote.transport.inbound_ask_capacity,
             inbound_ask_bytes: r.remote.transport.inbound_ask_bytes,
+            inbound_ask_per_source: r.remote.transport.inbound_ask_per_source,
+            inbound_ask_bytes_per_source: r.remote.transport.inbound_ask_bytes_per_source,
+            relay_capacity: r.remote.transport.relay_capacity,
+            relay_per_source: r.remote.transport.relay_per_source,
             inbound_dispatch_capacity: r.remote.transport.inbound_dispatch_capacity,
             inbound_dispatch_per_connection: r.remote.transport.inbound_dispatch_per_connection,
             inbound_dispatch_bytes: r.remote.transport.inbound_dispatch_bytes,
             reorder_gap_timeout_ms: r.remote.reorder.gap_timeout_ms,
             reorder_buffer_cap: r.remote.reorder.buffer_cap,
+            reorder_stream_capacity: r.remote.reorder.stream_capacity,
+            reorder_frame_capacity: r.remote.reorder.frame_capacity,
+            reorder_byte_capacity: r.remote.reorder.byte_capacity,
             default_hop_limit: r.remote.transport.default_hop_limit,
         });
         cfg.validate()
@@ -389,7 +536,8 @@ impl RemoteConfig {
         Ok(cfg)
     }
 
-    fn membership_gossip_enabled(&self) -> bool {
+    /// Whether this configuration starts the SWIM driver and negotiates gossip.
+    pub fn membership_gossip_enabled(&self) -> bool {
         self.heartbeat_enabled
             && !(matches!(self.security, crate::security::RemoteSecurity::Local)
                 && self.scheme != "mem")
@@ -465,6 +613,20 @@ impl RemoteConfig {
         HandshakeBody {
             node_id: self.node_id.clone(),
             capabilities: crate::handshake::caps::BIN
+                | if self.scheme == "mem"
+                    || !matches!(&self.security, crate::security::RemoteSecurity::Local)
+                {
+                    crate::handshake::caps::ORDERED_TELL
+                        | crate::handshake::caps::ORDERED_RECOVERY
+                        | crate::handshake::caps::ORDERED_ADMISSION
+                        | crate::handshake::caps::ORDERED_ENDPOINT
+                        | crate::handshake::caps::ORDERED_ROUTE
+                        | crate::handshake::caps::ORDERED_ACTOR
+                        | crate::handshake::caps::ORDERED_SENDER
+                        | crate::handshake::caps::ORDERED_BATCH
+                } else {
+                    0
+                }
                 | crate::handshake::caps::BATCH_FRAMES
                 | crate::handshake::caps::TRACE_CONTEXT
                 | crate::handshake::caps::ADMIN_TRACE_CONTEXT
@@ -493,6 +655,52 @@ impl RemoteConfig {
     }
 
     fn validate(&self) -> Result<(), RemoteError> {
+        if self
+            .wire_protection
+            .as_ref()
+            .is_some_and(|pair| pair.current().peer == self.node_id)
+        {
+            return Err(RemoteError::Handshake(
+                "protected Wire endpoints must be distinct".into(),
+            ));
+        }
+        if !self.actor_relays.is_empty()
+            && !matches!(self.security, crate::RemoteSecurity::MutualTls { .. })
+        {
+            return Err(RemoteError::Transport(
+                "remote.security.actor_relays requires mtls".into(),
+            ));
+        }
+        parrot_config::actor_acl::validate_relays(&self.actor_relays)
+            .map_err(|e| RemoteError::Transport(e.to_string()))?;
+        if let Some(policy) = &self.actor_acl {
+            if !matches!(self.security, crate::RemoteSecurity::MutualTls { .. }) {
+                return Err(RemoteError::Transport(
+                    "remote.security.actor_acl requires mtls".into(),
+                ));
+            }
+            policy
+                .validate()
+                .map_err(|e| RemoteError::Transport(e.to_string()))?;
+        }
+        if self.persist_sender_sessions && self.ordered_receiver_state.is_none() {
+            return Err(RemoteError::Transport(
+                "persist_sender_sessions requires ordered receiver state".into(),
+            ));
+        }
+        if let Some(state) = &self.ordered_receiver_state {
+            state.validate().map_err(RemoteError::Transport)?;
+        }
+        if self.ordered_relays.len() > 4096
+            || self
+                .ordered_relays
+                .iter()
+                .any(|node| parrot_config::endpoint::validate_node_id(node).is_err())
+        {
+            return Err(RemoteError::Transport(
+                "invalid ordered relay grants".into(),
+            ));
+        }
         self.receptionist_acl
             .validate()
             .map_err(RemoteError::Transport)?;
@@ -573,12 +781,28 @@ impl RemoteConfig {
         for (name, limit) in [
             ("connection_capacity", k.connection_capacity),
             ("handshake_capacity", k.handshake_capacity),
+            ("outbound_frames", k.outbound_frames),
+            ("outbound_bytes", k.outbound_bytes),
+            ("decode_bytes", k.decode_bytes),
+            ("resolve_cache_capacity", k.resolve_cache_capacity),
+            ("direct_sequence_capacity", k.direct_sequence_capacity),
+            ("resolve_cache_bytes", k.resolve_cache_bytes),
+            ("inbound_ask_per_source", k.inbound_ask_per_source),
+            ("relay_capacity", k.relay_capacity),
+            ("relay_per_source", k.relay_per_source),
+            (
+                "inbound_ask_bytes_per_source",
+                k.inbound_ask_bytes_per_source,
+            ),
             ("inbound_dispatch_capacity", k.inbound_dispatch_capacity),
             (
                 "inbound_dispatch_per_connection",
                 k.inbound_dispatch_per_connection,
             ),
             ("inbound_dispatch_bytes", k.inbound_dispatch_bytes),
+            ("reorder_stream_capacity", k.reorder_stream_capacity),
+            ("reorder_frame_capacity", k.reorder_frame_capacity),
+            ("reorder_byte_capacity", k.reorder_byte_capacity),
         ] {
             if limit == 0 || limit > max {
                 return Err(invalid(format!("{name} must be within 1..={max}")));
@@ -617,6 +841,7 @@ impl RemoteConfig {
 // Keep handshake metadata with its physical connection so retiring a newer
 // generation can restore the endpoint and role of the surviving generation.
 struct Link {
+    directory_route: Option<directory_routes::Endpoint>,
     address: NodeAddr,
     sender: FrameSender,
     status: Arc<NodeStatus>,
@@ -681,21 +906,23 @@ pub struct RemoteActorSystem {
     pub nodes: NodeTable,
     pub callbacks: Arc<CallbackRegistry>,
     pub ingress: Arc<Ingress>,
-    seq_counters: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    seq_counters: Arc<std::sync::Mutex<crate::direct_sequence::DirectSequences>>,
+    pub(crate) outbound_ordered: Arc<crate::ordered::Outbound>,
     /// K1/S1：SWIM 成员表（gossip 入站合并点——Arc 共享给钩子与驱动）。
     pub membership: Arc<tokio::sync::Mutex<crate::swim::Membership>>,
     pub(crate) receptionist: Arc<std::sync::Mutex<crate::receptionist::Receptionist>>,
     receptionist_assemblies: std::sync::Mutex<receptionist::segments::Assemblies>,
     receptionist_routes: std::sync::Mutex<receptionist::routes::Routes>,
+    prefix_publications: std::sync::Mutex<prefix_routes::Publications>,
     metrics: Arc<crate::metrics::TransportMetrics>,
     transport: Arc<dyn OwnedTransport>,
+    credential_reload: tokio::sync::Mutex<()>,
     inbound_tx: mpsc::Sender<(Frame, FrameSender, String)>,
     inbound_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<(Frame, FrameSender, String)>>>,
     /// Established physical connections, in registration order.
-    links: std::sync::RwLock<Vec<Link>>,
-    /// 星型 uplink（07 §6）：hub/border 链路的 sender——目标不在直连表
-    /// 时的默认路由出口。
-    uplink: std::sync::RwLock<Option<FrameSender>>,
+    links: std::sync::RwLock<Vec<Arc<Link>>>,
+    /// Authorized hub/border connections, in registration order.
+    uplinks: std::sync::RwLock<Vec<FrameSender>>,
     /// 对端直拨地址表（方案 A：hub 注入 ROUTE_HINT 的数据源；握手
     /// DIRECT_ADDR 声明维护）。
     dial_addrs: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -720,6 +947,18 @@ pub struct RemoteActorSystem {
 }
 
 impl RemoteActorSystem {
+    /// Install both mTLS directions together and retire every connection that
+    /// authenticated with the previous snapshot. The listener and actors stay live.
+    pub async fn reload_mtls(
+        &self,
+        credentials: &crate::tls::TlsConfig,
+    ) -> Result<(), RemoteError> {
+        let _reload = self.credential_reload.lock().await;
+        if self.is_closing() {
+            return Err(crate::transport::ConnectionTasks::error());
+        }
+        self.transport.reload_mtls(credentials)
+    }
     /// Record actual local handlers descended from incoming causal trace parents.
     /// The recorder is process-local and never serialized or shared with a peer.
     pub fn set_trace_recorder(&self, recorder: Option<parrot_api::trace::TraceRecorder>) {
@@ -760,16 +999,52 @@ impl RemoteActorSystem {
             config.knobs = Some(knobs);
         }
         config.validate()?;
+        let receiver_owner = config
+            .ordered_receiver_state
+            .as_ref()
+            .map(|state| crate::ordered::recovery::ReceiverOwner::open(state, &config.node_id))
+            .transpose()
+            .map_err(RemoteError::Transport)?;
         let callbacks = Arc::new(CallbackRegistry::new(config.callback_capacity));
+        let journal = receiver_owner
+            .as_ref()
+            .map(|owner| {
+                crate::ordered::recovery::sender::Journal::open(
+                    owner,
+                    config.persist_sender_sessions,
+                    knobs.reorder_stream_capacity,
+                )
+            })
+            .transpose()
+            .map_err(RemoteError::Transport)?
+            .flatten();
         let ingress = Arc::new(
-            Ingress::with_ask_limits(
+            Ingress::with_ask_source_limits(
                 local,
                 callbacks.clone(),
                 knobs.inbound_ask_capacity,
                 knobs.inbound_ask_bytes,
+                knobs.inbound_ask_per_source,
+                knobs.inbound_ask_bytes_per_source,
             )?
-            .with_control_policy(config.security.control_policy()),
+            .with_relay_limits(knobs.relay_capacity, knobs.relay_per_source)
+            .with_resolve_cache_limits(knobs.resolve_cache_capacity, knobs.resolve_cache_bytes)
+            .with_resolve_cache_stale_window(knobs.resolve_cache_stale_window)
+            .with_control_policy(config.security.control_policy())
+            .with_mirror_receipts(&config.node_id, config.mirror_receipt_dir.as_deref())?
+            .with_actor_acl(config.actor_acl.clone())
+            .with_reorder_limits(
+                knobs.reorder_stream_capacity,
+                knobs.reorder_frame_capacity,
+                knobs.reorder_byte_capacity,
+            )?,
         );
+        ingress
+            .set_ordered_relays(config.ordered_relays.clone())
+            .map_err(RemoteError::Transport)?;
+        if let Some(owner) = receiver_owner {
+            ingress.set_ordered_receiver_owner(owner);
+        }
         // 配置切面：重排旋钮下发（None=默认 250ms/1024，等价迁移前行为）
         if let Some(k) = &config.knobs {
             ingress.set_reorder_knobs(
@@ -788,7 +1063,12 @@ impl RemoteActorSystem {
         // K1/S1：成员表挂系统（钩子合并 + 驱动读取同一实例）
         let membership = Arc::new(tokio::sync::Mutex::new(crate::swim::Membership::new(0)));
         let metrics = Arc::new(crate::metrics::TransportMetrics::default());
-        let admission = crate::transport::ConnectionAdmission::new(knobs);
+        let mut admission = crate::transport::ConnectionAdmission::new(knobs);
+        admission.wire_protection = config.wire_protection.clone();
+        admission.system_tell_window = true;
+        admission.path_target_journal = config.mirror_receipt_dir.is_some();
+        admission.development_path_receipts =
+            matches!(config.security, crate::RemoteSecurity::InsecureDevelopment);
         let transport: Box<dyn OwnedTransport> = match config.scheme {
             "mem" => Box::new(
                 crate::transport::memory::MemoryTransport::new(
@@ -817,6 +1097,7 @@ impl RemoteActorSystem {
                         config.knobs,
                     )?
                     .with_capture(config.capture.clone())
+                    .with_actor_relays(config.actor_relays.clone())
                     .with_admission(admission.clone())
                     .with_metrics(metrics.clone()),
                 )
@@ -830,6 +1111,7 @@ impl RemoteActorSystem {
                     config.knobs,
                 )
                 .with_security(config.security.clone())?
+                .with_actor_relays(config.actor_relays.clone())
                 .with_capture(config.capture.clone())
                 .with_admission(admission.clone())
                 .with_metrics(metrics.clone()),
@@ -860,11 +1142,18 @@ impl RemoteActorSystem {
         let subscription_limits = config.receptionist_subscriptions;
         let registration_limits = config.receptionist_registrations;
         let system = Arc::new(Self {
+            outbound_ordered: Arc::new(crate::ordered::Outbound::with_journal(
+                config.node_id.clone(),
+                knobs.reorder_stream_capacity,
+                journal,
+            )),
             config,
             nodes,
             callbacks,
             ingress,
-            seq_counters: Default::default(),
+            seq_counters: Arc::new(std::sync::Mutex::new(
+                crate::direct_sequence::DirectSequences::new(knobs.direct_sequence_capacity),
+            )),
             membership,
             receptionist: Arc::new(std::sync::Mutex::new(
                 crate::receptionist::Receptionist::with_limits(
@@ -874,11 +1163,13 @@ impl RemoteActorSystem {
             )),
             receptionist_assemblies: Default::default(),
             receptionist_routes: Default::default(),
+            prefix_publications: Default::default(),
             transport: Arc::from(transport),
+            credential_reload: Default::default(),
             inbound_tx: in_tx,
             inbound_rx: Arc::new(tokio::sync::Mutex::new(in_rx)),
             links: std::sync::RwLock::new(Vec::new()),
-            uplink: std::sync::RwLock::new(None),
+            uplinks: std::sync::RwLock::new(Vec::new()),
             dial_addrs: std::sync::Mutex::new(Default::default()),
             shutdown_tx,
             closing: false.into(),
@@ -940,6 +1231,12 @@ impl RemoteActorSystem {
         *started = true;
         self.install_admin_hook();
         self.start_receptionist();
+        let outbound = self.outbound_ordered.clone();
+        let source = Arc::downgrade(self);
+        let callbacks = self.callbacks.clone();
+        self.spawn_background(
+            async move { outbound.retire_stopped_senders(source, callbacks).await },
+        );
         // hub 转发出口注入（07 §6 两两互通：A→hub→B 中转；Weak 防循环引用）
         *self.ingress.relay_slot() = Some(Arc::new(SystemRelay {
             system: Arc::downgrade(self),
@@ -961,53 +1258,66 @@ impl RemoteActorSystem {
             })
         });
         if self.config.heartbeat_enabled {
+            let topology = Arc::downgrade(self);
             self.spawn_background(swim.clone().run_observer(
                 probe,
+                Box::new(move || topology.upgrade().and_then(|s| probes::sole_uplink(&s))),
                 gossip_tx,
                 self.shutdown_tx.subscribe(),
             ));
             let gossip_weak = Arc::downgrade(self);
             self.spawn_background(async move {
-                while let Some((gossip, targets)) = gossip_rx.recv().await {
+                let mut prefix_gossip = prefix_routes::PrefixGossip::default();
+                while let Some(targets) = gossip_rx.recv().await {
                     let Some(system) = gossip_weak.upgrade() else {
                         break;
                     };
-                    let payload = crate::swim::encode_gossip(&gossip);
-                    for target in targets {
-                        let Some(sender) = system.direct_sender_of(&target) else {
-                            continue;
-                        };
-                        if !system
-                            .config
-                            .security
-                            .control_policy()
-                            .allows_cluster(&sender)
-                            || sender.peer_capabilities()
-                                & crate::handshake::caps::MEMBERSHIP_GOSSIP
-                                == 0
-                        {
+                    let frame = Frame {
+                        header: crate::frame::FrameHeader {
+                            frame_len: 0,
+                            version: crate::frame::PROTOCOL_VERSION,
+                            frame_type: crate::frame::frame_type::SYSTEM_EVENT,
+                            flags: 0,
+                            correlation_id: 0,
+                            hop_count: 0,
+                            hop_limit: system.config.knobs.unwrap_or_default().default_hop_limit,
+                            seq: crate::frame::SEQ_NONE,
+                        },
+                        path: String::new(),
+                        type_key: String::new(),
+                        payload: bytes::Bytes::new(),
+                    };
+                    system.gossip_prefix_routes(&mut prefix_gossip, &frame);
+                    let (records, legacy): (Vec<_>, Vec<_>) = targets
+                        .iter()
+                        .filter_map(|target| system.direct_sender_of(target))
+                        .filter(|sender| {
+                            system
+                                .config
+                                .security
+                                .control_policy()
+                                .allows_cluster(sender)
+                                && sender.peer_capabilities()
+                                    & crate::handshake::caps::MEMBERSHIP_GOSSIP
+                                    != 0
+                        })
+                        .partition(|sender| sender.membership_record_digest);
+                    drop(system);
+                    for (record_digest, recipients) in [(true, records), (false, legacy)] {
+                        if recipients.is_empty() {
                             continue;
                         }
-                        let frame = Frame {
-                            header: crate::frame::FrameHeader {
-                                frame_len: 0,
-                                version: crate::frame::PROTOCOL_VERSION,
-                                frame_type: crate::frame::frame_type::SYSTEM_EVENT,
-                                flags: 0,
-                                correlation_id: 0,
-                                hop_count: 0,
-                                hop_limit: system
-                                    .config
-                                    .knobs
-                                    .unwrap_or_default()
-                                    .default_hop_limit,
-                                seq: crate::frame::SEQ_NONE,
-                            },
-                            path: String::new(),
-                            type_key: String::new(),
-                            payload: payload.clone(),
+                        let gossip = {
+                            let members = swim.membership.lock().await;
+                            swim.periodic_gossip(&members, record_digest)
                         };
-                        let _ = sender.send_frame_sync(frame);
+                        let outgoing = Frame {
+                            payload: crate::swim::encode_gossip(&gossip),
+                            ..frame.clone()
+                        };
+                        for sender in recipients {
+                            let _ = sender.send_frame_sync(outgoing.clone());
+                        }
                     }
                 }
             });
@@ -1248,8 +1558,17 @@ impl RemoteActorSystem {
         conn: ConnectionHandle,
         seed: Option<&NodeAddr>,
     ) -> Result<(), RemoteError> {
+        self.register_routed_link(conn, seed, None)
+    }
+
+    fn register_routed_link(
+        self: &Arc<Self>,
+        conn: ConnectionHandle,
+        seed: Option<&NodeAddr>,
+        directory_route: Option<directory_routes::Endpoint>,
+    ) -> Result<(), RemoteError> {
         let _gate = self.link_gate.lock().unwrap();
-        if self.is_closing() {
+        if self.is_closing() || conn.sender.is_closed() {
             drop(_gate);
             conn.sender.close();
             return Err(crate::transport::ConnectionTasks::error());
@@ -1260,6 +1579,7 @@ impl RemoteActorSystem {
         let status = Arc::new(NodeStatus::default());
         status.set(NodeState::Connected);
         let link = Link {
+            directory_route,
             address: NodeAddr {
                 node_id: conn.node_id.clone(),
                 identity_is_explicit: true,
@@ -1274,18 +1594,15 @@ impl RemoteActorSystem {
             role: conn.peer_role,
             dial_addr: conn.peer_dial_addr.clone(),
         };
-        // 星型 uplink 记录（07 §6）：对端角色是 hub/border → 此链路可做
-        // 默认路由（目标不在直连表时经它中转）。多个 hub 取最新存活链路。
         let is_uplink = link.is_uplink(&self.config.security.control_policy());
         if is_uplink {
-            let mut g = self.uplink.write().unwrap();
-            *g = Some(conn.sender.clone());
+            self.uplinks.write().unwrap().push(conn.sender.clone());
         }
         // 方案 A：对端声明的直拨地址入表（hub 中转时作为 ROUTE_HINT 数据源）
         self.set_link_address(&conn.node_id, Some(&link));
         // NodeTable 同步（remote_ref require 校验通过）
         self.nodes.connected(link.address.clone());
-        self.links.write().unwrap().push(link);
+        self.links.write().unwrap().push(Arc::new(link));
         if let Some((_, node_status)) = self.nodes.get(&conn.node_id) {
             node_status.set(NodeState::Connected);
         }
@@ -1350,28 +1667,25 @@ impl RemoteActorSystem {
                     .find(|link| link.node_id() == node_id && !link.sender.is_closed());
                 // An old connection closing must not remove a newer connection
                 // or mark its node disconnected.
-                this.set_link_address(&node_id, replacement);
+                this.set_link_address(&node_id, replacement.map(Arc::as_ref));
                 if let Some(link) = replacement {
                     this.nodes.connected(link.address.clone());
                 } else {
                     this.nodes.disconnected(&node_id);
                 }
-                let mut uplink = this.uplink.write().unwrap();
-                let policy = this.config.security.control_policy();
-                let selected = links
-                    .iter()
-                    .rev()
-                    .find(|link| link.is_uplink(&policy))
-                    .map(|link| link.sender.clone());
-                let cleared_uplink = uplink.is_some() && selected.is_none();
-                *uplink = selected;
+                let mut uplinks = this.uplinks.write().unwrap();
+                let had_uplink = !uplinks.is_empty();
+                uplinks.retain(|s| !s.same_connection(&closed_sender) && !s.is_closed());
+                let cleared_uplink = had_uplink && uplinks.is_empty();
                 (replacement.is_some(), cleared_uplink)
             };
             diagnostic(|| tracing::debug!(node = %node_id, "connection closed (register_link watcher)"));
             if cleared_uplink {
                 diagnostic(|| tracing::info!(node = %node_id, "uplink cleared"));
             }
-            if has_replacement || this.is_closing() {
+            // An mTLS healthcheck authenticates with the local node's certificate.
+            // Closing that link supplies no failure evidence about the running owner.
+            if has_replacement || this.is_closing() || node_id == this.config.node_id {
                 return;
             }
             let membership = this.membership.clone();
@@ -1483,6 +1797,32 @@ impl RemoteActorSystem {
         self.ingress.remove_wire_mirror(prefix)
     }
 
+    /// Install local assembly mirrors bound to the component reference at each shadow path.
+    pub fn register_local_component_mirrors(
+        &self,
+        policies: Vec<(
+            crate::mirror::WireMirrorPolicy,
+            crate::mirror::WireMirrorOptions,
+        )>,
+        owners: &std::collections::BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>,
+    ) -> Result<crate::mirror::WireMirrorGroup, crate::mirror::WireMirrorError> {
+        self.ingress
+            .register_local_component_mirrors(policies, owners, false)
+    }
+
+    /// Bind both ends of local manifest mirrors to the installed component instances.
+    pub fn register_assembly_mirrors(
+        &self,
+        policies: Vec<(
+            crate::mirror::WireMirrorPolicy,
+            crate::mirror::WireMirrorOptions,
+        )>,
+        owners: &std::collections::BTreeMap<String, Arc<dyn parrot_api::address::ActorRef>>,
+    ) -> Result<crate::mirror::WireMirrorGroup, crate::mirror::WireMirrorError> {
+        self.ingress
+            .register_local_component_mirrors(policies, owners, true)
+    }
+
     /// 解析远程路径拿 ref（校验 parrot:// 前缀 + node 在表）。
     /// 星型放宽（07 §6）：node 不在直连表但有 uplink hub → 仍可建 ref
     /// （默认路由——帧先发 hub，由其中转到目标）。
@@ -1520,25 +1860,31 @@ impl RemoteActorSystem {
         if self.is_closing() {
             return;
         }
-        let routes = members
-            .members
-            .values()
-            .filter_map(crate::swim::member_route)
-            .filter(|route| {
-                route.node_id() != self.config.node_id
-                    && route.scheme() == self.config.scheme
-                    && route
-                        .address()
-                        .is_none_or(|address| self.config.validate_peer_address(address).is_ok())
-            })
-            .collect();
-        self.nodes.reconcile_membership(routes);
+        // A network member with no listening port cannot supply a route.
+        // Skip it before following the per-member identity and scheme strings.
+        let in_memory = self.config.scheme == "mem";
+        self.nodes.project_members(
+            members,
+            |member| {
+                (member.addr.port != 0 || in_memory)
+                    && member.node_id != self.config.node_id
+                    && member.addr.scheme == self.config.scheme
+            },
+            |route| {
+                route
+                    .address()
+                    .is_none_or(|address| self.config.validate_peer_transport(address).is_ok())
+            },
+        );
     }
 
     pub fn remote_ref(self: &Arc<Self>, path: &str) -> Result<RemoteActorRef, RemoteError> {
-        let node = crate::node::node_of_path(path)
-            .ok_or_else(|| RemoteError::Transport(format!("not a parrot:// path: {path}")))?;
-        let has_uplink = self.relay_sender().is_some()
+        let (node, _) = crate::node::split_node_address(path)
+            .filter(|(_, suffix)| !suffix.is_empty())
+            .ok_or_else(|| {
+                RemoteError::Transport(format!("invalid remote actor address: {path}"))
+            })?;
+        let has_uplink = self.has_live_uplink()
             && self.config.topology.mode != crate::topology::TopologyMode::Mesh
             && (self.config.topology.mode == crate::topology::TopologyMode::Hub
                 || self.config.topology.relay_fallback);
@@ -1548,11 +1894,12 @@ impl RemoteActorSystem {
             .unwrap()
             .iter()
             .any(|link| link.node_id() == node && !link.sender.is_closed());
-        if !self.nodes.contains(node) && !in_links && !has_uplink {
+        let directory = self.directory_authority(node);
+        if !self.nodes.contains(node) && !in_links && !has_uplink && directory.is_none() {
             return Err(RemoteError::UnknownNode(node.to_string()));
         }
         // 方案 A 重拨：有学习地址 + 链路缺失 → spawn 直拨（不阻塞 ref 构建）
-        if !in_links && self.may_dial_business() {
+        if !in_links && directory.is_none() && self.may_dial_business() {
             if let Some(addr) = self.ingress.learned.lock().unwrap().get(node).cloned() {
                 if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
                     let weak = Arc::downgrade(self);
@@ -1571,7 +1918,7 @@ impl RemoteActorSystem {
             system: Some(Arc::downgrade(self)),
             callbacks: self.callbacks.clone(),
             self_node: self.config.node_id.clone(),
-            uplink: self.uplink.read().ok().and_then(|g| g.clone()),
+            uplink: None, // System-backed refs resolve the current route at send time.
             seq_counters: self.seq_counters.clone(),
         });
         Ok(RemoteActorRef::new(path, node, inner))
@@ -1587,49 +1934,91 @@ impl RemoteActorSystem {
             .map(|link| link.sender.clone())
     }
 
+    fn business_direct(&self, node: &str, direct: FrameSender) -> FrameSender {
+        let topology = &self.config.topology;
+        if topology.mode == crate::topology::TopologyMode::Hybrid
+            && topology.relay_fallback
+            && topology.mesh_direct_min_qos == crate::topology::QoS::Lan
+            && direct
+                .heartbeat_rtt()
+                .is_some_and(|rtt| rtt >= Duration::from_millis(1))
+        {
+            return self.relay_sender(node).unwrap_or(direct);
+        }
+        direct
+    }
+
     pub(crate) fn sender_of(&self, node: &str) -> Option<FrameSender> {
         if self.is_closing() {
             return None;
         }
         use crate::topology::TopologyMode;
         let fallback = self.config.topology.relay_fallback;
+        if let Some(authority) = self.directory_authority(node) {
+            let cached =
+                self.ingress
+                    .cached_directory_route(&authority, node, std::time::Instant::now());
+            return cached
+                .and_then(|(endpoints, _)| self.directory_connection(node, &authority, &endpoints))
+                .map(|direct| self.business_direct(node, direct))
+                .or_else(|| {
+                    (self.config.topology.mode == TopologyMode::Hybrid && fallback)
+                        .then(|| self.relay_sender(node))
+                        .flatten()
+                });
+        }
         match self.config.topology.mode {
-            TopologyMode::Hub if self.is_relay_endpoint() => {
-                self.direct_sender_of(node).or_else(|| self.relay_sender())
-            }
+            TopologyMode::Hub if self.is_relay_endpoint() => self
+                .direct_sender_of(node)
+                .or_else(|| self.relay_sender(node)),
             TopologyMode::Hub => self
-                .relay_sender()
+                .relay_sender(node)
                 .or_else(|| fallback.then(|| self.direct_sender_of(node)).flatten()),
             TopologyMode::Mesh => self.direct_sender_of(node),
             TopologyMode::Hybrid => self
                 .direct_sender_of(node)
-                .or_else(|| fallback.then(|| self.relay_sender()).flatten()),
+                .map(|direct| self.business_direct(node, direct))
+                .or_else(|| fallback.then(|| self.relay_sender(node)).flatten()),
         }
     }
 
-    fn relay_sender(&self) -> Option<FrameSender> {
-        let cached = self
-            .uplink
-            .read()
-            .unwrap()
-            .clone()
-            .filter(|s| !s.is_closed());
-        cached.or_else(|| {
-            let policy = self.config.security.control_policy();
-            self.links
-                .read()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|link| link.is_uplink(&policy))
-                .map(|link| link.sender.clone())
-        })
+    fn has_live_uplink(&self) -> bool {
+        self.uplinks.read().unwrap().iter().any(|s| !s.is_closed())
+    }
+
+    fn relay_sender(&self, destination: &str) -> Option<FrameSender> {
+        use sha2::{Digest, Sha256};
+        let uplinks = self.uplinks.read().unwrap();
+        if let [only] = uplinks.as_slice() {
+            return (!only.is_closed()).then(|| only.clone());
+        }
+        if let Some(endpoint) = uplinks
+            .iter()
+            .rev()
+            .find(|peer| peer.node_id() == destination && !peer.is_closed())
+        {
+            return Some(endpoint.clone());
+        }
+        // Rendezvous hashing keeps each destination on a stable relay when
+        // connections are reordered. max_by_key selects the last equal key,
+        // so duplicate physical links prefer the newest live generation.
+        let prefix = Sha256::new().chain_update(destination).chain_update([0]);
+        uplinks
+            .iter()
+            .filter(|peer| !peer.is_closed())
+            .max_by_key(|peer| {
+                (
+                    prefix.clone().chain_update(peer.node_id()).finalize(),
+                    peer.node_id(),
+                )
+            })
+            .cloned()
     }
 
     fn may_dial_business(&self) -> bool {
         self.is_relay_endpoint()
             || self.config.topology.mode != crate::topology::TopologyMode::Hub
-            || (self.config.topology.relay_fallback && self.relay_sender().is_none())
+            || (self.config.topology.relay_fallback && !self.has_live_uplink())
     }
 
     fn is_relay_endpoint(&self) -> bool {
@@ -1649,6 +2038,22 @@ impl RemoteActorSystem {
         Self::resolve_sender(weak, node, true).await
     }
 
+    pub(crate) async fn sender_for_retirement(
+        weak: &std::sync::Weak<Self>,
+        first: &str,
+        destination: &str,
+    ) -> Option<FrameSender> {
+        let route = Self::sender_for(weak, first).await;
+        if route.is_some() || first == destination {
+            return route;
+        }
+        // A vanished alias can leave a topology-permitted direct link to the
+        // saved terminal. Never forward a stripped route over an unrelated peer.
+        Self::sender_for(weak, destination)
+            .await
+            .filter(|peer| peer.node_id() == destination)
+    }
+
     // Management frames carry no relay destination. They share discovery
     // admission with business calls but must resolve a direct physical peer.
     pub(crate) async fn resolve_sender(
@@ -1664,6 +2069,12 @@ impl RemoteActorSystem {
         node: &str,
         allow_uplink: bool,
     ) -> Option<FrameSender> {
+        if allow_uplink {
+            let authority = weak.upgrade()?.directory_authority(node);
+            if let Some(authority) = authority {
+                return Self::directory_sender(weak, node, authority).await;
+            }
+        }
         let existing = |system: &Self| {
             if system.is_closing() {
                 None
@@ -1680,7 +2091,7 @@ impl RemoteActorSystem {
                 && system.config.topology.mode == crate::topology::TopologyMode::Hub
                 && !system.is_relay_endpoint()
             {
-                if let Some(sender) = system.relay_sender() {
+                if let Some(sender) = system.relay_sender(node) {
                     return Some(sender);
                 }
                 if !system.config.topology.relay_fallback {
@@ -1688,23 +2099,17 @@ impl RemoteActorSystem {
                 }
             }
             if let Some(sender) = existing(&system) {
-                return Some(sender);
+                return Some(if allow_uplink {
+                    system.business_direct(node, sender)
+                } else {
+                    sender
+                });
             }
             if system.nodes.discovered(node).is_none() {
                 return allow_uplink.then(|| system.sender_of(node)).flatten();
             }
-            let mut gates = system.discovery_gates.lock().unwrap();
-            gates.retain(|_, gate| gate.strong_count() > 0);
-            let gate = gates
-                .get(node)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_else(|| {
-                    let gate = Arc::new(tokio::sync::Mutex::new(()));
-                    gates.insert(node.to_owned(), Arc::downgrade(&gate));
-                    gate
-                });
             (
-                gate,
+                system.discovery_gate(node),
                 system.discovery_slots.clone(),
                 system.shutdown_tx.subscribe(),
             )
@@ -1874,7 +2279,7 @@ impl RemoteActorSystem {
         let req_id = self.callbacks.next_cid();
         cmd.set_req_id(req_id);
         self.admin_exchange(
-            node,
+            AdminTarget::Node(node),
             &self.admin_pending,
             req_id,
             crate::admin::encode_admin_cmd(&cmd),
@@ -1886,7 +2291,7 @@ impl RemoteActorSystem {
 
     async fn admin_exchange<R: crate::admin_pending::AdminResponse>(
         self: &Arc<Self>,
-        node: &str,
+        target: AdminTarget<'_>,
         pending: &crate::admin_pending::Pending<R>,
         req_id: u64,
         payload: bytes::Bytes,
@@ -1911,9 +2316,15 @@ impl RemoteActorSystem {
             payload,
         };
         let operation = parrot_api::trace::scope(context, async {
-            let sender = Self::resolve_sender(&Arc::downgrade(self), node, false)
-                .await
-                .ok_or_else(|| RemoteError::UnknownNode(node.into()))?;
+            let sender = match target {
+                AdminTarget::Node(node) => Self::resolve_sender(&Arc::downgrade(self), node, false)
+                    .await
+                    .ok_or_else(|| RemoteError::UnknownNode(node.into()))?,
+                AdminTarget::Direct(node) => self
+                    .direct_sender_of(node)
+                    .ok_or_else(|| RemoteError::UnknownNode(node.into()))?,
+                AdminTarget::Pinned(peer) => peer.sender.clone(),
+            };
             let frame = if frame.payload.first() == Some(&crate::admin::sys_event_tag::ADMIN_CMD_V2)
             {
                 sender.trace_request(frame)?
@@ -1924,6 +2335,9 @@ impl RemoteActorSystem {
                 let _gate = self.link_gate.lock().unwrap();
                 if self.is_closing() {
                     return Err(RemoteError::Transport("system is shut down".into()));
+                }
+                if let AdminTarget::Pinned(peer) = target {
+                    peer.check_connection()?;
                 }
                 if sender.peer_capabilities() & required_caps != required_caps {
                     return Err(RemoteError::Transport(
@@ -1937,11 +2351,15 @@ impl RemoteActorSystem {
                 pending.register_on(req_id, &sender)?
             };
             sender.send(frame).await?;
-            tokio::select! {
+            let reply = tokio::select! {
                 biased;
                 result = rx => result.map_err(|_| RemoteError::Transport("admin reply channel closed".into())),
                 _ = sender.closed() => Err(RemoteError::Transport("admin connection lost".into())),
+            }?;
+            if let AdminTarget::Pinned(peer) = target {
+                peer.check_connection()?;
             }
+            Ok(reply)
         });
         crate::transport::notify_safely(async {
             tokio::select! {
@@ -1985,16 +2403,31 @@ impl RemoteActorSystem {
     async fn admin_roundtrip_v2(
         self: &Arc<Self>,
         node: &str,
+        cmd: crate::admin_v2::AdminCommandV2,
+    ) -> Result<crate::admin_v2::AdminReplyV2, RemoteError> {
+        self.admin_roundtrip_at(AdminTarget::Node(node), cmd).await
+    }
+
+    async fn admin_roundtrip_at(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
         mut cmd: crate::admin_v2::AdminCommandV2,
     ) -> Result<crate::admin_v2::AdminReplyV2, RemoteError> {
         let req_id = self.callbacks.next_cid();
         cmd.set_req_id(req_id);
+        let timeout = match &cmd {
+            crate::admin_v2::AdminCommandV2::RetireComponent { timeout_ms, .. }
+            | crate::admin_v2::AdminCommandV2::PrepareComponentRetirement { timeout_ms, .. } => {
+                Duration::from_secs(30).max(Duration::from_millis((*timeout_ms).min(60_000) + 1000))
+            }
+            _ => Duration::from_secs(30),
+        };
         self.admin_exchange(
-            node,
+            target,
             &self.admin_pending_v2,
             req_id,
             crate::admin_v2::encode_admin_cmd_v2(&cmd),
-            Duration::from_secs(30),
+            timeout,
             match cmd {
                 crate::admin_v2::AdminCommandV2::MetricsReportV2 { .. } => {
                     crate::handshake::caps::MEASURED_METRICS
@@ -2017,9 +2450,49 @@ impl RemoteActorSystem {
         command: crate::mirror_control::MirrorControl,
     ) -> Result<crate::mirror_control::MirrorControlReply, RemoteError> {
         command.validate().map_err(RemoteError::Transport)?;
+        let peer;
+        let destination = if matches!(
+            command,
+            crate::mirror_control::MirrorControl::SourcePlayback { .. }
+        ) {
+            peer = self.direct_peer(node)?;
+            if !peer.sender.mirror_playback {
+                return Err(RemoteError::Transport(
+                    "peer lacks negotiated source mirror playback".into(),
+                ));
+            }
+            AdminTarget::Pinned(&peer)
+        } else if matches!(
+            command,
+            crate::mirror_control::MirrorControl::ReadTargetState { .. }
+        ) {
+            peer = self.direct_peer(node)?;
+            if !peer.sender.mirror_state {
+                return Err(RemoteError::Transport(
+                    "peer lacks negotiated mirror state inspection".into(),
+                ));
+            }
+            AdminTarget::Pinned(&peer)
+        } else if matches!(
+            command,
+            crate::mirror_control::MirrorControl::ConfirmLegacyAdmissions { .. }
+        ) {
+            // This command can operate on path projections in trusted memory
+            // and explicit development mode. Bind the exchange to the exact
+            // direct connection which negotiated confirmation.
+            peer = self.direct_peer(node)?;
+            if !peer.sender.legacy_mirror_confirmation {
+                return Err(RemoteError::Transport(
+                    "peer lacks legacy mirror confirmation".into(),
+                ));
+            }
+            AdminTarget::Pinned(&peer)
+        } else {
+            AdminTarget::Node(node)
+        };
         let reply = self
-            .admin_roundtrip_v2(
-                node,
+            .admin_roundtrip_at(
+                destination,
                 crate::admin_v2::AdminCommandV2::MirrorControl {
                     req_id: 0,
                     command: command.clone(),
@@ -2047,15 +2520,47 @@ impl RemoteActorSystem {
         node: &str,
         c: crate::admin_v2::ComponentDeploy,
     ) -> Result<Vec<String>, RemoteError> {
-        let reply = self
-            .admin_roundtrip_v2(
-                node,
-                crate::admin_v2::AdminCommandV2::DeployComponent {
-                    req_id: 0,
-                    component: c,
-                },
-            )
-            .await?;
+        self.deploy_component_at(AdminTarget::Node(node), c).await
+    }
+
+    async fn deploy_component_at(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
+        c: crate::admin_v2::ComponentDeploy,
+    ) -> Result<Vec<String>, RemoteError> {
+        self.deploy_roundtrip(
+            target,
+            crate::admin_v2::AdminCommandV2::DeployComponent {
+                req_id: 0,
+                component: c,
+            },
+        )
+        .await
+    }
+
+    /// Deploy on a direct link to a supporting Ray gateway. The gateway
+    /// retires this deployment when that physical connection ends.
+    pub async fn deploy_connection_owned(
+        self: &Arc<Self>,
+        node: &str,
+        component: crate::admin_v2::ComponentDeploy,
+    ) -> Result<Vec<String>, RemoteError> {
+        self.deploy_roundtrip(
+            AdminTarget::Direct(node),
+            crate::admin_v2::AdminCommandV2::DeployConnectionComponent {
+                req_id: 0,
+                component,
+            },
+        )
+        .await
+    }
+
+    async fn deploy_roundtrip(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
+        command: crate::admin_v2::AdminCommandV2,
+    ) -> Result<Vec<String>, RemoteError> {
+        let reply = self.admin_roundtrip_at(target, command).await?;
         match reply {
             crate::admin_v2::AdminReplyV2::Deployed { instances, .. } => Ok(instances),
             crate::admin_v2::AdminReplyV2::Failed { code, detail, .. } => {
@@ -2142,9 +2647,18 @@ impl RemoteActorSystem {
         node: &str,
         prefix: &str,
     ) -> Result<Vec<crate::admin_v2::ComponentStateReport>, RemoteError> {
+        self.component_status_at(AdminTarget::Node(node), prefix)
+            .await
+    }
+
+    async fn component_status_at(
+        self: &Arc<Self>,
+        target: AdminTarget<'_>,
+        prefix: &str,
+    ) -> Result<Vec<crate::admin_v2::ComponentStateReport>, RemoteError> {
         let reply = self
-            .admin_roundtrip_v2(
-                node,
+            .admin_roundtrip_at(
+                target,
                 crate::admin_v2::AdminCommandV2::ComponentStatus {
                     req_id: 0,
                     path_prefix: prefix.into(),
@@ -2230,6 +2744,7 @@ impl RemoteActorSystem {
             return;
         }
         self.ingress.close_admission();
+        self.outbound_ordered.close_admission();
         self.probes.close_admission();
         self.admin_pending.close_admission();
         self.admin_pending_v2.close_admission();
@@ -2247,7 +2762,7 @@ impl RemoteActorSystem {
             link.status.set(NodeState::Disconnected);
             self.nodes.disconnected(link.node_id());
         }
-        let retired_uplink = self.uplink.write().unwrap().take();
+        let retired_uplink = std::mem::take(&mut *self.uplinks.write().unwrap());
         self.dial_addrs.lock().unwrap().clear();
         drop(_gate);
 
@@ -2256,6 +2771,7 @@ impl RemoteActorSystem {
         let cleanup = crate::ingress::unwind::Cleanup::default();
         let _ = cleanup.call(|| self.shutdown_tx.send_replace(true));
         let _ = cleanup.call(|| self.ingress.close());
+        let _ = cleanup.call(|| self.outbound_ordered.close());
         let _ = cleanup.call(|| self.probes.close());
         let _ = cleanup.call(|| self.background.close());
         let _ = cleanup.call(|| self.direct_connections.close());
@@ -2446,6 +2962,18 @@ impl crate::ingress::SysEventHook for AdminHook {
                 if let crate::admin_v2::AdminCommandV2::MirrorControl { req_id, command } = cmd {
                     let result = if back.peer_capabilities() & command.required_capabilities()
                         != command.required_capabilities()
+                        || (matches!(
+                            command,
+                            crate::mirror_control::MirrorControl::ConfirmLegacyAdmissions { .. }
+                        ) && !back.legacy_mirror_confirmation)
+                        || (matches!(
+                            command,
+                            crate::mirror_control::MirrorControl::ReadTargetState { .. }
+                        ) && !back.mirror_state)
+                        || (matches!(
+                            command,
+                            crate::mirror_control::MirrorControl::SourcePlayback { .. }
+                        ) && !back.mirror_playback)
                     {
                         Err("mirror control capability was not negotiated".into())
                     } else if let Some(system) = self.system.upgrade() {
@@ -2514,6 +3042,15 @@ impl crate::ingress::SysEventHook for AdminHook {
             crate::admin::SysEvent::MembershipProbe(event) => {
                 probes::handle(self.system.clone(), event, back);
             }
+            crate::admin::SysEvent::PrefixRoutes(body) => {
+                if !back
+                    .prefix_routes
+                    .as_ref()
+                    .is_some_and(|peer| peer.receive(&body, from, &self.self_node))
+                {
+                    back.close();
+                }
+            }
             crate::admin::SysEvent::ReceptionistSync(body) => {
                 receptionist::receive(self.system.clone(), &body, back).await;
             }
@@ -2542,24 +3079,16 @@ impl crate::ingress::SysEventHook for AdminHook {
                     });
                     return;
                 };
-                let need_full = {
-                    let mut m = self.membership.lock().await;
-                    let need_full = crate::swim::handle_gossip(&mut m, &g);
-                    let refuted = m.refute(&self.self_node).is_some();
-                    need_full || refuted
+                let reply = {
+                    let mut membership = self.membership.lock().await;
+                    crate::swim::gossip_reply(
+                        &mut membership,
+                        &g,
+                        &self.self_node,
+                        back.membership_record_digest,
+                    )
                 };
-                if need_full {
-                    // pull 半程：回定向 full_sync（对端 digest 落后——补齐）
-                    let (members, digest) = {
-                        let m = self.membership.lock().await;
-                        (m.members.values().cloned().collect(), m.digest())
-                    };
-                    let full = crate::swim::MembershipGossip {
-                        events: Vec::new(),
-                        seen_from: self.self_node.clone(),
-                        digest,
-                        full_sync: Some(members),
-                    };
+                if let Some(full) = reply {
                     let payload = crate::swim::encode_gossip(&full);
                     let _ = back.send_frame_sync(Frame {
                         header: crate::frame::FrameHeader {
@@ -2609,6 +3138,11 @@ struct SystemRelay {
 
 #[async_trait::async_trait]
 impl crate::ingress::RelayRouter for SystemRelay {
+    fn sender_for_path(&self, node: &str, path: &str) -> Option<FrameSender> {
+        let sys = self.system.upgrade()?;
+        sys.direct_sender_of(node)
+            .or_else(|| sys.prefix_sender(path))
+    }
     fn sender_of(&self, node: &str) -> Option<crate::transport::FrameSender> {
         let sys = self.system.upgrade()?;
         // Registry critical sections contain no awaits. Contention must not

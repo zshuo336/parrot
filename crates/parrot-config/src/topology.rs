@@ -9,6 +9,31 @@ pub enum TopologyMode {
     Hybrid,
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum QoS {
+    #[default]
+    Wan,
+    Lan,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshSection {
+    pub direct_min_qos: Option<QoS>,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TopologySection {
@@ -22,6 +47,7 @@ pub struct TopologySection {
 pub struct TopologyResolved {
     pub mode: TopologyMode,
     pub relay_fallback: bool,
+    pub mesh_direct_min_qos: QoS,
 }
 
 impl TopologySection {
@@ -32,10 +58,11 @@ impl TopologySection {
         }
     }
 
-    pub(crate) fn resolve(self) -> TopologyResolved {
+    pub(crate) fn resolve(self, mesh: MeshSection) -> TopologyResolved {
         TopologyResolved {
             mode: self.mode.unwrap_or_default(),
             relay_fallback: self.relay_fallback.unwrap_or(true),
+            mesh_direct_min_qos: mesh.direct_min_qos.unwrap_or(QoS::Lan),
         }
     }
 }
@@ -44,6 +71,30 @@ impl TopologySection {
 mod tests {
     use super::*;
     use crate::ParrotConfig;
+
+    #[test]
+    fn mesh_threshold_defaults_to_lan_and_merges_independently() {
+        assert_eq!(
+            ParrotConfig::default()
+                .build()
+                .unwrap()
+                .topology
+                .mesh_direct_min_qos,
+            QoS::Lan
+        );
+        let file: ParrotConfig = toml::from_str("[mesh]\ndirect_min_qos = 'wan'").unwrap();
+        assert_eq!(
+            file.clone().build().unwrap().topology.mesh_direct_min_qos,
+            QoS::Wan
+        );
+        let resolved = ParrotConfig::builder()
+            .mesh_direct_min_qos(QoS::Lan)
+            .with_fallback(file)
+            .build()
+            .unwrap();
+        assert_eq!(resolved.topology.mesh_direct_min_qos, QoS::Lan);
+        assert!(toml::from_str::<ParrotConfig>("[mesh]\ndirect_min_qos = 'other'").is_err());
+    }
 
     #[test]
     fn defaults_and_fieldwise_precedence_preserve_false() {

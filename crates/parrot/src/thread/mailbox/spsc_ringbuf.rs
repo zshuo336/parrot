@@ -11,6 +11,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, Notify};
 
+use crate::owned_payload::notification;
 use crate::thread::config::BackpressureStrategy;
 use crate::thread::error::MailboxError;
 use crate::thread::mailbox::Mailbox;
@@ -35,14 +36,15 @@ pub struct SpscRingbufMailbox {
     /// Wakes producers when a pop or close changes available capacity.
     capacity_notify: Notify,
     /// Flag indicating if this mailbox has been closed
-    is_closed: Arc<AtomicBool>,
+    is_closed: AtomicBool,
+    business_sealed: Arc<AtomicBool>,
     /// Associated processor (interior mutability)
     processor: StdMutex<Option<Arc<dyn ProcessorInterface>>>,
     /// Wake hook fired after a successful push (re-enqueue scheduling).
     wake_hook: StdMutex<Option<crate::thread::mailbox::WakeHook>>,
     /// Scheduling slot state (single-owner processing guard).
     schedule_state: crate::thread::mailbox::ScheduleState,
-    close_state: Arc<crate::thread::mailbox::CloseState>,
+    close_state: std::sync::LazyLock<Arc<super::CloseState>>,
 }
 
 type HeapProd = <HeapRb<BoxedMessage> as Split>::Prod;
@@ -61,6 +63,13 @@ impl Debug for SpscRingbufMailbox {
 impl SpscRingbufMailbox {
     /// Create a new SPSC ring buffer mailbox.
     pub fn new(capacity: usize, path: ActorPath) -> Self {
+        Self::with_business_seal(capacity, path, Default::default())
+    }
+    pub(crate) fn with_business_seal(
+        capacity: usize,
+        path: ActorPath,
+        business_sealed: Arc<AtomicBool>,
+    ) -> Self {
         let capacity = capacity.max(1);
         let rb = HeapRb::<BoxedMessage>::new(capacity);
         let (prod, cons) = rb.split();
@@ -72,11 +81,12 @@ impl SpscRingbufMailbox {
             capacity,
             notify: Arc::new(Notify::new()),
             capacity_notify: Notify::new(),
-            is_closed: Arc::new(AtomicBool::new(false)),
+            is_closed: AtomicBool::new(false),
+            business_sealed,
             processor: StdMutex::new(None),
             wake_hook: StdMutex::new(None),
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
-            close_state: Arc::new(crate::thread::mailbox::CloseState::new()),
+            close_state: Default::default(),
         }
     }
 
@@ -91,7 +101,7 @@ impl SpscRingbufMailbox {
     }
 
     fn notify_ready(&self) {
-        self.notify.notify_one();
+        notification::one(&self.notify);
         self.fire_wake_hook();
     }
 }
@@ -122,12 +132,12 @@ impl Drop for SpscRingbufMailbox {
     }
 }
 
-#[async_trait]
-impl Mailbox for SpscRingbufMailbox {
-    async fn push(
+impl SpscRingbufMailbox {
+    async fn enqueue(
         &self,
         msg: BoxedMessage,
         strategy: BackpressureStrategy,
+        drain_probe: bool,
     ) -> Result<(), MailboxError> {
         let mut msg = Some(super::Input::unbound(msg));
         let mut evicted = None;
@@ -139,9 +149,8 @@ impl Mailbox for SpscRingbufMailbox {
                 if self.closed() {
                     return Err(MailboxError::Closed);
                 }
-                let mut producer = self.producer.lock().await;
-                // Close also owns this lock, so no producer can publish after drain.
-                if self.closed() {
+                let mut producer = notification::lock(&self.producer).await;
+                if self.closed() || (!drain_probe && self.business_sealed.load(Ordering::Acquire)) {
                     return Err(MailboxError::Closed);
                 }
                 if producer.is_full() {
@@ -157,16 +166,14 @@ impl Mailbox for SpscRingbufMailbox {
                             });
                         }
                         BackpressureStrategy::DropOldest => {
-                            evicted = self
-                                .consumer
-                                .lock()
+                            evicted = notification::lock(&self.consumer)
                                 .await
                                 .try_pop()
                                 .map(super::Input::unbound);
                         }
                         BackpressureStrategy::Block => {
                             drop(producer);
-                            available.await;
+                            notification::observe(available).await;
                             continue;
                         }
                     }
@@ -185,17 +192,49 @@ impl Mailbox for SpscRingbufMailbox {
         }
         super::finish_push(result, msg, evicted).await
     }
+}
+
+#[async_trait]
+impl Mailbox for SpscRingbufMailbox {
+    async fn push(
+        &self,
+        msg: BoxedMessage,
+        strategy: BackpressureStrategy,
+    ) -> Result<(), MailboxError> {
+        self.enqueue(msg, strategy, false).await
+    }
+
+    async fn seal_business(&self) -> bool {
+        {
+            let _producer = notification::lock(&self.producer).await;
+            self.business_sealed.store(true, Ordering::Release);
+        }
+        notification::all(&self.capacity_notify);
+        true
+    }
+
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        self.seal_business().await;
+        Some(self.wait_for_prior_messages().await)
+    }
+
+    async fn wait_for_prior_messages(&self) -> Result<(), MailboxError> {
+        let (probe, reply) = super::drain_probe();
+        self.enqueue(Box::new(probe), BackpressureStrategy::Block, true)
+            .await?;
+        super::drain_receipt(reply).await
+    }
 
     async fn pop(&self) -> Option<BoxedMessage> {
-        let item = self.consumer.lock().await.try_pop();
+        let item = notification::lock(&self.consumer).await.try_pop();
         if item.is_some() {
-            self.capacity_notify.notify_waiters();
+            notification::all(&self.capacity_notify);
         }
         item
     }
 
     async fn is_empty(&self) -> bool {
-        self.consumer.lock().await.is_empty()
+        notification::lock(&self.consumer).await.is_empty()
     }
 
     async fn signal_ready(&self) {
@@ -211,54 +250,55 @@ impl Mailbox for SpscRingbufMailbox {
     }
 
     async fn len(&self) -> usize {
-        self.consumer.lock().await.occupied_len()
+        notification::lock(&self.consumer).await.occupied_len()
     }
 
     fn seal(&self) {
         self.is_closed.store(true, Ordering::SeqCst);
-        self.capacity_notify.notify_waiters();
-        self.notify.notify_waiters();
+        notification::all(&self.capacity_notify);
+        notification::all(&self.notify);
     }
 
     async fn close(&self) {
-        self.seal();
-        let mut reservation = None;
-        let drained = loop {
-            let attempt = {
-                let _producer = self.producer.lock().await;
-                let mut consumer = self.consumer.lock().await;
-                match self
-                    .close_state
-                    .claim(!consumer.is_empty(), reservation.is_some())
-                {
-                    super::CloseAttempt::Owned(()) => {
-                        let mut drained = Vec::new();
-                        while let Some(message) = consumer.try_pop() {
-                            drained.push(message);
+        notification::observe(async {
+            self.seal();
+            let close_state = &*self.close_state;
+            let mut reservation = None;
+            let drained = loop {
+                let attempt = {
+                    let _producer = notification::lock(&self.producer).await;
+                    let mut consumer = notification::lock(&self.consumer).await;
+                    match close_state.claim(!consumer.is_empty(), reservation.is_some()) {
+                        super::CloseAttempt::Owned(()) => {
+                            let mut drained = Vec::new();
+                            while let Some(message) = consumer.try_pop() {
+                                drained.push(message);
+                            }
+                            super::CloseAttempt::Owned(drained)
                         }
-                        super::CloseAttempt::Owned(drained)
+                        super::CloseAttempt::Reservation => super::CloseAttempt::Reservation,
+                        super::CloseAttempt::Observing => super::CloseAttempt::Observing,
                     }
-                    super::CloseAttempt::Reservation => super::CloseAttempt::Reservation,
-                    super::CloseAttempt::Observing => super::CloseAttempt::Observing,
+                };
+                match attempt {
+                    super::CloseAttempt::Owned(values) => break Some(values),
+                    super::CloseAttempt::Observing => break None,
+                    super::CloseAttempt::Reservation => {
+                        reservation = close_state.reserve().await;
+                        if reservation.is_none() {
+                            break None;
+                        }
+                    }
                 }
             };
-            match attempt {
-                super::CloseAttempt::Owned(values) => break Some(values),
-                super::CloseAttempt::Observing => break None,
-                super::CloseAttempt::Reservation => {
-                    reservation = self.close_state.reserve().await;
-                    if reservation.is_none() {
-                        break None;
-                    }
-                }
+            if let Some(drained) = drained {
+                close_state.start_drain(drained, reservation);
+            } else {
+                drop(reservation);
             }
-        };
-        if let Some(drained) = drained {
-            self.close_state.start_drain(drained, reservation);
-        } else {
-            drop(reservation);
-        }
-        self.close_state.wait().await;
+            close_state.wait().await;
+        })
+        .await;
     }
 
     async fn is_closed(&self) -> bool {

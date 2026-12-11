@@ -1,8 +1,14 @@
-//! Each integration binary has its own process IO counters.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Both measurements share the integration binary's process IO counters.
 #![cfg(target_os = "linux")]
 
 use parrot_remote::raft::{DurableRaft, ManualClock, Role};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+static MEASUREMENT: Mutex<()> = Mutex::new(());
 
 fn written_bytes() -> u64 {
     let counters = std::fs::read_to_string("/proc/self/io").unwrap();
@@ -17,6 +23,7 @@ fn written_bytes() -> u64 {
 
 #[test]
 fn small_durable_transitions_do_not_rewrite_retained_history() {
+    let _measurement = MEASUREMENT.lock().unwrap();
     let data = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new());
     let open =
@@ -61,6 +68,8 @@ fn small_durable_transitions_do_not_rewrite_retained_history() {
 #[test]
 #[ignore = "run alone to isolate Linux process IO counters"]
 fn history_growth_write_cost() {
+    let _measurement = MEASUREMENT.lock().unwrap();
+    let mut empty_history_bytes = 0;
     for chunks in [0u64, 1, 8] {
         let data = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new());
@@ -93,6 +102,16 @@ fn history_growth_write_cost() {
             bytes,
             elapsed.as_nanos()
         );
+        assert!(bytes >= 64 * 8, "counter missed the proposal payloads");
+        if chunks == 0 {
+            empty_history_bytes = bytes;
+        } else {
+            let retained_bytes = chunks * 1024 * 1024;
+            assert!(
+                bytes < empty_history_bytes + retained_bytes,
+                "64 proposals wrote {bytes} bytes with {retained_bytes} retained, empty history wrote {empty_history_bytes}"
+            );
+        }
         drop(node);
         let mut node = open();
         let replay = node.committed().unwrap();

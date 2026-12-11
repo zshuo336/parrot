@@ -45,6 +45,9 @@ impl Drop for RetainedReference {
     }
 }
 impl ActorRef for RetainedReference {
+    fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
+        self.target().business_drain()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.target().retirement_status()
     }
@@ -87,6 +90,9 @@ impl ActorRef for RetainedReference {
     fn clone_boxed(&self) -> BoxedActorRef {
         Box::new(Self(Some(self.target().clone_boxed())))
     }
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.target().mailbox_id()
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.target().death_watch()
     }
@@ -110,6 +116,9 @@ impl PartialEq for RetainedActor {
     }
 }
 impl ActorRef for RetainedActor {
+    fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
+        self.actor.business_drain()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.actor.retirement_status()
     }
@@ -151,6 +160,9 @@ impl ActorRef for RetainedActor {
     }
     fn clone_boxed(&self) -> BoxedActorRef {
         Box::new(self.clone())
+    }
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.actor.mailbox_id()
     }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.actor.death_watch()

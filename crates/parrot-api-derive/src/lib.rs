@@ -5,6 +5,18 @@ mod message;
 mod remote;
 mod typed;
 
+/// Use Cargo's dependency name at the expansion site. Keep the conventional
+/// extern name available to doctests and callers supplying their own alias.
+fn api_path() -> proc_macro2::TokenStream {
+    if let Ok(proc_macro_crate::FoundCrate::Name(name)) = proc_macro_crate::crate_name("parrot-api")
+    {
+        let name = proc_macro2::Ident::new_raw(&name, proc_macro2::Span::call_site());
+        quote::quote!(::#name)
+    } else {
+        quote::quote!(::parrot_api)
+    }
+}
+
 /// Derives the Message trait for a type with extended functionality.
 ///
 /// This macro automatically implements the Message trait and provides additional features:

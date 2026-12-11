@@ -9,6 +9,8 @@ import tempfile
 import unittest
 import zipfile
 
+from jvm_release_fixture import write_gateway
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -24,8 +26,9 @@ class JvmImageArtifacts(unittest.TestCase):
         helper = Path(os.environ.get("PARROT_JVM_PREP_HELPER", ROOT / "deploy/images/prepare_jvm_libs.py"))
         if helper.exists():
             shutil.copyfile(helper, images / "prepare_jvm_libs.py")
-        self.cp = self.root / "interop/jvm/target/cp.txt"
+        self.cp = self.root / "interop/jvm/target/runtime-cp.txt"
         self.cp.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "interop/jvm/runtime_dependencies.py", self.cp.parents[1] / "runtime_dependencies.py")
         self.output = self.root / "gw-jvm-libs.tar"
 
     def jar(self, name, payload=b"current"):
@@ -37,6 +40,7 @@ class JvmImageArtifacts(unittest.TestCase):
         return path
 
     def classpath(self, paths, newline=False):
+        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", paths)
         self.cp.write_text(os.pathsep.join(map(str, paths)) + ("\n" if newline else ""))
 
     def run_packer(self):
@@ -59,13 +63,19 @@ class JvmImageArtifacts(unittest.TestCase):
         self.success()
         self.assertEqual(self.packed(), {jar.name: jar.read_bytes()})
 
-    def test_changed_dependency_with_unchanged_classpath_and_mtime_is_rebuilt(self):
+    def test_changed_bytes_require_new_gateway_inventory_even_when_mtime_is_unchanged(self):
         jar = self.jar("repository/a.jar", b"old")
         self.classpath([jar], newline=True)
         self.success()
+        previous = self.output.read_bytes()
         stamp = jar.stat()
         self.jar("repository/a.jar", b"new")
         os.utime(jar, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        result = self.run_packer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inventory mismatch", result.stderr)
+        self.assertEqual(self.output.read_bytes(), previous)
+        self.classpath([jar], newline=True)
         self.success()
         self.assertEqual(self.packed()[jar.name], jar.read_bytes())
 
@@ -94,10 +104,52 @@ class JvmImageArtifacts(unittest.TestCase):
         self.assertNotEqual(self.run_packer().returncode, 0)
         self.assertEqual(self.output.read_bytes(), b"previous artifact")
 
+    def test_test_classpath_cannot_substitute_for_missing_or_contaminated_runtime_input(self):
+        runtime = self.jar("cache/runtime.jar")
+        test_only = self.jar("cache/test.jar")
+        self.classpath([runtime])
+        (self.cp.parent / "cp.txt").write_text(os.pathsep.join(map(str, [runtime, test_only])))
+        self.success()
+        before = self.output.read_bytes()
+        self.cp.unlink()
+        self.assertNotEqual(self.run_packer().returncode, 0)
+        self.cp.write_text((self.cp.parent / "cp.txt").read_text())
+        result = self.run_packer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inventory mismatch", result.stderr)
+        self.assertEqual(self.output.read_bytes(), before)
+
+    def test_missing_changed_or_unaccounted_notices_preserve_accepted_archive(self):
+        lib = self.jar("cache/library.jar")
+        self.classpath([lib])
+        self.success()
+        previous = self.output.read_bytes()
+        for options, message in [({"published_notice": None}, "fixture/LICENSE"),
+                                 ({"published_notice": b"wrong notice"}, "notice digest mismatch"),
+                                 ({"include_nested": False}, "notice coverage")]:
+            with self.subTest(options=options):
+                write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", [lib], **options)
+                result = self.run_packer()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.output.read_bytes(), previous)
+
     def test_empty_classpath_is_rejected(self):
         self.cp.write_text("")
         self.assertNotEqual(self.run_packer().returncode, 0)
         self.assertFalse(self.output.exists())
+
+    def test_gateway_without_its_sources_cannot_replace_a_release(self):
+        library = self.jar("cache/runtime.jar")
+        self.classpath([library])
+        self.success()
+        previous = self.output.read_bytes()
+        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", [library],
+                      include_source=False)
+        result = self.run_packer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected one embedded JVM gateway source archive", result.stderr)
+        self.assertEqual(self.output.read_bytes(), previous)
 
     def test_empty_classpath_element_is_rejected(self):
         jar = self.jar("repository/a.jar")

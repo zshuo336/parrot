@@ -176,13 +176,14 @@ async fn old_connection_without_capability_fails_before_registering_or_sending()
     .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let sender = FrameSender::new(tx, "old-peer");
-    sys.links.write().unwrap().push(Link {
+    sys.links.write().unwrap().push(Arc::new(Link {
+        directory_route: None,
         address: NodeAddr::mem("old-peer"),
         sender,
         status: Arc::new(NodeStatus::default()),
         role: crate::handshake::TopologyRole::Normal,
         dial_addr: None,
-    });
+    }));
     let error = sys.measured_metrics("old-peer").await.unwrap_err();
     assert!(error
         .to_string()
@@ -229,7 +230,7 @@ async fn measured_metrics_preserve_network_admin_authorization() {
 #[test]
 fn measured_metrics_matches_independent_frozen_vectors() {
     let document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../docs/vectors/measured_metrics.json"
+        "../../../../protocol/vectors/measured_metrics.json"
     ))
     .unwrap();
     let metrics = MeasuredMetrics {

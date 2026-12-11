@@ -50,15 +50,19 @@ impl TraceRecorderSlot {
         }
     }
 
-    pub(crate) fn context(&self, parent: Option<TraceParent>) -> Option<TraceContext> {
-        match (self.0.lock().unwrap().as_ref(), parent) {
+    pub(crate) fn context(&self, parent: Option<TraceParent>, cid: u64) -> Option<TraceContext> {
+        let context = match (self.0.lock().unwrap().as_ref(), parent) {
             (Some(binding), Some(parent)) => Some(binding.recorder.remote_parent(parent)),
             (None, Some(parent)) => Some(TraceContext::remote_parent(parent)),
             (Some(binding), None) if binding.policy == IncomingTracePolicy::StartRoots => {
                 Some(binding.recorder.root())
             }
             _ => None,
-        }
+        }?;
+        Some(match std::num::NonZeroU64::new(cid) {
+            Some(id) => context.with_wire_cid(id),
+            None => context,
+        })
     }
 }
 

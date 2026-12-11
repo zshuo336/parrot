@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A4 辅助诊断：RemoteActorSystem 接受真实 erl 网关注册（隔离 AssemblingContext）。
 #![cfg(feature = "host")]
 
@@ -26,12 +27,17 @@ async fn remote_accepts_erl_registration() {
         .unwrap()
         .to_path_buf();
     let gateway_dir = repo_root.join("interop/erlang");
+    let classes = tempfile::tempdir().expect("private Erlang compilation directory");
     let status = tokio::process::Command::new("erlc")
         .current_dir(&gateway_dir)
+        .arg("-o")
+        .arg(classes.path())
         .args([
             "parrot_gw.erl",
             "parrot_trace.erl",
             "parrot_component_runtime.erl",
+            "parrot_tls_crl.erl",
+            "parrot_tls_runtime.erl",
             "parrot_beam_snapshot.erl",
             "parrot_beam_guest.erl",
             "parrot_beam_host.erl",
@@ -42,8 +48,9 @@ async fn remote_accepts_erl_registration() {
         .expect("Erlang compiler is required");
     assert!(status.success(), "gateway compilation failed: {status}");
     let mut cmd = tokio::process::Command::new("erl");
-    cmd.args(["-noshell", "-pa"])
-        .arg(&gateway_dir)
+    cmd.current_dir(classes.path())
+        .args(["-noshell", "-pa"])
+        .arg(classes.path())
         .arg("-eval")
         .arg(format!(
             "parrot_gw:main([0, \"parrot={}\"])",

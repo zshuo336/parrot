@@ -251,10 +251,6 @@ impl Session<'_> {
         let state = &mut self.state;
         let stream = state.streams.get_mut(&handle).ok_or(ABI_SERVICE_HANDLE)?;
         let binding = &state.binding;
-        if binding.live().is_err() {
-            state.remove(handle)?;
-            return Err(ABI_SERVICE_CLOSED);
-        }
         if stream.pending.is_none() {
             let event = binding.runtime.block_on(async {
                 tokio::time::timeout(Duration::from_millis(timeout.into()), async {
@@ -280,23 +276,30 @@ impl Session<'_> {
                 }
             });
         }
-        let (event_kind, path) = stream.pending.as_ref().unwrap();
-        if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
-            state.remove(handle)?;
-            return Err(ABI_SERVICE_INVALID);
-        }
-        if path.len() > out.cap as usize || !self.budget.charge(path.len()) {
-            return Err(ABI_SERVICE_LIMIT);
-        }
-        if !path.is_empty() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(path.as_ptr(), out.buf, path.len());
+        // Receiving can wake a producer that closes this generation. Serialize
+        // publication (including a retry of a pending event) with that closure.
+        let delivery = binding.scope.with_live(|| {
+            let (event_kind, path) = stream.pending.as_ref().unwrap();
+            if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
+                return Err(ABI_SERVICE_INVALID);
             }
+            if path.len() > out.cap as usize || !self.budget.charge(path.len()) {
+                return Err(ABI_SERVICE_LIMIT);
+            }
+            // SAFETY: the guest grants a disjoint writable buffer for this call.
+            // Its capacity and non-null address have both been checked.
+            unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), out.buf, path.len()) };
+            out.written = path.len() as u32;
+            *kind = *event_kind;
+            stream.pending = None;
+            Ok(())
+        });
+        let result = delivery.unwrap_or(Err(ABI_SERVICE_CLOSED));
+        if matches!(result, Err(ABI_SERVICE_CLOSED | ABI_SERVICE_INVALID)) {
+            // Receiver disposal may call external code. Keep it outside the scope lock.
+            state.remove(handle)?;
         }
-        out.written = path.len() as u32;
-        *kind = *event_kind;
-        stream.pending = None;
-        Ok(())
+        result
     }
 }
 
@@ -371,19 +374,23 @@ unsafe extern "C" fn close(context: *mut (), handle: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn state(engine: &Arc<ThreadActorSystem>, scope: Arc<RegistrationScope>) -> State {
+    use std::sync::atomic::Ordering;
+    fn state(runtime: &tokio::runtime::Handle, scope: Arc<RegistrationScope>) -> State {
         State::new(Binding {
             path: "/user/native".into(),
             scope,
             gateway: None,
-            runtime: engine.runtime_handle().clone(),
+            runtime: runtime.clone(),
             grants: vec![],
         })
     }
     #[tokio::test]
     async fn invalid_ffi_views_charge_budget_and_clear_all_outputs() {
         let engine = ThreadActorSystem::shared(Default::default());
-        let mut state = state(&engine, Arc::new(RegistrationScope::default()));
+        let mut state = state(
+            engine.runtime_handle(),
+            Arc::new(RegistrationScope::default()),
+        );
         let budget = Budget::default();
         let mut session = state.session(budget.clone());
         let host = session.host();
@@ -470,6 +477,124 @@ mod tests {
         engine.shutdown_internal().await.unwrap();
     }
 
+    #[test]
+    fn scope_closing_during_dequeue_retires_the_handle_before_publishing() {
+        use std::{
+            future::Future,
+            task::{Context, Wake, Waker},
+        };
+
+        struct CloseGeneration(Arc<RegistrationScope>);
+        impl Wake for CloseGeneration {
+            fn wake(self: Arc<Self>) {
+                self.0.close();
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let scope = Arc::new(RegistrationScope::default());
+        let mut state = state(runtime.handle(), scope.clone());
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .try_send(ReceptionistEvent::Registered {
+                key: ReceptionistKey::new("native/key").unwrap(),
+                remote_path: "/user/provider".into(),
+            })
+            .unwrap();
+        state.streams.insert(
+            1,
+            Stream {
+                receiver: receiver.into(),
+                pending: None,
+            },
+        );
+        // The first dequeue wakes the blocked sender inline. Close the generation
+        // at that instant, after next's initial liveness check and before writeback.
+        let waker = Waker::from(Arc::new(CloseGeneration(scope.clone())));
+        let mut reservation = std::pin::pin!(sender.reserve());
+        assert!(reservation
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        let mut session = state.session(Budget::default());
+        let host = session.host();
+        let mut bytes = [0xa5; 32];
+        let mut out = AbiReplyBuf::new(&mut bytes);
+        out.written = 17;
+        let mut kind = 77;
+        // SAFETY: all output objects are live and disjoint for this call.
+        let status = unsafe { (host.next)(host.context, 1, 2000, &mut out, &mut kind) };
+        assert!(
+            scope.with_live(|| ()).is_err(),
+            "dequeue must close the generation"
+        );
+        assert_eq!(
+            status, ABI_SERVICE_CLOSED,
+            "published after generation closure"
+        );
+        assert_eq!((out.written, kind, bytes), (0, 0, [0xa5; 32]));
+        assert_eq!(unsafe { (host.close)(host.context, 1) }, ABI_SERVICE_HANDLE);
+        assert!(sender.is_closed());
+    }
+    #[test]
+    fn retry_writes_exact_path_bytes_once_after_capacity_or_budget_refusal() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut state = state(runtime.handle(), Arc::new(RegistrationScope::default()));
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let path = "/user/提供者";
+        sender
+            .try_send(ReceptionistEvent::Unregistered {
+                key: ReceptionistKey::new("native/key").unwrap(),
+                remote_path: path.into(),
+            })
+            .unwrap();
+        drop(sender);
+        state.streams.insert(
+            1,
+            Stream {
+                receiver: receiver.into(),
+                pending: None,
+            },
+        );
+        let budget = Budget::default();
+        assert!(budget.charge(16 * 1024 * 1024));
+        for (capacity, allowance, expected) in [
+            (0, Budget::default(), ABI_SERVICE_LIMIT),
+            (path.len() - 1, Budget::default(), ABI_SERVICE_LIMIT),
+            (path.len(), budget, ABI_SERVICE_LIMIT),
+            (path.len(), Budget::default(), ABI_SERVICE_OK),
+            (path.len(), Budget::default(), ABI_SERVICE_CLOSED),
+            (path.len(), Budget::default(), ABI_SERVICE_HANDLE),
+        ] {
+            let mut storage = vec![0xa5; path.len() + 2];
+            let mut out = AbiReplyBuf::new(&mut storage[1..1 + capacity]);
+            out.written = 9;
+            let mut kind = 77;
+            let mut session = state.session(allowance);
+            let host = session.host();
+            // SAFETY: all output objects remain live and disjoint until next returns.
+            let status = unsafe { (host.next)(host.context, 1, 100, &mut out, &mut kind) };
+            assert_eq!(status, expected);
+            if expected == ABI_SERVICE_OK {
+                assert_eq!(
+                    (kind, out.written),
+                    (ABI_SERVICE_UNREGISTERED, path.len() as u32)
+                );
+                assert_eq!(&storage[1..1 + path.len()], path.as_bytes());
+                assert_eq!((storage[0], storage[path.len() + 1]), (0xa5, 0xa5));
+            } else {
+                assert_eq!((kind, out.written), (0, 0));
+                assert!(storage.iter().all(|byte| *byte == 0xa5));
+            }
+        }
+    }
+
     struct Throw(Arc<std::sync::atomic::AtomicUsize>);
     impl Drop for Throw {
         fn drop(&mut self) {
@@ -480,7 +605,10 @@ mod tests {
     #[tokio::test]
     async fn each_throwing_stream_is_retired_and_failure_is_reported() {
         let engine = ThreadActorSystem::shared(Default::default());
-        let mut state = state(&engine, Arc::new(RegistrationScope::default()));
+        let mut state = state(
+            engine.runtime_handle(),
+            Arc::new(RegistrationScope::default()),
+        );
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for handle in 1..=3 {
             let (_, receiver) = tokio::sync::mpsc::channel(1);
@@ -510,7 +638,7 @@ mod tests {
     async fn exhausted_handles_never_wrap_and_closed_generation_drops_pending_events() {
         let engine = ThreadActorSystem::shared(Default::default());
         let scope = Arc::new(RegistrationScope::default());
-        let mut state = state(&engine, scope.clone());
+        let mut state = state(engine.runtime_handle(), scope.clone());
         state.binding.grants.push(NativeServiceGrant {
             source_path: "/user/native".into(),
             artifact_digest: "0".repeat(64),

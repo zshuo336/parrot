@@ -8,6 +8,7 @@
 //! See docs/SWIM_RUNTIME.md for the runtime contract and verification scope.
 
 pub(crate) mod probe;
+mod probe_schedule;
 pub use probe::{ProbeEvent, ProbeOutcome, ProbeReply, ProbeRequest};
 
 use std::collections::HashMap;
@@ -49,6 +50,14 @@ pub struct Member {
     /// Suspect 截止（ms 时间戳）/ Dead 清理时间。
     pub status_until_ms: u64,
     pub metadata: Bytes,
+}
+
+impl Member {
+    pub(crate) fn advertises_route(&self) -> bool {
+        (self.addr.port != 0 || self.addr.scheme == "mem")
+            && self.status != MemberStatus::Dead
+            && self.node_id == self.addr.node_id
+    }
 }
 
 /// NodeAddr 的可序列化镜像（NodeAddr.addr 是 SocketAddr——serde 需 std 特性，
@@ -103,17 +112,7 @@ pub struct SwimConfig {
     pub gossip_mode: GossipMode,
 }
 
-/// S1 · gossip 两级模式（06 I6 digest 转正——n>200 触发）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GossipMode {
-    /// 自适应：成员 ≤ digest_threshold 用全量事件（兼容 DEV_02）；> 阈值切 digest。
-    #[default]
-    Auto,
-    /// 始终全量事件广播（DEV_02 语义）。
-    Full,
-    /// 始终 digest 探测 + 失配 push/pull。
-    Digest,
-}
+pub use parrot_config::swim::GossipMode;
 
 /// digest 模式切换阈值（07 §14.4 规模触发器）。
 pub const DIGEST_THRESHOLD: usize = 200;
@@ -121,7 +120,7 @@ pub const DIGEST_THRESHOLD: usize = 200;
 impl Default for SwimConfig {
     fn default() -> Self {
         Self {
-            probe_interval: Duration::from_millis(500),
+            probe_interval: Duration::from_millis(parrot_config::swim::DEFAULT_PROBE_INTERVAL_MS),
             probe_timeout: Duration::from_millis(500),
             indirect_probes: 3,
             suspect_timeout: Duration::from_secs(3),
@@ -189,11 +188,7 @@ impl Membership {
     }
 
     fn merge_owner(&mut self, incoming: &Member) -> bool {
-        let mut owner = self
-            .owner
-            .as_ref()
-            .expect("owner checked by caller")
-            .clone();
+        let owner = self.owner.as_ref().expect("owner checked by caller");
         let current = self.members.get(&owner.node_id);
         let incarnation =
             current.map_or(owner.incarnation, |m| m.incarnation.max(owner.incarnation));
@@ -206,7 +201,7 @@ impl Membership {
         let conflict = incoming.status != MemberStatus::Alive
             || incoming.addr != owner.addr
             || incoming.metadata != owner.metadata;
-        owner.incarnation = if conflict {
+        let next_incarnation = if conflict {
             let Some(next) = incoming.incarnation.checked_add(1) else {
                 tracing::warn!(node = %owner.node_id, "membership incarnation exhausted; refusing conflicting local view");
                 return false;
@@ -215,6 +210,11 @@ impl Membership {
         } else {
             incoming.incarnation
         };
+        if owner.incarnation == next_incarnation && current == Some(owner) {
+            return false;
+        }
+        let mut owner = owner.clone();
+        owner.incarnation = next_incarnation;
         let changed = current != Some(&owner);
         if changed {
             self.members.insert(owner.node_id.clone(), owner.clone());
@@ -260,30 +260,7 @@ impl Membership {
     /// 返回 true = 状态有变（需继续 gossip）。
     pub fn merge_event(&mut self, ev: &MemberEvent) -> bool {
         match ev {
-            MemberEvent::Upsert(m)
-                if self
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.node_id == m.node_id) =>
-            {
-                self.merge_owner(m)
-            }
-            MemberEvent::Upsert(m) => match self.members.get(&m.node_id) {
-                Some(cur) => {
-                    let cur_key = (cur.incarnation, status_rank(cur.status));
-                    let new_key = (m.incarnation, status_rank(m.status));
-                    if new_key > cur_key {
-                        self.members.insert(m.node_id.clone(), self.local_member(m));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => {
-                    self.members.insert(m.node_id.clone(), self.local_member(m));
-                    true
-                }
-            },
+            MemberEvent::Upsert(member) => self.merge_member(member),
             MemberEvent::Remove(id)
                 if self
                     .owner
@@ -294,6 +271,27 @@ impl Membership {
             }
             MemberEvent::Remove(id) => self.members.remove(id).is_some(),
         }
+    }
+
+    fn merge_member(&mut self, member: &Member) -> bool {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.node_id == member.node_id)
+        {
+            return self.merge_owner(member);
+        }
+        let version = (member.incarnation, status_rank(member.status));
+        if self
+            .members
+            .get(&member.node_id)
+            .is_some_and(|current| (current.incarnation, status_rank(current.status)) >= version)
+        {
+            return false;
+        }
+        self.members
+            .insert(member.node_id.clone(), self.local_member(member));
+        true
     }
 
     /// Suspect 超时 → Dead；Dead TTL 到期 → 移除（时钟驱动）。
@@ -311,24 +309,21 @@ impl Membership {
     pub fn tick_with_retention(&mut self, dead_retention: Duration) -> (Vec<Member>, Vec<String>) {
         let mut changed = Vec::new();
         let mut removed = Vec::new();
-        let ids: Vec<String> = self.members.keys().cloned().collect();
         let retention_ms = dead_retention.as_millis().min(u64::MAX as u128) as u64;
-        for id in ids {
-            if let Some(m) = self.members.get_mut(&id) {
-                match m.status {
-                    MemberStatus::Suspect if self.now_ms >= m.status_until_ms => {
-                        m.status = MemberStatus::Dead;
-                        m.status_until_ms = self.now_ms.saturating_add(retention_ms);
-                        changed.push(m.clone());
-                    }
-                    MemberStatus::Dead if self.now_ms >= m.status_until_ms => {
-                        self.members.remove(&id);
-                        removed.push(id.clone());
-                    }
-                    _ => {}
-                }
+        let now = self.now_ms;
+        self.members.retain(|id, member| match member.status {
+            MemberStatus::Suspect if now >= member.status_until_ms => {
+                member.status = MemberStatus::Dead;
+                member.status_until_ms = now.saturating_add(retention_ms);
+                changed.push(member.clone());
+                true
             }
-        }
+            MemberStatus::Dead if now >= member.status_until_ms => {
+                removed.push(id.clone());
+                false
+            }
+            _ => true,
+        });
         (changed, removed)
     }
 
@@ -369,11 +364,59 @@ impl Membership {
         }
     }
 
-    /// 全表 xor 指纹（digest 对账）。
-    ///
-    /// 覆盖字段完整性（s1_reg_digest_covers_addr 锁死）：id、addr
-    /// （scheme/host/port——节点迁移必须触发对账）、incarnation、status。
+    /// Order-independent fingerprint of the replicated membership records.
+    /// Failure deadlines are expressed in each observer's monotonic clock.
     pub fn digest(&self) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut table = 0u64;
+        for member in self.members.values() {
+            let mut record = Sha256::new();
+            for field in [
+                member.node_id.as_bytes(),
+                member.addr.scheme.as_bytes(),
+                member.addr.host.as_bytes(),
+                member.metadata.as_ref(),
+            ] {
+                record.update((field.len() as u64).to_le_bytes());
+                record.update(field);
+            }
+            record.update(member.addr.port.to_le_bytes());
+            record.update(member.incarnation.to_le_bytes());
+            record.update([status_rank(member.status)]);
+            let hash = record.finalize();
+            table ^= u64::from_le_bytes(hash[..8].try_into().unwrap());
+        }
+        table
+    }
+
+    pub(crate) fn periodic_gossip(
+        &self,
+        origin: &str,
+        include_events: bool,
+        record_digest: bool,
+    ) -> MembershipGossip {
+        let events = if include_events {
+            self.members
+                .values()
+                .cloned()
+                .map(MemberEvent::Upsert)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        MembershipGossip {
+            events,
+            seen_from: origin.to_owned(),
+            digest: self.wire_digest(record_digest),
+            full_sync: None,
+        }
+    }
+
+    pub(crate) fn wire_digest(&self, record_digest: bool) -> u64 {
+        if record_digest {
+            return self.digest();
+        }
+        // Byte-compatible with peers predating the membership-record offer.
         let mut d: u64 = 0;
         for (id, m) in &self.members {
             let mut h = fxhash(id);
@@ -385,6 +428,43 @@ impl Membership {
             d ^= h;
         }
         d
+    }
+
+    fn gossip_targets(&self, observer: &str, last: Option<&str>, fanout: usize) -> Vec<String> {
+        if fanout == 0 {
+            return Vec::new();
+        }
+        // Take the smallest eligible keys above the cursor. Only a round
+        // crossing the end of the table also needs keys below the cursor.
+        let smallest = |count, above: bool| {
+            let mut selected = std::collections::BinaryHeap::new();
+            for id in self.members.keys() {
+                if selected.len() == count && selected.peek().is_some_and(|&end| id >= end) {
+                    continue;
+                }
+                if last.is_none_or(|cursor| id.as_str() > cursor) != above || id == observer {
+                    continue;
+                }
+                if selected.len() < count {
+                    selected.push(id);
+                } else if let Some(mut end) = selected.peek_mut() {
+                    *end = id;
+                }
+            }
+            selected.into_sorted_vec()
+        };
+        let mut targets = smallest(fanout, true);
+        if last.is_some() && targets.len() < fanout {
+            targets.extend(smallest(fanout - targets.len(), false));
+        }
+        targets.into_iter().cloned().collect()
+    }
+
+    /// A suspect member keeps its discovery routes until death or removal.
+    pub(crate) fn available_for_discovery(&self, node: &str) -> bool {
+        self.members
+            .get(node)
+            .is_some_and(|member| member.node_id == node && member.status != MemberStatus::Dead)
     }
 
     /// 存活成员（probe/gossip 目标池）。
@@ -428,7 +508,22 @@ impl Swim {
         gossip_out: GossipOut,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(probe, gossip_out, shutdown, false).await;
+        let driver = self.run_inner(
+            probe,
+            gossip_out,
+            |swim, members, targets| (swim.periodic_gossip(members, true), targets),
+            None,
+        );
+        Self::until_shutdown(shutdown, driver).await;
+    }
+
+    pub(crate) fn periodic_gossip(
+        &self,
+        members: &Membership,
+        record_digest: bool,
+    ) -> MembershipGossip {
+        let mode = self.config.effective_mode(members.members.len());
+        members.periodic_gossip(&self.self_node, mode != GossipMode::Digest, record_digest)
     }
 
     /// Network observers distinguish target failure from unavailable helpers.
@@ -436,18 +531,33 @@ impl Swim {
     pub(crate) async fn run_observer(
         self: Arc<Self>,
         probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
-        gossip_out: GossipOut,
+        uplink: Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>,
+        gossip_out: tokio::sync::mpsc::Sender<Vec<String>>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.run_inner(probe, gossip_out, shutdown, true).await;
+        let driver = self.run_inner(probe, gossip_out, |_, _, targets| targets, Some(uplink));
+        Self::until_shutdown(shutdown, driver).await;
     }
 
-    async fn run_inner(
+    async fn until_shutdown(
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        driver: impl std::future::Future<Output = ()>,
+    ) {
+        // A caller can hold the public membership lock during shutdown.
+        // Cancel the entire driver, including initialization and pending probes.
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => {},
+            _ = driver => {},
+        }
+    }
+
+    async fn run_inner<T>(
         self: Arc<Self>,
         mut probe: Box<dyn FnMut(String) -> BoxedProbeFut + Send>,
-        gossip_out: GossipOut,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-        observer_timeout_is_unknown: bool,
+        gossip_out: tokio::sync::mpsc::Sender<T>,
+        make_round: impl Fn(&Swim, &Membership, Vec<String>) -> T + Send,
+        uplink: Option<Box<dyn Fn() -> Option<crate::transport::FrameSender> + Send + Sync>>,
     ) {
         let probe_interval = self.config.probe_interval.max(Duration::from_millis(1));
         let gossip_interval = self.config.gossip_interval.max(Duration::from_millis(1));
@@ -473,35 +583,26 @@ impl Swim {
                 .saturating_add(clock_origin.elapsed().as_millis().min(u64::MAX as u128) as u64)
         };
         let mut probes = futures::stream::FuturesUnordered::new();
-        let mut probe_cursor = 0usize;
-        let mut gossip_cursor = 0usize;
+        let mut schedule = probe_schedule::ProbeSchedule::default();
+        let mut last_probe = self.self_node.clone();
+        let mut last_recipient: Option<String> = None;
         // Wait a full period before unsolicited gossip on newly started nodes.
         gossip_ticker.tick().await;
         loop {
-            if *shutdown.borrow() || shutdown.has_changed().is_err() {
-                break;
-            }
             tokio::select! {
-                _ = shutdown.changed() => {},
                 _ = probe_ticker.tick(), if probes.is_empty() => {
                     let target = {
+                        let link = uplink.as_ref().and_then(|select| select());
                         let m = self.membership.lock().await;
-                        let mut targets = m.members.values()
-                            .filter(|member| member.status != MemberStatus::Dead
-                                && member.node_id != self.self_node).collect::<Vec<_>>();
-                        targets.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-                        if targets.is_empty() {
-                            None
-                        } else {
-                            Some(targets[probe_cursor % targets.len()].clone())
-                        }
+                        schedule.next(&m, &self.self_node, &mut last_probe, link.as_ref(),
+                            &self.config, Instant::now()).cloned()
                     };
                     if let Some(target) = target {
-                        probe_cursor = probe_cursor.wrapping_add(1);
                         let future = probe(target.node_id.clone());
                         let timeout = self.config.probe_timeout;
                         // A pending probe must not hold up maintenance, gossip
                         // or shutdown. Only one probe is in flight at a time.
+                        let observer_timeout_is_unknown = uplink.is_some();
                         probes.push(async move {
                             (target, tokio::time::timeout(timeout, future).await.unwrap_or(observer_timeout_is_unknown))
                         });
@@ -523,36 +624,16 @@ impl Swim {
                     let _ = m.tick_with_retention(self.config.dead_retention);
                 }
                 _ = gossip_ticker.tick() => {
-                    let (gossip, targets) = {
-                        let m = self.membership.lock().await;
-                        let mode = self.config.effective_mode(m.members.len());
-                        // Keep retained dead peers eligible for reconciliation:
-                        // after reconnect they must be able to refute stale death.
-                        // The transport sends only to established direct links.
-                        let mut targets = m.members.keys()
-                            .filter(|&n| n != &self.self_node).cloned().collect::<Vec<_>>();
-                        targets.sort();
-                        if !targets.is_empty() {
-                            let offset = gossip_cursor % targets.len();
-                            targets.rotate_left(offset);
-                            gossip_cursor = gossip_cursor.wrapping_add(self.config.gossip_fanout);
-                        }
-                        targets.truncate(self.config.gossip_fanout);
-                        let events = if mode == GossipMode::Digest {
-                            Vec::new()
-                        } else {
-                            m.members.values().cloned().map(MemberEvent::Upsert).collect()
-                        };
-                        (MembershipGossip {
-                            events,
-                            seen_from: self.self_node.clone(),
-                            digest: m.digest(),
-                            full_sync: None,
-                        }, targets)
-                    };
-                    // Periodic state is replaceable: a full consumer queue
-                    // must not stop probing, failure expiry or cancellation.
-                    let _ = gossip_out.try_send((gossip, targets));
+                    // Only an enqueued round consumes a recipient's turn. A
+                    // slow consumer still leaves probe and expiry ticks free.
+                    let Ok(slot) = gossip_out.try_reserve() else { continue };
+                    let m = self.membership.lock().await;
+                    let targets = m.gossip_targets(&self.self_node, last_recipient.as_deref(),
+                        self.config.gossip_fanout);
+                    if let Some(last) = targets.last() {
+                        last_recipient.get_or_insert_with(String::new).clone_from(last);
+                    }
+                    slot.send(make_round(&self, &m, targets));
                 }
             }
         }
@@ -595,20 +676,61 @@ pub(crate) fn authenticated_origin(gossip: &MembershipGossip, peer: &str) -> boo
 /// - 带 full_sync → 全量合并（对账修复完成）；
 /// - digest 与本地不符 → 返回 true（调用方回 full_sync = pull 半程）。
 pub fn handle_gossip(membership: &mut Membership, g: &MembershipGossip) -> bool {
-    for ev in &g.events {
-        if gossip_event_is_well_formed(ev) {
-            membership.merge_event(ev);
+    merge_gossip_records(membership, g)
+        || (g.full_sync.is_none() && g.digest != membership.digest())
+}
+
+/// Apply a peer's view and build any repair from the same locked state.
+/// A local refutation must reach the peer even in response to a full sync.
+pub(crate) fn gossip_reply(
+    membership: &mut Membership,
+    g: &MembershipGossip,
+    local: &str,
+    record_digest: bool,
+) -> Option<MembershipGossip> {
+    let corrected = merge_gossip_records(membership, g);
+    let refuted = membership.refute(local).is_some() || corrected;
+    if g.full_sync.is_some() && !refuted {
+        return None;
+    }
+    let digest = membership.wire_digest(record_digest);
+    if !refuted && digest == g.digest {
+        return None;
+    }
+    Some(MembershipGossip {
+        events: Vec::new(),
+        seen_from: local.to_owned(),
+        digest,
+        full_sync: Some(membership.members.values().cloned().collect()),
+    })
+}
+
+/// Return whether a claim about this process advanced its canonical incarnation
+/// beyond the one sent by the peer.
+fn merge_gossip_records(membership: &mut Membership, g: &MembershipGossip) -> bool {
+    let mut corrected = false;
+    let mut upsert = |membership: &mut Membership, member: &Member| {
+        if valid_gossip_member(member) && membership.merge_member(member) {
+            corrected |= membership.owner.as_ref().is_some_and(|owner| {
+                owner.node_id == member.node_id && owner.incarnation > member.incarnation
+            });
+        }
+    };
+    for event in &g.events {
+        match event {
+            MemberEvent::Upsert(member) => upsert(membership, member),
+            MemberEvent::Remove(id) if parrot_config::endpoint::validate_node_id(id).is_ok() => {
+                membership.merge_event(event);
+            }
+            MemberEvent::Remove(_) => {}
         }
     }
     if let Some(full) = &g.full_sync {
         for member in full {
-            if valid_gossip_member(member) {
-                membership.merge_event(&MemberEvent::Upsert(member.clone()));
-            }
+            upsert(membership, member);
         }
-        return false; // 对账已完成
     }
-    g.digest != membership.digest()
+    corrected
 }
 
 /// Validate the semantic shape of a remote membership record before it enters
@@ -638,31 +760,17 @@ fn valid_gossip_member(member: &Member) -> bool {
             if let Ok(ip) = member.addr.host.parse::<std::net::IpAddr>() {
                 return !ip.is_unspecified();
             }
-            parrot_config::endpoint::SeedEndpoint::parse(
-                &format!(
-                    "{}://{}@{}:{}",
-                    member.addr.scheme, member.node_id, member.addr.host, member.addr.port
-                ),
-                "tcp",
-            )
-            .is_ok_and(|endpoint| endpoint.host.as_deref() == Some(member.addr.host.as_str()))
+            parrot_config::endpoint::is_valid_hostname(&member.addr.host)
         }
         _ => false,
-    }
-}
-
-fn gossip_event_is_well_formed(event: &MemberEvent) -> bool {
-    match event {
-        MemberEvent::Upsert(member) => valid_gossip_member(member),
-        MemberEvent::Remove(node_id) => parrot_config::endpoint::validate_node_id(node_id).is_ok(),
     }
 }
 
 /// Preserve a valid discovered hostname without inventing a socket address.
 pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint> {
     use crate::node::NodeEndpoint;
-    if member.status == MemberStatus::Dead
-        || member.node_id != member.addr.node_id
+    // Provisional and outbound-only network members have no listener to project.
+    if !member.advertises_route()
         || parrot_config::endpoint::validate_node_id(&member.node_id).is_err()
     {
         return None;
@@ -670,7 +778,7 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
     match member.addr.scheme.as_str() {
         "mem" => Some(NodeAddr::mem(&member.node_id).into()),
         "tcp" | "quic" => {
-            if member.addr.port == 0 || member.addr.host.len() > 253 {
+            if member.addr.host.len() > 253 {
                 return None;
             }
             if let Ok(ip) = member.addr.host.parse::<std::net::IpAddr>() {
@@ -687,23 +795,13 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
                     .into(),
                 );
             }
-            // Reuse the configured-endpoint grammar, with an explicit identity.
-            let endpoint = parrot_config::endpoint::SeedEndpoint::parse(
-                &format!(
-                    "{}://{}@{}:{}",
-                    member.addr.scheme, member.node_id, member.addr.host, member.addr.port
-                ),
-                "tcp",
-            )
-            .ok()?;
-            let host = endpoint.host?;
-            if host != member.addr.host {
+            if !parrot_config::endpoint::is_valid_hostname(&member.addr.host) {
                 return None;
             }
             Some(NodeEndpoint::Dns {
                 node_id: member.node_id.clone(),
                 scheme: member.addr.scheme.clone(),
-                host,
+                host: member.addr.host.clone(),
                 port: member.addr.port,
             })
         }
@@ -715,8 +813,7 @@ pub(crate) fn member_route(member: &Member) -> Option<crate::node::NodeEndpoint>
 /// connections keep their separate ownership when discovered routes retire.
 pub async fn sync_to_node_table(membership: &tokio::sync::Mutex<Membership>, table: &NodeTable) {
     let members = membership.lock().await;
-    let routes = members.members.values().filter_map(member_route).collect();
-    table.reconcile_membership(routes);
+    table.project_members(&members, |_| true, |_| true);
 }
 
 #[cfg(test)]
@@ -737,6 +834,235 @@ mod tests {
             status_until_ms: 0,
             metadata: Bytes::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_membership_lock_waits() {
+        for initialized in [false, true] {
+            for close_channel in [false, true] {
+                let membership = Arc::new(tokio::sync::Mutex::new(Membership::new(0)));
+                let swim = Arc::new(Swim {
+                    config: SwimConfig::default(),
+                    membership: membership.clone(),
+                    self_node: "self".into(),
+                });
+                let (messages, _consumer) = tokio::sync::mpsc::channel(1);
+                let (stop, stopped) = tokio::sync::watch::channel(false);
+                let mut driver =
+                    Box::pin(swim.run(Box::new(|_| Box::pin(async { true })), messages, stopped));
+                if initialized {
+                    assert!(futures::poll!(&mut driver).is_pending());
+                }
+                let _held = membership.lock().await;
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(futures::poll!(&mut driver).is_pending());
+                stop.send(false).unwrap();
+                assert!(futures::poll!(&mut driver).is_pending());
+                if close_channel {
+                    drop(stop);
+                } else {
+                    stop.send(true).unwrap();
+                }
+                tokio::time::timeout(Duration::from_millis(10), driver)
+                    .await
+                    .expect("shutdown waited for the public membership lock");
+            }
+        }
+    }
+
+    #[test]
+    fn gossip_recipient_order_matches_a_full_sort_after_key_replacement() {
+        let mut table = Membership::new(0);
+        for id in ["", "a", "aa", "ab", "b", "c", "self", "z"] {
+            table
+                .members
+                .insert(id.into(), member(id, MemberStatus::Dead, 1));
+        }
+        for replacement in ["a0", "a00", "y"] {
+            table.members.remove("a");
+            table.members.insert(
+                replacement.into(),
+                member(replacement, MemberStatus::Alive, 1),
+            );
+            for observer in ["self", "absent", ""] {
+                for last in [
+                    None,
+                    Some(""),
+                    Some("a"),
+                    Some("aa"),
+                    Some("self"),
+                    Some("zzz"),
+                ] {
+                    let mut sorted: Vec<_> = table
+                        .members
+                        .keys()
+                        .filter(|id| *id != observer)
+                        .cloned()
+                        .collect();
+                    sorted.sort();
+                    let start = sorted.partition_point(|id| last.is_some_and(|s| id.as_str() <= s));
+                    sorted.rotate_left(start);
+                    for limit in [0, 1, 3, 8, usize::MAX] {
+                        assert_eq!(
+                            table.gossip_targets(observer, last, limit),
+                            sorted[..limit.min(sorted.len())],
+                            "observer={observer}, last={last:?}, limit={limit}"
+                        );
+                    }
+                }
+            }
+            table.members.remove(replacement);
+            table
+                .members
+                .insert("a".into(), member("a", MemberStatus::Suspect, 2));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_gossip_queues_preserve_the_next_recipients_turn() {
+        let mut members = Membership::new(0);
+        for peer in ["a", "b"] {
+            members.merge_event(&MemberEvent::Upsert(member(peer, MemberStatus::Alive, 1)));
+        }
+        let swim = Arc::new(Swim {
+            config: SwimConfig {
+                probe_interval: Duration::from_secs(10),
+                gossip_interval: Duration::from_millis(100),
+                gossip_fanout: 1,
+                ..SwimConfig::default()
+            },
+            membership: Arc::new(tokio::sync::Mutex::new(members)),
+            self_node: "self".into(),
+        });
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (messages, mut messages_rx) = tokio::sync::mpsc::channel(1);
+        let (targets, mut targets_rx) = tokio::sync::mpsc::channel(1);
+        let standalone = tokio::spawn(swim.clone().run(
+            Box::new(|_| Box::pin(async { true })),
+            messages,
+            stopped.clone(),
+        ));
+        let network = tokio::spawn(swim.run_observer(
+            Box::new(|_| Box::pin(async { true })),
+            Box::new(|| None),
+            targets,
+            stopped,
+        ));
+        // Drain halfway between ticks, once per two rounds. Each queue
+        // accepts one message and rejects the following tick while full.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for peer in ["a", "b", "a", "b"] {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (_, published) = messages_rx.try_recv().unwrap();
+            let observed = targets_rx.try_recv().unwrap();
+            assert_eq!(
+                (published, observed),
+                (vec![peer.to_owned()], vec![peer.to_owned()])
+            );
+        }
+        stop.send(true).unwrap();
+        standalone.await.unwrap();
+        network.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joining_and_leaving_peers_do_not_starve_a_stable_gossip_recipient() {
+        let mut members = Membership::new(0);
+        for id in ["a", "b"] {
+            members.merge_event(&MemberEvent::Upsert(member(id, MemberStatus::Alive, 1)));
+        }
+        let membership = Arc::new(tokio::sync::Mutex::new(members));
+        let swim = Arc::new(Swim {
+            config: SwimConfig {
+                gossip_fanout: 1,
+                ..Default::default()
+            },
+            membership: membership.clone(),
+            self_node: "self".into(),
+        });
+        let (out, mut rx) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let driver = tokio::spawn(swim.run(Box::new(|_| Box::pin(async { true })), out, stopped));
+        let mut delivered = Vec::new();
+        for transient in [None, Some("0"), None, Some("0"), None, Some("z")].repeat(2) {
+            {
+                let mut members = membership.lock().await;
+                for id in ["0", "z"] {
+                    members.merge_event(&MemberEvent::Remove(id.into()));
+                }
+                if let Some(id) = transient {
+                    members.merge_event(&MemberEvent::Upsert(member(id, MemberStatus::Alive, 1)));
+                }
+            }
+            let (_, targets) = rx.recv().await.unwrap();
+            assert_eq!(targets.len(), 1);
+            delivered.extend(targets);
+        }
+        stop.send(true).unwrap();
+        driver.await.unwrap();
+        assert_eq!(delivered, ["a", "b"].repeat(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_tick_without_peers_does_not_retain_member_payloads() {
+        let mut local = member("self", MemberStatus::Alive, 1);
+        let bytes: Arc<[u8]> = Arc::from(&b"membership metadata"[..]);
+        let retained = Arc::downgrade(&bytes);
+        local.metadata = Bytes::from_owner(bytes);
+        let mut table = Membership::new(0);
+        table.members.insert(local.node_id.clone(), local);
+        let membership = Arc::new(tokio::sync::Mutex::new(table));
+        let swim = Arc::new(Swim {
+            config: SwimConfig::default(),
+            membership: membership.clone(),
+            self_node: "self".into(),
+        });
+        let (out, mut ticks) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let driver = tokio::spawn(swim.run_observer(
+            Box::new(|_| panic!("a standalone node has no probe target")),
+            Box::new(|| None),
+            out,
+            stopped,
+        ));
+        // Hold the pending network round while replacing the local metadata.
+        let round = ticks.recv().await.unwrap();
+        membership
+            .lock()
+            .await
+            .members
+            .get_mut("self")
+            .unwrap()
+            .metadata = Bytes::new();
+        assert!(
+            retained.upgrade().is_none(),
+            "empty fanout retained a snapshot"
+        );
+        drop(round);
+        stop.send(true).unwrap();
+        driver.await.unwrap();
+    }
+
+    #[test]
+    fn discovery_retains_suspects_until_death_or_removal() {
+        let mut membership = Membership::new(0);
+        assert!(!membership.available_for_discovery("peer"));
+        for (status, expected) in [
+            (MemberStatus::Alive, true),
+            (MemberStatus::Suspect, true),
+            (MemberStatus::Dead, false),
+        ] {
+            assert!(membership.merge_event(&MemberEvent::Upsert(member("peer", status, 1))));
+            assert_eq!(membership.available_for_discovery("peer"), expected);
+        }
+        assert!(membership.merge_event(&MemberEvent::Upsert(member(
+            "peer",
+            MemberStatus::Alive,
+            2
+        ))));
+        assert!(membership.available_for_discovery("peer"));
+        assert!(membership.merge_event(&MemberEvent::Remove("peer".into())));
+        assert!(!membership.available_for_discovery("peer"));
     }
 
     // swim_state_machine：Alive→Suspect→Dead→TTL 清理 + refute（注入时钟）
@@ -1196,6 +1522,68 @@ mod tests {
         assert_ne!(a.digest(), b.digest());
     }
 
+    #[test]
+    fn gossip_reply_uses_negotiated_digest_and_refutes_during_full_sync() {
+        for record_digest in [false, true] {
+            let mut view = Membership::new(0);
+            view.publish_local(member("local", MemberStatus::Alive, 1).addr);
+            let remote = member("remote", MemberStatus::Alive, 2);
+            let update = MemberEvent::Upsert(remote.clone());
+            let mut probe = MembershipGossip {
+                events: vec![update],
+                seen_from: "remote".into(),
+                digest: 0,
+                full_sync: None,
+            };
+            let mut expected = Membership::new(0);
+            expected.publish_local(member("local", MemberStatus::Alive, 1).addr);
+            expected.merge_member(&remote);
+            probe.digest = expected.wire_digest(record_digest);
+            assert!(gossip_reply(&mut view, &probe, "local", record_digest).is_none());
+            probe.digest ^= 1;
+            let repair = gossip_reply(&mut view, &probe, "local", record_digest).unwrap();
+            assert_eq!(repair.seen_from, "local");
+            assert_eq!(repair.digest, expected.wire_digest(record_digest));
+            let records = repair.full_sync.unwrap();
+            assert_eq!(records.len(), 2);
+            assert!(records.contains(&remote));
+            probe.full_sync = Some(records);
+            assert!(gossip_reply(&mut view, &probe, "local", record_digest).is_none());
+            // A local suspicion is corrected even when the incoming full view is stale.
+            probe.full_sync = Some(vec![remote]);
+            assert!(view.mark_suspect("local"));
+            let repair = gossip_reply(&mut view, &probe, "local", record_digest).unwrap();
+            assert_eq!(repair.digest, view.wire_digest(record_digest));
+            assert_eq!(view.members["local"].status, MemberStatus::Alive);
+            assert_eq!(view.members["local"].incarnation, 2);
+            assert!(repair.full_sync.unwrap().contains(&view.members["local"]));
+        }
+    }
+
+    #[test]
+    fn full_sync_correcting_local_owner_replies_once() {
+        for record_digest in [false, true] {
+            let mut membership = Membership::new(0);
+            membership.publish_local(member("local", MemberStatus::Alive, 1).addr);
+            let stale = MembershipGossip {
+                events: Vec::new(),
+                seen_from: "remote".into(),
+                digest: 0,
+                full_sync: Some(vec![member("local", MemberStatus::Dead, 3)]),
+            };
+            let reply = gossip_reply(&mut membership, &stale, "local", record_digest)
+                .expect("the peer that reported this live owner dead needs its correction");
+            assert_eq!(membership.members["local"].incarnation, 4);
+            assert_eq!(membership.members["local"].status, MemberStatus::Alive);
+            assert_eq!(
+                reply.full_sync.unwrap(),
+                vec![membership.members["local"].clone()]
+            );
+            assert_eq!(reply.digest, membership.wire_digest(record_digest));
+            assert!(gossip_reply(&mut membership, &stale, "local", record_digest).is_none());
+        }
+    }
+
     // ===== S1（DEV_06）：digest 探测 → push/pull 对账 =====
 
     /// S1-1 模式自适应：≤200 全量，>200 自动切 digest
@@ -1536,6 +1924,27 @@ mod tests {
             b.digest(),
             "地址变化必须改变 digest（对账基件完整性）"
         );
+    }
+
+    #[test]
+    fn record_digest_is_stable_across_order_and_clocks_and_tracks_metadata() {
+        let x = member("x", MemberStatus::Suspect, 3);
+        let y = member("y", MemberStatus::Dead, 8);
+        let mut a = Membership::new(100);
+        let mut b = Membership::new(900);
+        for entry in [&x, &y] {
+            a.merge_event(&MemberEvent::Upsert(entry.clone()));
+        }
+        for entry in [&y, &x] {
+            b.merge_event(&MemberEvent::Upsert(entry.clone()));
+        }
+        assert_ne!(
+            a.members["x"].status_until_ms,
+            b.members["x"].status_until_ms
+        );
+        assert_eq!(a.digest(), b.digest());
+        b.members.get_mut("x").unwrap().metadata = Bytes::from_static(b"changed");
+        assert_ne!(a.digest(), b.digest());
     }
 
     /// S1-REG-2：digest 对成员数敏感（增/删成员指纹必变——空表陷阱）。

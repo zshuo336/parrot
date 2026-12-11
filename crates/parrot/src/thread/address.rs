@@ -55,6 +55,7 @@ where
     /// Retain input cleanup without keeping the system or mailbox alive.
     input_executor: Option<(tokio::runtime::Handle, Arc<tokio::sync::Semaphore>)>,
     death_watch: Option<parrot_api::death_watch::DeathWatch>,
+    state_view: Option<parrot_api::published_state::StateView>,
     registered: bool,
     stop_request: StopRequest,
     retirement: Option<crate::children::RetirementReceipt>,
@@ -96,6 +97,7 @@ where
             system: Weak::new(),
             input_executor: None,
             death_watch: None,
+            state_view: None,
             registered: false,
             stop_request: Default::default(),
             retirement: None,
@@ -141,6 +143,7 @@ where
             system,
             input_executor,
             death_watch: None,
+            state_view: None,
             registered: true,
             stop_request,
             retirement: None,
@@ -154,6 +157,12 @@ where
 
     pub(crate) fn with_death_watch(mut self, watch: parrot_api::death_watch::DeathWatch) -> Self {
         self.death_watch = Some(watch);
+        self
+    }
+
+    /// Attach the actor-owned projection to this reference and its subsequent clones.
+    pub fn with_published_state(mut self, view: parrot_api::published_state::StateView) -> Self {
+        self.state_view = Some(view);
         self
     }
 
@@ -473,6 +482,9 @@ where
         + Sync
         + 'static,
 {
+    fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
+        self.state_view.clone()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         match &self.retirement {
             Some(receipt) => match receipt.borrow().clone() {
@@ -629,6 +641,7 @@ where
             system: self.system.clone(),
             input_executor: self.input_executor.clone(),
             death_watch: self.death_watch.clone(),
+            state_view: self.state_view.clone(),
             registered: self.registered,
             stop_request: self.stop_request.clone(),
             retirement: self.retirement.clone(),

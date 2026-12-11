@@ -10,12 +10,14 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack
 from html.parser import HTMLParser
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -35,6 +37,7 @@ APP = REPO / "apps/websearch"
 sys.path.insert(0, str(REPO / "apps/test_support"))
 from reply_proxy import CorruptFirstReply
 from owned_process import OwnedProcess
+from source_download import download, rebuild
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -117,11 +120,30 @@ class ResultLinks(HTMLParser):
             self.urls.append(attrs["href"])
 
 
-def results(port, token):
-    body = text_at(port, "/search?" + urllib.parse.urlencode({"q": token}))
+def parse_results(body):
     parser = ResultLinks()
     parser.feed(body)
     return parser.urls, re.findall(r"score (\d+\.\d+)", body)
+
+
+def results(port, token):
+    return parse_results(text_at(port, "/search?" + urllib.parse.urlencode({"q": token})))
+
+
+def fragmented_results(port, token):
+    query = urllib.parse.urlencode({"q": token})
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as stream:
+        stream.sendall(b"GET /search")
+        require(not select.select([stream], [], [], 0.1)[0],
+                "search responded before receiving the query string")
+        stream.sendall(f"?{query} HTTP/1.1\r\nHost: localhost\r\n".encode("ascii"))
+        require(not select.select([stream], [], [], 0.1)[0],
+                "search responded before the request headers were complete")
+        stream.sendall(b"Connection: close\r\n\r\n")
+        with HTTPResponse(stream) as response:
+            response.begin()
+            require(response.status == 200, f"fragmented search: HTTP {response.status}")
+            return parse_results(response.read().decode("utf-8"))
 
 
 class Corpus:
@@ -320,7 +342,7 @@ class Suite:
             require("爬取收尾完成" not in app.text(), "failed startup reported completion")
         self.passed_case("startup failure: unavailable gateway preserves committed index without panic")
 
-    def run(self):
+    def run(self, rebuild_source=False):
         self.run_startup_storage_failure()
         with socket.socket() as unavailable:
             unavailable.bind(("127.0.0.1", 0))
@@ -371,6 +393,11 @@ class Suite:
         self.completed(app, port, gateways, 2)
         self.assert_search(port, ["/root", "/child"])
         self.corpus.assert_requests({"/robots.txt": 1, "/root": 1, "/child": 1, "/missing": 1})
+        source = download(port, REPO)
+        if rebuild_source:
+            rebuild(source, self.root / "source-rebuild")
+            self.passed_case("downloaded source builds with a new Cargo target directory")
+        self.passed_case("all Web pages offer the current source and reject a different version")
         require("分词表" in text_at(port, "/"), "home navigation missing")
         require("2 个页面" in text_at(port, "/docs"), "docs count incorrect")
         require(self.token in text_at(port, "/terms"), "terms missing indexed token")
@@ -519,8 +546,12 @@ class Suite:
         require(actual_port != blocked_port, "app claimed the occupied port")
         stats = self.ready(app, actual_port, gateways)
         require(stats["docs"] == stats["terms"] == stats["postings"] == 0, f"empty index: {stats}")
-        require("暂无索引" in text_at(actual_port, "/docs"), "empty docs not rendered")
-        require("暂无词条" in text_at(actual_port, "/terms"), "empty terms not rendered")
+        docs = text_at(actual_port, "/docs")
+        terms = text_at(actual_port, "/terms")
+        require("共 0 个站点 · 0 个页面" in docs and "暂无" in docs
+                and "<td class=\"n\">" not in docs, "expected zero hosts, zero documents and an empty table")
+        require("共 0 个词条" in terms and "暂无" in terms
+                and 'href="/search?q=' not in terms, "expected zero terms and no term search links")
         require(results(actual_port, self.token)[0] == [], "empty index returned results")
         self.corpus.assert_requests(expected_requests)
         self.passed_case("late JVM readiness, owned port collision and empty index business responses")
@@ -636,7 +667,7 @@ def build(root):
         [sys.executable, "-c", "import ray, jieba"],
         ["make", "build-jvm"],
         ["erlc", "-o", "interop/erlang", "interop/erlang/parrot_gw.erl", "interop/erlang/parrot_component_runtime.erl",
-         "interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_trace.erl", "interop/erlang/parrot_beam_guest.erl",
+         "interop/erlang/parrot_tls_crl.erl", "interop/erlang/parrot_tls_runtime.erl", "interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_trace.erl", "interop/erlang/parrot_beam_guest.erl",
          "interop/erlang/parrot_beam_host.erl"],
         ["bash", "apps/websearch/build.sh", "--profile", "dev", "--bin", "websearch", "--message-format=json"],
         ["bash", "apps/websearch/jvm/test.sh"],
@@ -659,8 +690,11 @@ def main():
     parser.add_argument("--fast", action="store_true", help="compatibility alias: this runner covers host processes only")
     parser.add_argument("--no-build", action="store_true", help="explicitly test existing debug artifacts; default builds current sources")
     parser.add_argument("--binary", type=Path, help="existing executable; requires --no-build")
+    parser.add_argument("--rebuild-source", action="store_true", help="also compile the source offered over HTTP in a fresh directory")
     parser.add_argument("--faults-only", action="store_true", help="run all acknowledgement failure paths against real gateways")
     args = parser.parse_args()
+    if args.rebuild_source and args.faults_only:
+        parser.error("--rebuild-source requires the normal Web service suite")
     if args.binary is not None and not args.no_build:
         parser.error("--binary requires --no-build")
     # macOS's default TMPDIR exceeds Ray's Unix socket pathname budget.
@@ -689,7 +723,7 @@ def main():
         with ExitStack() as stack:
             suite = Suite(root, binary, stack)
             if not args.faults_only:
-                suite.run()
+                suite.run(rebuild_source=args.rebuild_source)
             suite.run_faults()
         report["status"] = "passed"
         print(f"PASS host suite ({len(suite.passed)} cases); artifacts: {root}", flush=True)

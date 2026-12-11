@@ -40,6 +40,31 @@ fn forms() -> Vec<cli::Hub> {
     ]
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn staged_native_component_loads_without_cargos_library_path() {
+    let path = forms()
+        .into_iter()
+        .find_map(|form| match form {
+            cli::Hub::Dylib { path, .. } => Some(path),
+            _ => None,
+        })
+        .unwrap();
+    let output = Command::new("python3")
+        .args(["-I", "-c", include_str!("check_native_runtime.py")])
+        .arg(path)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn actual_components_preserve_business_vectors_isolation_and_maximum_batch() {
     let mut expected: Option<Vec<Tick>> = None;

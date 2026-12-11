@@ -103,6 +103,33 @@ pub(super) async fn run(
     routes: &[NodeAddr],
     authority: &OwnershipClusterClient,
 ) {
+    let fenced_events = new_events();
+    let fenced = install(node, "fenced-retirement", members, routes, &fenced_events).await;
+    let old = reference(node, &fenced, "entity").await;
+    let generation_before = generation(old.as_ref()).await;
+    let resource = fenced.path("entity").unwrap();
+    let replacement = authority
+        .submit_and_wait(
+            "operator-fence",
+            &OwnershipCommand::Claim {
+                resource: resource.clone(),
+                expected: Some(generation_before),
+            },
+            WAIT,
+        )
+        .await
+        .unwrap();
+    let OwnershipStatus::Applied {
+        outcome: OwnershipOutcome::Changed(successor),
+        ..
+    } = replacement
+    else {
+        panic!("{replacement:?}")
+    };
+    fenced.passivate("entity").await.unwrap();
+    assert_eq!(fenced_events.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(owner(authority, &resource).await, Some(successor));
+    fenced.close().await.unwrap();
     let events = new_events();
     let _release = Release(events.clone());
     let router = install(node, "parallel-work", members, routes, &events).await;
@@ -440,9 +467,45 @@ async fn isolated(
     (data, directory, node, routes)
 }
 
+// RunningNode owns a process-wide singleton. Let libtest schedule these cases
+// together while each scenario owns its node until shutdown.
+async fn run_node_scenario(name: &str, scenario: impl std::future::Future<Output = ()>) {
+    const CHILD: &str = "PARROT_SHARD_SCENARIO_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        scenario.await;
+        return;
+    }
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", name, "--show-output"])
+        .env(CHILD, name)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    print!("{stdout}");
+    assert!(
+        output.status.success()
+            && stdout.contains(&format!(
+                "successes:\n    {name}\n\ntest result: ok. 1 passed;"
+            )),
+        "{name} child exited with {}: {stderr}",
+        output.status
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit isolated validation of the full 4096-entity capacity"]
 async fn full_entity_capacity_and_control_reservation() {
+    run_node_scenario(
+        "concurrency::full_entity_capacity_and_control_reservation",
+        full_capacity(),
+    )
+    .await;
+}
+
+async fn full_capacity() {
     let (_data, mut directory, node, routes) = isolated(30000).await;
     let mut config = ShardConfig::new(
         "full",
@@ -454,9 +517,12 @@ async fn full_entity_capacity_and_control_reservation() {
     let events = new_events();
     let router = node.install_shards(config, factory(&events)).await.unwrap();
     let started = std::time::Instant::now();
+    let mut generations = Vec::with_capacity(4096);
     for index in 0..4096 {
         let actor = reference(&node, &router, &format!("key-{index}")).await;
-        assert!(generation(actor.as_ref()).await > 0);
+        let claimed = generation(actor.as_ref()).await;
+        assert!(claimed > 0);
+        generations.push(claimed);
         if (index + 1) % 512 == 0 {
             eprintln!(
                 "activated {} entities in {:?}",
@@ -482,13 +548,16 @@ async fn full_entity_capacity_and_control_reservation() {
     disposed(&events);
     let authority =
         OwnershipClusterClient::new(node.remote.clone(), "full-capacity", routes).unwrap();
-    for key in ["key-0", "key-4095"] {
-        assert!(owner(&authority, &router.path(key).unwrap())
-            .await
-            .unwrap()
-            .holder
-            .is_none());
+    for (index, claimed) in generations.into_iter().enumerate() {
+        let resource = router.path(&format!("key-{index}")).unwrap();
+        let record = owner(&authority, &resource).await.expect(&resource);
+        assert_eq!(record.resource, resource);
+        assert!(record.holder.is_none(), "{resource} still has a holder");
+        assert!(record.generation > claimed, "{resource} was not released");
     }
+    assert!(owner(&authority, &router.path("one-too-many").unwrap())
+        .await
+        .is_none());
     node.shutdown().await.unwrap();
     directory.close().await.unwrap();
 }
@@ -496,9 +565,17 @@ async fn full_entity_capacity_and_control_reservation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit isolated validation of repeated generation retirement"]
 async fn repeated_generations_do_not_retain_child_notifications() {
+    run_node_scenario(
+        "concurrency::repeated_generations_do_not_retain_child_notifications",
+        repeated_generations(),
+    )
+    .await;
+}
+
+async fn repeated_generations() {
     // Keep notification timeouts longer than this run: a pass must come from
     // retiring the real worker, not from waiting for old notifications to expire.
-    let (_data, mut directory, node, routes) = isolated(600000).await;
+    let (data, mut directory, node, routes) = isolated(600000).await;
     let mut config = ShardConfig::new(
         "cycles",
         vec![NodeAddr::mem("capacity-host")],
@@ -521,9 +598,18 @@ async fn repeated_generations_do_not_retain_child_notifications() {
         router.passivate("same").await.unwrap();
         assert_eq!(events.created.lock().unwrap().len(), index + 1);
         assert_eq!(events.dropped.load(Ordering::SeqCst), index + 1);
-        if (index + 1) % 128 == 0 {
+        if (index + 1) % 128 == 0 || index == 1029 {
+            directory.handle().compact().await.unwrap();
+            let bytes = std::fs::metadata(data.path().join("raft.state"))
+                .unwrap()
+                .len();
+            assert!(
+                bytes < 4096,
+                "control checkpoint grew to {bytes} bytes at cycle {}",
+                index + 1
+            );
             eprintln!(
-                "retired {} generations in {:?}",
+                "retired {} generations, checkpoint {bytes} bytes in {:?}",
                 index + 1,
                 started.elapsed()
             );

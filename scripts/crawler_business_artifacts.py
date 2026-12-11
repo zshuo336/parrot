@@ -25,9 +25,12 @@ REQUIRED_ROOTS = {'apps/crawler-lab/core', 'apps/crawler-lab/dylib',
                   'crates/parrot-abi', 'crates/parrot-wasm/wit'}
 RECIPES = ['Cargo.toml', 'Cargo.lock', 'Makefile', 'apps/crawler-lab/Cargo.toml',
            'apps/crawler-lab/crawler.app.toml',
-           'scripts/crawler_business_artifacts.py', 'scripts/build_crawler_wasm.sh']
+           'scripts/crawler_business_artifacts.py', 'scripts/build_crawler_wasm.sh',
+           'scripts/crawler_wasm_rustc.py']
 BUILD_ENV = ['RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTC', 'RUSTC_WRAPPER',
-             'RUSTC_WORKSPACE_WRAPPER', 'RUSTUP_TOOLCHAIN', 'CARGO_BUILD_TARGET']
+             'RUSTC_WORKSPACE_WRAPPER', 'RUSTUP_TOOLCHAIN', 'CARGO_BUILD_TARGET',
+             'CARGO_BUILD_RUSTC', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER',
+             'CARGO_BUILD_RUSTFLAGS']
 NATIVE_UNLOAD_RUST_FLAG = ('-C', 'prefer-dynamic')
 
 
@@ -173,6 +176,44 @@ def native_environment(environment):
     return result
 
 
+def wasm_environment(root, target, metadata, compiler, environment):
+    # Cargo still selects the flags, target linker and both compiler wrappers.
+    # Only the isolated guest uses this compiler driver.
+    packages = {}
+    for package in metadata['packages']:
+        directory = Path(package['manifest_path']).resolve().parent
+        origin = package['source'] or relative(root, directory)
+        packages[str(directory)] = [package['name'], package['version'], origin]
+    cargo_home = Path(environment.get('CARGO_HOME') or Path.home() / '.cargo').resolve()
+    paths = [(str(root), '/parrot'), (str(cargo_home), '/cargo'), (str(target), '/build')]
+    environment = dict(environment)
+    if sys.platform == 'darwin':
+        sysroot = run([compiler, '--print', 'sysroot'], root, environment, True).stdout.strip()
+        fallback = environment.get('DYLD_FALLBACK_LIBRARY_PATH',
+                                   os.pathsep.join([str(Path.home() / 'lib'), '/usr/local/lib', '/usr/lib']))
+        environment['PARROT_GUEST_DYLIB_PATH'] = os.pathsep.join([str(Path(sysroot) / 'lib'), fallback])
+    return dict(environment, RUSTC=str(root / 'scripts/crawler_wasm_rustc.py'),
+                RUSTC_WRAPPER='', RUSTC_WORKSPACE_WRAPPER='',
+                PARROT_GUEST_RUSTC=compiler, PARROT_GUEST_PACKAGES=json.dumps(packages),
+                PARROT_GUEST_PATHS=json.dumps(sorted(paths, key=lambda item: len(item[0]))),
+                PARROT_GUEST_LOCK=digest(root / 'apps/crawler-lab/wasm/Cargo.lock'))
+
+
+def wasm_metadata_and_compiler(cargo, root, environment):
+    # Ask Cargo which compiler it selected (including build.rustc in config).
+    # Filtering metadata queries the target cfg without building any package.
+    with tempfile.TemporaryDirectory(prefix='crawler-rustc-') as scratch:
+        output = Path(scratch) / 'compiler'
+        probe = dict(environment, RUSTC_WRAPPER=str(root / 'scripts/crawler_wasm_rustc.py'),
+                     RUSTC_WORKSPACE_WRAPPER='', CARGO_CACHE_RUSTC_INFO='0',
+                     PARROT_GUEST_PROBE=str(output))
+        command = [cargo, 'metadata', '--locked', '--format-version', '1',
+                   '--manifest-path', 'apps/crawler-lab/wasm/Cargo.toml',
+                   '--filter-platform', 'wasm32-unknown-unknown']
+        metadata = json.loads(run(command, root, probe, True).stdout)
+        return metadata, output.read_text()
+
+
 def run(command, root, environment, capture=False):
     return subprocess.run(command, cwd=root, env=environment, check=True, text=True,
                           stdout=subprocess.PIPE if capture else sys.stderr)
@@ -229,7 +270,7 @@ def build(root=ROOT, environment=None):
     with receipt_lock(root, True):
         (root / RECEIPT).unlink(missing_ok=True)
         native_metadata = json.loads(run([cargo, 'metadata', '--locked', '--format-version', '1'], root, environment, True).stdout)
-        wasm_metadata = json.loads(run([cargo, 'metadata', '--locked', '--format-version', '1', '--manifest-path', 'apps/crawler-lab/wasm/Cargo.toml'], root, environment, True).stdout)
+        wasm_metadata, wasm_compiler = wasm_metadata_and_compiler(cargo, root, environment)
         roots = sorted(REQUIRED_ROOTS | local_dependencies(root, native_metadata, 'crawler-lab-dylib')
                        | local_dependencies(root, wasm_metadata, 'crawler-lab-wasm')
                        | local_dependencies(root, native_metadata, 'crawler-lab'))
@@ -253,16 +294,23 @@ def build(root=ROOT, environment=None):
                 if selected.is_relative_to(directory) and 'target' not in selected.relative_to(directory).parts:
                     raise ArtifactError('explicit native output must not overwrite a source directory')
         versions = {name: run([tool, '--version'], root, environment, True).stdout.strip()
-                    for name, tool in [('cargo', cargo), ('rustc', environment.get('RUSTC', 'rustc')),
+                    for name, tool in [('cargo', cargo), ('rustc', wasm_compiler),
                                        ('wasm-tools', 'wasm-tools')]}
         application = cargo_artifact([cargo, 'build', '--locked', '-p', 'crawler-lab', '--bin', 'crawler-lab'], root, environment, 'crawler-lab', 'crawler-lab', application_identity, binary=True)
         application_output = target_directory / 'parrot-business' / digest(application) / application.name
         atomic_copy(application, application_output, executable=True)
         native_target = target_directory / 'parrot-business-build/native'
-        wasm_target = target_directory / 'parrot-business-build/wasm'
+        # Changing any of these changes flags after Cargo selected its units.
+        # Use a separate cache so an unchanged dependency cannot be reused with
+        # its previous crate identity while rebuilding only the guest.
+        recipe = [inputs[path] for path in ('scripts/crawler_wasm_rustc.py',
+                  'scripts/crawler_business_artifacts.py', 'apps/crawler-lab/wasm/Cargo.lock')]
+        cache_key = hashlib.sha256(''.join(recipe).encode()).hexdigest()
+        wasm_target = target_directory / 'parrot-business-build/wasm' / cache_key
         native_env = native_environment(environment)
         native = cargo_artifact([cargo, 'build', '--locked', '--target-dir', str(native_target), '-p', 'crawler-lab-dylib', '--lib'], root, native_env, 'crawler-lab-dylib', 'crawler_lab_dylib', native_identity)
-        raw_wasm = cargo_artifact([cargo, 'build', '--locked', '--manifest-path', 'apps/crawler-lab/wasm/Cargo.toml', '--target-dir', str(wasm_target), '--target', 'wasm32-unknown-unknown', '--release'], root, environment, 'crawler-lab-wasm', 'crawler_lab_wasm', wasm_identity)
+        wasm_env = wasm_environment(root, wasm_target, wasm_metadata, wasm_compiler, environment)
+        raw_wasm = cargo_artifact([cargo, 'build', '--locked', '--manifest-path', 'apps/crawler-lab/wasm/Cargo.toml', '--target-dir', str(wasm_target), '--target', 'wasm32-unknown-unknown', '--release'], root, wasm_env, 'crawler-lab-wasm', 'crawler_lab_wasm', wasm_identity)
         native_build_path = native
         layout = native.relative_to(native_target).parts
         if len(layout) < 2 or layout[-2] != 'debug':
@@ -284,7 +332,9 @@ def build(root=ROOT, environment=None):
         atomic_copy(native, destination)
         native = destination
         current_native = json.loads(run([cargo, 'metadata', '--locked', '--format-version', '1'], root, environment, True).stdout)
-        current_wasm = json.loads(run([cargo, 'metadata', '--locked', '--format-version', '1', '--manifest-path', 'apps/crawler-lab/wasm/Cargo.toml'], root, environment, True).stdout)
+        current_wasm, current_compiler = wasm_metadata_and_compiler(cargo, root, environment)
+        if current_compiler != wasm_compiler:
+            raise ArtifactError('Wasm compiler changed during the build')
         current_roots = sorted(REQUIRED_ROOTS | local_dependencies(root, current_native, 'crawler-lab-dylib')
                                | local_dependencies(root, current_wasm, 'crawler-lab-wasm')
                                | local_dependencies(root, current_native, 'crawler-lab'))

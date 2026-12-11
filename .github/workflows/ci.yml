@@ -4,10 +4,17 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
+
+# A superseded pull-request push should not keep an obsolete 50-job matrix in
+# the queue. Default-branch runs are never cancelled once started.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   project-input-contracts:
@@ -21,18 +28,23 @@ jobs:
         python: ['3.9', '3.11']
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Python SDK consumer type signatures
+        env:
+          PYTHONPATH: interop/python
+        run: python3 -B -m unittest discover -s interop/python/tests -p test_sdk_annotations.py -v
+      - uses: dtolnay/rust-toolchain@1.98.1
       - name: Actual Git, submodule, byte integrity and cross-directory compiler contracts
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_project_inputs.py -v
           python3 -B -O -m unittest discover -s scripts/tests -p test_project_inputs.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
           python3 -B -O -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_cross_host_results.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_list_compiled_tests.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_jvm_test_gate.py -v
       - name: DEV task namespaces, stale bindings and missing requirements
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_implementation_contracts.py -v
@@ -44,11 +56,37 @@ jobs:
           python3 scripts/project_inputs.py verify --root "$RUNNER_TEMP/project-inputs/source" --manifest "$RUNNER_TEMP/project-inputs/manifest.json" --exact
           python3 scripts/project_inputs.py verify --root . --manifest "$RUNNER_TEMP/project-inputs/manifest.json" --selection
           python3 scripts/project_inputs.py archive --bundle "$RUNNER_TEMP/project-inputs" --output "$RUNNER_TEMP/project-inputs.tar.gz"
-          mkdir "$RUNNER_TEMP/project-inputs-unpacked"
-          tar -xzf "$RUNNER_TEMP/project-inputs.tar.gz" -C "$RUNNER_TEMP/project-inputs-unpacked"
+          archive_sha=$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$RUNNER_TEMP/project-inputs.tar.gz")
+          python3 scripts/project_inputs.py unpack --archive "$RUNNER_TEMP/project-inputs.tar.gz" --output "$RUNNER_TEMP/project-inputs-unpacked" --sha256 "$archive_sha"
           python3 scripts/project_inputs.py verify --root "$RUNNER_TEMP/project-inputs-unpacked/source" --manifest "$RUNNER_TEMP/project-inputs-unpacked/manifest.json" --exact
           python3 scripts/project_inputs.py build-target --root "$RUNNER_TEMP/project-inputs-unpacked/source" --manifest "$RUNNER_TEMP/project-inputs-unpacked/manifest.json" --output "$RUNNER_TEMP/project-validation-targets"
           python3 -B "$RUNNER_TEMP/project-inputs/source/scripts/check_implementation_contracts.py" --root "$RUNNER_TEMP/project-inputs/source" --catalog "$RUNNER_TEMP/project-inputs/source/scripts/implementation_contracts.json"
+      - name: Own package licenses and retained third-party notices
+        if: matrix.python == '3.11'
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_licenses.py -v
+          python3 -B -O -m unittest discover -s scripts/tests -p test_licenses.py -v
+          python3 -B scripts/check_licenses.py
+          python3 -B "$RUNNER_TEMP/project-inputs/source/scripts/check_licenses.py" --root "$RUNNER_TEMP/project-inputs/source" --manifest "$RUNNER_TEMP/project-inputs/manifest.json"
+
+  python-sdk-minimum-ray:
+    name: Python SDK on Ray 2.9.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install the minimum supported Ray and SDK test dependencies
+        run: |
+          # Ray 2.9 imports pkg_resources at runtime.
+          python3 -m pip install 'setuptools<81' 'ray==2.9.0' './interop/python[ray,test]'
+          python3 -m pip check
+      - name: Run the full Python gateway suite
+        env:
+          RAY_USAGE_STATS_ENABLED: '0'
+        run: make check-py
 
   timeout-wrapper-contracts:
     name: Timeout status and process-group retirement (${{ matrix.os }})
@@ -60,8 +98,6 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -80,20 +116,18 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '27'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Fixed SDK, actual TCP, serial handlers and guest retirement
         env:
           PARROT_ERLANG_CAUSAL_OUTPUT: ${{ runner.temp }}/erlang-causal
-        run: make test-erl-causal-rust
+        run: make test-erl-causal-rust test-erl-mtls test-erl-delivery test-erl-durable test-erl-durable-sdk
       - name: Retain sources, SDK hashes, bytecode, commands and receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -112,9 +146,7 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -145,8 +177,6 @@ jobs:
         os: [ubuntu-24.04, macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -173,20 +203,20 @@ jobs:
           if-no-files-found: error
 
   mailbox-thread-exhaustion:
-    name: Actual mailbox close under OS thread exhaustion
+    name: Mailbox cleanup and native joins under OS thread exhaustion
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: Swatinem/rust-cache@v2
       - name: Build and execute all ten contracts in a bounded disposable container
         run: make check-mailbox-thread-exhaustion
+      - name: Recover the original native join after a kernel PID denial
+        run: make check-native-join-thread-exhaustion
 
   mailbox-notification-contracts:
     name: Vendored mailbox notification and cancellation contracts
@@ -194,9 +224,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Original Flume suite and Parrot notification regressions
         run: |
@@ -215,8 +243,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -236,12 +262,10 @@ jobs:
           - platform: Linux
             runner: [ubuntu-24.04]
           - platform: macOS
-            runner: [self-hosted, macOS]
+            runner: [macos-14]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -264,12 +288,10 @@ jobs:
   ray-benchmark-contracts:
     name: Ray benchmark correctness and owned cluster isolation
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -277,6 +299,8 @@ jobs:
         run: python3 -m pip install -r bench/ray-bench/requirements.txt
       - name: Failure, isolation and twenty small scenario contracts
         run: make check-ray-bench
+      - name: Check 1,000 protobuf replies and paired end-to-end overhead against direct Ray
+        run: make check-ray-protobuf
 
   akka-benchmark-contracts:
     name: Akka benchmark correctness and resource ownership
@@ -284,9 +308,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -303,9 +325,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -321,9 +341,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
       - uses: actions/setup-python@v5
@@ -344,14 +362,34 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Real engine measurement contracts in debug and release
         run: |
           cargo test --locked -p parrot --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
           cargo test --locked --release -p parrot --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
+
+  scheduler-ownership:
+    name: Thread mailbox scheduling ownership
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Explore mailbox handoffs with Loom
+        env:
+          LOOM_LOG: loom::model=info
+        run: |
+          set -o pipefail
+          cargo test --locked --release --manifest-path poc/scheduler-loom/Cargo.toml --test ownership -- --test-threads=1 --show-output |
+            python3 scripts/require_libtest_cases.py \
+              backlog_retains_exclusive_ownership_while_a_producer_wakes \
+              concurrent_producers_coalesce_without_duplicating_queue_entries \
+              release_or_producer_takes_exactly_one_turn \
+              retiring_owner_transfers_a_registration_wake_once \
+              retiring_worker_observes_every_coalesced_publication \
+              terminal_release_discards_only_the_old_turn \
+              two_publishers_and_worker_drain_both_messages
 
   core-poc-memory-safety:
     name: Production and POC allocation Miri
@@ -359,8 +397,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
@@ -369,8 +405,106 @@ jobs:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           rustc -Vv
-          cargo miri test --locked --manifest-path poc/Mx-poc/core-lab/Cargo.toml -p erased-alloc
+          cargo +nightly miri test --locked --manifest-path poc/Mx-poc/core-lab/Cargo.toml -p erased-alloc
           ./scripts/miri.sh
+      - name: Check engine context borrows and trace scope disposal
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          cargo +nightly miri test --locked -p parrot-api --lib actor::engine_context_handle_tests:: -- --show-output |
+            python3 scripts/require_libtest_cases.py actor::engine_context_handle_tests::raw_handle_preserves_an_owned_value_across_reborrow_and_unwind
+          cargo +nightly miri test --locked -p parrot-api --test trace_scope_contracts -- --show-output |
+            python3 scripts/require_libtest_cases.py pinned_future_migrates_without_leaking_context_into_either_poller nested_scopes_restore_some_and_none_after_unwind
+
+  native-service-miri:
+    name: Native host callbacks under Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Check native service event writeback and generation retirement
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          suite=host::dylib::services::tests
+          closed="$suite::scope_closing_during_dequeue_retires_the_handle_before_publishing"
+          retry="$suite::retry_writes_exact_path_bytes_once_after_capacity_or_budget_refusal"
+          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$closed" "$retry" --show-output |
+            python3 scripts/require_libtest_cases.py "$closed" "$retry"
+
+      - name: Check native message views and reply publication
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          suite=host::dylib::messaging::tests
+          views="$suite::invalid_ffi_views_count_attempts_and_clear_failed_output"
+          reply="$suite::borrowed_views_and_reply_publication_preserve_bounds_and_account_encoded_bytes"
+          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$views" "$reply" --show-output |
+            python3 scripts/require_libtest_cases.py "$views" "$reply"
+
+      - name: Check native instance ownership through unload
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          case_name=loader::inflight_tests::cleanup_owns_constructor_pointers_through_cached_and_implicit_drain
+          cargo +nightly miri test --locked -p parrot-abi --features loader --lib -- --exact "$case_name" --show-output |
+            python3 scripts/require_libtest_cases.py "$case_name"
+
+      - name: Check native recording handles and panic cleanup
+        env:
+          # The production recorder reads the wall clock when it is created.
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+        run: |
+          set -o pipefail
+          suite=host::dylib::recording::tests
+          handles="$suite::callback_handles_and_abandoned_children_follow_the_invocation_outcome"
+          cleanup="$suite::exhausted_handles_and_callback_panics_do_not_escape_or_leak_owners"
+          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$handles" "$cleanup" --show-output |
+            python3 scripts/require_libtest_cases.py "$handles" "$cleanup"
+
+  abi-view-miri:
+    name: Native ABI views under Miri (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Check borrowed views, repeated writes and C field offsets
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          cargo +nightly miri test --locked --target ${{ matrix.target }} -p parrot-abi --lib -- --skip loader::
+      - name: Check C inbox callback borrowing and state copies
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: cargo +nightly miri test --locked -p parrot-cpp-tls --lib
+
+  envelope-fuzz:
+    name: Single-allocation envelope ownership
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install --locked cargo-fuzz --version 0.13.1
+      - run: cargo fetch --locked --manifest-path poc/envelope-safety/Cargo.toml
+      - name: Exercise interleaved envelope operations under AddressSanitizer
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo +nightly fuzz run --dev --fuzz-dir poc/envelope-safety --features fuzzing envelope_operations -- -max_len=65 -runs=15000
 
   rust-dependency-security:
     name: Locked Rust dependency security
@@ -380,9 +514,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Source workspace lockfile discovery and clean-checkout contracts
@@ -398,9 +530,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -438,8 +568,6 @@ jobs:
         working-directory: interop/typescript-lite
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -448,6 +576,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run test:package
+      - name: TypeScript SQLite transactions
+        if: matrix.node == '22'
+        run: npm run test:inbox
       - run: npm audit --audit-level=moderate
 
   typed-lifecycle-legacy:
@@ -465,16 +596,14 @@ jobs:
           - platform: Linux
             runner: [ubuntu-24.04]
           - platform: macOS
-            runner: [self-hosted, macOS]
+            runner: [macos-14]
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -502,6 +631,9 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests -p test_runtime_gate.py -v
       - name: Complete runtime package tests and strict lint
         run: sh scripts/check_typed_lifecycle.sh '${{ matrix.profile }}' '${{ matrix.envelope }}'
+      - name: Rust outbox to TypeScript SQLite crash recovery
+        if: matrix.profile == 'debug' && matrix.envelope == 'default'
+        run: make check-ts-inbox
 
   mqtt-bridge:
     name: MQTT bridge mTLS, ACL and durable recovery
@@ -511,9 +643,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Install owned broker for the explicit integration gate
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mosquitto
@@ -532,9 +662,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Native fixtures, scanner and ABI contracts
         run: cargo test --locked -p parrot-abi --no-fail-fast
@@ -550,9 +678,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -567,6 +693,78 @@ jobs:
           path: ${{ runner.temp }}/native-consumer-contracts
           if-no-files-found: error
 
+  inbox-rollback-compatibility:
+    name: Durable inbox rollback with the previous application
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify PostgreSQL inbox commit and replay across a crash
+        run: |
+          docker pull postgres:17
+          python3 -O scripts/tests/postgres_inbox.py > "$RUNNER_TEMP/postgres-inbox.json"
+          jq -e 'select(.pre_restart == [22,2,3] and .post_restart == [22,2,3] and .max_sequence == ["t","f"] and .replay_after_restart == "f")' "$RUNNER_TEMP/postgres-inbox.json"
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@v4
+        with:
+          ref: 13b9bb9840dad523b03fa8a8636a2fc9734b1ae6
+          path: .compat/inbox-v1
+          persist-credentials: false
+      - name: Build both applications and run rollback against the old executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path .compat/inbox-v1/Cargo.toml --target-dir "$RUNNER_TEMP/inbox-v1-build" -p parrot-app --features host --bin parrot-app
+          cargo build --locked -p parrot-app --features host --example versioned_inbox
+          target_dir=$(cargo metadata --locked --no-deps --format-version=1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          export VERSIONED_INBOX_EXAMPLE="$target_dir/debug/examples/versioned_inbox"
+          export PARROT_TEST_LEGACY_COUNTER_RUNNER="$RUNNER_TEMP/inbox-v1-build/debug/parrot-app"
+          export PARROT_TEST_INBOX_SECOND_VOLUME=/dev/shm
+          cases=(
+            application_inbox::rollback::previous_executable_recovers_latest_state_after_manifest_rollback
+            application_inbox::rollback::sealed_state_moves_to_new_storage_and_back_to_the_previous_binary
+            application_inbox::inbox_set::two_inboxes_publish_and_roll_back_together_after_a_partial_transfer
+          )
+          cargo test --locked -p parrot-app --features host --test cloud_proxy -- \
+            --exact --include-ignored --test-threads=2 --show-output --format=pretty --color=never "${cases[@]}" |
+            python3 scripts/require_libtest_cases.py --exact "${cases[@]}"
+
+  mirror-playback-compatibility:
+    name: Mirror playback retry and previous source (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@v4
+        with:
+          ref: 80fc9de179ed53f84b592b9dd70a8b054e0ed384
+          path: .compat/pre-playback
+          persist-credentials: false
+      - name: Build the pre-playback source and current operator
+        run: |
+          cargo build --locked --manifest-path .compat/pre-playback/Cargo.toml --target-dir "$RUNNER_TEMP/old-build" -p parrot-node --features wasm --bin parrot-node
+          cargo build --locked -p parrot-app --features host --bin parrot-app
+      - name: Verify response loss and mixed-version operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PARROT_TEST_PRE_PLAYBACK_NODE="$RUNNER_TEMP/old-build/debug/parrot-node"
+          export PARROT_TEST_APP_BINARY="$PWD/target/debug/parrot-app"
+          cases=(mirror_ledger::playback::controls_only_the_selected_source_revision
+                 mirror_ledger::playback::pre_playback_source_keeps_serving_primary_and_shadow)
+          cargo test --locked -p parrot-node --features wasm --test wasm_admin -- \
+            --exact --include-ignored --test-threads=1 --show-output --format=pretty --color=never "${cases[@]}" |
+            python3 scripts/require_libtest_cases.py --exact "${cases[@]}"
+
   wasm-linux:
     name: Wasm sandbox and actor contracts (Linux)
     runs-on: ubuntu-24.04
@@ -577,9 +775,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Make recipe failure propagation
         run: make check-make check-business-artifacts
@@ -600,6 +796,44 @@ jobs:
         run: cargo test --locked -p parrot-app --features host --test wasm_assembly --test wasm_policy --test dylib_assembly
       - name: Node ownership, artifact limits, and real mTLS TCP/QUIC Wasm/native Admin
         run: cargo test --locked -p parrot-node --features wasm,dylib --test wasm_actor_tests --test admin_v2_executor --test admin_ownership --test artifact_channel --test wasm_admin --test wasm_policy --test native_admin --test native_ownership --test native_runtime --test native_configuration
+      - name: Application capture, cross-node replay and OTLP export
+        run: cargo test --locked -p parrot-app --features host --test app_trace_cli --test remote_trace_export --test replay_cli --test replay_contracts --test replay_runtime --test replay_unwind_contracts
+      - name: Authenticated replay of a Python TCP capture
+        run: |
+          python3 -m venv "$RUNNER_TEMP/replay-python"
+          "$RUNNER_TEMP/replay-python/bin/pip" install './interop/python[tls]'
+          cargo build --locked -p parrot-app --features host --example replay_cli --bin parrot-app
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/protected_replay.py target/debug/examples/replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/live_wire_protection.py target/debug/examples/replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/wire_key_rotation.py target/debug/examples/replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_replay_cli.py target/debug/examples/replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_selection.py target/debug/parrot-app target/debug/examples/replay_cli
+          "$RUNNER_TEMP/replay-python/bin/python" crates/parrot-app/tests/routed_host_cli.py target/debug/parrot-app target/debug/examples/replay_cli
+      - name: Directory release and inbox takeover after controller failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p parrot-app --features host --bin parrot-app
+          target_dir=$(cargo metadata --locked --no-deps --format-version=1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          export PARROT_TEST_APP_BINARY="$target_dir/debug/parrot-app"
+          export PARROT_COHORT_RUNNER="$PARROT_TEST_APP_BINARY"
+          run_cases() {
+            local target=$1
+            shift
+            cargo test --locked -p parrot-node --features wasm --test "$target" -- \
+              --ignored --exact --test-threads=2 --show-output --format=pretty --color=never "$@" |
+              python3 scripts/require_libtest_cases.py --exact "$@"
+          }
+          run_cases wasm_admin cli_recovery::entry_crash_after_business_commit
+          run_cases directory_cluster_process \
+            release_controller::delayed_publish_expires_before_host_observes_successor \
+            release_controller::live_minority_controller_cannot_replay_after_takeover \
+            release_controller::resume_recovers_native_route_without_original_target_files \
+            release_controller::retirement_preserves_forwarded_call_and_resumes_after_controller_exit \
+            release_controller::second_controller_finishes_partially_published_release_from_quorum
+          PYTHONOPTIMIZE=1 run_cases directory_cluster_process \
+            inbox_controller::elected_publish_survives_lost_authority_and_fences_late_delivery \
+            inbox_controller::large_managed_cohort_recovers_from_committed_receipt_digests
       - name: Node default feature rejection and ownership
         run: cargo test --locked -p parrot-node --no-default-features --test admin_ownership --test artifact_channel --test native_configuration --test wasm_policy
       - name: Wasm-only host feature quality
@@ -618,8 +852,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -653,14 +885,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
@@ -694,14 +924,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
@@ -709,11 +937,15 @@ jobs:
       - name: Install TypeScript compiler for gateway and application interop
         run: cd interop/typescript-lite && npm ci
       - name: Mesh deployment generator contracts
-        run: python3 scripts/tests/test_mesh_generator.py
+        run: |
+          python3 scripts/tests/test_mesh_generator.py
+          PYTHONPATH=interop/python python3 tools/federation-lab/tests/folded/test_compose_mesh.py
       - name: Node process, runtime and JVM startup contracts
         run: cargo test --locked -p parrot-node --tests
       - name: Build and test real JVM gateway
-        run: make check-jvm test-jvm-gateway test-jvm-causal test-ts-jvm
+        run: make check-jvm test-jvm-gateway test-jvm-causal test-jvm-durable test-ts-jvm
+      - name: Rebuild the distributed JVM gateway from its embedded source
+        run: python3 scripts/verify_jvm_source.py interop/jvm/target/parrot-protocol-jvm-0.1.0.jar
       - name: Application host and CLI business contracts
         run: make test-app-host
       - uses: actions/setup-python@v5
@@ -731,9 +963,13 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo install wasm-tools --version 1.261.0 --locked
       - name: Python, Erlang and component business contracts
-        run: make check-py check-erl test-app-polyglot test-crawler-app test-crawler-business test-crawler-manifest
+        run: make check-py test-ray-mtls test-python-delivery check-erl test-app-polyglot test-crawler-app test-crawler-business test-crawler-manifest
+      - name: Crawler direct and registry launcher contracts
+        run: python3 apps/crawler-lab/tests/run_launcher_integration.py
       - name: Generic CLI startup signal and retirement contracts
-        run: CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py --output /tmp/parrot-cli-shutdown
+        run: |
+          python3 -BO crates/parrot-app/tests/test_cli_shutdown_observer.py
+          CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py --output /tmp/parrot-cli-shutdown
       - name: Retain generic CLI startup signal evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -752,6 +988,7 @@ jobs:
           python3 apps/test_support/run_ray_job_output.py
       - name: Websearch build, launcher ownership and harness failure contracts
         run: |
+          python3 apps/websearch/source_bundle.py --check
           python3 -m unittest discover -s apps/websearch/tests -p 'test_*.py' -v
           python3 -O -m unittest discover -s apps/websearch/tests -p test_launcher.py -v
           python3 -O apps/websearch/tests/test_runner.py -v
@@ -774,7 +1011,7 @@ jobs:
             /tmp/websearch-admission-result.json
       - name: Websearch real application, indexing and replay contracts
         run: |
-          python3 apps/websearch/tests/run_integration.py
+          python3 apps/websearch/tests/run_integration.py --rebuild-source
           python3 apps/websearch/tests/run_manifest_integration.py
           python3 apps/websearch/tests/run_launcher_integration.py
           python3 apps/websearch/tests/run_shutdown_integration.py
@@ -798,26 +1035,32 @@ jobs:
         run: |
           cargo build --locked -p parrot-obs
           python3 tools/parrot-obs/tests/run_gateways.py
-          python3 tools/parrot-obs/tests/run_owned_gateways.py
+          python3 -O tools/parrot-obs/tests/run_owned_gateways.py
           python3 tools/parrot-obs/tests/run_owner_retirement.py
       - name: Full workspace with real gateway artifacts and native/Wasm hosts
         run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
+      - name: Raft fork harness filter semantics
+        run: python3 -B scripts/check_raft_fork_filters.py
       - name: Rust/JVM scalar boundaries and release RTT gate
         run: make matrix
       - name: Measured metrics over a real owned transport
         run: cargo run --locked -p parrot-remote --example measured_metrics
       - name: Cloud proxy five-minute TCP outage and recovery
-        run: cargo test --locked -p parrot-app --features host --test cloud_proxy cloud_proxy_offline_five_minutes -- --ignored --nocapture
+        shell: bash
+        run: |
+          set -eo pipefail
+          case_name=cloud_proxy_offline_five_minutes_reconnects_without_loss_or_duplicate_state
+          cargo test --locked -p parrot-app --features host --test cloud_proxy -- \
+            --ignored --exact --show-output --format=pretty --color=never "$case_name" |
+            python3 scripts/require_libtest_cases.py --exact "$case_name"
 
   test:
     name: Test (debug)
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-14
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -861,8 +1104,27 @@ jobs:
           bash scripts/build_wasm_messaging_fixture.sh
           bash scripts/build_wasm_services_fixture.sh
           make build-crawler-components build-ts build-crawler-business
+          git diff --exit-code HEAD -- apps/crawler-lab/wasm/crawler-hub.wasm
       - name: Tests (debug)
         run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
+      - name: C++ mutual TLS and actor authorization
+        run: make test-cpp-mtls
+
+  reference-performance:
+    name: Reference-host performance gates (manual)
+    # Hardware thresholds are only meaningful on the named reference host.
+    # Set the repository variable PARROT_REFERENCE_RUNNER=true to enrol it.
+    if: github.event_name == 'workflow_dispatch' && vars.PARROT_REFERENCE_RUNNER == 'true'
+    runs-on: [self-hosted, macOS, parrot-reference]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native toolchain
+        run: |
+          npm ci --prefix interop/typescript-lite
+          python3 -m pip install --no-deps -e './interop/python'
       - name: Isolated C++ release throughput gate
         run: make check-cpp-perf
       - name: Release-only threshold tests
@@ -872,21 +1134,17 @@ jobs:
 
   macro-hygiene:
     name: Derive source checks and executable quickstart
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-14
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: API codec feature boundaries
         run: |
-          cargo check --locked -p parrot-api --no-default-features
-          cargo check --locked -p parrot-api --no-default-features --features remote
-          cargo check --locked -p parrot-api --no-default-features --features remote-protobuf
+          python3 scripts/check_api_consumer_features.py
           cargo check --locked -p parrot-wasm --lib --no-default-features
       - name: Check derive source for literal engine paths
         run: bash scripts/macro_lint.sh
@@ -894,16 +1152,7 @@ jobs:
         run: cargo test --locked -p parrot-api-derive-tests
       - name: Derive dispatch contracts
         run: cargo test --locked -p parrot --test test_actor_macro --test test_derive_dispatch_paths
-      - name: Run README quickstart on both engines
-        run: cargo run --locked -p parrot --example quickstart
-      - name: Observe example business results and confirmed retirement
-        run: |
-          cargo build --locked -p parrot --example simple --example actor_ring --example async_message_handling --example ping_pong \
-            --example actix_basic --example actix_basic_no_tokio --example actor_system_usage --example dedicated_thread_example
-          for example in simple actor_ring async_message_handling ping_pong actix_basic actix_basic_no_tokio actor_system_usage dedicated_thread_example; do
-            python3 scripts/with_timeout.py 15 "target/debug/examples/$example"
-          done
-      - name: Run bounded mirror example
-        run: cargo run --locked -p parrot --example mirror
+      - name: Run every core actor example from Cargo's executable inventory
+        run: python3 scripts/check_core_examples.py
       - name: Actual Wire recording and fresh actor replay example
         run: cargo run --locked -p parrot-app --example record_replay -- "$RUNNER_TEMP/parrot-example-capture.jsonl"

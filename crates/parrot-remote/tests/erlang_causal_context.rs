@@ -12,6 +12,9 @@ use parrot_remote::{
 };
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
+#[path = "erlang_causal_context/in_flight.rs"]
+mod in_flight;
+
 struct Payload(Vec<u8>);
 parrot_api::message::inventory::submit! {
     parrot_api::message::CodecRegistration {

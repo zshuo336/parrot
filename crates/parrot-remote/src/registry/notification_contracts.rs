@@ -391,7 +391,7 @@ fn guard_created_after_retirement_keeps_the_insertion_identity() {
     let (source, _writer) = connection();
     let (tx, mut rx) = oneshot::channel();
     let identity = registry
-        .insert_slot(1, "peer", tx, Some(source.clone()))
+        .insert_slot(1, "peer", tx, Some(source.clone()), None)
         .unwrap();
     assert!(registry.complete_from(1, reply(), &source));
     check_reply(rx.try_recv());
@@ -402,6 +402,7 @@ fn guard_created_after_retirement_keeps_the_insertion_identity() {
     // Model the registering thread resuming after another thread completed and
     // replaced its slot, before it could construct the caller's guard.
     drop(PendingCallback {
+        wire: None,
         registry: &registry,
         cid: 1,
         identity,

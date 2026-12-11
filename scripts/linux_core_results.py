@@ -61,12 +61,13 @@ BINARIES = {
     'test_local_stream_retirement': 4,
 }
 RUNNING = re.compile(r'^\s+Running (unittests src/lib\.rs|tests/([^ ]+)\.rs) \(([^)]+)\)$')
+# Archived validation drivers import this three-count prefix to summarize their logs.
 RESULT = re.compile(r'^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;')
 FULL_RESULT = re.compile(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;')
 ANNOUNCED = re.compile(r'^running (\d+) tests?$')
 
 
-def binary_results(path, target, profile):
+def binary_results(path, target, profile, *, library_crate=None):
     results = {}
     current = None
     announced = None
@@ -81,6 +82,12 @@ def binary_results(path, target, profile):
             executable = PurePosixPath(running[3])
             if executable.parent != PurePosixPath(target) / profile / 'deps':
                 raise ValueError('test binary is outside the fresh build target: ' + str(executable))
+            # The fixed ledger uses Cargo's default integration-test target names.
+            # Other consumers can parse logs with explicitly renamed Cargo targets.
+            if library_crate is not None:
+                artifact = running[2] or library_crate
+                if not re.fullmatch(re.escape(artifact) + r'-[0-9a-f]{16}', executable.name):
+                    raise ValueError(f'test executable does not match {artifact}: {executable.name}')
             if current in results:
                 raise ValueError('duplicate test binary: ' + current)
             announced = None
@@ -153,7 +160,8 @@ def summarize(root, manifest_path):
     configurations = {}
     for label in CONFIGURATIONS:
         try:
-            results = binary_results(root / (label + '.log'), target, label.split('-')[0])
+            results = binary_results(root / (label + '.log'), target, label.split('-')[0],
+                                     library_crate='parrot')
         except (OSError, ValueError) as error:
             errors.append(label + ': ' + str(error))
             results = {}
@@ -174,17 +182,17 @@ def summarize(root, manifest_path):
         except (OSError, ValueError):
             errors.append(name + ': missing or invalid verification result')
     try:
-        api = binary_results(root / 'api-library.log', target, 'debug')
+        api = binary_results(root / 'api-library.log', target, 'debug', library_crate='parrot_api')
     except (OSError, ValueError) as error:
         errors.append('api-library: ' + str(error))
         api = {}
     if api != {'library': {'passed': 178, 'failed': 0, 'ignored': 0}}:
         errors.append('missing or unexpected API library result')
     doctest_path = root / 'doctest.log'
-    doctests = [tuple(map(int, match.groups())) if (match := RESULT.match(line)) else None
+    doctests = [match.groups() if (match := FULL_RESULT.match(line)) else None
                 for line in doctest_path.read_text().splitlines()
                 if line.startswith('test result: ')] if doctest_path.exists() else []
-    if doctests != [(24, 0, 0)]:
+    if doctests != [('ok', '24', '0', '0', '0', '0')]:
         errors.append('missing or unexpected doctest result')
     return {
         'passed': not errors, 'input_count': input_count, 'manifest_sha256': digest,

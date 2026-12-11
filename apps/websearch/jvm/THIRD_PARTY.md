@@ -1,14 +1,17 @@
-# Search configuration parser dependencies
+# Third-party code and resources in Websearch JVM
 
-The search component jar includes these pinned Maven Central artifacts. Their
-SHA-256 digests are recorded in `config-dependencies.sha256` and checked before
-compilation and packaging. `config-dependencies.pom.xml` records the dependency
-closure; the build uses Maven Dependency Plugin 3.8.1.
+`META-INF/bundled.cdx.json` lists the four upstream JARs embedded in
+`websearch-jvm-1.0.0.jar` by Maven coordinate, version, SPDX license and SHA-256.
+The build checks the inventory and digests before compiling. Scala, Akka and
+the Parrot JVM gateway come from the host classpath.
 
-- `org.tomlj:tomlj:1.1.1`: Apache License 2.0; https://github.com/tomlj/tomlj
-- `org.antlr:antlr4-runtime:4.11.1`: BSD 3-Clause; https://github.com/antlr/antlr4/tree/4.11.1
-- `org.checkerframework:checker-qual:3.21.2`: MIT License; https://checkerframework.org/
+- `com.huaban:jieba-analysis:1.0.2` supplies the tokenizer, its dictionary
+  (`dict.txt`) and its emission probabilities (`prob_emit.txt`). The vendored
+  Maven Central JAR declares Apache-2.0 in its embedded POM. [Jieba Analysis](https://github.com/huaban/jieba-analysis)
+- `org.tomlj:tomlj:1.1.1` supplies the TOML parser under Apache-2.0. [TOMLJ](https://github.com/tomlj/tomlj)
+- `org.antlr:antlr4-runtime:4.11.1` supplies the parser runtime under BSD-3-Clause. [ANTLR](https://github.com/antlr/antlr4/tree/4.11.1)
+- `org.checkerframework:checker-qual:3.21.2` supplies the qualifier annotations under MIT. [Checker Framework](https://checkerframework.org/)
 
-License texts are in `licenses/` and shipped in `META-INF/licenses/` of the
-component jar. This supplements the existing bundled jieba-analysis 1.0.2
-dependency; it does not require additional jars on deployed gateways.
+The component carries the Apache and ANTLR license texts and Checker Framework's
+original copyright and MIT license under `META-INF/licenses/`. The Parrot code
+is licensed under AGPL-3.0-only, with its license text in `META-INF/LICENSE`.

@@ -10,8 +10,9 @@ import time
 import pytest
 import ray
 
-from parrot_protocol.ray_gw import ParrotDispatcher, _kill_and_confirm
+from parrot_protocol.ray_gw import ParrotDispatcher, _actor_death_type, _kill_and_confirm
 from parrot_protocol.ray_hosts import IsolatedRuntime
+from parrot_protocol.trace import TraceParent
 from parrot_protocol.trace_recording import TraceConfig, TraceExportConfig
 from ray_test_cluster import owned_ray_cluster
 from test_trace_export import collector, wait_for
@@ -88,13 +89,15 @@ def test_real_native_retirement_retains_unrecorded_business_until_scope_exit(tmp
                 assert ray.get(actor.release.remote(),timeout=5) is True
                 key,body=ray.get(held,timeout=10)
                 value=json.loads(body)
-                assert key=='hold' and value['completed'] and value['parent'] is None
+                assert key=='hold' and value['completed']
+                held_identity = TraceParent.decode(bytes.fromhex(value['parent']))
                 assert value['pid']==info['pid']
                 second=ray.get(worker.retire_paths.remote('overflow',['/user/overflow'],5000),timeout=15)
                 assert second=={'/user/overflow':None}
-                with pytest.raises(ray.exceptions.ActorDiedError):
+                with pytest.raises(_actor_death_type(ray)):
                     ray.get(actor.__ray_ready__.remote(),timeout=5)
                 assert len(sink.spans())==1
+                assert sink.spans()[0]['traceId'] != held_identity.trace_id.hex()
                 (root/'documents.json').write_text(json.dumps(sink.documents(),indent=2))
                 (root/'receipt.json').write_text(json.dumps(dict(first=first,retained=status,
                     business=value,second=second,actor_dead=True),indent=2))
@@ -104,7 +107,7 @@ def test_real_native_retirement_retains_unrecorded_business_until_scope_exit(tmp
                     try:
                         ray.get(actor.release.remote(),timeout=5)
                         if held is not None:ray.get(held,timeout=10)
-                    except ray.exceptions.ActorDiedError:
+                    except _actor_death_type(ray):
                         pass
                 if worker is not None:
                     receipt=ray.get(worker.close.remote(),timeout=30)

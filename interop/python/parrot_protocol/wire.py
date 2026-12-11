@@ -37,8 +37,13 @@ FT_ROUTE_HINT = 0x24  # 方案 A：hub 注入目标直连地址（学习后直�
 FT_ERROR = 0x7F  # Connection-terminal protocol error, distinct from REPLY_ERR.
 
 # flags 位
+FLAG_COMPRESSED_ZSTD = 1 << 0
+FLAG_TRACING = 1 << 1
+FLAG_URGENT = 1 << 3
 FLAG_TELL_ACK = 0x0010  # Rust frame::flags::TELL_ACK; bit 0 is compression.
+FLAG_APP_ENCRYPTED = 1 << 5
 FLAG_TRACE_CONTEXT = 1 << 6
+FLAG_BATCH = 1 << 2
 TRACE_CONTEXT_BYTES = 25
 
 # 错误码（与 error.rs ErrCode 一致）
@@ -77,7 +82,7 @@ class Frame:
     def with_trace_parent(self, parent: TraceParent):
         if not isinstance(parent, TraceParent):
             raise TypeError("expected TraceParent")
-        if self.ft not in (FT_ASK, FT_TELL) or self.flags & (4 | FLAG_TRACE_CONTEXT):
+        if self.ft not in (FT_ASK, FT_TELL) or self.flags & (FLAG_BATCH | FLAG_TRACE_CONTEXT):
             raise ValueError("causal context requires an unmarked single request")
         if (BODY_FIXED_OVERHEAD + len(self.path.encode()) + len(self.type_key.encode()) +
                 len(self.payload) + TRACE_CONTEXT_BYTES > MAX_FRAME_LEN):
@@ -88,7 +93,7 @@ class Frame:
     def take_trace_parent(self):
         if not self.flags & FLAG_TRACE_CONTEXT:
             return None
-        if self.ft not in (FT_ASK, FT_TELL) or self.flags & 4:
+        if self.ft not in (FT_ASK, FT_TELL) or self.flags & FLAG_BATCH:
             raise ValueError("invalid causal context frame")
         parent = TraceParent.decode(self.payload[:TRACE_CONTEXT_BYTES])
         self.payload = self.payload[TRACE_CONTEXT_BYTES:]
@@ -248,6 +253,8 @@ TLV_HOP_LIMIT = 7
 TLV_DIRECT_ADDR = 8
 TLV_CHOSEN_CODEC = 9
 
+CAPS_TELL_COMPLETION = 1 << 8
+TELL_COMPLETION_KEY = "parrot:completion#v1"
 CAPS_MEASURED_METRICS = 1 << 10
 CAPS_TRACE_CONTEXT = 1 << 13
 CAPS_PB_ONLY = 0x02  # 07 §8.1 接入矩阵原始值（历史——pb-only 时期）
@@ -262,6 +269,8 @@ def trace_request(frame: Frame, negotiated_capabilities: int) -> Frame:
             raise ValueError("unnegotiated causal context")
         # Validate without removing or adding another prefix.
         replace(frame).take_trace_parent()
+        return frame
+    if frame.ft not in (FT_ASK, FT_TELL) or frame.flags & FLAG_BATCH:
         return frame
     parent = current_parent()
     if parent is None or not negotiated_capabilities & CAPS_TRACE_CONTEXT:
@@ -364,5 +373,6 @@ def decode_handshake(body: bytes, *, acknowledgement: bool = False) -> dict:
         "bin" if common & 1 else "pb")
     if chosen not in ("bin", "pb") or not common & {"bin": 1, "pb": 2}[chosen]:
         raise ValueError("invalid chosen codec")
-    return {"node_id": node, "capabilities": capabilities, "chosen_codec": chosen,
+    return {"node_id": node, "role": fields[TLV_TOPOLOGY_ROLE][0],
+            "capabilities": capabilities, "chosen_codec": chosen,
             "max_frame_len": limit}

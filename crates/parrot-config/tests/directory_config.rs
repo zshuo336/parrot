@@ -26,6 +26,8 @@ fn directory_defaults_are_explicit_and_separate_from_discovery() {
         .unwrap();
     let d = c.remote.directory.unwrap();
     assert!(d.peers.is_empty());
+    assert!(d.automatic_snapshots);
+    assert!(!d.compressed_snapshots);
     assert_eq!(
         (d.election_ms, d.heartbeat_ms, d.rpc_timeout_ms),
         (2000, 150, 5000)
@@ -37,6 +39,13 @@ fn every_directory_field_merges_by_precedence_without_erasing_explicit_empty_pee
     let mut lower = config();
     lower.remote.directory.as_mut().unwrap().peers = Some(vec!["mem://b".into()]);
     lower.remote.directory.as_mut().unwrap().heartbeat_ms = Some(80);
+    lower
+        .remote
+        .directory
+        .as_mut()
+        .unwrap()
+        .compressed_snapshots = Some(true);
+    lower.remote.directory.as_mut().unwrap().automatic_snapshots = Some(false);
     let mut higher = ParrotConfig::builder();
     higher.remote.directory = Some(DirectorySection {
         peers: Some(vec![]),
@@ -55,6 +64,8 @@ fn every_directory_field_merges_by_precedence_without_erasing_explicit_empty_pee
     assert!(d.peers.is_empty());
     assert_eq!(d.election_ms, 1500);
     assert_eq!(d.heartbeat_ms, 80);
+    assert!(!d.automatic_snapshots);
+    assert!(d.compressed_snapshots);
 }
 #[test]
 fn membership_security_storage_and_timing_errors_are_not_defaulted_away() {
@@ -106,4 +117,20 @@ fn toml_schema_preserves_the_directory_and_rejects_unknown_keys() {
         ["mem://b"]
     );
     assert!(toml::from_str::<ParrotConfig>(&format!("{text}peerz=[]\n")).is_err());
+}
+
+#[test]
+fn bootstrap_voters_are_explicit_replica_identities() {
+    for voters in [vec![], vec!["a", "a"], vec!["unrouted"]] {
+        let mut c = config();
+        c.remote.directory.as_mut().unwrap().initial_voters =
+            Some(voters.into_iter().map(String::from).collect());
+        assert!(c.build().is_err());
+    }
+    let mut c = config();
+    let section = c.remote.directory.as_mut().unwrap();
+    section.peers = Some(vec!["mem://b".into()]);
+    section.initial_voters = Some(vec!["b".into()]);
+    let resolved = c.build().unwrap().remote.directory.unwrap();
+    assert_eq!(resolved.initial_voters.unwrap(), ["b"]);
 }

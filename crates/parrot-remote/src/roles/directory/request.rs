@@ -26,6 +26,8 @@ pub enum DirectoryRequestStatus {
     },
     /// The same authenticated client and ID already identify different content.
     Conflict,
+    /// This authenticated client retired this ID. Its original outcome is no longer available.
+    Retired,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,6 +37,7 @@ pub(super) struct RequestCommand {
     pub command: DirCmd,
 }
 pub(super) enum StoredCommand {
+    Retire(super::history::Retirement),
     ReadBarrier,
     Ownership(super::ownership::Request),
     Plain(DirCmd),
@@ -74,7 +77,14 @@ pub(super) fn encode_request(
     Ok(bytes)
 }
 pub(super) fn decode(bytes: &[u8]) -> Result<StoredCommand, DirectoryApplyError> {
-    if bytes.starts_with(super::ownership::MAGIC) {
+    if let Some(payload) = bytes.strip_prefix(super::history::MAGIC) {
+        return super::history::Retirement::decode(payload).map(StoredCommand::Retire);
+    }
+    if bytes.starts_with(super::ownership::MAGIC)
+        || bytes.starts_with(super::ownership::window::MAGIC)
+        || bytes.starts_with(super::ownership::control::MAGIC)
+        || bytes.starts_with(super::ownership::control::TAKEOVER_MAGIC)
+    {
         return super::ownership::decode(bytes).map(StoredCommand::Ownership);
     }
     if bytes == READ_BARRIER {

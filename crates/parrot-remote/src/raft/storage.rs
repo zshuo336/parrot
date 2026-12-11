@@ -5,7 +5,8 @@
 //! directory and lock inode must remain stable; hostile filesystem writers are
 //! outside this cooperative ownership contract.
 use super::{
-    Clock, LogEntry, LogIndex, NodeId, RaftNode, RaftRpc, RaftSnapshot, Role, SnapshotError, Term,
+    Clock, LogEntry, LogIndex, MembershipError, NodeId, RaftNode, RaftRpc, RaftSnapshot, Role,
+    SnapshotError, Term, VoterConfiguration,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -18,7 +19,26 @@ mod journal;
 use capacity::Capacity;
 
 const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
+const RECOVERY_BYTES: usize = 4096;
+#[derive(Clone, Copy)]
+pub(crate) struct Application {
+    pub validate_command: fn(&[u8]) -> Result<(), String>,
+    pub validate_replay: fn(Option<&RaftSnapshot>, &[LogEntry]) -> Result<(), String>,
+    pub recovery_control: Option<fn(&[u8]) -> bool>,
+}
+impl Application {
+    const OPAQUE: Self = Self {
+        validate_command: |_| Ok(()),
+        validate_replay: |_, _| Ok(()),
+        recovery_control: None,
+    };
+}
 const MAX_ENTRIES: usize = 65_536;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LogReserve {
+    pub bytes: usize,
+    pub entries: usize,
+}
 const MAX_COMMAND: usize = 1024 * 1024;
 const MAGIC: &[u8; 8] = b"PRAFT01\0";
 
@@ -36,6 +56,8 @@ pub enum RaftStorageError {
     NotLeader(Option<NodeId>),
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
+    #[error(transparent)]
+    Membership(#[from] MembershipError),
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -51,6 +73,8 @@ struct Saved {
     commit: LogIndex,
     #[serde(skip)]
     snapshot: Option<Arc<RaftSnapshot>>,
+    #[serde(skip)]
+    membership_header: Vec<u8>,
 }
 impl Saved {
     fn base(&self) -> LogIndex {
@@ -58,7 +82,7 @@ impl Saved {
     }
 }
 
-/// Opt-in disk-backed Raft owner with fixed membership and bounded retained state.
+/// Disk-backed Raft owner with bounded retained state.
 ///
 /// `open` requires an existing, private directory. The snapshot binds its cluster,
 /// node and canonical member set. Reconfiguration by editing these is rejected.
@@ -71,9 +95,10 @@ pub struct DurableRaft {
     node: RaftNode,
     saved: Saved,
     capacity: Capacity,
+    application: Application,
     journal: journal::Journal,
     directory: PathBuf,
-    failed: bool,
+    failure: Option<String>,
     pid: u32,
     _owner: OwnerLock,
 }
@@ -106,12 +131,32 @@ impl DurableRaft {
             cluster,
             id,
             peers,
+            None,
             clock,
-            |_| Ok(()),
-            |_, _| Ok(()),
+            Application::OPAQUE,
         )
     }
 
+    /// Start or recover a reconfigurable group. Supply the same bootstrap voters
+    /// and full replication roster on every open, including after a voter change.
+    pub fn open_reconfigurable(
+        directory: impl AsRef<Path>,
+        cluster: impl Into<String>,
+        id: impl Into<String>,
+        voters: Vec<NodeId>,
+        roster: Vec<NodeId>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, RaftStorageError> {
+        Self::open_validated(
+            directory,
+            cluster,
+            id,
+            roster,
+            Some(voters),
+            clock,
+            Application::OPAQUE,
+        )
+    }
     // Application replay validation must run before recovery removes temporary
     // files or rewrites anything. Validate the uncommitted suffix as well.
     pub(crate) fn open_validated(
@@ -119,21 +164,36 @@ impl DurableRaft {
         cluster: impl Into<String>,
         id: impl Into<String>,
         peers: Vec<NodeId>,
+        initial_voters: Option<Vec<NodeId>>,
         clock: Arc<dyn Clock>,
-        validate_command: impl Fn(&[u8]) -> Result<(), String>,
-        validate_replay: impl Fn(Option<&RaftSnapshot>, &[LogEntry]) -> Result<(), String>,
+        application: Application,
     ) -> Result<Self, RaftStorageError> {
-        let directory = directory.as_ref().to_path_buf();
-        let cluster = cluster.into();
         let id = id.into();
-        if !valid_id(&cluster)
-            || !valid_id(&id)
-            || peers.len() > 255
-            || peers.iter().any(|p| !valid_id(p))
-        {
+        if let Some(voters) = initial_voters {
+            return Self::open_bound(directory, cluster, application, move |_| {
+                Ok(RaftNode::new_reconfigurable(id, voters, peers, clock)?)
+            });
+        }
+        if !valid_id(&id) || peers.len() > 255 || peers.iter().any(|p| !valid_id(p)) {
             return Err(invalid(
                 "invalid cluster/member identifiers or too many peers",
             ));
+        }
+        Self::open_bound(directory, cluster, application, move |_| {
+            Ok(RaftNode::new(id, peers, clock))
+        })
+    }
+
+    fn open_bound(
+        directory: impl AsRef<Path>,
+        cluster: impl Into<String>,
+        application: Application,
+        build: impl FnOnce(&Path) -> Result<RaftNode, RaftStorageError>,
+    ) -> Result<Self, RaftStorageError> {
+        let directory = directory.as_ref().to_path_buf();
+        let cluster = cluster.into();
+        if !valid_id(&cluster) {
+            return Err(invalid("invalid cluster identifier"));
         }
         if !std::fs::symlink_metadata(&directory)
             .map_err(storage)?
@@ -149,8 +209,8 @@ impl DurableRaft {
             file: owner,
             pid: std::process::id(),
         };
-        let mut node = RaftNode::new(id, peers, clock);
         let main = directory.join("raft.state");
+        let mut node = build(&main)?;
         let next = directory.join("raft.next");
         let exists = match std::fs::symlink_metadata(&main) {
             Ok(_) => true,
@@ -158,22 +218,19 @@ impl DurableRaft {
             Err(e) => return Err(storage(e)),
         };
         let (saved, journal) = if exists {
-            let (saved, journal) =
-                journal::read(&main, &cluster, &node.id, &node.peers, &validate_command)?;
-            validate_replay(
-                saved.snapshot.as_deref(),
-                &saved.log[..(saved.commit - saved.base()) as usize],
-            )
-            .map_err(RaftStorageError::Invalid)?;
+            let (saved, journal) = journal::read(&main, &cluster, &mut node, application)?;
             if let Some(snapshot) = &saved.snapshot {
+                node.snapshots.header = saved.membership_header.clone();
                 node.restore_snapshot(snapshot.clone());
             }
             node.current_term = saved.term;
             node.voted_for = saved.vote.clone();
             node.log = saved.log.clone();
             node.commit_index = saved.commit;
-            node.last_applied = saved.commit;
-            node.pending_apply = saved.log[..(saved.commit - saved.base()) as usize].to_vec();
+            node.last_applied = saved.base();
+            node.record_applied_prefix();
+            (application.validate_replay)(saved.snapshot.as_deref(), &node.pending_apply)
+                .map_err(RaftStorageError::Invalid)?;
             (saved, journal)
         } else {
             // Never initialize over an interrupted first publication.
@@ -184,14 +241,15 @@ impl DurableRaft {
             }
             (snapshot(&node, cluster), journal::Journal::initial())
         };
-        let capacity = Capacity::new(&saved)?;
+        let capacity = Capacity::new(&saved, application)?;
         let mut this = Self {
             node,
             saved,
             capacity,
+            application,
             journal,
             directory,
-            failed: false,
+            failure: None,
             pid: owner.pid,
             _owner: owner,
         };
@@ -230,6 +288,53 @@ impl DurableRaft {
         Ok(this)
     }
 
+    pub(crate) fn migrate_fixed(
+        directory: &Path,
+        cluster: String,
+        id: String,
+        voters: Vec<NodeId>,
+        roster: Vec<NodeId>,
+        application: Application,
+    ) -> Result<bool, RaftStorageError> {
+        if !voters.contains(&id) {
+            return Err(invalid("existing fixed replica must be an initial voter"));
+        }
+        let clock = Arc::new(super::RealClock::default());
+        let target = RaftNode::new_reconfigurable(
+            id.clone(),
+            voters.clone(),
+            roster.clone(),
+            clock.clone(),
+        )?;
+        // Decide the source format under the owner lock. Reading its magic
+        // also requires an existing state file on the very first conversion.
+        let mut owner = Self::open_bound(directory, cluster, application, |main| {
+            if journal::is_reconfigurable(main)? {
+                Ok(RaftNode::new_reconfigurable(id, voters, roster, clock)?)
+            } else {
+                Ok(RaftNode::new(id, voters, clock))
+            }
+        })?;
+        if owner.saved.version == 4 {
+            return Ok(false);
+        }
+        let saved = &mut owner.saved;
+        saved.version = 4;
+        saved.membership_header = target
+            .membership
+            .as_ref()
+            .expect("validated voters")
+            .snapshot_header(saved.base());
+        saved.peers.clone_from(&target.peers);
+        for entry in &mut saved.log {
+            entry.cmd = target.encode_data(std::mem::take(&mut entry.cmd));
+        }
+        preflight(saved, application, LogReserve::default(), true)?;
+        owner.check()?;
+        owner.journal.checkpoint(directory, &owner.saved)?;
+        Ok(true)
+    }
+
     pub fn tick(&mut self) -> Result<(), RaftStorageError> {
         self.check()?;
         self.node.tick();
@@ -252,11 +357,13 @@ impl DurableRaft {
             let term = *term;
             let mut rejected = None;
             let saved = &self.saved;
-            let result = self.node.step_snapshot(from, rpc, |snapshot| {
-                let candidate = installed(saved, snapshot, term);
+            let result = self.node.step_snapshot(from, rpc, |snapshot, header| {
+                let candidate = installed(saved, snapshot, term, header);
                 let checked = validate_snapshot(snapshot)
                     .map_err(|error| invalid(&error))
-                    .and_then(|()| preflight(&candidate));
+                    .and_then(|()| {
+                        preflight(&candidate, self.application, LogReserve::default(), true)
+                    });
                 if let Err(error) = checked {
                     rejected = Some(error);
                     return Err(SnapshotError::Invalid);
@@ -297,16 +404,38 @@ impl DurableRaft {
                         .append_plan(*prev_log_index, *prev_log_term, entries)
                 {
                     if skip < entries.len() {
-                        self.capacity.check(keep, &entries[skip..])?;
-                        log_change = Some(keep);
+                        self.capacity
+                            .check(keep, &entries[skip..], LogReserve::default(), true)?;
+                        log_change = Some((keep, entries[skip].term));
                     }
                 }
             }
         }
         self.node.step(from, rpc);
-        self.finish(log_change)
+        // A structurally matching append can still be rejected by the voter
+        // configuration parser. Persist a suffix only if the core adopted it.
+        let keep = log_change.and_then(|(keep, term)| {
+            self.node
+                .log
+                .get(keep)
+                .is_some_and(|entry| entry.term == term)
+                .then_some(keep)
+        });
+        self.finish(keep)
     }
     pub fn propose(&mut self, cmd: Vec<u8>) -> Result<LogIndex, RaftStorageError> {
+        self.propose_with_reserve(cmd, LogReserve::default())
+    }
+    pub(crate) fn has_room(&self, reserve: LogReserve) -> bool {
+        self.capacity
+            .check(self.node.log.len(), &[], reserve, false)
+            .is_ok()
+    }
+    pub(crate) fn propose_with_reserve(
+        &mut self,
+        cmd: Vec<u8>,
+        reserve: LogReserve,
+    ) -> Result<LogIndex, RaftStorageError> {
         self.check()?;
         if cmd.len() > MAX_COMMAND || self.node.log.len() >= MAX_ENTRIES {
             return Err(RaftStorageError::Capacity);
@@ -314,22 +443,60 @@ impl DurableRaft {
         if self.node.role != Role::Leader {
             return Err(RaftStorageError::NotLeader(self.node.leader_hint.clone()));
         }
-        let entry = LogEntry {
-            index: self
-                .node
-                .last_log_index()
-                .checked_add(1)
-                .ok_or_else(|| invalid("log index exhausted"))?,
-            term: self.node.current_term,
-            cmd,
-        };
-        self.capacity
-            .check(self.node.log.len(), std::slice::from_ref(&entry))?;
-        let keep = self.node.log.len();
-        let index = self
+        if self.node.last_log_index() == LogIndex::MAX {
+            return Err(invalid("log index exhausted"));
+        }
+        let entry = self
             .node
-            .propose(entry.cmd)
+            .prepare_data(cmd)
             .map_err(|e| RaftStorageError::NotLeader(e.0))?;
+        self.capacity.check(
+            self.node.log.len(),
+            std::slice::from_ref(&entry),
+            reserve,
+            self.capacity.is_control(&entry.cmd),
+        )?;
+        let keep = self.node.log.len();
+        let index = self.node.append_proposal(entry);
+        self.finish(Some(keep))?;
+        Ok(index)
+    }
+    pub fn voter_configuration(&self) -> Result<Option<&VoterConfiguration>, RaftStorageError> {
+        self.check()?;
+        Ok(self.node.voter_configuration())
+    }
+    pub(crate) fn configuration_position(&self) -> LogIndex {
+        self.node
+            .membership
+            .as_ref()
+            .map_or(0, |m| m.position(self.saved.base()))
+    }
+    pub(crate) fn bootstrap_binding(&self) -> Option<&[u8; 32]> {
+        self.node.membership.as_ref().map(|m| &m.binding)
+    }
+    pub(crate) fn application_bytes<'a>(&self, cmd: &'a [u8]) -> Option<&'a [u8]> {
+        super::membership::application_bytes(self.node.membership.is_some(), cmd)
+    }
+    pub fn begin_membership_change(
+        &mut self,
+        next: Vec<NodeId>,
+    ) -> Result<LogIndex, RaftStorageError> {
+        self.change_membership(Some(next), LogReserve::default())
+    }
+    pub fn finish_membership_change(&mut self) -> Result<LogIndex, RaftStorageError> {
+        self.change_membership(None, LogReserve::default())
+    }
+    pub(crate) fn change_membership(
+        &mut self,
+        next: Option<Vec<NodeId>>,
+        reserve: LogReserve,
+    ) -> Result<LogIndex, RaftStorageError> {
+        self.check()?;
+        let entry = self.node.prepare_configuration(next)?;
+        let keep = self.node.log.len();
+        self.capacity
+            .check(keep, std::slice::from_ref(&entry), reserve, false)?;
+        let index = self.node.append_configuration(entry)?;
         self.finish(Some(keep))?;
         Ok(index)
     }
@@ -364,6 +531,14 @@ impl DurableRaft {
     /// Durably replace an applied committed prefix. Data must encode the exact
     /// application state at `index`, including any persistent deduplication.
     pub fn compact(&mut self, index: LogIndex, data: Vec<u8>) -> Result<(), RaftStorageError> {
+        self.compact_with_reserve(index, data, LogReserve::default())
+    }
+    pub(crate) fn compact_with_reserve(
+        &mut self,
+        index: LogIndex,
+        data: Vec<u8>,
+        reserve: LogReserve,
+    ) -> Result<(), RaftStorageError> {
         self.check()?;
         if index <= self.saved.base()
             || index > self.saved.commit
@@ -373,9 +548,27 @@ impl DurableRaft {
             return Err(SnapshotError::NotApplied.into());
         }
         let term = self.node.term_at(index).ok_or(SnapshotError::Invalid)?;
+        // A small retirement may release only part of the required reserve.
+        // Publish each strictly smaller legacy image inside the ordinary limit.
+        let reserve = if self.capacity.recovering_snapshot()
+            && self
+                .saved
+                .snapshot
+                .as_ref()
+                .is_some_and(|old| data.len() < old.data.len())
+        {
+            LogReserve::default()
+        } else {
+            reserve
+        };
         let snapshot = RaftSnapshot { index, term, data };
-        let candidate = installed(&self.saved, &snapshot, self.saved.term);
-        preflight(&candidate)?;
+        let header = self
+            .node
+            .membership
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.snapshot_header(index));
+        let candidate = installed(&self.saved, &snapshot, self.saved.term, &header);
+        preflight(&candidate, self.application, reserve, false)?;
         self.node.compact(index, snapshot.data)?;
         self.finish(None)
     }
@@ -446,7 +639,11 @@ impl DurableRaft {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.failed || self.pid != std::process::id()
+        self.failure.is_some() || self.pid != std::process::id()
+    }
+
+    pub(crate) fn failure_reason(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     fn check(&self) -> Result<(), RaftStorageError> {
@@ -463,7 +660,7 @@ impl DurableRaft {
             let mut saved = snapshot(&self.node, self.saved.cluster.clone());
             // Local compaction can retain committed entries after its boundary.
             saved.commit = self.node.commit_index;
-            let result = Capacity::new(&saved).and_then(|capacity| {
+            let result = Capacity::new(&saved, self.application).and_then(|capacity| {
                 self.journal.checkpoint(&self.directory, &saved)?;
                 Ok(capacity)
             });
@@ -485,7 +682,7 @@ impl DurableRaft {
         }
         let keep = log_change.unwrap_or(self.node.log.len());
         let suffix = &self.node.log[keep..];
-        let result: Result<Vec<usize>, RaftStorageError> = (|| {
+        let result: Result<Vec<capacity::Prefix>, RaftStorageError> = (|| {
             let sizes = self.capacity.project(keep, suffix)?;
             self.capacity.check_actual(&self.node, keep, &sizes)?;
             let delta = (
@@ -513,7 +710,7 @@ impl DurableRaft {
         }
     }
     fn fence(&mut self, error: RaftStorageError) -> Result<(), RaftStorageError> {
-        self.failed = true;
+        self.failure = Some(error.to_string());
         self.node.outbox.clear();
         self.node.pending_apply.clear();
         Err(error)
@@ -527,7 +724,13 @@ impl DurableRaft {
 }
 fn snapshot(node: &RaftNode, cluster: String) -> Saved {
     Saved {
-        version: if node.snapshot().is_some() { 3 } else { 1 },
+        version: if node.membership.is_some() {
+            4
+        } else if node.snapshot().is_some() {
+            3
+        } else {
+            1
+        },
         cluster,
         id: node.id.clone(),
         peers: node.peers.clone(),
@@ -536,6 +739,13 @@ fn snapshot(node: &RaftNode, cluster: String) -> Saved {
         log: node.log.clone(),
         commit: node.commit_index,
         snapshot: node.snapshot().cloned().map(Arc::new),
+        membership_header: if node.snapshot().is_some() {
+            node.snapshots.header.clone()
+        } else {
+            node.membership
+                .as_ref()
+                .map_or_else(Vec::new, |m| m.snapshot_header(0))
+        },
     }
 }
 fn validate(s: &Saved) -> Result<(), RaftStorageError> {
@@ -573,9 +783,10 @@ fn validate(s: &Saved) -> Result<(), RaftStorageError> {
     }
     Ok(())
 }
-fn installed(saved: &Saved, snapshot: &RaftSnapshot, term: Term) -> Saved {
+fn installed(saved: &Saved, snapshot: &RaftSnapshot, term: Term, header: &[u8]) -> Saved {
     let mut next = saved.clone();
-    next.version = 3;
+    next.version = if header.is_empty() { 3 } else { 4 };
+    next.membership_header = header.to_vec();
     next.term = term;
     if term > saved.term {
         next.vote = None;
@@ -600,10 +811,15 @@ fn installed(saved: &Saved, snapshot: &RaftSnapshot, term: Term) -> Saved {
     next.snapshot = Some(Arc::new(snapshot.clone()));
     next
 }
-fn preflight(saved: &Saved) -> Result<(), RaftStorageError> {
+fn preflight(
+    saved: &Saved,
+    application: Application,
+    reserve: LogReserve,
+    recovery: bool,
+) -> Result<(), RaftStorageError> {
     validate(saved)?;
-    let capacity = Capacity::new(saved)?;
-    capacity.check(saved.log.len(), &[])
+    let capacity = Capacity::new(saved, application)?;
+    capacity.check(saved.log.len(), &[], reserve, recovery)
 }
 fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
@@ -622,7 +838,7 @@ impl From<std::io::Error> for RaftStorageError {
 struct Counter(usize);
 impl Write for Counter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if b.len() > MAX_SNAPSHOT - self.0 {
+        if b.len() > MAX_SNAPSHOT + RECOVERY_BYTES - self.0 {
             return Err(std::io::Error::other("snapshot limit"));
         }
         self.0 += b.len();

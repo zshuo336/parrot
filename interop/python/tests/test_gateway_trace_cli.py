@@ -70,6 +70,8 @@ class GatewayTraceCliTests(unittest.TestCase):
                ['9851','--trace-export-endpoint','file:///tmp/spans'],
                ['9851','--trace-export-endpoint','http://collector','--trace-capacity','0'],
                ['9851','--trace-export-endpoint','http://collector','--trace-capacity','4097'],
+               ['9851','--trace-export-endpoint','http://collector','--trace-sample-per-million','-1'],
+               ['9851','--trace-export-endpoint','http://collector','--trace-sample-per-million','1000001'],
                ['9851','--trace-export-endpoint','http://collector','--trace-service-name',''],
                ['9851','--trace-export-endpoint','http://collector','--trace-interval','nan'],
                ['9851','--trace-export-endpoint','http://collector','--trace-interval','inf'],
@@ -93,7 +95,7 @@ class GatewayTraceCliTests(unittest.TestCase):
         self.assertIn('parrot=',output.getvalue())
 
     def test_every_optional_trace_setting_requires_an_endpoint(self):
-        for name,value in [('service-name','orders'),('capacity','32'),('batch-size','8'),
+        for name,value in [('service-name','orders'),('capacity','32'),('sample-per-million','0'),('batch-size','8'),
                            ('interval','0.03'),('request-timeout','1.25'),
                            ('max-attempts','4'),('ca-file','/etc/parrot/collector.pem')]:
             with self.subTest(name=name),contextlib.redirect_stderr(io.StringIO()):

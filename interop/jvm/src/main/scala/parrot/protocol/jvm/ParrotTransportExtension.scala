@@ -26,8 +26,12 @@ final class ParrotTransportExtension(
     nodeId: String,
     adminPort: Option[ActorRef[AdminPort.Msg]] = None,
     askLimits: GatewayAskLimits = GatewayAskLimits(),
-    traceContext: Boolean = false
+    traceContext: Boolean = false,
+    tls: Option[GatewayTls] = None
 ) {
+  def this(system: ActorSystem[_], bridge: ActorRef[BridgeMsg], nodeId: String,
+           adminPort: Option[ActorRef[AdminPort.Msg]], askLimits: GatewayAskLimits, traceContext: Boolean) =
+    this(system, bridge, nodeId, adminPort, askLimits, traceContext, None)
   def this(system: ActorSystem[_], bridge: ActorRef[BridgeMsg], nodeId: String,
            adminPort: Option[ActorRef[AdminPort.Msg]], askLimits: GatewayAskLimits) =
     this(system, bridge, nodeId, adminPort, askLimits, false)
@@ -36,6 +40,9 @@ final class ParrotTransportExtension(
   private[jvm] def pendingAsks: (Int, Long) = askBudget.snapshot
   private val scheduler = Option(system).map(_.scheduler).orNull
   private var group: NioEventLoopGroup = _
+  private var currentTls = tls
+  private var registering = false
+  @volatile private var outbound: RegisteredDelivery = _
   private val channels = new io.netty.channel.group.DefaultChannelGroup(io.netty.util.concurrent.ImmediateEventExecutor.INSTANCE)
   private val stopped = new java.util.concurrent.atomic.AtomicBoolean(false)
   private val retired = new java.util.concurrent.CompletableFuture[Void]()
@@ -52,21 +59,66 @@ final class ParrotTransportExtension(
 
   def port: Int = boundPort
 
+  def deliveryReady: Boolean = Option(outbound).exists(_.ready) && !stopped.get()
+
+  def deliverWithAck(path: String, typeKey: String, payload: Array[Byte],
+                     timeoutMillis: Long): java.util.concurrent.CompletableFuture[Void] = {
+    val sender = outbound
+    if (stopped.get() || sender == null)
+      java.util.concurrent.CompletableFuture.failedFuture(new DeliveryException(WireFrame.ErrCode.ConnectionLost, "registration not ready"))
+    else sender.send(path, typeKey, payload, timeoutMillis)
+  }
+
   private def startGroup(): NioEventLoopGroup = {
     require(group == null && !stopped.get(), "transport already started or stopped")
     group = new NioEventLoopGroup(1, new DefaultThreadFactory("parrot-jvm-netty"))
     group
   }
 
-  private def pipeline(ch: SocketChannel, client: Boolean): Unit = {
+  private def pipeline(ch: SocketChannel, target: Option[(String, Int)], receiptByteLimit: Long = Long.MaxValue): Unit = {
     channels.add(ch)
+    currentTls.foreach(_.install(ch, target))
     ch.pipeline()
       .addLast(new io.netty.handler.timeout.IdleStateHandler(10, 0, 0))
       .addLast(new WireDecoder())
       .addLast(new WireEncoder())
-      .addLast(if (client) new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
-        else new ParrotServerHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext))
+      .addLast(if (target.isDefined) {
+        val handler = new ParrotClientHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext)
+        val sender = new RegisteredDelivery(ch, askLimits, receiptByteLimit)
+        handler.enableOutbound(sender)
+        outbound = sender
+        handler
+      } else new ParrotServerHandler(bridge, nodeId, adminPort, scheduler, askBudget, traceContext))
     if (stopped.get()) { WireConnection.mark(ch); ch.close() }
+  }
+
+  /** Serialize admission and replacement on the single Netty event loop.
+    * The bound server channel stays open; pending handshakes and established
+    * data channels from the previous credential generation are retired. */
+  def reloadTls(replacement: GatewayTls): java.util.concurrent.CompletableFuture[Void] = synchronized {
+    val done = new java.util.concurrent.CompletableFuture[Void]()
+    require(group != null && !stopped.get() && tls.isDefined, "no running TLS transport")
+    require(replacement.node == nodeId, "TLS reload cannot change gateway identity")
+    replacement.checkLocalUsage(outbound = registering)
+    group.next().execute(() => {
+      try {
+        require(!stopped.get(), "transport stopped")
+        GatewayTrust.checkSuccessor(currentTls.get.crls, replacement.crls)
+        currentTls = Some(replacement)
+        val sockets = io.netty.channel.group.ChannelMatchers.isInstanceOf(classOf[SocketChannel])
+        val iter = channels.iterator()
+        while (iter.hasNext) {
+          val ch = iter.next()
+          if (sockets.matches(ch)) WireConnection.mark(ch)
+        }
+        channels.close(sockets).addListener { (f: io.netty.channel.group.ChannelGroupFuture) =>
+          if (f.isSuccess) done.complete(null) else done.completeExceptionally(f.cause())
+          ()
+        }
+      } catch { case scala.util.control.NonFatal(error) => done.completeExceptionally(error) }
+      ()
+    })
+    done
   }
 
   def listen(port0: Int): Unit = listenWithPortAllocator(port0, () => {
@@ -80,6 +132,7 @@ final class ParrotTransportExtension(
 
   private[jvm] def listenWithPortAllocator(port0: Int, allocatePort: () => Int): Unit = synchronized {
     require(port0 >= 0 && port0 <= 65535, "invalid listener port")
+    tls.foreach(_.checkLocalUsage(outbound = false))
     val owner = startGroup()
     try {
       val bootstrap = new ServerBootstrap().group(owner).channel(classOf[NioServerSocketChannel])
@@ -88,7 +141,7 @@ final class ParrotTransportExtension(
         // clients then reach that unrelated service. Require endpoint ownership.
         .option(io.netty.channel.ChannelOption.SO_REUSEADDR, java.lang.Boolean.FALSE)
         .childHandler(new ChannelInitializer[SocketChannel] {
-          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, client = false)
+          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, None)
         })
       var bound: io.netty.channel.Channel = null
       var attempts = 0
@@ -114,9 +167,15 @@ final class ParrotTransportExtension(
 
   /** One owned reconnect chain. Only closeFuture schedules the next attempt,
     * including a failed connect; retries reset only after a valid Wire handshake. */
-  def registerTo(parrotHost: String, parrotPort: Int): Unit = synchronized {
+  def registerTo(parrotHost: String, parrotPort: Int): Unit =
+    registerTo(parrotHost, parrotPort, Long.MaxValue)
+
+  def registerTo(parrotHost: String, parrotPort: Int, maxPendingReceiptBytes: Long): Unit = synchronized {
+    require(maxPendingReceiptBytes > 0, "pending receipt byte limit must be positive")
     require(parrotHost.nonEmpty && parrotPort > 0 && parrotPort <= 65535, "invalid registration address")
+    tls.foreach(_.checkLocalUsage(outbound = true))
     val owner = startGroup()
+    registering = true
     val loop = owner.next()
     var attempt = 0
     def dial(): Unit = if (!stopped.get()) {
@@ -124,7 +183,7 @@ final class ParrotTransportExtension(
         .channel(classOf[io.netty.channel.socket.nio.NioSocketChannel])
         .option(io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS, Integer.valueOf(10000))
         .handler(new ChannelInitializer[SocketChannel] {
-          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, client = true)
+          override def initChannel(ch: SocketChannel): Unit = pipeline(ch, Some((parrotHost, parrotPort)), maxPendingReceiptBytes)
         }).connect(parrotHost, parrotPort)
       channels.add(connection.channel())
       connection.channel().closeFuture().addListener { (_: io.netty.channel.ChannelFuture) =>
@@ -271,15 +330,29 @@ class ParrotServerHandler(
   /** 子类（注册模式 client handler）可见——客户端握手完成后置位复用分发。 */
 
   protected def gatewayCapabilities: Int = WireFrame.CAPS_BIN_ONLY |
+    (if (bridge != null) WireFrame.CAPS_TELL_COMPLETION else 0) |
     (if (adminPort.isDefined) WireFrame.CAPS_MEASURED else 0) |
     (if (traceContext) WireFrame.CAPS_TRACE_CONTEXT else 0)
 
   protected final def negotiatePeer(ctx: ChannelHandlerContext, peer: WireFrame.PeerHandshake): Unit = {
+    completionNegotiated = (peer.capabilities & gatewayCapabilities & WireFrame.CAPS_TELL_COMPLETION) != 0
     ctx.channel().attr(WireFrame.PeerFrameLimit).set(
       java.lang.Long.valueOf(math.min(peer.maxFrameLen, WireFrame.MAX_FRAME_LEN.toLong)))
     ctx.channel().attr(WireFrame.TraceContextNegotiated).set(java.lang.Boolean.valueOf(
       (peer.capabilities & gatewayCapabilities & WireFrame.CAPS_TRACE_CONTEXT) != 0))
   }
+
+  private var authenticatedPeer: String = _
+  protected final def readHandshake(ctx: ChannelHandlerContext, body: Array[Byte], acknowledgement: Boolean): WireFrame.PeerHandshake =
+    WireFrame.decodeHandshake(body, acknowledgement, (name, role) => {
+      val policy = ctx.channel().attr(GatewayTls.Policy).get()
+      if (policy != null) {
+        require(policy.expectedPeer.forall(_ == name), "unexpected TLS peer identity")
+        val ssl = ctx.pipeline().get(classOf[io.netty.handler.ssl.SslHandler])
+        GatewayTls.verifyWire(ssl, name, role)
+        authenticatedPeer = name
+      }
+    })
 
   private def requestPayload(message: WireFrame.Frame): (Option[CausalTrace.Parent], Array[Byte]) =
     if ((message.flags & WireFrame.FLAG_TRACE_CONTEXT) == 0) (None, message.payload)
@@ -291,6 +364,7 @@ class ParrotServerHandler(
   private var started = false
   private var retired = false
   private var negotiating = false
+  private var completionNegotiated = false
   private var handshakeTimeout: io.netty.util.concurrent.ScheduledFuture[_] = _
   protected var handshaken = false
   protected def handshakeTimeoutMillis: Long = 10000L
@@ -341,7 +415,9 @@ class ParrotServerHandler(
       // Structural decoding preserves flags; admission must reject payload
       // formats this gateway cannot execute, including before handshake ACK.
       val causal = (msg.flags & WireFrame.FLAG_TRACE_CONTEXT) != 0
-      val supportedMetadata = 0x0002 | 0x0008 | (if (handshaken &&
+      val receipt = handshaken && completionNegotiated && msg.frameType == WireFrame.FrameType.TELL &&
+        msg.correlationId != 0 && msg.sequence == 0
+      val supportedMetadata = 0x0002 | 0x0008 | (if (receipt) WireFrame.FLAG_TELL_ACK else 0) | (if (handshaken &&
         ctx.channel().attr(WireFrame.TraceContextNegotiated).get() == java.lang.Boolean.TRUE) WireFrame.FLAG_TRACE_CONTEXT else 0)
       if ((msg.flags & ~supportedMetadata) != 0 || msg.typeKey == "parrot:durable#v1" ||
           (causal && msg.frameType != WireFrame.FrameType.ASK && msg.frameType != WireFrame.FrameType.TELL)) WireConnection.close(ctx)
@@ -353,7 +429,7 @@ class ParrotServerHandler(
     if (!handshaken) {
       msg.frameType match {
         case FrameType.HANDSHAKE if !negotiating =>
-          val peer = WireFrame.decodeHandshake(msg.payload, acknowledgement = false)
+          val peer = readHandshake(ctx, msg.payload, acknowledgement = false)
           negotiating = true
           ctx.writeAndFlush(
             WireFrame.Frame(1, FrameType.HANDSHAKE_ACK, 0, 0, 0, 8, "", "", WireFrame.handshakeAckBody(nodeId, gatewayCapabilities))
@@ -370,14 +446,15 @@ class ParrotServerHandler(
       return
     }
     msg.frameType match {
-      case FrameType.ASK =>
+      case ft if ft == FrameType.ASK || (ft == FrameType.TELL && (msg.flags & WireFrame.FLAG_TELL_ACK) != 0) =>
         // Two outstanding requests cannot own one wire correlation. Do not emit
         // a second receipt that the peer could mistake for the first request.
         if (asks.owns(msg.correlationId)) { WireConnection.close(ctx); return }
         // Admin deployment publishes /user/...; retain the older /jvm/user/... alias.
         val akkaPath = ParrotServerHandler.actorPath(msg.path)
         val (parent, payload) = requestPayload(msg)
-        val (replyTo, realPayload) = WireFrame.splitReplyTo(payload) match {
+        val delivery = ft == FrameType.TELL
+        val (replyTo, realPayload) = if (delivery) ("", payload) else WireFrame.splitReplyTo(payload) match {
           case Some(value) => value
           case None =>
             writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, msg.correlationId, 0, 8, "", "",
@@ -385,6 +462,12 @@ class ParrotServerHandler(
             return
         }
         val cid = msg.correlationId
+        val policy = ctx.channel().attr(GatewayTls.Policy).get()
+        if (policy != null && !policy.permitsActor(akkaPath, authenticatedPeer, msg.hopCount)) {
+          writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
+            WireFrame.encodeErrPayload(WireFrame.ErrCode.Forbidden, "actor access denied")))
+          return
+        }
         val key = msg.typeKey
         val weight = realPayload.length.toLong + 2L * (akkaPath.length.toLong + key.length + replyTo.length) + parent.fold(0)(_ => 25)
         asks.acquire(cid, weight) match {
@@ -402,7 +485,8 @@ class ParrotServerHandler(
             }
             try {
               val future = bridge.ask[BridgeReply](
-                ref => Ask(cid, akkaPath, key, realPayload, ref, parent)
+                ref => if (delivery) Deliver(cid, akkaPath, key, realPayload, ref, parent)
+                       else Ask(cid, akkaPath, key, realPayload, ref, parent)
               )(ParrotServerHandler.askTimeout, scheduler)
               future.onComplete {
                 case Success(Replied(_, responseKey, payload)) => ticket.complete {
@@ -418,6 +502,8 @@ class ParrotServerHandler(
         }
       case FrameType.TELL =>
         val akkaPath = ParrotServerHandler.actorPath(msg.path)
+        val policy = ctx.channel().attr(GatewayTls.Policy).get()
+        if (policy != null && !policy.permitsActor(akkaPath, authenticatedPeer, msg.hopCount)) return
         val (parent, payload) = requestPayload(msg)
         bridge ! Tell(akkaPath, msg.typeKey, payload, parent)
       case FrameType.STOP =>
@@ -434,6 +520,13 @@ class ParrotServerHandler(
         // 其它 tag（gossip 等）吞帧不断连（与 ray/erl 方言一致）。
         val payload = msg.payload
         if (payload.nonEmpty && (payload(0) & 0xFF) == AdminV2Codec.TagAdminCmdV2) {
+          val policy = ctx.channel().attr(GatewayTls.Policy).get()
+          if (policy != null && (msg.hopCount != 0 || !policy.permitsAdmin(authenticatedPeer))) {
+            writeResponse(ctx)(WireFrame.Frame(1, FrameType.SYSTEM_EVENT, 0, msg.correlationId, 0, 8, msg.path, "",
+              AdminV2Codec.encodeReply(AdminV2Codec.AdminReplyV2.Failed(
+                msg.correlationId, WireFrame.ErrCode.Forbidden, "administrator access denied"))))
+            return
+          }
           adminPort match {
             case Some(port) =>
               // The callback belongs to this request, even when an embedded
@@ -547,9 +640,25 @@ final class ParrotClientHandler(
   }
 
   private var clientHandshaken = false
+  private var outbound: Option[RegisteredDelivery] = None
+  private[jvm] def enableOutbound(sender: RegisteredDelivery): Unit = { outbound = Some(sender) }
 
   override def channelActive(ctx: ChannelHandlerContext): Unit = {
     super.channelActive(ctx)
+    if (ctx.channel().attr(GatewayTls.Policy).get() == null) sendHello(ctx)
+  }
+
+  override def userEventTriggered(ctx: ChannelHandlerContext, evt: AnyRef): Unit = evt match {
+    case event: io.netty.handler.ssl.SslHandshakeCompletionEvent =>
+      if (event.isSuccess && !WireConnection.isTerminal(ctx)) {
+        val ssl = ctx.pipeline().get(classOf[io.netty.handler.ssl.SslHandler])
+        GatewayTls.verifyServer(ssl)
+        sendHello(ctx)
+      } else WireConnection.close(ctx)
+    case other => super.userEventTriggered(ctx, other)
+  }
+
+  private def sendHello(ctx: ChannelHandlerContext): Unit = {
     // 客户端侧握手：主动发 HANDSHAKE，等对端 ACK（channelRead 覆盖分支处理）
     ctx.writeAndFlush(
       WireFrame.Frame(1, WireFrame.FrameType.HANDSHAKE, 0, 1, 0, 8, "", "__handshake__",
@@ -562,17 +671,22 @@ final class ParrotClientHandler(
     if (!clientHandshaken) {
       msg.frameType match {
         case FrameType.HANDSHAKE_ACK =>
-          val peer = WireFrame.decodeHandshake(msg.payload, acknowledgement = true)
+          val peer = readHandshake(ctx, msg.payload, acknowledgement = true)
           negotiatePeer(ctx, peer)
           completeHandshake(ctx)
           clientHandshaken = handshaken
+          if (handshaken && (peer.capabilities & gatewayCapabilities & WireFrame.CAPS_TELL_COMPLETION) != 0)
+            outbound.foreach(_.activate())
           System.out.println(s"PARROT_JVM_REGISTERED=$nodeId")
           System.out.flush()
         case _ => WireConnection.close(ctx) // 未完成握手先数据 = 协议违规
       }
       return
     }
-    super.handleFrame(ctx, msg) // 握手后：复用 server 分发
+    msg.frameType match {
+      case FrameType.REPLY | FrameType.REPLY_ERR if outbound.exists(_.ready) => outbound.get.receive(msg)
+      case _ => super.handleFrame(ctx, msg)
+    }
   }
 
 }

@@ -153,6 +153,13 @@ pub struct Worker {
     cleanups: Arc<IsolatedCleanupTracker>,
 }
 
+#[derive(Clone, Copy)]
+enum WorkerLifetime {
+    Standalone,
+    Pool,
+    Burst(Duration),
+}
+
 impl Worker {
     /// Creates a new worker with the specified parameters
     ///
@@ -217,7 +224,11 @@ impl Worker {
 
     /// Launches a core worker on the runtime.
     pub fn spawn(self) -> JoinHandle<()> {
-        self.spawn_inner(None, None)
+        self.spawn_inner(WorkerLifetime::Standalone, None)
+    }
+
+    pub(super) fn spawn_pool_core(self) -> JoinHandle<()> {
+        self.spawn_inner(WorkerLifetime::Pool, None)
     }
 
     pub(super) fn spawn_burst(
@@ -225,32 +236,40 @@ impl Worker {
         idle_timeout: Duration,
         alive: Arc<AtomicUsize>,
     ) -> JoinHandle<()> {
-        self.spawn_inner(Some(idle_timeout), Some(BurstGuard(alive)))
+        self.spawn_inner(WorkerLifetime::Burst(idle_timeout), Some(BurstGuard(alive)))
     }
 
-    fn spawn_inner(
-        self,
-        idle_timeout: Option<Duration>,
-        guard: Option<BurstGuard>,
-    ) -> JoinHandle<()> {
+    fn spawn_inner(self, lifetime: WorkerLifetime, guard: Option<BurstGuard>) -> JoinHandle<()> {
         let runtime_handle = self.runtime_handle.clone();
         runtime_handle.spawn(async move {
             let _guard = guard;
-            Arc::new(self).run_loop(idle_timeout).await;
+            Arc::new(self).run_loop(lifetime).await;
         })
     }
 
     /// Multiplex suspended mailboxes, allowing one blocking poll at a time.
-    async fn run_loop(self: &Arc<Self>, idle_timeout: Option<Duration>) {
+    async fn run_loop(self: &Arc<Self>, lifetime: WorkerLifetime) {
         let mut idle_since = time::Instant::now();
         let slots = Arc::new(Semaphore::new(1));
         let poll_finished = Arc::new(Notify::new());
         let queue_notify = self.scheduling_queue.notify_handle();
         let mut running = FuturesUnordered::new();
-        while !self.shutdown_flag.load(Ordering::Acquire) {
+        loop {
+            // Register before observing shutdown or the queue. A worker whose
+            // poll permit is occupied must leave queue notifications to eligible peers.
+            let can_poll = slots.available_permits() > 0;
+            let notified = queue_notify.notified();
+            tokio::pin!(notified);
+            if can_poll {
+                notified.as_mut().enable();
+            }
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
             if !running.is_empty() || !self.scheduling_queue.is_empty() {
                 idle_since = time::Instant::now();
-            } else if idle_timeout.is_some_and(|timeout| idle_since.elapsed() >= timeout) {
+            } else if matches!(lifetime, WorkerLifetime::Burst(timeout) if idle_since.elapsed() >= timeout)
+            {
                 break;
             }
             let status = if slots.available_permits() == 0 {
@@ -264,7 +283,7 @@ impl Worker {
             tokio::select! {
                 // Reserve capacity BEFORE dequeuing, keeping CPU backlog visible
                 // to priority selection, other workers and the elastic controller.
-                permit = slots.clone().acquire_owned(), if !self.scheduling_queue.is_empty() => {
+                permit = slots.clone().acquire_owned(), if can_poll && !self.scheduling_queue.is_empty() => {
                     let permit = permit.expect("worker semaphore stays open");
                     if let Some(mailbox) = self.scheduling_queue.try_pop_for_worker(self.id) {
                         let worker = self.clone();
@@ -272,7 +291,7 @@ impl Worker {
                         let poll_finished = poll_finished.clone();
                         // Own the dequeued schedule slot even if this queued
                         // async job is dropped before its first poll.
-                        let lease = SharedLease::new(mailbox.clone());
+                        let lease = SharedLease::new(mailbox.clone(), self.scheduling_queue.clone());
                         running.push(async move {
                             let owned_mailbox = mailbox.clone();
                             let cleanups = worker.cleanups.clone();
@@ -300,8 +319,12 @@ impl Worker {
                 }
                 _ = running.next(), if !running.is_empty() => {}
                 _ = poll_finished.notified() => {}
-                _ = queue_notify.notified() => {}
-                _ = time::sleep(self.config.idle_sleep_duration) => {}
+                _ = &mut notified, if can_poll => {}
+                // Standalone workers accept an externally stored shutdown flag.
+                // Burst workers check their idle expiry. The pool wakes its core
+                // workers when it closes the queue, including occupied workers.
+                _ = time::sleep(self.config.idle_sleep_duration),
+                    if !matches!(lifetime, WorkerLifetime::Pool) || !can_poll => {}
             }
         }
         self.status
@@ -316,7 +339,7 @@ impl Worker {
         mailbox: Arc<dyn Mailbox>,
         max_messages: usize,
     ) -> anyhow::Result<()> {
-        let lease = SharedLease::new(mailbox.clone());
+        let lease = SharedLease::new(mailbox.clone(), self.scheduling_queue.clone());
         self.process_mailbox_with_lease(mailbox, max_messages, &lease)
             .await
     }
@@ -418,8 +441,14 @@ impl Worker {
             } else {
                 crate::thread::scheduler::queue::Lane::Normal
             };
-            self.scheduling_queue
-                .enqueue_on_worker(mailbox, lane, Some(self.id));
+            if !self
+                .scheduling_queue
+                .enqueue_on_worker(mailbox, lane, Some(self.id))
+            {
+                // The old queue released the slot. The destination's initial
+                // wake may have coalesced while this batch still owned it.
+                lease.mailbox.fire_wake_hook();
+            }
         }
 
         Ok(())
@@ -458,18 +487,32 @@ impl Worker {
 // owner drops must not release that newer admission.
 struct SharedLease {
     mailbox: Arc<dyn Mailbox>,
+    queue: Arc<SchedulingQueue>,
     owned: std::sync::atomic::AtomicBool,
 }
 impl SharedLease {
-    fn new(mailbox: Arc<dyn Mailbox>) -> Self {
+    fn new(mailbox: Arc<dyn Mailbox>, queue: Arc<SchedulingQueue>) -> Self {
         Self {
             mailbox,
+            queue,
             owned: std::sync::atomic::AtomicBool::new(true),
         }
     }
     fn release(&self) {
-        if self.owned.swap(false, Ordering::AcqRel) {
-            self.mailbox.schedule_state().force_release();
+        if !self.owned.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // A new scheduler can have recorded its initial wake against this
+        // slot before cancellation disposed the old handler.
+        if self.queue.release_worker_turn(&self.mailbox)
+            && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.mailbox.fire_wake_hook();
+            }))
+        {
+            let message = crate::owned_payload::panic_message(payload);
+            super::super::failure_diagnostic(|| {
+                error!(%message, "mailbox wake after shared worker retirement panicked");
+            });
         }
     }
     fn hand_off(&self) {
@@ -724,7 +767,25 @@ pub(super) struct IsolatedCleanupTracker {
     pending: AtomicUsize,
     changed: Notify,
 }
+tokio::task_local! {
+    pub(super) static RETIRING_POOL: usize;
+}
 impl IsolatedCleanupTracker {
+    pub(super) fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    pub(super) fn check_wait(&self) -> Result<(), crate::thread::error::SystemError> {
+        if RETIRING_POOL
+            .try_with(|id| *id == self.id())
+            .unwrap_or(false)
+        {
+            return Err(crate::thread::error::SystemError::WorkerStateError(
+                "a shared scheduler callback cannot await its own retirement".into(),
+            ));
+        }
+        Ok(())
+    }
     fn enter(self: &Arc<Self>) -> IsolatedCleanupGuard {
         self.pending.fetch_add(1, Ordering::AcqRel);
         IsolatedCleanupGuard(self.clone())
@@ -801,10 +862,17 @@ struct CaughtDisposal<T> {
 }
 impl<T> Drop for CaughtDisposal<T> {
     fn drop(&mut self) {
-        if let Err(payload) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.value.take())))
-        {
-            let _ = crate::owned_payload::panic_message(payload);
+        let id = self._cleanup.as_ref().map(|guard| guard.0.id());
+        let mut dispose = || {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.value.take())))
+            {
+                let _ = crate::owned_payload::panic_message(payload);
+            }
+        };
+        match id {
+            Some(id) => RETIRING_POOL.sync_scope(id, dispose),
+            None => dispose(),
         }
     }
 }
@@ -867,6 +935,7 @@ where
     F: Future<Output = anyhow::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
+    let owner = cleanups.as_deref().map(IsolatedCleanupTracker::id);
     let mut future = IsolatedFuture::new(future, slots.clone(), retirement_runtime, cleanups);
     let wake = Arc::new(PollWake(Notify::new()));
     let mut permit = Some(first_permit);
@@ -877,7 +946,7 @@ where
         };
         let poll_wake = wake.clone();
         let finished = poll_finished.clone();
-        let task = tokio::task::spawn_blocking(move || {
+        let poll = move || {
             let waker = waker_ref(&poll_wake);
             let mut result = crate::owned_payload::PublicationInput::new(
                 future.poll(&mut Context::from_waker(&waker)),
@@ -906,6 +975,10 @@ where
             drop(slot);
             finished.notify_one();
             (future, result.take())
+        };
+        let task = tokio::task::spawn_blocking(move || match owner {
+            Some(id) => RETIRING_POOL.sync_scope(id, poll),
+            None => poll(),
         });
         let cancel_on_drop = AbortQueuedPoll(task.abort_handle());
         let (returned_future, result) = task
@@ -956,6 +1029,39 @@ mod tests {
         ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage, WeakActorTarget,
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn idle_pool_core_wakes_for_queue_and_close_without_periodic_polling() {
+        struct WakeCount(AtomicUsize);
+        impl ArcWake for WakeCount {
+            fn wake_by_ref(w: &Arc<Self>) {
+                w.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let queue = Arc::new(SchedulingQueue::new(4));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = Arc::new(Worker::new(
+            0,
+            Handle::current(),
+            queue.clone(),
+            stop.clone(),
+            WorkerConfig::default(),
+        ));
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = waker_ref(&count);
+        let mut cx = Context::from_waker(&waker);
+        let mut driver = std::pin::pin!(worker.run_loop(WorkerLifetime::Pool));
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        tokio::time::sleep(worker.config.idle_sleep_duration * 3).await;
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        queue.notify_handle().notify_one();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        stop.store(true, Ordering::Release);
+        queue.close_and_take();
+        assert_eq!(count.0.load(Ordering::SeqCst), 2);
+        assert!(driver.as_mut().poll(&mut cx).is_ready());
+    }
 
     #[test]
     fn cancelled_queued_poll_does_not_deadlock_host_runtime_shutdown() {
@@ -1168,7 +1274,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct EchoActor;
+    pub(super) struct EchoActor;
 
     impl Actor for EchoActor {
         type Config = EmptyConfig;
@@ -2247,21 +2353,7 @@ mod lease_contracts {
             self
         }
     }
-    async fn run(block: Block) {
-        let queue = Arc::new(SchedulingQueue::new(10));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker = Worker::new(
-            0,
-            Handle::current(),
-            queue.clone(),
-            shutdown.clone(),
-            WorkerConfig {
-                batch_size: 1,
-                ..Default::default()
-            },
-        )
-        .spawn();
-        let mut worker = Some(worker);
+    fn gated_processor(block: Block) -> (Arc<Processor>, Release) {
         let (tx, rx) = std::sync::mpsc::channel();
         let release = Release(Some(tx));
         let p = Arc::new(Processor {
@@ -2279,6 +2371,88 @@ mod lease_contracts {
             reserved: AtomicBool::new(false),
             notified: Notify::new(),
         });
+        (p, release)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_delivers_the_same_pools_replacement_first_ask() {
+        use crate::thread::{
+            actor::ThreadActor,
+            config::BackpressureStrategy,
+            context::ThreadContext,
+            envelope::AskEnvelope,
+            processor::ActorProcessor,
+            scheduler::shared::{SharedThreadPool, SharedThreadPoolConfig},
+        };
+
+        let path = "/replaced";
+        let pool = SharedThreadPool::new(
+            Some(SharedThreadPoolConfig {
+                pool_size: 2,
+                burst_workers_max: 0,
+                work_stealing: true,
+                ..Default::default()
+            }),
+            Handle::current(),
+        );
+        let mailbox = Arc::new(MpscMailbox::new(4, ActorPath::placeholder(path)));
+        let (old, release) = gated_processor(Block::Drop);
+        mailbox.set_processor(old.clone());
+        pool.schedule(path, mailbox.clone(), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), old.entered.notified())
+            .await
+            .unwrap();
+        old.cancel_processing();
+        tokio::time::timeout(Duration::from_secs(3), old.drop_entered.notified())
+            .await
+            .unwrap();
+
+        pool.deschedule(path).await.unwrap();
+        mailbox.set_processor(Arc::new(ActorProcessor::new(
+            ThreadActor::new_for_test(super::tests::EchoActor),
+            ThreadContext::new_for_test(path),
+            path.into(),
+            Default::default(),
+        )));
+        pool.schedule(path, mailbox.clone(), None).await.unwrap();
+        let (ask, reply) = AskEnvelope::with_boxed(Box::new(47u64));
+        mailbox
+            .push_ask(ask, BackpressureStrategy::Error)
+            .await
+            .unwrap();
+        // The old future still owns its captures. The new registration and
+        // the accepted ASK both had to coalesce against that same slot.
+        assert_eq!(mailbox.len().await, 1);
+        assert_eq!(old.drops.load(Ordering::SeqCst), 0);
+        drop(release);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), reply).await;
+        let remaining = mailbox.len().await;
+        pool.shutdown(5_000).await.unwrap();
+        assert_eq!(old.drops.load(Ordering::SeqCst), 1);
+        let echoed = outcome
+            .expect("replacement ASK stranded after old cancellation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(*echoed.downcast::<u64>().unwrap(), 47);
+        assert_eq!(remaining, 0);
+    }
+
+    async fn run(block: Block) {
+        let queue = Arc::new(SchedulingQueue::new(10));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker = Worker::new(
+            0,
+            Handle::current(),
+            queue.clone(),
+            shutdown.clone(),
+            WorkerConfig {
+                batch_size: 1,
+                ..Default::default()
+            },
+        )
+        .spawn();
+        let mut worker = Some(worker);
+        let (p, release) = gated_processor(block);
         let mailbox = Arc::new(MpscMailbox::new(4, ActorPath::placeholder("/leased")));
         mailbox.set_processor(p.clone());
         mailbox

@@ -71,7 +71,7 @@ class HandshakeWireIntegritySpec extends AnyFunSuite {
     }
   }
 
-  test("ACK bytes survive repeated ActorSystem and event-loop retirement with the original admin capability") {
+  test("ACK bytes retain binary, completion and admin capabilities across ActorSystem retirement") {
     import akka.actor.typed.ActorSystem
     import akka.actor.typed.scaladsl.Behaviors
     import scala.concurrent.Await
@@ -88,7 +88,7 @@ class HandshakeWireIntegritySpec extends AnyFunSuite {
         socket.setSoTimeout(3000)
         socket.getOutputStream.write(frame(1, fields("envelope-test")))
         socket.getOutputStream.flush()
-        receipt(socket, frame(2, fields("envelope", 1 | (1 << 10)) ++ tlv(9, "bin".getBytes("UTF-8"))),
+        receipt(socket, frame(2, fields("envelope", 1 | (1 << 8) | (1 << 10)) ++ tlv(9, "bin".getBytes("UTF-8"))),
           s"ActorSystem round=$round local=${socket.getLocalSocketAddress} remote=${socket.getRemoteSocketAddress} boundPort=${transport.port} ACK")
         // Match the original failing envelope case after validating its ACK.
         val unsupported = frame(32, Array[Byte](3, 2, 1, 0))

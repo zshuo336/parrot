@@ -391,6 +391,7 @@ async fn verify_wire_config(actor: &BoxedActorRef, config: &toml::Table) {
 #[tokio::test]
 #[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
 async fn real_jvm_components_preserve_config_version_instances_and_stop_isolation() {
+    use parrot_api::address::ActorRef as _;
     use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
     use parrot_remote::LocalLookup;
     let routes = Arc::new(GatewayRoutes::default());
@@ -479,6 +480,63 @@ async fn real_jvm_components_preserve_config_version_instances_and_stop_isolatio
     })
     .await
     .unwrap();
+    // The policy belongs to this gateway process even if another process
+    // later publishes the same application alias on the same listener.
+    let shadow_path = "/user/route-mirror";
+    let (writes, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let sink = engine
+        .spawn_at(RouteMirror(writes), shadow_path, None, Default::default())
+        .await
+        .unwrap();
+    let source = "/user/alpha-0";
+    let owners = std::collections::BTreeMap::from([
+        (source.to_owned(), Arc::from(a[0].clone_boxed())),
+        (
+            shadow_path.to_owned(),
+            Arc::new(sink) as Arc<dyn parrot_api::address::ActorRef>,
+        ),
+    ]);
+    let group = remote
+        .register_assembly_mirrors(
+            vec![(
+                parrot_remote::mirror::WireMirrorPolicy::new(source, shadow_path),
+                Default::default(),
+            )],
+            &owners,
+        )
+        .unwrap();
+    let client = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("route-client", Some("127.0.0.1:0".parse().unwrap())),
+        Arc::new(parrot_app::host::HostLookup { ts: engine.clone() }),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    client
+        .connect(&parrot_remote::NodeAddr::tcp(
+            "app-host-test",
+            remote.local_addr().unwrap(),
+        ))
+        .await
+        .unwrap();
+    let through_host = client
+        .remote_ref("parrot://app-host-test/user/alpha-0")
+        .unwrap();
+    let old_reply = through_host
+        .send(Box::new(WireConfig(vec![37])))
+        .await
+        .unwrap();
+    assert!(old_reply
+        .downcast::<WireConfig>()
+        .unwrap()
+        .0
+        .ends_with(&[37]));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), observed.recv())
+            .await
+            .unwrap(),
+        Some(vec![37])
+    );
+    let original_node = gateway.component_node("alpha").unwrap();
     gateway.stop_gateway(&first).await.unwrap();
     assert_eq!(gateway.procs().child_count(), 1);
     assert!(lookup.forwarding_target("/user/alpha-0").is_none());
@@ -488,6 +546,33 @@ async fn real_jvm_components_preserve_config_version_instances_and_stop_isolatio
         .await
         .is_err());
     verify_wire_config(&b[0], second.config.as_ref().unwrap()).await;
+    let replacement = gateway
+        .start_gateway(
+            &first,
+            &["/user/alpha-0".into(), "/user/alpha-1".into()],
+            "2.3.5",
+        )
+        .await
+        .unwrap();
+    assert_ne!(gateway.component_node("alpha").unwrap(), original_node);
+    let new_reply = through_host
+        .send(Box::new(WireConfig(vec![53])))
+        .await
+        .unwrap();
+    assert!(new_reply
+        .downcast::<WireConfig>()
+        .unwrap()
+        .0
+        .ends_with(&[53]));
+    group.close().await;
+    assert_eq!(group.handle_for(source).unwrap().stats().enqueued, 1);
+    assert!(matches!(
+        observed.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    verify_wire_config(&replacement[0], first.config.as_ref().unwrap()).await;
+    client.shutdown().await.unwrap();
+    gateway.stop_gateway(&first).await.unwrap();
     gateway.procs().kill_all().await.unwrap();
     assert_eq!(gateway.procs().child_count(), 0);
     assert!(lookup.forwarding_target("/user/beta-0").is_none());
@@ -498,6 +583,26 @@ async fn real_jvm_components_preserve_config_version_instances_and_stop_isolatio
     gateway.procs().kill_all().await.unwrap();
     remote.shutdown().await.unwrap();
     engine.shutdown_internal().await.unwrap();
+}
+
+struct RouteMirror(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+impl Actor for RouteMirror {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let value = message.downcast::<WireConfig>().unwrap();
+            self.0.send(value.0.clone()).unwrap();
+            Ok(value as BoxedMessage)
+        })
+    }
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
 }
 
 #[tokio::test]
@@ -899,6 +1004,252 @@ async fn actual_cli_consumes_file_overlay_and_serves_then_shuts_down() {
     );
 }
 
+fn ledger_component(fixture: &ProcessFixture, count: usize) -> ComponentSpec {
+    let mut component = jvm_component("ledger", count);
+    component.artifact = parrot_app::ArtifactRef::Jvm {
+        main_class: "parrot.protocol.jvm.RustAsyncDrainFixture".into(),
+        coords: None,
+        uri: None,
+    };
+    component.config = Some(toml::Table::from_iter([(
+        "directory".into(),
+        fixture.0.to_str().unwrap().into(),
+    )]));
+    component
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
+async fn actual_cli_shutdown_finishes_accepted_jvm_write_before_exit() {
+    use parrot_api::address::ActorRef;
+    use parrot_app::assemble::ParrotAppHook;
+    let fixture = ProcessFixture::new();
+    let mut app = manifest();
+    let peer_fixture = ProcessFixture::new();
+    let mut peer = ledger_component(&peer_fixture, 1);
+    peer.name = "other".into();
+    let mut inbox_manifest =
+        AppManifest::from_toml(include_str!("../examples/transactional-inbox.app.toml")).unwrap();
+    let mut orders = inbox_manifest.components.remove(0);
+    orders.config.as_mut().unwrap().insert(
+        "directory".into(),
+        fixture.0.join("orders").to_str().unwrap().into(),
+    );
+    let mut ledger = ledger_component(&fixture, 1);
+    ledger.deps.push(peer.name.clone());
+    ledger.deps.push(orders.name.clone());
+    app.components = vec![orders, peer, ledger];
+    let mut child = fixture
+        .command()
+        .args(["run", "--manifest"])
+        .arg(fixture.manifest(&app))
+        .args(["--bind", "127.0.0.1:0"])
+        .env("PARROT_REPO_ROOT", repo_root())
+        .env("PARROT_JVM_CLASSPATH", jvm_classpath())
+        .spawn()
+        .unwrap();
+    let endpoint = ready(&mut child).await.parse().unwrap();
+    let engine = ThreadActorSystem::shared(Default::default());
+    let client = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("drain-client", None),
+        Arc::new(parrot_app::host::HostLookup { ts: engine.clone() }),
+    )
+    .unwrap();
+    client.start().await.unwrap();
+    client
+        .connect(&parrot_remote::NodeAddr::tcp("app-host", endpoint))
+        .await
+        .unwrap();
+    let actor = client
+        .remote_ref("parrot://app-host/user/ledger-0")
+        .unwrap();
+    let peer = client.remote_ref("parrot://app-host/user/other-0").unwrap();
+    let native = client.remote_ref("parrot://app-host/user/orders").unwrap();
+    let probe_native =
+        || native.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
+    assert_eq!(
+        probe_native()
+            .await
+            .unwrap()
+            .downcast_ref::<ParrotAppHook>(),
+        Some(&ParrotAppHook(0))
+    );
+    let probe_peer =
+        || peer.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
+    assert_eq!(
+        probe_peer().await.unwrap().downcast_ref::<ParrotAppHook>(),
+        Some(&ParrotAppHook(0))
+    );
+    let probe =
+        || actor.send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)));
+    assert_eq!(
+        probe()
+            .await
+            .unwrap()
+            .downcast_ref::<ParrotAppHook>()
+            .unwrap()
+            .0,
+        0
+    );
+    actor.deliver(Box::new(WireConfig(vec![37]))).await.unwrap();
+    for marker in ["accepted", "draining"] {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !fixture.0.join(marker).exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "host exited before {marker}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if marker == "accepted" {
+            assert!(tokio::process::Command::new("kill")
+                .args(["-TERM", &child.id().unwrap().to_string()])
+                .status()
+                .await
+                .unwrap()
+                .success());
+        }
+    }
+    let error = probe().await.unwrap_err();
+    assert!(
+        matches!(
+            probe_native().await,
+            Err(parrot_api::errors::ActorError::ActorNotFound(_))
+        ),
+        "native dependency accepted a new request while JVM drain was pending"
+    );
+    let peer_error = probe_peer()
+        .await
+        .expect_err("dependency still accepted work while its dependent was draining");
+    assert!(
+        matches!(peer_error, parrot_api::errors::ActorError::ActorNotFound(_)),
+        "{peer_error}"
+    );
+    assert!(
+        matches!(error, parrot_api::errors::ActorError::ActorNotFound(_)),
+        "{error}"
+    );
+    let late_client = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("late-client", None),
+        Arc::new(parrot_app::host::HostLookup { ts: engine.clone() }),
+    )
+    .unwrap();
+    late_client.start().await.unwrap();
+    late_client
+        .connect(&parrot_remote::NodeAddr::tcp("app-host", endpoint))
+        .await
+        .unwrap();
+    let late_error = late_client
+        .remote_ref("parrot://app-host/user/other-0")
+        .unwrap()
+        .send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(late_error, parrot_api::errors::ActorError::ActorNotFound(_)),
+        "{late_error}"
+    );
+    let fresh_native = late_client
+        .remote_ref("parrot://app-host/user/orders")
+        .unwrap();
+    assert!(matches!(
+        fresh_native
+            .send_with_timeout(Box::new(ParrotAppHook(0)), Some(Duration::from_secs(2)))
+            .await,
+        Err(parrot_api::errors::ActorError::ActorNotFound(_))
+    ));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "host exited with an accepted write outstanding"
+    );
+    assert!(!fixture.0.join("ledger").exists());
+    std::fs::write(fixture.0.join("release"), []).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(12), child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert_eq!(std::fs::read(fixture.0.join("ledger")).unwrap(), [37]);
+    eprintln!("JVM accepted TELL before SIGTERM; ledger, dependency and fresh client returned {error}, {peer_error}, {late_error}; ledger after host exit = [37]");
+    late_client.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
+async fn gateway_shutdown_retries_only_unfinished_pool_work() {
+    use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
+    use parrot_remote::LocalLookup;
+    let fixture = ProcessFixture::new();
+    let component = ledger_component(&fixture, 2);
+    let routes = Arc::new(GatewayRoutes::default());
+    let engine = ThreadActorSystem::shared(Default::default());
+    let lookup = Arc::new(ApplicationLookup {
+        ts: engine.clone(),
+        routes: routes.clone(),
+    });
+    let remote = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("pool-host", Some("127.0.0.1:0".parse().unwrap())),
+        lookup.clone(),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    let gateway = ProcessGatewayFactory::new_with_routes(repo_root(), remote.clone(), routes)
+        .with_jvm_classpath(jvm_classpath());
+    let paths = ["/user/ledger-0".into(), "/user/ledger-1".into()];
+    let refs = gateway
+        .start_gateway(&component, &paths, "1.0.0")
+        .await
+        .unwrap();
+    refs[1]
+        .deliver(Box::new(WireConfig(vec![41])))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fixture.0.join("accepted").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let error = gateway
+        .shutdown_gateway(&component, Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("1 instance(s) without confirmed business completion"),
+        "{error}"
+    );
+    assert!(paths
+        .iter()
+        .all(|path| lookup.forwarding_target(path).is_none()));
+    let node = gateway.component_node("ledger").unwrap();
+    let status = remote
+        .component_status(&node, "/user/ledger")
+        .await
+        .unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].path, paths[1]);
+    assert_eq!(status[0].state, "draining");
+    std::fs::write(fixture.0.join("release"), []).unwrap();
+    gateway
+        .shutdown_gateway(&component, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(fixture.0.join("ledger")).unwrap(), [41]);
+    assert!(gateway.component_node("ledger").is_none());
+    assert_eq!(gateway.procs().budget().in_use(), 0);
+    remote.shutdown().await.unwrap();
+    engine.shutdown_internal().await.unwrap();
+}
+
 #[tokio::test]
 async fn cli_recording_never_overwrites_existing_evidence_or_starts_components() {
     let fixture = ProcessFixture::new();
@@ -1077,6 +1428,53 @@ async fn declared_wire_sends_to_target_and_does_not_grant_stop_ownership() {
     release.notify_one();
     context.teardown(&deployer).await.unwrap();
     assert!(!wire.is_alive().await);
+    engine.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn drain_revokes_public_component_refs_before_teardown_and_across_reassembly() {
+    use parrot_api::errors::ActorError;
+
+    let manifest = manifest();
+    let engine = engine(&manifest);
+    let spawner = ThreadPropsSpawner::new(engine.clone());
+    let deployer = LocalDeployer {
+        topology: &LocalTopology,
+        gateway_factory: &NoGateway,
+        parrot_spawner: &spawner,
+    };
+    let plan = plan(&manifest, &LocalTopology).unwrap();
+    let mut context = AssemblingContext::new();
+    context
+        .assemble(&plan, &deployer, &manifest, &Default::default())
+        .await
+        .unwrap();
+    let retained = context.component_ref("configured").unwrap().clone_boxed();
+    assert!(retained.send(Box::new(())).await.is_ok());
+    let pending_send = retained.send(Box::new(()));
+    let pending_stop = retained.stop();
+
+    context.drain(&deployer).await.unwrap();
+    assert!(matches!(pending_send.await, Err(ActorError::Stopped)));
+    assert!(matches!(pending_stop.await, Err(ActorError::Stopped)));
+    let during_drain = &context.component_refs("configured").unwrap()[0];
+    assert!(matches!(
+        during_drain.deliver(Box::new(())).await,
+        Err(ActorError::Stopped)
+    ));
+    context.teardown(&deployer).await.unwrap();
+    context
+        .assemble(&plan, &deployer, &manifest, &Default::default())
+        .await
+        .unwrap();
+    let fresh = context.component_ref("configured").unwrap();
+    assert_eq!(fresh.path(), retained.path());
+    assert!(matches!(
+        retained.deliver(Box::new(())).await,
+        Err(ActorError::Stopped)
+    ));
+    assert!(fresh.send(Box::new(())).await.is_ok());
+    context.teardown(&deployer).await.unwrap();
     engine.shutdown_internal().await.unwrap();
 }
 
@@ -1309,6 +1707,141 @@ async fn cancelled_wire_resolution_never_publishes_partial_connections() {
     assert!(context.started().is_empty());
     assert!(engine.get_actor_ref("/user/source").is_none());
     assert!(engine.get_actor_ref("/user/sink").is_none());
+    engine.shutdown_internal().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires built JVM gateway and fixture; run make test-app-host"]
+async fn gateway_shutdown_seals_routes_while_another_jvm_is_initializing() {
+    use parrot_app::host::{ApplicationLookup, GatewayRoutes, ProcessGatewayFactory};
+    use parrot_remote::LocalLookup;
+    const CASE: &str = "gateway_shutdown_seals_routes_while_another_jvm_is_initializing";
+    const CHILD: &str = "PARROT_TEST_GATEWAY_SHUTDOWN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let fixture = ProcessFixture::new();
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .env(
+                "PARROT_TEST_BLOCKING_STARTUP_MARKER",
+                fixture.0.join("blocked.json"),
+            )
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(60), child)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let engine = ThreadActorSystem::shared(Default::default());
+    let routes = Arc::new(GatewayRoutes::default());
+    let lookup = Arc::new(ApplicationLookup {
+        ts: engine.clone(),
+        routes: routes.clone(),
+    });
+    let remote = parrot_remote::RemoteActorSystem::new(
+        parrot_remote::RemoteConfig::tcp("shutdown-test", Some("127.0.0.1:0".parse().unwrap())),
+        lookup.clone(),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    let factory = || {
+        ProcessGatewayFactory::new_with_routes(repo_root(), remote.clone(), routes.clone())
+            .with_jvm_classpath(jvm_classpath())
+    };
+    let (left, right) = (factory(), factory());
+    let sibling = jvm_component("sibling", 1);
+    let sibling_paths = ["/user/sibling-0".to_owned()];
+    let (a, b) = tokio::join!(
+        left.start_gateway(&sibling, &sibling_paths, "1.0.0"),
+        right.start_gateway(&sibling, &sibling_paths, "1.0.0")
+    );
+    let (gateway, survivor, conflict) = match (a, b) {
+        (Err(e), Ok(_)) => (left, right, e),
+        (Ok(_), Err(e)) => (right, left, e),
+        outcomes => panic!("one shared path must have one published owner: {outcomes:?}"),
+    };
+    assert!(
+        conflict.to_string().contains("path already deployed"),
+        "{conflict}"
+    );
+    assert_eq!(gateway.procs().budget().in_use(), 0);
+    let paths = ["/user/prior-0".to_owned()];
+    let prior = jvm_component("prior", 1);
+    gateway
+        .start_gateway(&prior, &paths, "1.0.0")
+        .await
+        .unwrap();
+    assert!(lookup.forwarding_target(&paths[0]).is_some());
+    let starting = gateway.clone();
+    let blocked = tokio::spawn(async move {
+        let mut spec = jvm_component("blocked", 1);
+        spec.artifact = parrot_app::ArtifactRef::Jvm {
+            main_class: "parrot.protocol.jvm.RustBlockingStartupFixture".into(),
+            coords: None,
+            uri: None,
+        };
+        starting
+            .start_gateway(&spec, &["/user/blocked-0".to_owned()], "1.0.0")
+            .await
+    });
+    let marker =
+        std::path::PathBuf::from(std::env::var_os("PARROT_TEST_BLOCKING_STARTUP_MARKER").unwrap());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !marker.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, port): (u32, u16) = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+    let endpoint = ("127.0.0.1", port);
+    assert!(std::net::TcpListener::bind(endpoint).is_err());
+    let processes = gateway.procs();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), processes.kill_all())
+            .await
+            .is_err()
+    );
+    assert!(
+        lookup.forwarding_target(&paths[0]).is_none(),
+        "shutdown retained the published route"
+    );
+    assert!(gateway
+        .start_gateway(&prior, &paths, "1.0.0")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("shut down"));
+    assert!(blocked
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("shut down"));
+    tokio::time::timeout(Duration::from_secs(12), processes.kill_all())
+        .await
+        .unwrap()
+        .unwrap();
+    std::net::TcpListener::bind(endpoint).expect("blocked JVM still owns the listener");
+    assert_eq!(processes.budget().in_use(), 0);
+    let sibling_route = lookup
+        .forwarding_target(&sibling_paths[0])
+        .expect("shutdown removed a peer factory's published route");
+    let sibling_ref: BoxedActorRef = Box::new(remote.remote_ref(&sibling_route).unwrap());
+    verify_wire_config(&sibling_ref, sibling.config.as_ref().unwrap()).await;
+    survivor.procs().kill_all().await.unwrap();
+    assert!(lookup.forwarding_target(&sibling_paths[0]).is_none());
+    remote.shutdown().await.unwrap();
     engine.shutdown_internal().await.unwrap();
 }
 

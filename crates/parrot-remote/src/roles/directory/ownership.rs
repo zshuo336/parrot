@@ -16,6 +16,8 @@ const MAX_WIRE: usize = 12 * 1024;
 const MAX_RESOURCES: usize = 4096;
 pub(super) mod checkpoint;
 mod cluster;
+pub(super) mod control;
+pub(super) mod window;
 pub use cluster::OwnershipClusterClient;
 /// Maximum externalized state per resource. Empty state still has a revision.
 pub const MAX_VALUE_BYTES: usize = 4096;
@@ -44,7 +46,7 @@ pub enum OwnershipCommand {
     ReadValue { resource: String },
 }
 impl OwnershipCommand {
-    fn resource(&self) -> &str {
+    pub(super) fn resource(&self) -> &str {
         match self {
             Self::Claim { resource, .. }
             | Self::Release { resource, .. }
@@ -55,22 +57,19 @@ impl OwnershipCommand {
     }
     fn validate(&self) -> Result<(), DirectoryApplyError> {
         let resource = self.resource();
-        if resource.is_empty()
-            || resource.len() > 4096
-            || resource.chars().any(char::is_control)
-            || matches!(
-                self,
-                Self::Claim {
-                    expected: Some(0),
+        validate_resource(resource)?;
+        if matches!(
+            self,
+            Self::Claim {
+                expected: Some(0),
+                ..
+            } | Self::Release { expected: 0, .. }
+                | Self::WriteValue { generation: 0, .. }
+                | Self::WriteValue {
+                    expected_revision: Some(0),
                     ..
-                } | Self::Release { expected: 0, .. }
-                    | Self::WriteValue { generation: 0, .. }
-                    | Self::WriteValue {
-                        expected_revision: Some(0),
-                        ..
-                    }
-            )
-            || matches!(self, Self::WriteValue { value, .. } if value.len() > MAX_VALUE_BYTES)
+                }
+        ) || matches!(self, Self::WriteValue { value, .. } if value.len() > MAX_VALUE_BYTES)
         {
             return Err(DirectoryApplyError::Invalid(
                 "invalid ownership resource or generation".into(),
@@ -86,6 +85,21 @@ impl OwnershipCommand {
         )
         .into())
     }
+}
+
+pub(super) fn validate_resource(resource: &str) -> Result<(), DirectoryApplyError> {
+    if resource.is_empty() || resource.len() > 4096 || resource.chars().any(char::is_control) {
+        return Err(DirectoryApplyError::Invalid(
+            "invalid ownership resource".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum View {
+    Owner,
+    Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,14 +155,18 @@ pub enum OwnershipStatus {
     },
     /// The client/id belongs to different command bytes.
     Conflict,
+    /// The client retired this ID, including IDs it never submitted.
+    Retired,
 }
 impl OwnershipStatus {
     pub(super) fn terminal(&self) -> bool {
-        matches!(self, Self::Applied { .. } | Self::Conflict)
+        matches!(self, Self::Applied { .. } | Self::Conflict | Self::Retired)
     }
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Request {
+    #[serde(skip)]
+    takeover: bool,
     pub client: String,
     pub id: String,
     pub command: OwnershipCommand,
@@ -163,6 +181,7 @@ pub(super) fn encode(
     super::request::identity(client, id)?;
     let digest = command.digest()?;
     let request = Request {
+        takeover: false,
         client: client.into(),
         id: id.into(),
         command: command.clone(),
@@ -179,6 +198,15 @@ pub(super) fn encode(
 pub(super) fn decode(bytes: &[u8]) -> Result<Request, DirectoryApplyError> {
     if bytes.len() > MAX_WIRE {
         return Err(DirectoryApplyError::Capacity);
+    }
+    if let Some(payload) = bytes.strip_prefix(window::MAGIC) {
+        return window::decode(payload);
+    }
+    if let Some(payload) = bytes.strip_prefix(control::MAGIC) {
+        return control::decode(payload, false);
+    }
+    if let Some(payload) = bytes.strip_prefix(control::TAKEOVER_MAGIC) {
+        return control::decode(payload, true);
     }
     let payload = bytes
         .strip_prefix(MAGIC)
@@ -205,6 +233,58 @@ pub(super) struct State {
     values: HashMap<String, OwnershipValue>,
 }
 impl State {
+    pub(super) fn shard_control_status(
+        &self,
+        client: &str,
+        key: &str,
+        digest: [u8; 32],
+        command: &OwnershipCommand,
+        takeover: bool,
+    ) -> Result<Option<OwnershipStatus>, DirectoryApplyError> {
+        let expected = control::generation(command)?;
+        let record = self.records.get(command.resource());
+        let current = record.map_or(0, |r| r.generation);
+        if expected < current {
+            if let Some((saved, status @ OwnershipStatus::Applied { index, .. })) =
+                self.requests.get(&(client.into(), key.into()))
+            {
+                if *index == current {
+                    return Ok(Some(if *saved == digest {
+                        status.clone()
+                    } else {
+                        OwnershipStatus::Conflict
+                    }));
+                }
+            }
+            return Ok(Some(OwnershipStatus::Retired));
+        }
+        let holder = record.and_then(|r| r.holder.as_deref());
+        if expected > current
+            || match command {
+                OwnershipCommand::Claim { .. } => holder.is_some() != takeover,
+                OwnershipCommand::Release { .. } => holder != Some(client),
+                _ => true,
+            }
+        {
+            return Err(DirectoryApplyError::Invalid(
+                "ineligible shard control transition".into(),
+            ));
+        }
+        if record.is_none() && self.records.len() >= MAX_RESOURCES {
+            return Err(DirectoryApplyError::Capacity);
+        }
+        Ok(None)
+    }
+    pub(super) fn view(&self, resource: &str, view: View) -> OwnershipOutcome {
+        let record = self.records.get(resource).cloned();
+        match view {
+            View::Owner => OwnershipOutcome::Observed(record),
+            View::Value => OwnershipOutcome::ValueObserved {
+                ownership: record,
+                value: self.values.get(resource).cloned(),
+            },
+        }
+    }
     pub fn status(&self, client: &str, id: &str, digest: [u8; 32]) -> Option<OwnershipStatus> {
         self.requests
             .get(&(client.into(), id.into()))
@@ -217,6 +297,20 @@ impl State {
             })
     }
     pub fn apply(&mut self, request: Request, index: u64, term: u64) {
+        if request.id.starts_with('\x01')
+            && !matches!(
+                self.shard_control_status(
+                    &request.client,
+                    &request.id,
+                    request.digest,
+                    &request.command,
+                    request.takeover,
+                ),
+                Ok(None)
+            )
+        {
+            return;
+        }
         let key = (request.client.clone(), request.id);
         if self.requests.contains_key(&key) {
             return;
@@ -322,6 +416,35 @@ pub(super) enum Operation {
         id: String,
         digest: [u8; 32],
     },
+    RetireThrough {
+        through: String,
+    },
+    Current {
+        resource: String,
+        view: View,
+        timeout_ms: u64,
+    },
+    WindowWrite {
+        window: u64,
+        id: String,
+        command: OwnershipCommand,
+        timeout_ms: u64,
+    },
+    RetireWriteWindows {
+        resource: String,
+        through: u64,
+    },
+    ShardControl {
+        id: String,
+        command: OwnershipCommand,
+        timeout_ms: u64,
+    },
+    ReplaceShardHolder {
+        id: String,
+        resource: String,
+        expected: u64,
+        timeout_ms: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct WireRequest {
@@ -335,6 +458,20 @@ pub(super) fn wire_decode(bytes: &[u8], group: &str) -> Result<Operation, Networ
     if request.group != group {
         return Err(NetworkDirectoryError::Forbidden);
     }
+    if let Operation::Current { timeout_ms, .. }
+    | Operation::WindowWrite { timeout_ms, .. }
+    | Operation::ShardControl { timeout_ms, .. }
+    | Operation::ReplaceShardHolder { timeout_ms, .. } = &request.operation
+    {
+        if !(1..=60_000).contains(timeout_ms) {
+            return Err(NetworkDirectoryError::Invalid(
+                "ownership read timeout must be 1..60000ms".into(),
+            ));
+        }
+    }
+    if let Operation::Current { resource, .. } = &request.operation {
+        validate_resource(resource).map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+    }
     Ok(request.operation)
 }
 
@@ -346,6 +483,26 @@ pub struct OwnershipClient {
     client: String,
 }
 impl OwnershipClient {
+    /// Acknowledge this client's ownership IDs through an inclusive UTF-8 byte
+    /// boundary. Retry on Pending until Retired. Ordinary directory IDs are independent.
+    pub async fn retire_through(
+        &self,
+        peer: &NodeAddr,
+        through: &str,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let deadline = deadline(timeout)?;
+        super::request::identity(&self.client, through)
+            .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.call(
+            peer,
+            Operation::RetireThrough {
+                through: through.into(),
+            },
+            deadline,
+        )
+        .await
+    }
     pub fn new(
         remote: Arc<RemoteActorSystem>,
         group: impl Into<String>,
@@ -438,22 +595,14 @@ impl OwnershipClient {
         .await
         .map_err(|_| NetworkDirectoryError::Timeout)?
     }
-    /// Fresh invocation identity; cannot return a previous read's cached result.
+    /// Read the holder after a fresh quorum confirmation at the addressed leader.
     pub async fn observe(
         &self,
         peer: &NodeAddr,
         resource: &str,
         timeout: Duration,
     ) -> Result<OwnershipStatus, NetworkDirectoryError> {
-        self.submit_and_wait(
-            peer,
-            &uuid::Uuid::new_v4().to_string(),
-            &OwnershipCommand::Observe {
-                resource: resource.into(),
-            },
-            timeout,
-        )
-        .await
+        self.current(peer, resource, View::Owner, timeout).await
     }
     /// Fresh, coherent committed ownership/state. An old explicit ReadValue ID
     /// intentionally returns its original view, even after a later write.
@@ -463,15 +612,18 @@ impl OwnershipClient {
         resource: &str,
         timeout: Duration,
     ) -> Result<OwnershipStatus, NetworkDirectoryError> {
-        self.submit_and_wait(
-            peer,
-            &uuid::Uuid::new_v4().to_string(),
-            &OwnershipCommand::ReadValue {
-                resource: resource.into(),
-            },
-            timeout,
-        )
-        .await
+        self.current(peer, resource, View::Value, timeout).await
+    }
+    async fn current(
+        &self,
+        peer: &NodeAddr,
+        resource: &str,
+        view: View,
+        timeout: Duration,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
+        let end = deadline(timeout)?;
+        self.call(peer, current_operation(resource, view, timeout)?, end)
+            .await
     }
     async fn call(
         &self,
@@ -482,6 +634,10 @@ impl OwnershipClient {
         if Instant::now() >= deadline {
             return Err(NetworkDirectoryError::Timeout);
         }
+        let bytes = self.encode_wire(operation)?;
+        self.send_wire(peer, bytes, deadline).await
+    }
+    fn encode_wire(&self, operation: Operation) -> Result<Vec<u8>, NetworkDirectoryError> {
         let bytes = bincode::serde::encode_to_vec(
             WireRequest {
                 group: self.group.clone(),
@@ -493,10 +649,30 @@ impl OwnershipClient {
         if bytes.len() > MAX_WIRE {
             return Err(NetworkDirectoryError::Capacity);
         }
+        Ok(bytes)
+    }
+    async fn send_wire(
+        &self,
+        peer: &NodeAddr,
+        bytes: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<OwnershipStatus, NetworkDirectoryError> {
         self.directory
             .call_wire(peer, bytes, PATH, KEY, REPLY_KEY, deadline)
             .await
     }
+}
+fn current_operation(
+    resource: &str,
+    view: View,
+    timeout: Duration,
+) -> Result<Operation, NetworkDirectoryError> {
+    validate_resource(resource).map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+    Ok(Operation::Current {
+        resource: resource.into(),
+        view,
+        timeout_ms: timeout.as_millis().max(1) as u64,
+    })
 }
 fn deadline(timeout: Duration) -> Result<Instant, NetworkDirectoryError> {
     Instant::now()

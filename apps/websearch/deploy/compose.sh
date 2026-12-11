@@ -37,6 +37,7 @@ prebuild() {
     linux/amd64) TRIPLE=x86_64-unknown-linux-musl ;;
     *) echo "ERROR: unsupported WS_PLATFORM=$WS_PLATFORM (linux/arm64|linux/amd64)" >&2; return 1 ;;
   esac
+  make -C "$REPO" build-jvm
   bash "$APP/build.sh" >/dev/null
   bash "$REPO/deploy/images/prep-jvm-libs.sh"
   # 容器目标二进制（宿主交叉编译——musl 静态，免容器内 rust）

@@ -15,13 +15,14 @@ async fn old_peer_is_rejected_before_sending_or_reserving_a_callback() {
     )
     .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    sys.links.write().unwrap().push(Link {
+    sys.links.write().unwrap().push(Arc::new(Link {
+        directory_route: None,
         address: NodeAddr::mem("old-peer"),
         sender: FrameSender::new(tx, "old-peer"),
         status: Arc::new(NodeStatus::default()),
         role: crate::handshake::TopologyRole::Normal,
         dial_addr: None,
-    });
+    }));
     let error = sys
         .control_mirror(
             "old-peer",
@@ -184,7 +185,7 @@ fn mirror_session_fields_match_frozen_protocol_vectors() {
     use crate::admin_v2::{AdminCommandV2 as C2, AdminReplyV2 as R2};
     use crate::mirror_control::{MirrorPolicySpec as P, MirrorSessionPhase as Phase};
     let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../docs/vectors/mirror_control.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../protocol/vectors/mirror_control.json")).unwrap();
     let session = MirrorSessionId {
         incarnation: [7; 16],
         sequence: 9,

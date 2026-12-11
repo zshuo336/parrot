@@ -128,17 +128,120 @@ struct Command {
     reply: oneshot::Sender<Result<u64, OutboxError>>,
 }
 
+impl Command {
+    // Drop the payload and its byte permit before waking a submitter that may
+    // immediately enqueue another command of the same size.
+    fn into_reply(self) -> oneshot::Sender<Result<u64, OutboxError>> {
+        self.reply
+    }
+}
+
+/// Durable acceptance of a caller-supplied ID on this specific outbox stream.
+/// In transactional mode an acknowledged sequence has a receiver commit receipt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubmissionReceipt {
+    pub source: String,
+    pub session: String,
+    pub receiver: String,
+    pub path: String,
+    pub sequence: u64,
+    pub content_sha256: [u8; 32],
+    pub transactional: bool,
+    pub acknowledged: bool,
+}
+
+struct Lookup {
+    id: String,
+    _bytes: OwnedSemaphorePermit,
+    reply: oneshot::Sender<Option<SubmissionReceipt>>,
+}
+impl Lookup {
+    fn answer(self, wal: &Wal, identity: &Identity, acked: u64) -> Result<(), OutboxError> {
+        let entry = wal
+            .state()
+            .map_err(OutboxError::Storage)?
+            .receipts
+            .submission(&identity.receiver, &identity.sender, &self.id);
+        drop((self.id, self._bytes));
+        let _ = self
+            .reply
+            .send(entry.map(|(sequence, content_sha256)| SubmissionReceipt {
+                source: identity.source.clone(),
+                session: identity.sender.clone(),
+                receiver: identity.receiver.clone(),
+                path: identity.path.clone(),
+                sequence,
+                content_sha256,
+                transactional: identity.transactional,
+                acknowledged: sequence <= acked,
+            }));
+        Ok(())
+    }
+}
+
+enum Request {
+    Submit(Command),
+    Lookup(Lookup),
+}
+
 /// Clones do not own the worker. Dropping/closing DurableOutbox closes all handles.
 #[derive(Clone)]
 pub struct OutboxHandle {
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::Sender<Request>,
     bytes: Arc<Semaphore>,
+    command_bytes: u32,
     status: watch::Receiver<OutboxStatus>,
     stop: CancellationToken,
     pid: u32,
     identity: Arc<Identity>,
 }
 impl OutboxHandle {
+    /// Look up a persisted idempotent submission without accepting new work.
+    /// Returns None for an unknown ID, including after an earlier rejected submission.
+    pub async fn lookup_submission(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<SubmissionReceipt>, OutboxError> {
+        if !self.identity.idempotent() {
+            return Err(OutboxError::Invalid(
+                "idempotent submissions are not enabled".into(),
+            ));
+        }
+        super::submission::validate_id(request_id).map_err(OutboxError::Invalid)?;
+        let (permit, bytes) = self.reserve(request_id.len() as u32)?;
+        let (reply, result) = oneshot::channel();
+        permit.send(Request::Lookup(Lookup {
+            id: request_id.into(),
+            _bytes: bytes,
+            reply,
+        }));
+        result.await.map_err(|_| self.closed_error())
+    }
+    fn closed_error(&self) -> OutboxError {
+        self.status
+            .borrow()
+            .terminal_error
+            .clone()
+            .unwrap_or(OutboxError::Closed)
+    }
+    fn reserve(
+        &self,
+        size: u32,
+    ) -> Result<(mpsc::Permit<'_, Request>, OwnedSemaphorePermit), OutboxError> {
+        if std::process::id() != self.pid || self.stop.is_cancelled() {
+            return Err(OutboxError::Closed);
+        }
+        let permit = self.tx.try_reserve().map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => OutboxError::Capacity,
+            mpsc::error::TrySendError::Closed(_) => OutboxError::Closed,
+        })?;
+        let bytes = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(size)
+            .map_err(|_| OutboxError::Capacity)?;
+        Ok((permit, bytes))
+    }
     /// Persist opaque encoded business bytes before acknowledging acceptance.
     /// Admission is fail-fast and bounded; it does not wait for queue capacity.
     /// Cancellation after command publication is ambiguous: the record may be
@@ -180,36 +283,46 @@ impl OutboxHandle {
             return Err(OutboxError::Closed);
         }
         let parent = parrot_api::trace::TraceContext::current().map(|context| context.as_parent());
-        let size = self
+        let admission = self
             .identity
-            .validate_message(type_key, payload.len(), parent.is_some())?
-            .checked_add(request_id.map_or(0, |id| id.len() as u32))
-            .ok_or(OutboxError::Capacity)?;
-        let permit = self.tx.try_reserve().map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => OutboxError::Capacity,
-            mpsc::error::TrySendError::Closed(_) => OutboxError::Closed,
-        })?;
-        let bytes = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(size)
-            .map_err(|_| OutboxError::Capacity)?;
+            .validate_message(type_key, payload.len(), parent.is_some())
+            .and_then(|size| {
+                size.checked_add(request_id.map_or(0, |id| id.len() as u32))
+                    .filter(|total| *total <= self.command_bytes)
+                    .ok_or(OutboxError::Capacity)
+            });
+        let size = match admission {
+            Ok(size) => size,
+            Err(error) => {
+                let Some(id) = request_id else {
+                    return Err(error);
+                };
+                // The WAL owns the first submission's parent. A retry that cannot
+                // create a new command can still read its synced receipt.
+                self.identity
+                    .validate_message(type_key, payload.len(), false)?;
+                let receipt = self.lookup_submission(id).await?.ok_or(error)?;
+                return super::submission::match_content(
+                    receipt.sequence,
+                    receipt.content_sha256,
+                    &self.identity.path,
+                    type_key,
+                    payload,
+                )
+                .map_err(OutboxError::Rejected);
+            }
+        };
+        let (permit, bytes) = self.reserve(size)?;
         let (tx, rx) = oneshot::channel();
-        permit.send(Command {
+        permit.send(Request::Submit(Command {
             parent,
             request_id: request_id.map(str::to_owned),
             key: type_key.into(),
             payload: Bytes::copy_from_slice(payload),
             _bytes: bytes,
             reply: tx,
-        });
-        rx.await.map_err(|_| {
-            self.status
-                .borrow()
-                .terminal_error
-                .clone()
-                .unwrap_or(OutboxError::Closed)
-        })?
+        }));
+        rx.await.map_err(|_| self.closed_error())?
     }
     pub fn status(&self) -> OutboxStatus {
         self.status.borrow().clone()
@@ -305,6 +418,7 @@ impl DurableOutbox {
         let handle = OutboxHandle {
             tx,
             bytes: Arc::new(Semaphore::new(config.command_bytes as usize)),
+            command_bytes: config.command_bytes,
             status,
             stop: stop.clone(),
             pid: std::process::id(),
@@ -660,7 +774,7 @@ async fn run(
     system: Weak<RemoteActorSystem>,
     receiver: NodeAddr,
     config: OutboxConfig,
-    mut rx: mpsc::Receiver<Command>,
+    mut rx: mpsc::Receiver<Request>,
     stop: &CancellationToken,
     status: &watch::Sender<OutboxStatus>,
 ) -> Result<(), OutboxError> {

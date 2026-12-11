@@ -25,26 +25,21 @@ object RustCausalGatewayFixture {
   }
 
   def main(args: Array[String]): Unit = {
-    require(args.length == 1, "expected evidence directory")
+    require(args.length == 1 || args.length == 3, "expected evidence directory and optional exit phase and collector port")
     val directory = Path.of(args(0))
     val exporter = InMemorySpanExporter.create()
-    val provider = SdkTracerProvider.builder().setSampler(Sampler.alwaysOn())
-      .addSpanProcessor(SimpleSpanProcessor.create(exporter)).build()
+    val builder = SdkTracerProvider.builder().setSampler(Sampler.alwaysOn())
+      .addSpanProcessor(SimpleSpanProcessor.create(exporter))
+    val probe = args.lift(1).map(phase => new ReceiverExitProbe(directory, phase, args(2).toInt))
+    probe.foreach(p => builder.addSpanProcessor(new ParrotBatchSpanProcessor(p, 4, 1)))
+    val provider = builder.build()
     val stopped = Promise[Boolean]()
     val system = ActorSystem[Any](Behaviors.empty, "rust-causal-jvm")
     CausalTrace(system).setTracer(provider.get("parrot-rust-jvm-test"))
     val implementation = Behaviors.receiveMessage[Any] {
       case request: BridgeAsk =>
-        val receipt = json.createObjectNode()
-        request.traceParent match {
-          case Some(value) => receipt.put("parent_trace", value.traceId); receipt.put("parent_span", value.spanId)
-          case None => receipt.putNull("parent_trace"); receipt.putNull("parent_span")
-        }
-        CausalTrace.current match {
-          case Some(value) => receipt.put("trace", value.traceId); receipt.put("span", value.spanId)
-          case None => receipt.putNull("trace"); receipt.putNull("span")
-        }
-        receipt.put("payload", java.util.HexFormat.of().formatHex(request.payload))
+        val receipt = ReceiverExitProbe.requestReceipt(request)
+        probe.foreach(_.handle(receipt))
         request.replyTo ! BridgeReplyOk("bin:jvm.context", json.writeValueAsBytes(receipt))
         Behaviors.same
       case request: BridgeTell if request.payload.sameElements(Array[Byte](99)) =>

@@ -72,6 +72,8 @@
 //! - [`types`]: Common type definitions
 //! - [`priority`]: Priority constants
 
+extern crate self as parrot_api;
+
 pub mod actor;
 pub mod address;
 #[doc(hidden)]
@@ -85,11 +87,13 @@ pub mod macros;
 pub mod message;
 mod owned_input;
 pub mod priority;
+pub mod published_state;
 pub mod receptionist;
 mod receptionist_scope;
 #[cfg(feature = "remote")]
 mod remote_decode;
 pub mod runtime;
+pub mod sender;
 pub mod stream;
 mod stream_dispatch;
 pub mod supervisor;

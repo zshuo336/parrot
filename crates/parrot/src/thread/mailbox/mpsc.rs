@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Notify;
 
+use crate::owned_payload::notification;
 use crate::thread::config::BackpressureStrategy;
 use crate::thread::error::MailboxError;
 use crate::thread::mailbox::Mailbox;
@@ -32,12 +33,10 @@ pub struct MpscMailbox {
     path: ActorPath,
     /// Capacity of the mailbox
     capacity: usize,
-    /// Flag to indicate if the mailbox has messages and is ready for processing
-    is_ready: Arc<AtomicBool>,
     /// Notify mechanism to wake up processors when new messages arrive
     notify: Arc<Notify>,
     /// Flag indicating if this mailbox has been closed
-    is_closed: Arc<AtomicBool>,
+    is_closed: AtomicBool,
     /// Associated processor (interior mutability so `&self` suffices)
     processor: Mutex<Option<Arc<dyn ProcessorInterface>>>,
     /// Wake hook fired after a successful push (re-enqueue scheduling).
@@ -54,8 +53,9 @@ pub struct MpscMailbox {
     normal_removed: AtomicU64,
     /// Serializes enqueue/close and capacity decisions across both lanes.
     enqueue_gate: Mutex<()>,
+    business_sealed: Arc<AtomicBool>,
     capacity_notify: Notify,
-    close_state: Arc<crate::thread::mailbox::CloseState>,
+    close_state: std::sync::LazyLock<Arc<super::CloseState>>,
 }
 
 impl Debug for MpscMailbox {
@@ -63,7 +63,6 @@ impl Debug for MpscMailbox {
         f.debug_struct("MpscMailbox")
             .field("path", &self.path)
             .field("capacity", &self.capacity)
-            .field("is_ready", &self.is_ready)
             .field("is_closed", &self.is_closed)
             .field(
                 "processor",
@@ -76,11 +75,17 @@ impl Debug for MpscMailbox {
 impl MpscMailbox {
     /// Creates a new MpscMailbox with the specified capacity and actor path.
     pub fn new(capacity: usize, path: ActorPath) -> Self {
+        Self::with_business_seal(capacity, path, Default::default())
+    }
+    pub(crate) fn with_business_seal(
+        capacity: usize,
+        path: ActorPath,
+        business_sealed: Arc<AtomicBool>,
+    ) -> Self {
         let capacity = capacity.max(1);
         let (sender, receiver) = flume::bounded(capacity);
-        let is_ready = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
-        let is_closed = Arc::new(AtomicBool::new(false));
+        let is_closed = AtomicBool::new(false);
         let processor = Mutex::new(None);
         let wake_hook = Mutex::new(None);
 
@@ -89,7 +94,6 @@ impl MpscMailbox {
             receiver: Mutex::new(Some(receiver)),
             path,
             capacity,
-            is_ready,
             notify,
             is_closed,
             processor,
@@ -98,8 +102,9 @@ impl MpscMailbox {
             high_lane: std::sync::Mutex::new(std::collections::VecDeque::new()),
             normal_removed: AtomicU64::new(0),
             enqueue_gate: Mutex::new(()),
+            business_sealed,
             capacity_notify: Notify::new(),
-            close_state: Arc::new(crate::thread::mailbox::CloseState::new()),
+            close_state: Default::default(),
         }
     }
 
@@ -123,8 +128,7 @@ impl MpscMailbox {
 
     /// Signal work availability + wake hook (shared by all push paths).
     fn signal_ready_and_wake(&self) {
-        self.is_ready.store(true, Ordering::SeqCst);
-        self.notify.notify_one();
+        notification::one(&self.notify);
         self.fire_wake_hook();
     }
     fn normal_len(&self) -> usize {
@@ -146,7 +150,12 @@ impl MpscMailbox {
         item: MailboxItem,
         strategy: BackpressureStrategy,
         high_priority: bool,
+        drain_probe: bool,
     ) -> Result<(), MailboxError> {
+        // All MPSC ingress, including admission adapters and drain barriers,
+        // commits to the same representation before entering either lane.
+        #[cfg(feature = "parrot_envelope_legacy")]
+        let item = MailboxItem::Plain(item.into_queued_box());
         let mut item = Some(super::Input::unbound(item));
         loop {
             // Keep removed values outside the lock scope: Drop is user code
@@ -159,7 +168,7 @@ impl MpscMailbox {
             available.as_mut().enable();
             let outcome = {
                 let _gate = self.enqueue_gate.lock().unwrap();
-                if self.closed() {
+                if self.closed() || (!drain_probe && self.business_sealed.load(Ordering::Acquire)) {
                     Some(Err(MailboxError::Closed))
                 } else {
                     let mut high = self.high_lane.lock().unwrap();
@@ -233,7 +242,7 @@ impl MpscMailbox {
                 }
                 return super::finish_push(result, item, evicted).await;
             }
-            available.await;
+            notification::observe(available).await;
         }
     }
 }
@@ -291,34 +300,12 @@ impl Mailbox for MpscMailbox {
         self.push_item(MailboxItem::Plain(msg), strategy).await
     }
 
-    /// M5 single-block path: push an ask envelope **by value**.
-    ///
-    /// flume's bounded ring buffer stores the item inline — zero envelope
-    /// boxing on this path.
-    ///
-    /// `parrot_envelope_legacy` feature：回退历史双装箱路径（信封先
-    /// `Box::new` 再 `push`），供 M5 灰度期回退（首个稳定版移除）。
-    #[cfg(not(feature = "parrot_envelope_legacy"))]
     async fn push_ask(
         &self,
         envelope: crate::thread::envelope::AskEnvelope,
         strategy: BackpressureStrategy,
     ) -> Result<(), MailboxError> {
         self.push_item(MailboxItem::Ask(envelope), strategy).await
-    }
-
-    /// Legacy escape hatch（见上）。
-    #[cfg(feature = "parrot_envelope_legacy")]
-    async fn push_ask(
-        &self,
-        envelope: crate::thread::envelope::AskEnvelope,
-        strategy: BackpressureStrategy,
-    ) -> Result<(), MailboxError> {
-        self.push_item(
-            MailboxItem::Plain(Box::new(envelope) as BoxedMessage),
-            strategy,
-        )
-        .await
     }
 
     async fn push_item(
@@ -332,7 +319,7 @@ impl Mailbox for MpscMailbox {
                 .downcast_ref::<crate::thread::envelope::AskEnvelope>()
                 .is_some_and(|envelope| envelope.options.priority.value() >= 70),
         };
-        self.enqueue(item, strategy, high).await
+        self.enqueue(item, strategy, high, false).await
     }
 
     /// Both priority lanes share one capacity and one close boundary.
@@ -342,7 +329,7 @@ impl Mailbox for MpscMailbox {
         strategy: BackpressureStrategy,
         high_priority: bool,
     ) -> Result<bool, MailboxError> {
-        self.enqueue(MailboxItem::Plain(msg), strategy, high_priority)
+        self.enqueue(MailboxItem::Plain(msg), strategy, high_priority, false)
             .await?;
         Ok(high_priority)
     }
@@ -367,7 +354,7 @@ impl Mailbox for MpscMailbox {
                 .or_else(|| self.pop_normal())
         };
         if item.is_some() {
-            self.capacity_notify.notify_waiters();
+            notification::all(&self.capacity_notify);
         }
         item
     }
@@ -381,9 +368,7 @@ impl Mailbox for MpscMailbox {
     }
 
     async fn signal_ready(&self) {
-        // Set the ready flag and notify any waiting processors
-        self.is_ready.store(true, Ordering::SeqCst);
-        self.notify.notify_one();
+        notification::one(&self.notify);
     }
 
     fn path(&self) -> &ActorPath {
@@ -400,63 +385,94 @@ impl Mailbox for MpscMailbox {
 
     fn seal(&self) {
         self.is_closed.store(true, Ordering::SeqCst);
-        self.capacity_notify.notify_waiters();
-        self.notify.notify_waiters();
+        notification::all(&self.capacity_notify);
+        notification::all(&self.notify);
+    }
+
+    async fn seal_business(&self) -> bool {
+        {
+            let _gate = self.enqueue_gate.lock().unwrap();
+            self.business_sealed.store(true, Ordering::Release);
+        }
+        notification::all(&self.capacity_notify);
+        true
+    }
+
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        self.seal_business().await;
+        Some(self.wait_for_prior_messages().await)
+    }
+
+    async fn wait_for_prior_messages(&self) -> Result<(), MailboxError> {
+        let (probe, reply) = super::drain_probe();
+        self.enqueue(
+            MailboxItem::Ask(probe),
+            BackpressureStrategy::Block,
+            false,
+            true,
+        )
+        .await?;
+        super::drain_receipt(reply).await
     }
 
     async fn close(&self) {
-        self.seal();
-        let mut reservation = None;
-        let extracted = loop {
-            let attempt = {
-                let _gate = self.enqueue_gate.lock().unwrap();
-                let mut receiver = self.receiver.lock().unwrap();
-                let mut high = self.high_lane.lock().unwrap();
-                let has_values =
-                    receiver.as_ref().is_some_and(|queue| !queue.is_empty()) || !high.is_empty();
-                match self.close_state.claim(has_values, reservation.is_some()) {
-                    super::CloseAttempt::Owned(()) => {
-                        super::CloseAttempt::Owned((receiver.take(), std::mem::take(&mut *high)))
+        notification::observe(async {
+            self.seal();
+            let close_state = &*self.close_state;
+            let mut reservation = None;
+            let extracted = loop {
+                let attempt = {
+                    let _gate = self.enqueue_gate.lock().unwrap();
+                    let mut receiver = self.receiver.lock().unwrap();
+                    let mut high = self.high_lane.lock().unwrap();
+                    let has_values = receiver.as_ref().is_some_and(|queue| !queue.is_empty())
+                        || !high.is_empty();
+                    match close_state.claim(has_values, reservation.is_some()) {
+                        super::CloseAttempt::Owned(()) => super::CloseAttempt::Owned((
+                            receiver.take(),
+                            std::mem::take(&mut *high),
+                        )),
+                        super::CloseAttempt::Reservation => super::CloseAttempt::Reservation,
+                        super::CloseAttempt::Observing => super::CloseAttempt::Observing,
                     }
-                    super::CloseAttempt::Reservation => super::CloseAttempt::Reservation,
-                    super::CloseAttempt::Observing => super::CloseAttempt::Observing,
+                };
+                match attempt {
+                    super::CloseAttempt::Owned(values) => break Some(values),
+                    super::CloseAttempt::Observing => break None,
+                    super::CloseAttempt::Reservation => {
+                        reservation = close_state.reserve().await;
+                        if reservation.is_none() {
+                            break None;
+                        }
+                    }
                 }
             };
-            match attempt {
-                super::CloseAttempt::Owned(values) => break Some(values),
-                super::CloseAttempt::Observing => break None,
-                super::CloseAttempt::Reservation => {
-                    reservation = self.close_state.reserve().await;
-                    if reservation.is_none() {
-                        break None;
-                    }
-                }
-            }
-        };
-        let Some((receiver, high)) = extracted else {
-            drop(reservation);
-            self.close_state.wait().await;
-            return;
-        };
-        let notifications = receiver.as_ref().map(Receiver::disconnect_deferred);
-        // Flume keeps queued values in the shared channel even after the last
-        // receiver disconnects. Explicitly take them so they are disposed by
-        // this cleanup operation, rather than by a later sender/mailbox drop.
-        let normal = receiver
-            .as_ref()
-            .map(|receiver| receiver.drain().collect::<Vec<_>>())
-            .unwrap_or_default();
-        drop(receiver);
-        // Only the claimed owner executes disconnect callbacks. Concurrent
-        // close callers must also wait for those callbacks before completion.
-        super::retire_on_drop(notifications, "disconnect notification");
-        // User destructors must never run while holding mailbox bookkeeping locks.
-        let drained = normal
-            .into_iter()
-            .chain(high.into_iter().map(|(_, item)| item))
-            .collect();
-        self.close_state.start_drain(drained, reservation);
-        self.close_state.wait().await;
+            let Some((receiver, high)) = extracted else {
+                drop(reservation);
+                close_state.wait().await;
+                return;
+            };
+            let notifications = receiver.as_ref().map(Receiver::disconnect_deferred);
+            // Flume keeps queued values in the shared channel even after the last
+            // receiver disconnects. Explicitly take them so they are disposed by
+            // this cleanup operation, rather than by a later sender/mailbox drop.
+            let normal = receiver
+                .as_ref()
+                .map(|receiver| receiver.drain().collect::<Vec<_>>())
+                .unwrap_or_default();
+            drop(receiver);
+            // Only the claimed owner executes disconnect callbacks. Concurrent
+            // close callers must also wait for those callbacks before completion.
+            super::retire_on_drop(notifications, "disconnect notification");
+            // User destructors must never run while holding mailbox bookkeeping locks.
+            let drained = normal
+                .into_iter()
+                .chain(high.into_iter().map(|(_, item)| item))
+                .collect();
+            close_state.start_drain(drained, reservation);
+            close_state.wait().await;
+        })
+        .await;
     }
 
     async fn is_closed(&self) -> bool {
@@ -673,21 +689,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_signal_ready() {
-        let path = create_test_actor_path("test-actor");
-        let mailbox = MpscMailbox::new(10, path);
-
-        // Check that it's initially not ready
-        assert!(!mailbox.is_ready.load(Ordering::SeqCst));
-
-        // Signal ready
-        mailbox.signal_ready().await;
-
-        // Verify the flag is set
-        assert!(mailbox.is_ready.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
     async fn test_close() {
         let path = create_test_actor_path("test-actor");
         let mailbox = MpscMailbox::new(10, path);
@@ -796,6 +797,14 @@ mod tests {
                 .downcast::<AskEnvelope>()
                 .expect("legacy item contains the original ask envelope"),
         };
+        assert_eq!(
+            matches!(
+                envelope.payload,
+                crate::thread::envelope::AskPayload::Boxed(_)
+            ),
+            cfg!(feature = "parrot_envelope_legacy"),
+            "legacy queues the payload and the envelope in separate boxes"
+        );
         let (payload, reply) = envelope.into_parts_layered();
         assert_eq!(*payload.into_boxed().downcast::<u64>().unwrap(), 42);
         reply.send(Ok(Box::new("done") as BoxedMessage)).unwrap();

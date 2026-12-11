@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use flume::{Receiver, Sender, bounded, unbounded};
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use parrot_api::types::BoxedFuture;
 use tokio::runtime::Builder;
 
 use super::{ControlEnqueueError, StopHookRequest};
@@ -50,10 +51,70 @@ mod configuration_contracts;
 #[path = "sharded_registration_contracts.rs"]
 mod registration_contracts;
 
-/// A scheduled item: a mailbox that became ready (has messages to process).
+#[cfg(test)]
+use registration_contracts::shutdown::{PauseAt, pause_if_armed};
+
+/// Owns one mailbox schedule slot from producer admission through every queue
+/// and processing turn. Cancellation can drop it before its first poll.
 struct ShardItem {
     mailbox: Arc<dyn Mailbox>,
     active: Arc<AtomicBool>,
+    owned: AtomicBool,
+}
+impl ShardItem {
+    fn acquired(mailbox: Arc<dyn Mailbox>, active: Arc<AtomicBool>) -> Self {
+        Self {
+            mailbox,
+            active,
+            owned: AtomicBool::new(true),
+        }
+    }
+
+    fn release(&self) {
+        // A failure callback can acquire this slot again before the outer
+        // future is dropped. That later owner must keep its slot.
+        if !self.owned.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.mailbox.schedule_state().force_release();
+            if !self.active.load(Ordering::Acquire) {
+                self.mailbox.fire_wake_hook();
+            }
+        }));
+        if let Err(payload) = result {
+            let message = crate::owned_payload::panic_message(payload);
+            super::failure_diagnostic(
+                || tracing::error!(%message, "shard slot retirement panicked"),
+            );
+        }
+    }
+}
+impl Drop for ShardItem {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A producer may already have passed the registration check when the worker
+/// exits. Disconnect before draining so every such send either appears in the
+/// drain or returns its owned item to the producer.
+struct ShardInbox(Receiver<ShardItem>);
+impl Drop for ShardInbox {
+    fn drop(&mut self) {
+        drop(self.0.disconnect_deferred());
+        for item in self.0.drain() {
+            // A custom mailbox destructor can panic after releasing its slot.
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item)))
+            {
+                let message = crate::owned_payload::panic_message(payload);
+                super::failure_diagnostic(
+                    || tracing::error!(%message, "queued shard item disposal panicked"),
+                );
+            }
+        }
+    }
 }
 
 type ShardExit = Result<(), String>;
@@ -282,8 +343,46 @@ mod join_owner_contracts {
 
 /// Per-shard handle shared with producers (wake hooks).
 struct Shard {
+    closing_actors: Mutex<Vec<BoxedFuture<'static, ()>>>,
     tx: Sender<ShardItem>,
-    stop_tx: Sender<StopHookRequest>,
+    stop_tx: Sender<ShardControl>,
+}
+
+// A public stop gives the shard both lifecycle obligations in one queue
+// entry. Closing the shard can interrupt the hook while storage still retires
+// on the affinity thread, even if the hook caller has already timed out.
+struct ShardControl {
+    request: StopHookRequest,
+    retirement: Option<tokio::sync::oneshot::Sender<Result<(), SystemError>>>,
+}
+impl ShardControl {
+    async fn run(self, mut closing: tokio::sync::watch::Receiver<()>) {
+        let request = self.request;
+        let retirement = self.retirement.map(|done| {
+            (
+                done,
+                request.processor.clone(),
+                request.trace_context.clone(),
+            )
+        });
+        if !request.retire_only && closing.has_changed().is_err() {
+            let _ = request.completion.send(Err(SystemError::ShuttingDown));
+        } else {
+            request
+                .run_until(async move {
+                    let _ = closing.changed().await;
+                })
+                .await;
+        }
+        if let Some((done, processor, context)) = retirement {
+            let result = parrot_api::trace::scope(context, async move {
+                processor.cancel_processing();
+                super::ControlWork::new(processor, true).await
+            })
+            .await;
+            let _ = done.send(result);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -300,36 +399,32 @@ impl ShardRegistration {
         let Some(mailbox) = self.mailbox.upgrade() else {
             return true;
         };
-        if mailbox.schedule_state().try_enqueue()
-            && self
-                .shard
-                .tx
-                .send(ShardItem {
-                    mailbox: mailbox.clone(),
-                    active: self.active.clone(),
-                })
-                .is_err()
-        {
-            // The send owns the scheduling slot only after the item is
-            // accepted. A closed shard must give that ownership back so a
-            // later registration can acquire it and report the failure.
-            mailbox.schedule_state().force_release();
-            return false;
+        if !mailbox.schedule_state().try_enqueue() {
+            return true;
         }
-        true
+        let item = ShardItem::acquired(mailbox, self.active.clone());
+        #[cfg(test)]
+        pause_if_armed(PauseAt::Acquired);
+        self.shard.tx.send(item).is_ok()
     }
+}
+
+struct AssignedMailbox {
+    registration: ShardRegistration,
+    stop_on_close: Option<BoxedFuture<'static, ()>>,
 }
 
 /// Fixed-size pool of affinity shards.
 ///
 /// `shards` must be created via [`ShardedScheduler::start`].
 pub struct ShardedScheduler {
+    join_runtime: tokio::runtime::Handle,
     shards: Vec<Arc<Shard>>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     threads: Mutex<ShardThreads>,
     /// Registration tokens also invalidate already queued work on deschedule.
-    assigned: Arc<Mutex<HashMap<String, ShardRegistration>>>,
+    assigned: Mutex<HashMap<String, AssignedMailbox>>,
     /// Batch size per wake (mirrors shared-pool worker config).
     batch_size: usize,
 }
@@ -488,6 +583,7 @@ impl ShardedScheduler {
         R: Fn(usize) -> std::io::Result<tokio::runtime::Runtime> + Clone + Send + 'static,
     {
         Self::validate(n, batch_size)?;
+        let join_runtime = crate::thread::native_budget::join_runtime()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(tokio::sync::Notify::new());
         let mut shards = Vec::with_capacity(n);
@@ -500,10 +596,13 @@ impl ShardedScheduler {
 
         for i in 0..n {
             let (tx, rx) = unbounded::<ShardItem>();
-            let (stop_tx, stop_rx) = bounded::<StopHookRequest>(super::MAX_CONTROL_QUEUE);
-            let tx2 = tx.clone();
-            let shard = Arc::new(Shard { tx, stop_tx });
-            shards.push(shard);
+            let (stop_tx, stop_rx) = bounded::<ShardControl>(super::MAX_CONTROL_QUEUE);
+            let shard = Arc::new(Shard {
+                tx,
+                stop_tx,
+                closing_actors: Mutex::default(),
+            });
+            shards.push(shard.clone());
 
             let shutdown = shutdown.clone();
             let shutdown_notify = shutdown_notify.clone();
@@ -540,11 +639,12 @@ impl ShardedScheduler {
                             if ready.send(Ok(())).is_err() {
                                 return;
                             }
+                            let inbox = ShardInbox(rx);
                             startup();
                             runtime.block_on(shard_loop(
                                 i,
-                                rx,
-                                tx2,
+                                inbox,
+                                shard,
                                 stop_rx,
                                 shutdown,
                                 shutdown_notify,
@@ -582,6 +682,7 @@ impl ShardedScheduler {
         construction.armed = false;
         let threads = std::mem::take(&mut construction.threads);
         Ok(Arc::new(Self {
+            join_runtime,
             shards,
             shutdown,
             shutdown_notify,
@@ -589,7 +690,7 @@ impl ShardedScheduler {
                 slots: threads.into_iter().map(ShardThread::Running).collect(),
                 failure: None,
             }),
-            assigned: Arc::new(Mutex::new(HashMap::new())),
+            assigned: Mutex::new(HashMap::new()),
             batch_size,
         }))
     }
@@ -626,6 +727,16 @@ impl ShardedScheduler {
         mailbox: Arc<dyn Mailbox>,
         affinity_key: &str,
     ) -> Result<(), String> {
+        self.register_affinity(path, mailbox, affinity_key, None)
+    }
+
+    pub(in crate::thread) fn register_affinity(
+        &self,
+        path: &str,
+        mailbox: Arc<dyn Mailbox>,
+        affinity_key: &str,
+        stop_on_close: Option<BoxedFuture<'static, ()>>,
+    ) -> Result<(), String> {
         if !mailbox.has_processor() {
             return Err(format!("mailbox for {} has no processor", path));
         }
@@ -637,7 +748,15 @@ impl ShardedScheduler {
             mailbox: Arc::downgrade(&mailbox),
             shard: self.shards[idx].clone(),
         };
-        {
+        let schedule = mailbox.schedule_state();
+        let shutting = self.shutdown.clone();
+        let wake_registration = registration.clone();
+        let target = Arc::new(move || {
+            if !shutting.load(Ordering::Acquire) {
+                wake_registration.enqueue();
+            }
+        });
+        let (hook, previous) = {
             let mut assigned = self.assigned.lock().unwrap();
             // Admission and shutdown use the same lock so a registration
             // cannot be published after shutdown has taken ownership of the
@@ -648,51 +767,29 @@ impl ShardedScheduler {
             if assigned.contains_key(path) {
                 return Err(format!("actor {path} is already scheduled"));
             }
-            assigned.insert(path.to_string(), registration.clone());
-        }
+            assigned.insert(
+                path.to_string(),
+                AssignedMailbox {
+                    registration: registration.clone(),
+                    stop_on_close,
+                },
+            );
+            schedule.publish_wake(target)
+        };
+        drop(previous);
 
-        // Re-arm the wake hook: every message arrival pushes this mailbox
-        // into its home shard (subject to the schedule-slot single-entry
-        // invariant).
-        let shutting = self.shutdown.clone();
-        let assigned = Arc::downgrade(&self.assigned);
-        let path = path.to_owned();
-        let rollback_active = active.clone();
-        let rollback_path = path.clone();
-        let rollback_assigned = self.assigned.clone();
-        let rollback = move || {
-            rollback_active.store(false, Ordering::Release);
-            let mut assigned = rollback_assigned.lock().unwrap();
+        let rollback = || {
+            active.store(false, Ordering::Release);
+            let mut assigned = self.assigned.lock().unwrap();
             if assigned
-                .get(rollback_path.as_str())
-                .is_some_and(|current| Arc::ptr_eq(&current.active, &rollback_active))
+                .get(path)
+                .is_some_and(|current| Arc::ptr_eq(&current.registration.active, &active))
             {
-                assigned.remove(rollback_path.as_str());
+                assigned.remove(path);
             }
         };
-        let hook_path = path.clone();
-
         let hook_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mailbox.set_wake_hook(Arc::new(move || {
-                if shutting.load(Ordering::Acquire) {
-                    return;
-                }
-                if !registration.enqueue()
-                    && let Some(assigned) = assigned.upgrade()
-                {
-                    // A slow old set_wake_hook can complete after a replacement.
-                    // Follow only that same mailbox, never a reused path's actor.
-                    let current = assigned
-                        .lock()
-                        .unwrap()
-                        .get(&hook_path)
-                        .filter(|current| Weak::ptr_eq(&current.mailbox, &registration.mailbox))
-                        .cloned();
-                    if let Some(current) = current {
-                        current.enqueue();
-                    }
-                }
-            }));
+            mailbox.set_wake_hook(hook);
         }));
         if let Err(payload) = hook_result {
             rollback();
@@ -702,21 +799,11 @@ impl ShardedScheduler {
             ));
         }
 
-        // Initial enqueue so an already-nonempty mailbox is drained.
-        if mailbox.schedule_state().try_enqueue() {
-            let shard = self.shards[idx].clone();
-            if shard
-                .tx
-                .send(ShardItem {
-                    mailbox: mailbox.clone(),
-                    active: active.clone(),
-                })
-                .is_err()
-            {
-                mailbox.schedule_state().force_release();
-                rollback();
-                return Err("shard worker channel closed during registration".into());
-            }
+        // A delayed installer may already have been descheduled. Only the
+        // live registration should claim an idle slot for its initial turn.
+        if !registration.enqueue() && active.load(Ordering::Acquire) {
+            rollback();
+            return Err("shard worker channel closed during registration".into());
         }
         Ok(())
     }
@@ -724,8 +811,8 @@ impl ShardedScheduler {
     /// Stop routing this registration's wake-ups. Already running work is not
     /// cancelled or joined, and buffered messages remain in the mailbox.
     pub fn deschedule(&self, path: &str) -> Result<(), String> {
-        if let Some(registration) = self.assigned.lock().unwrap().remove(path) {
-            registration.active.store(false, Ordering::Release);
+        if let Some(entry) = self.assigned.lock().unwrap().remove(path) {
+            entry.registration.active.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -736,7 +823,13 @@ impl ShardedScheduler {
         affinity_key: &str,
         request: StopHookRequest,
     ) -> Result<(), crate::thread::error::SystemError> {
-        match self.try_enqueue_stop_hook(affinity_key, request) {
+        match self.try_enqueue_stop_hook(
+            affinity_key,
+            ShardControl {
+                request,
+                retirement: None,
+            },
+        ) {
             Ok(()) => Ok(()),
             Err(ControlEnqueueError::Full(_)) => {
                 Err(crate::thread::error::SystemError::ShutdownError(format!(
@@ -756,9 +849,9 @@ impl ShardedScheduler {
     fn try_enqueue_stop_hook(
         &self,
         affinity_key: &str,
-        request: StopHookRequest,
-    ) -> Result<(), ControlEnqueueError> {
-        if self.shutdown.load(Ordering::Acquire) {
+        request: ShardControl,
+    ) -> Result<(), ControlEnqueueError<ShardControl>> {
+        if !request.request.retire_only && self.shutdown.load(Ordering::Acquire) {
             return Err(ControlEnqueueError::Rejected(
                 crate::thread::error::SystemError::ShuttingDown,
             ));
@@ -767,6 +860,9 @@ impl ShardedScheduler {
         match self.shards[index].stop_tx.try_send(request) {
             Ok(()) => Ok(()),
             Err(flume::TrySendError::Full(request)) => Err(ControlEnqueueError::Full(request)),
+            Err(flume::TrySendError::Disconnected(_)) if self.shutdown.load(Ordering::Acquire) => {
+                Err(ControlEnqueueError::Rejected(SystemError::ShuttingDown))
+            }
             Err(flume::TrySendError::Disconnected(_)) => Err(ControlEnqueueError::Disconnected),
         }
     }
@@ -776,7 +872,20 @@ impl ShardedScheduler {
         affinity_key: &str,
         request: StopHookRequest,
     ) -> Result<(), crate::thread::error::SystemError> {
-        let mut request = request;
+        self.enqueue_control_until(affinity_key, request, None)
+            .await
+    }
+
+    pub(super) async fn enqueue_control_until(
+        &self,
+        affinity_key: &str,
+        request: StopHookRequest,
+        retirement: Option<tokio::sync::oneshot::Sender<Result<(), SystemError>>>,
+    ) -> Result<(), SystemError> {
+        let mut request = ShardControl {
+            request,
+            retirement,
+        };
         loop {
             match self.try_enqueue_stop_hook(affinity_key, request) {
                 Ok(()) => return Ok(()),
@@ -859,13 +968,18 @@ impl ShardedScheduler {
         }
     }
     fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        // Invalidate every registration before workers drain their queues.
-        // This lets a queued item hand ownership to a replacement wake hook
-        // when the mailbox is reused by another scheduler.
-        let registrations = std::mem::take(&mut *self.assigned.lock().unwrap());
-        for registration in registrations.values() {
-            registration.active.store(false, Ordering::Release);
+        {
+            let mut assigned = self.assigned.lock().unwrap();
+            for (_, entry) in assigned.drain() {
+                let registration = entry.registration;
+                registration.active.store(false, Ordering::Release);
+                if let Some(stop) = entry.stop_on_close {
+                    registration.shard.closing_actors.lock().unwrap().push(stop);
+                }
+            }
+            // Publish every owner's shutdown operation before workers leave
+            // their mailbox loops. Workers poll these outside the registry lock.
+            self.shutdown.store(true, Ordering::Release);
         }
         self.shutdown_notify.notify_waiters();
     }
@@ -889,7 +1003,7 @@ impl ShardedScheduler {
                 // The receipt retains this job after caller cancellation. Even
                 // a queued blocking task cancelled by runtime shutdown executes
                 // JoinJob::drop, which joins before publishing its result.
-                drop(tokio::task::spawn_blocking(move || drop(job)));
+                drop(self.join_runtime.spawn_blocking(move || drop(job)));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(crate::thread::error::SystemError::Timeout(
@@ -908,15 +1022,16 @@ impl ShardedScheduler {
 /// more messages remain.
 async fn shard_loop(
     shard_id: usize,
-    rx: Receiver<ShardItem>,
-    tx: Sender<ShardItem>,
-    stop_rx: Receiver<StopHookRequest>,
+    inbox: ShardInbox,
+    shard: Arc<Shard>,
+    stop_rx: Receiver<ShardControl>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     batch_size: usize,
 ) {
     let mut running = FuturesUnordered::new();
     let mut stopping = FuturesUnordered::new();
+    let (hooks_open, closing) = tokio::sync::watch::channel(());
     let mut check_shutdown = tokio::time::interval(std::time::Duration::from_millis(50));
     while !shutdown.load(Ordering::Acquire) {
         let notified = shutdown_notify.notified();
@@ -927,67 +1042,44 @@ async fn shard_loop(
         }
         tokio::select! {
             _ = &mut notified => {}
-            item = rx.recv_async() => {
+            item = inbox.0.recv_async() => {
                 let Ok(item) = item else { break };
-                running.push(process_item(shard_id, item, tx.clone(), batch_size));
+                running.push(process_item(shard_id, item, shard.tx.clone(), batch_size));
+                #[cfg(test)]
+                pause_if_armed(PauseAt::Dequeued);
             }
             request = stop_rx.recv_async() => {
                 let Ok(request) = request else { break };
-                stopping.push(request.run());
+                stopping.push(request.run(closing.clone()));
             }
             _ = running.next(), if !running.is_empty() => {}
             _ = stopping.next(), if !stopping.is_empty() => {}
             _ = check_shutdown.tick() => {}
         }
     }
-    // Dropping the futures cancels suspended actor work on this same thread.
-    // A queued item owns its mailbox scheduling slot even though it never
-    // reached `process_item`. Return that ownership before the worker exits;
-    // otherwise a later scheduler can never acquire the mailbox again.
-    while let Ok(item) = rx.try_recv() {
-        item.mailbox.schedule_state().force_release();
-        let wake = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            item.mailbox.fire_wake_hook();
-        }));
-        if let Err(payload) = wake {
-            let message = crate::owned_payload::panic_message(payload);
-            super::failure_diagnostic(|| {
-                tracing::error!(
-                    path = %item.mailbox.path().path,
-                    %message,
-                    "queued shard wake cleanup panicked"
-                );
-            });
+    drop(hooks_open);
+    drop(running);
+    drop(inbox);
+    let mut owners: FuturesUnordered<_> =
+        std::mem::take(&mut *shard.closing_actors.lock().unwrap())
+            .into_iter()
+            .collect();
+    // A managed stop seals and drains its mailbox, then submits retirement
+    // back to this thread. Drive both sides until all owners have a receipt.
+    while !owners.is_empty() {
+        tokio::select! {
+            _ = owners.next() => {}
+            Ok(request) = stop_rx.recv_async() => stopping.push(request.run(closing.clone())),
+            _ = stopping.next(), if !stopping.is_empty() => {}
         }
     }
-}
-
-// Each acquired schedule slot has one release authority. A failure callback may
-// immediately re-enqueue the mailbox, so outer cancellation cannot release twice.
-struct ScheduleLease<'a> {
-    mailbox: Arc<dyn Mailbox>,
-    active: &'a AtomicBool,
-    owned: AtomicBool,
-}
-impl ScheduleLease<'_> {
-    fn release(&self) {
-        if self.owned.swap(false, Ordering::AcqRel) {
-            self.mailbox.schedule_state().force_release();
-            // A replacement may have recorded its initial wake against this
-            // registration's slot. Route it only after the old work retires.
-            if !self.active.load(Ordering::Acquire) {
-                self.mailbox.fire_wake_hook();
-            }
-        }
+    drop(stop_rx.disconnect_deferred());
+    for request in stop_rx.drain() {
+        stopping.push(request.run(closing.clone()));
     }
-    fn hand_off(&self) {
-        self.owned.store(false, Ordering::Release);
-    }
-}
-impl Drop for ScheduleLease<'_> {
-    fn drop(&mut self) {
-        self.release();
-    }
+    while stopping.next().await.is_some() {}
+    #[cfg(test)]
+    pause_if_armed(PauseAt::Drained);
 }
 
 // Own each user future outside the surrounding async state machine. Catching
@@ -997,12 +1089,12 @@ struct ShardStage<'a, T: Copy> {
     future: Option<
         parrot_api::types::BoxedFuture<'static, Result<T, crate::thread::error::SystemError>>,
     >,
-    lease: &'a ScheduleLease<'a>,
+    item: &'a ShardItem,
     processor: Arc<dyn crate::thread::processor::ProcessorInterface>,
 }
 impl<'a, T: Copy> ShardStage<'a, T> {
     fn new(
-        lease: &'a ScheduleLease<'a>,
+        item: &'a ShardItem,
         processor: Arc<dyn crate::thread::processor::ProcessorInterface>,
         construct: impl FnOnce() -> parrot_api::types::BoxedFuture<
             'static,
@@ -1018,7 +1110,7 @@ impl<'a, T: Copy> ShardStage<'a, T> {
         )?;
         Ok(Self {
             future: Some(future),
-            lease,
+            item,
             processor,
         })
     }
@@ -1071,7 +1163,7 @@ impl<T: Copy> Drop for ShardStage<'_, T> {
     fn drop(&mut self) {
         if self.future.is_some() {
             let failure = self.retire();
-            self.lease.release();
+            self.item.release();
             if let Some(message) = failure {
                 notify_failure(
                     &*self.processor,
@@ -1092,13 +1184,13 @@ fn notify_failure(processor: &dyn crate::thread::processor::ProcessorInterface, 
     }
 }
 
-async fn process_item(shard_id: usize, item: ShardItem, tx: Sender<ShardItem>, batch_size: usize) {
+async fn process_item(
+    shard_id: usize,
+    mut item: ShardItem,
+    tx: Sender<ShardItem>,
+    batch_size: usize,
+) {
     let mailbox = &item.mailbox;
-    let lease = ScheduleLease {
-        mailbox: mailbox.clone(),
-        active: &item.active,
-        owned: AtomicBool::new(true),
-    };
     if !item.active.load(Ordering::Acquire) {
         return;
     }
@@ -1108,12 +1200,12 @@ async fn process_item(shard_id: usize, item: ShardItem, tx: Sender<ShardItem>, b
     // Catch both future construction and polling panics, including actor init.
     let work = std::panic::AssertUnwindSafe(async {
         if !processor.is_initialized() {
-            ShardStage::new(&lease, processor.clone(), || {
+            ShardStage::new(&item, processor.clone(), || {
                 processor.clone().initialize_and_start_erased()
             })?
             .await?;
         }
-        ShardStage::new(&lease, processor.clone(), || {
+        ShardStage::new(&item, processor.clone(), || {
             processor
                 .clone()
                 .process_batch_erased(mailbox.clone(), batch_size, false)
@@ -1125,7 +1217,7 @@ async fn process_item(shard_id: usize, item: ShardItem, tx: Sender<ShardItem>, b
         Ok(observer) => observer,
         Err(error) => {
             let receipt = crate::error_receipt::SystemReceipt::new(error);
-            lease.release();
+            item.release();
             notify_failure(
                 &*processor,
                 crate::error_receipt::system_summary(receipt.error()),
@@ -1137,7 +1229,7 @@ async fn process_item(shard_id: usize, item: ShardItem, tx: Sender<ShardItem>, b
         biased;
         cancelled = &mut cancellation => {
             match cancelled {
-                Ok(()) => { lease.release(); return; }
+                Ok(()) => { item.release(); return; }
                 Err(error) => Err(error),
             }
         }
@@ -1157,19 +1249,19 @@ async fn process_item(shard_id: usize, item: ShardItem, tx: Sender<ShardItem>, b
         super::failure_diagnostic(|| {
             tracing::error!(shard_id, path = %mailbox.path().path, %error, "shard actor failed");
         });
-        lease.release();
+        item.release();
         notify_failure(&*processor, error);
         return;
     }
     if !item.active.load(Ordering::Acquire) {
-        lease.release();
+        item.release();
         return;
     }
     let has_more = mailbox.has_more_messages().await;
-    lease.hand_off();
-    drop(lease);
     if mailbox.schedule_state().release(has_more) {
         let _ = tx.send(item);
+    } else {
+        *item.owned.get_mut() = false;
     }
 }
 
@@ -1230,7 +1322,13 @@ mod panic_contracts {
         let processor = Processor::new(Mode::Creation);
         for _ in 0..super::super::MAX_CONTROL_QUEUE {
             let (request, _result) = control_request(&processor, true);
-            scheduler.shards[0].stop_tx.try_send(request).unwrap();
+            scheduler.shards[0]
+                .stop_tx
+                .try_send(ShardControl {
+                    request,
+                    retirement: None,
+                })
+                .unwrap();
         }
         assert_eq!(
             scheduler.shards[0].stop_tx.len(),
@@ -1485,10 +1583,7 @@ mod panic_contracts {
         no_unwind(
             AssertUnwindSafe(process_item(
                 0,
-                ShardItem {
-                    mailbox: mailbox.clone(),
-                    active: Arc::new(AtomicBool::new(true)),
-                },
+                ShardItem::acquired(mailbox.clone(), Arc::new(AtomicBool::new(true))),
                 tx,
                 1,
             ))
@@ -1543,10 +1638,7 @@ mod panic_contracts {
         let (tx, _rx) = flume::unbounded();
         let mut task = Box::pin(process_item(
             0,
-            ShardItem {
-                mailbox: mailbox.clone(),
-                active: Arc::new(AtomicBool::new(true)),
-            },
+            ShardItem::acquired(mailbox.clone(), Arc::new(AtomicBool::new(true))),
             tx,
             1,
         ));
@@ -1582,10 +1674,7 @@ mod panic_contracts {
             assert!(mailbox.schedule_state().try_enqueue());
             process_item(
                 0,
-                ShardItem {
-                    mailbox: mailbox.clone(),
-                    active: Arc::new(AtomicBool::new(true)),
-                },
+                ShardItem::acquired(mailbox.clone(), Arc::new(AtomicBool::new(true))),
                 tx.clone(),
                 1,
             )
@@ -1653,10 +1742,7 @@ mod panic_contracts {
         let (tx, _rx) = flume::unbounded();
         let mut task = Box::pin(process_item(
             0,
-            ShardItem {
-                mailbox: mailbox.clone(),
-                active: Arc::new(AtomicBool::new(true)),
-            },
+            ShardItem::acquired(mailbox.clone(), Arc::new(AtomicBool::new(true))),
             tx,
             1,
         ));

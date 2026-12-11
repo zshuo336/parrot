@@ -65,12 +65,16 @@ pub struct Hold(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 impl Message for Hold {
     type Result = usize;
 }
+pub struct Queued(Arc<()>);
+impl Message for Queued {
+    type Result = ();
+}
 pub struct Fail;
 impl Message for Fail {
     type Result = ();
 }
 #[derive(ParrotTypedActor)]
-#[ParrotTypedActor(msgs(Info, Fail, Hold), local, lifecycle)]
+#[ParrotTypedActor(msgs(Info, Fail, Hold, Queued), local, lifecycle)]
 struct Node {
     generation: usize,
     local: Rc<Cell<usize>>,
@@ -156,6 +160,88 @@ impl Drop for Node {
     }
 }
 type Ref = LocalTypedActorRef<Node, Info>;
+
+#[path = "support/isolated.rs"]
+mod isolated;
+
+#[test]
+fn local_factory_tree_retires_on_its_arbiters_after_original_host_exit() {
+    isolated::run(
+        "local_factory_tree_retires_on_its_arbiters_after_original_host_exit",
+        "PARROT_LOCAL_FACTORY_TREE_CHILD",
+        Duration::from_secs(30),
+        || {
+            let host = actix::System::new();
+            let stats = [Arc::new(Stats::default()), Arc::default(), Arc::default()];
+            let factory = |stats: &Arc<Stats>| {
+                let stats = stats.clone();
+                let capture = Arc::new(());
+                let weak = Arc::downgrade(&capture);
+                (
+                    move || {
+                        let _keep = &capture;
+                        Node::new(stats.clone())
+                    },
+                    weak,
+                )
+            };
+            let (system, actors, captures) = host.block_on(async {
+                let system = Arc::new(ActixActorSystem::with_arbiter_count(2).await.unwrap());
+                let (root_factory, root_capture) = factory(&stats[0]);
+                let root: Ref = system
+                    .spawn_local_typed_factory(root_factory, "/local-tree")
+                    .await
+                    .unwrap();
+                let (generation, root_ctx) = root.ask(Info).await.unwrap();
+                assert_eq!(generation, 0);
+                let (child_factory, child_capture) = factory(&stats[1]);
+                let child: Ref = root_ctx
+                    .spawn_local_typed_child_factory(child_factory)
+                    .await
+                    .unwrap();
+                let (generation, child_ctx) = child.ask(Info).await.unwrap();
+                assert_eq!(generation, 0);
+                assert_eq!(child_ctx.parent().unwrap().path(), root.path());
+                let leaf_state = stats[2].clone();
+                let leaf: Ref = child_ctx
+                    .spawn_local_typed_child(move || Node::new(leaf_state.clone()))
+                    .await
+                    .unwrap();
+                let (generation, leaf_ctx) = leaf.ask(Info).await.unwrap();
+                assert_eq!(generation, 0);
+                assert_eq!(leaf_ctx.parent().unwrap().path(), child.path());
+                assert!(root_capture.upgrade().is_some() && child_capture.upgrade().is_some());
+                (system, [root, child, leaf], [root_capture, child_capture])
+            });
+            drop(host);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), actors[0].stop())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    for (actor, state) in actors.iter().zip(&stats) {
+                        assert!(matches!(
+                            actor.retirement_status(),
+                            parrot_api::address::RetirementStatus::Retired(Ok(()))
+                        ));
+                        assert!(system.get_actor(&actor.path().to_owned()).await.is_none());
+                        assert_eq!(state.phases("construct"), 1);
+                        assert_eq!(state.phases("message"), 1);
+                        assert_eq!(state.phases("drop"), 1);
+                        state.assert_affinity();
+                        assert!(actor.ask(Info).await.is_err());
+                    }
+                    assert!(captures.iter().all(|capture| capture.upgrade().is_none()));
+                    system.as_ref().clone().shutdown().await.unwrap();
+                });
+        },
+    );
+}
+
 fn one() -> SupervisorStrategyType {
     SupervisorStrategyType::OneForOne(OneForOneStrategy {
         max_restarts: 2,
@@ -736,6 +822,23 @@ async fn local_and_send_factory_siblings_share_one_real_recovery_cohort() {
     s.as_ref().clone().shutdown().await.unwrap();
 }
 
+impl LocalTypedReceive<Queued> for Node {
+    fn receive_typed(&mut self, message: Queued) -> LocalBoxedFuture<'_, ActorResult<()>> {
+        Box::pin(async move {
+            let Queued(_payload) = message;
+            self.stats.record(self.generation, "queued");
+            Ok(())
+        })
+    }
+}
+
+struct HeldDispatch<'a>(&'a Node);
+impl Drop for HeldDispatch<'_> {
+    fn drop(&mut self) {
+        self.0.stats.record(self.0.generation, "dispatch_drop");
+    }
+}
+
 impl LocalTypedReceive<Hold> for Node {
     fn receive_typed(
         &mut self,
@@ -743,6 +846,7 @@ impl LocalTypedReceive<Hold> for Node {
     ) -> LocalBoxedFuture<'_, ActorResult<usize>> {
         let local = self.local.clone();
         Box::pin(async move {
+            let _dispatch = HeldDispatch(self);
             self.stats.record(self.generation, "hold");
             entered.notify_one();
             release.notified().await;
@@ -777,20 +881,44 @@ async fn local_cohort_cancels_in_flight_sibling_request_but_preserves_unread_mes
     let pending = held.ask(Hold(entered.clone(), release));
     tokio::pin!(pending);
     tokio::select! { _ = entered.notified() => {}, result = &mut pending => panic!("held request ended early: {result:?}") }
-    local.tell(Info).await.unwrap();
+    let payload = Arc::new(());
+    let queued = Arc::downgrade(&payload);
+    local
+        .ref_for::<Queued>()
+        .tell(Queued(payload))
+        .await
+        .unwrap();
+    assert!(queued.upgrade().is_some());
     assert!(send.ref_for::<Fail>().ask(Fail).await.is_err());
     assert!(matches!(
         pending.await,
         Err(ActorError::ReplyChannelError(_))
     ));
-    until(|| local_stats.count(1, "init") == 1).await;
+    until(|| local_stats.count(1, "queued") == 1).await;
     assert_eq!(local.ask(Info).await.unwrap().0, 1);
-    assert_eq!(local_stats.count(0, "hold"), 1);
-    assert_eq!(local_stats.count(1, "hold"), 0);
+    assert!(queued.upgrade().is_none());
+    let observed: Vec<_> = local_stats
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(generation, phase, _)| (generation, phase))
+        .filter(|(_, phase)| *phase != "hook")
+        .collect();
     assert_eq!(
-        local_stats.count(1, "message"),
-        2,
-        "unread TELL must execute before the new ASK"
+        observed,
+        [
+            (0, "construct"),
+            (0, "init"),
+            (0, "message"),
+            (0, "hold"),
+            (0, "dispatch_drop"),
+            (0, "drop"),
+            (1, "construct"),
+            (1, "init"),
+            (1, "queued"),
+            (1, "message"),
+        ]
     );
     parent.stop().await.unwrap();
     s.as_ref().clone().shutdown().await.unwrap();

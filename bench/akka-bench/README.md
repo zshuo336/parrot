@@ -49,6 +49,9 @@ Measurement details:
   steady-state warmup. Independent oracle compilation/execution is untimed.
 - Gate handshakes establish queued timeout/FIFO probes. Timeout is a caller's
   `CompletableFuture.get(1ms)` timeout and does not cancel queued actor work.
+  Actor termination fails pending gate handshakes, including the first chunk
+  handshake. If the waiting caller is interrupted, the actor can pass the
+  abandoned gate and continue processing its mailbox.
   Raw sends after observed termination get no reply within a stated 50ms window;
   this is not a claim of immediate mailbox rejection by Akka.
 - Probe timestamps are compared with the actual first/last CPU execution times.

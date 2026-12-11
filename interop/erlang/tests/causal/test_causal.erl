@@ -1,5 +1,6 @@
 -module(test_causal).
--export([run/0,run_disabled/0]).
+-export([run/0,run_disabled/0,run_sampling/1,run_backpressure/0,run_capacity/1,run_batch_modes/0]).
+-export([guest_final_export/0,guest_crash_after_reply/0]).
 
 parent(N) -> <<1,N:128,(N+1):64>>.
 reject(Fun) ->
@@ -152,6 +153,225 @@ network() ->
         after gen_tcp:close(S) end
     end).
 
+run_sampling(Ppm) ->
+    [reject(fun() -> otel_sampler:new({parrot_trace,Invalid}) end)
+     || Invalid <- [-1,1000001,0.5]],
+    Edge = 72057521980333899,
+    Four = [{0,false},{(1 bsl 55)-1,false},{1 bsl 55,true},{(1 bsl 56)-1,true}],
+    Cases = case Ppm of
+        0 -> [{N,false} || {N,_} <- Four];
+        1 -> [{Edge-1,false},{Edge,true}];
+        500000 -> Four;
+        1000000 -> [{N,true} || {N,_} <- Four]
+    end,
+    ok = causal_fixture:start_sdk({parrot_trace,Ppm}),
+    Handler = fun(_,Body) ->
+        Span = otel_tracer:current_span_ctx(),
+        {<<"ok">>,term_to_binary({Body,parrot_trace:current(),otel_span:is_recording(Span)})}
+    end,
+    gateway(Handler,fun(Port,_) ->
+        Socket = connect(Port,true),
+        try
+            Parent = 16#0303030303030303,
+            Observed = [begin
+                Trace = (16#f1f1f1f1f1f1f1f1f1 bsl 56) bor Low,
+                send(Socket,16#10,Cid,<<"/sampling">>,<<"bin:test">>,
+                     <<1,Trace:128,Parent:64>>,<<0:32/little,Cid>>),
+                {16#11,Cid,<<"ok">>,Reply} = read(Socket),
+                {<<Cid>>,<<1,Trace:128,Child:64>>,Selected} = binary_to_term(Reply,[safe]),
+                true = Child =/= 0 andalso Child =/= Parent,
+                {Trace,Child,Selected}
+            end || {{Low,Selected},Cid} <- lists:zip(Cases,lists:seq(2,1+length(Cases)))],
+            Expected = lists:sort([{Trace,Child,Parent,true} || {Trace,Child,true} <- Observed]),
+            Actual = lists:sort([{maps:get(trace,S), maps:get(span,S), maps:get(parent,S),
+                                  maps:get(ended,S)} || S <- causal_fixture:snapshot()]),
+            Expected = Actual,
+            io:format("CAUSAL-SAMPLING-PASS ppm=~p replies=~p exported=~p~n",
+                      [Ppm,length(Observed),length(Actual)])
+        after gen_tcp:close(Socket) end
+    end).
+
+run_backpressure() ->
+    with_batch_gateway(#{max_queue_size=>1},fun(S,Listener,R) -> backpressure_calls(S,Listener,R) end,
+        fun(Total,#{offered:=Count,exported:=Confirmed,rejected:=Rejected,failed:=2,unconfirmed:=1}) ->
+            Total = Count,
+            Total = Confirmed+Rejected+2+1,
+            io:format("CAUSAL-BACKPRESSURE-PASS replies=~p exported=~p rejected=~p failed=2 unconfirmed=1 sdk_stopped=true~n",
+                      [Total,Confirmed,Rejected]),ok
+        end).
+
+with_batch_gateway(Options,Test,Verify) ->
+    {ok,Listener} = gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{packet,4},{active,false}]),
+    {ok,Port} = inet:port(Listener),
+    R = parrot_trace_batch:new_receipt(),
+    Config = maps:merge(#{receipt=>R,exporter=>{causal_ack_exporter,Port},
+                          check_table_size_ms=>60000,scheduled_delay_ms=>60000,
+                          exporting_timeout_ms=>4000},Options),
+    application:load(opentelemetry),
+    ok = application:set_env(opentelemetry,sampler,always_on),
+    ok = application:set_env(opentelemetry,processors,[{parrot_trace_batch,Config}]),
+    {ok,_} = application:ensure_all_started(opentelemetry),
+    ok = parrot_trace:set_tracer(otel_tracer_provider:get_tracer(?MODULE,undefined,undefined)),
+    Business = atomics:new(1,[]),
+    Handler = fun(_,Body) ->
+        N = atomics:add_get(Business,1,1),
+        {<<"ok">>,term_to_binary({Body,N,parrot_trace:current()})}
+    end,
+    try
+        gateway(Handler,fun(GatewayPort,_) ->
+            S = connect(GatewayPort,true),
+            try Test(S,Listener,R)
+            after gen_tcp:close(S) end
+        end)
+    after
+        parrot_trace:clear_tracer(),
+        ok = application:stop(opentelemetry),
+        gen_tcp:close(Listener)
+    end,
+    false = lists:keymember(opentelemetry,1,application:which_applications()),
+    Verify(atomics:get(Business,1),parrot_trace_batch:snapshot(R)).
+
+run_capacity(Limit) ->
+    with_batch_gateway(#{max_queue_size=>Limit},fun(S,Listener,R) -> capacity_calls(S,Listener,R,Limit) end,
+        fun(29,#{offered:=29,rejected:=Dropped,exported:=Exported,failed:=0,unconfirmed:=2}) ->
+            Dropped = 24-Limit,
+            Exported = Limit+3,
+            io:format("CAUSAL-CAPACITY-PASS limit=~p burst=24 queued=~p replies=29 exported=~p rejected=~p unconfirmed=2~n",
+                      [Limit,Limit,Exported,Dropped]),ok
+        end).
+
+run_batch_modes() ->
+    ok = with_batch_gateway(#{max_queue_size=>0},fun(S,Listener,_) ->
+        batch_ask(S,1),
+        ok = otel_tracer_provider:force_flush(),
+        {error,timeout} = gen_tcp:accept(Listener,50)
+    end,fun(1,#{offered:=1,rejected:=1,exported:=0,unconfirmed:=0}) -> ok end),
+    ok = with_batch_gateway(#{max_queue_size=>infinity,scheduled_delay_ms=>30,exporting_timeout_ms=>800},
+        fun(S,Listener,_) ->
+            First = batch_ask(S,1),
+            {InFlight,[First]} = receive_batch(Listener),
+            Second = batch_ask(S,2),
+            %% The processor is stopped below while the scheduled export is unacknowledged.
+            spawn_link(fun() ->
+                {error,closed} = gen_tcp:recv(InFlight,0,3000),
+                {Final,[Second]} = receive_batch(Listener),
+                acknowledge(Final,<<"ack">>)
+            end)
+        end,fun(2,#{offered:=2,exported:=1,rejected:=0,failed:=0,unconfirmed:=1}) -> ok end),
+    io:format("CAUSAL-BATCH-MODES-PASS zero=true scheduled=true shutdown_timeout=true final_drain=true~n"),ok.
+
+capacity_calls(S,Listener,R,Limit) ->
+    First = batch_ask(S,1),
+    {Blocked,[First]} = collect_batch(Listener),
+    {ok,{_,Port}} = inet:peername(S),
+    Replies = concurrent_asks(Port,lists:seq(2,25)),
+    Ordinals = lists:sort([Ordinal || {Ordinal,_} <- Replies]),
+    Ordinals = lists:seq(2,25),
+    #{offered:=25,exported:=0,rejected:=Dropped,unconfirmed:=Outstanding} = parrot_trace_batch:snapshot(R),
+    Dropped = 24-Limit,
+    Outstanding = Limit+1,
+    ok = otel_tracer_provider:force_flush(),
+    {error,closed} = gen_tcp:recv(Blocked,0,9000),
+    gen_tcp:close(Blocked),
+    {Batch,Ids} = receive_batch(Listener),
+    Limit = length(Ids),
+    Limit = length(lists:usort(Ids)),
+    true = lists:all(fun(Id) -> lists:keymember(Id,2,Replies) end,Ids),
+    acknowledge(Batch,<<"ack">>),
+    Recovered = batch_ask(S,26),
+    {AfterTimeout,[Recovered]} = collect_batch(Listener),
+    acknowledge(AfterTimeout,<<"ack">>),
+    %% A queued span dies with the processor. Existing tracer handles must
+    %% route subsequent calls to the restarted processor and its new queue.
+    batch_ask(S,27),
+    Name = {parrot_trace_batch,node(),R},
+    Old = global:whereis_name(Name),
+    exit(Old,kill),
+    until(fun() -> Pid = global:whereis_name(Name), is_pid(Pid) andalso Pid =/= Old end),
+    Restarted = batch_ask(S,28),
+    {AfterRestart,[Restarted]} = collect_batch(Listener),
+    acknowledge(AfterRestart,<<"ack">>),
+    Final = batch_ask(S,29),
+    %% Only provider shutdown can dispatch this last batch.
+    spawn_link(fun() ->
+        {Last,[Final]} = receive_batch(Listener),
+        acknowledge(Last,<<"ack">>)
+    end),ok.
+
+concurrent_asks(Port,Requests) ->
+    Coordinator = self(),
+    Clients = [spawn_link(fun() ->
+        Socket = connect(Port,true),
+        try
+            Coordinator ! {ready,self()},
+            receive go -> Coordinator ! {reply,self(),batch_request(Socket,N)} end
+        after gen_tcp:close(Socket) end
+    end) || N <- Requests],
+    [receive {ready,Pid} -> ok after 3000 -> erlang:error(client_start_timeout) end || Pid <- Clients],
+    [Pid ! go || Pid <- Clients],
+    [receive {reply,Pid,Result} -> Result after 3000 -> erlang:error(client_reply_timeout) end || Pid <- Clients].
+
+backpressure_calls(S,Listener,R) ->
+    First = batch_ask(S,1),
+    {FirstBatch,[First]} = collect_batch(Listener),
+    {Accepted,DroppedAt} = fill_until_rejection(S,R,2,[]),
+    true = Accepted =/= [],
+    batch_ask(S,DroppedAt+1),
+    ok = otel_tracer_provider:force_flush(),
+    #{exported:=0,rejected:=2,unconfirmed:=InFlight} = parrot_trace_batch:snapshot(R),
+    InFlight = 1+length(Accepted),
+    acknowledge(FirstBatch,<<"ack">>),
+    {Queued,QueuedIds} = receive_batch(Listener),
+    true = lists:sort(Accepted) =:= lists:sort(QueuedIds),
+    acknowledge(Queued,<<"ack">>),
+    until(fun() -> maps:get(exported,parrot_trace_batch:snapshot(R)) =:= InFlight end),
+    Refused = batch_ask(S,DroppedAt+2),
+    {RefusedBatch,[Refused]} = collect_batch(Listener),
+    acknowledge(RefusedBatch,<<"refuse">>),
+    until(fun() -> maps:get(failed,parrot_trace_batch:snapshot(R)) =:= 1 end),
+    Closed = batch_ask(S,DroppedAt+3),
+    {ClosedBatch,[Closed]} = collect_batch(Listener),
+    gen_tcp:close(ClosedBatch),
+    until(fun() -> maps:get(failed,parrot_trace_batch:snapshot(R)) =:= 2 end),
+    TimedOut = batch_ask(S,DroppedAt+4),
+    {TimedOutBatch,[TimedOut]} = collect_batch(Listener),
+    %% No acknowledgement. The SDK kills its exporting worker at its own deadline.
+    {error,closed} = gen_tcp:recv(TimedOutBatch,0,9000),
+    gen_tcp:close(TimedOutBatch).
+
+fill_until_rejection(S,R,N,Accepted) when N =< 100 ->
+    Id = batch_ask(S,N),
+    case maps:get(rejected,parrot_trace_batch:snapshot(R)) of
+        1 -> {Accepted,N};
+        0 -> receive after 2 -> ok end,fill_until_rejection(S,R,N+1,[Id|Accepted])
+    end.
+
+batch_ask(S,N) ->
+    {N,Id} = batch_request(S,N),
+    Id.
+
+batch_request(S,N) ->
+    Cid = N+1,
+    send(S,16#10,Cid,<<"/pressure">>,<<"bin:test">>,parent(N),<<0:32/little,N>>),
+    {16#11,Cid,<<"ok">>,Reply} = read(S),
+    {<<N>>,Ordinal,<<1,N:128,Child:64>>} = binary_to_term(Reply,[safe]),
+    true = Child =/= 0 andalso Child =/= N+1,
+    {Ordinal,{N,Child,N+1}}.
+
+collect_batch(Listener) ->
+    ok = otel_tracer_provider:force_flush(),
+    receive_batch(Listener).
+
+receive_batch(Listener) ->
+    {ok,Batch} = gen_tcp:accept(Listener,3000),
+    {ok,Body} = gen_tcp:recv(Batch,0,3000),
+    {Batch,binary_to_term(Body,[safe])}.
+
+acknowledge(Socket,Reply) ->
+    ok = gen_tcp:send(Socket,Reply),
+    {error,closed} = gen_tcp:recv(Socket,0,3000),
+    gen_tcp:close(Socket).
+
 network_rejection() ->
     Observer=self(),Fun=fun(_,_) -> Observer!unexpected_dispatch,{<<"ok">>,<<>>} end,
     gateway(Fun,fun(Port,_) ->
@@ -215,6 +435,139 @@ isolated() ->
             io:format("GUEST_OS_RETIRED pid=~s~n",[OS])
         after gen_tcp:close(S) end
     end).
+
+guest_final_export() ->
+    [guest_final_export(Mode) || Mode <- [ack,refuse,timeout,replace,cleanup_retry]],
+    io:format("GUEST-FINAL-EXPORT-PASS~n"),ok.
+
+guest_final_export(Mode) ->
+    Artifact=list_to_binary(os:getenv("PARROT_CAUSAL_ARTIFACT")),
+    {ok,L}=gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{packet,4},{active,false}]),
+    {ok,Collector}=inet:port(L),
+    Deploy=fun(Version) ->
+        parrot_gw:admin_deploy({<<"guest">>,Version,
+            {beam,<<"causal_fixture">>,<<"file://",Artifact/binary>>},{pool,2},<<"batch",Collector:16,800:16>>})
+    end,
+    try gateway(fun parrot_gw:service/3,fun(Port,_) ->
+        {deployed,[First,Last]}=Deploy(<<"1">>),
+        [{_,_,_,{owned,{isolated,Host},_}}]=ets:lookup(parrot_admin_components,<<"guest">>),
+        #{dir:=Dir,os_pid:=Pid}=parrot_beam_host:describe(Host), OS=list_to_binary(Pid),
+        S=connect(Port,true),
+        try
+            A=guest_identity(S,First,80),
+            stopped=parrot_gw:admin_stop(First),
+            true=os_pid_alive(OS),true=filelib:is_dir(Dir),
+            B=guest_identity(S,Last,81),
+            {error,timeout}=gen_tcp:accept(L,50),
+            [{_,Host,Guard,_,_,_}]=ets:tab2list(parrot_beam_hosts),
+            case Mode of cleanup_retry -> true=erlang:suspend_process(Guard); _ -> ok end,
+            Self=self(),
+            Caller=spawn_link(fun() ->
+                Result=case Mode of
+                    replace -> Deploy(<<"2">>);
+                    _ -> parrot_gw:admin_drain(Last,3000)
+                end,
+                Self ! {self(),Result}
+            end),
+            {Socket,Spans}=receive_batch(L),
+            [A,B]=lists:sort(Spans),
+            receive {Caller,Early} -> error({management_ack_before_export,Early}) after 40 -> ok end,
+            case Mode of
+                ack -> acknowledge(Socket,<<"ack">>);
+                timeout -> {error,closed}=gen_tcp:recv(Socket,0,5000), gen_tcp:close(Socket);
+                _ -> acknowledge(Socket,<<"refuse">>)
+            end,
+            Initial=receive {Caller,Value} -> Value after 22000 -> error(management_timeout) end,
+            Reply=case Mode of
+                cleanup_retry ->
+                    {failed,_,Message}=Initial,
+                    {_,_}=binary:match(Message,<<"cleanup_pending">>),
+                    true=is_process_alive(Host),true=filelib:is_dir(Dir),false=os_pid_alive(OS),
+                    true=erlang:resume_process(Guard),
+                    parrot_gw:admin_stop(Last);
+                _ -> Initial
+            end,
+            case {Mode,Reply} of
+                {ack,{drained_reply,1,0}} -> ok;
+                {replace,{failed,_,Why}} -> {_,_}=binary:match(Why,<<"replacement_retired_with_errors">>);
+                {timeout,{failed,_,Why}} -> {_,_}=binary:match(Why,<<"{guest_export_incomplete,0,0,2}">>);
+                {M,{failed,_,Why}} when M=:=refuse; M=:=cleanup_retry ->
+                    {_,_}=binary:match(Why,<<"{guest_export_incomplete,0,2,0}">>)
+            end,
+            []=ets:lookup(parrot_admin_components,<<"guest">>),
+            {failed,_,<<"component not found">>}=parrot_gw:admin_stop(Last),
+            false=os_pid_alive(OS),false=filelib:is_dir(Dir),0=ets:info(parrot_beam_hosts,size),
+            io:format("GUEST_FINAL mode=~p spans=~p reply=~p released=true~n",[Mode,Spans,Reply])
+        after gen_tcp:close(S) end
+    end) after gen_tcp:close(L) end.
+
+guest_identity(S,Path,N) ->
+    send(S,16#10,N,Path,<<"identity">>,parent(N),<<0:32>>),
+    {16#11,N,_,<<1,N:128,Child:64>>}=read(S),
+    true=Child=/=0 andalso Child=/=N+1,
+    {N,Child,N+1}.
+
+guest_crash_after_reply() ->
+    Ledger=os:getenv("PARROT_CAUSAL_CRASH_LEDGER"),
+    ok=file:write_file(Ledger,<<>>,[exclusive]),
+    guest_crash_after_reply(Ledger,drain,90),
+    guest_crash_after_reply(Ledger,stop,92),
+    guest_crash_after_reply(Ledger,drain_during_exit,94),
+    io:format("GUEST-CRASH-AFTER-REPLY-PASS~n"),ok.
+
+guest_crash_after_reply(Ledger,Mode,N) ->
+    {ok,Before}=file:read_file(Ledger),
+    Artifact=list_to_binary(os:getenv("PARROT_CAUSAL_ARTIFACT")),
+    {ok,L}=gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{packet,4},{active,false}]),
+    {ok,Collector}=inet:port(L),
+    try gateway(fun parrot_gw:service/3,fun(Port,_) ->
+        {deployed,[Path]}=parrot_gw:admin_deploy({<<"guest">>,<<"1">>,
+            {beam,<<"causal_fixture">>,<<"file://",Artifact/binary>>},singleton,<<"batch",Collector:16,1000:16>>}),
+        [{_,_,_,{owned,{isolated,Host},Entries}}]=ets:lookup(parrot_admin_components,<<"guest">>),
+        #{pid:=Gate}=maps:get(Path,Entries),
+        #{peer:=Peer,dir:=Dir,os_pid:=Pid}=parrot_beam_host:describe(Host),
+        S=connect(Port,true),
+        try
+            First=guest_commit(S,Path,N),
+            ok=peer:call(Peer,otel_tracer_provider,force_flush,[]),
+            {Batch,[{N,Span,Parent}]}=receive_batch(L),
+            <<1,N:128,Span:64>>=First,Parent=N+1,
+            acknowledge(Batch,<<"ack">>),
+            Last=guest_commit(S,Path,N+1),
+            Expected= <<Before/binary,First/binary,Last/binary>>,
+            {ok,Expected}=file:read_file(Ledger),
+            {error,timeout}=gen_tcp:accept(L,50),
+            case Mode of drain_during_exit -> ok=sys:suspend(Host); _ -> ok end,
+            peer:cast(Peer,erlang,halt,[17]),
+            until(fun() -> not is_process_alive(Peer) andalso not os_pid_alive(list_to_binary(Pid)) end),
+            Reply=case Mode of
+                drain_during_exit ->
+                    Self=self(),
+                    Drainer=spawn_link(fun() -> Self ! {self(),parrot_gw:admin_drain(Path,3000)} end),
+                    try until(fun() -> not is_process_alive(Gate) end)
+                    after ok=sys:resume(Host) end,
+                    receive {Drainer,Result} -> Result after 10000 -> error(drain_timeout) end;
+                _ ->
+                    until(fun() -> not is_process_alive(Host) andalso not is_process_alive(Gate) end),
+                    {status_reply,[{Path,<<"failed">>,_}]}=parrot_gw:admin_status(Path),
+                    case Mode of drain -> parrot_gw:admin_drain(Path,3000); stop -> parrot_gw:admin_stop(Path) end
+            end,
+            io:format("GUEST_CRASH mode=~p commits=~p confirmed=~p management=~p~n",[Mode,[First,Last],First,Reply]),
+            case Mode of stop -> stopped=Reply; _ -> {drained_reply,0,1}=Reply end,
+            until(fun() -> not is_process_alive(Host) andalso not filelib:is_dir(Dir)
+                           andalso ets:info(parrot_beam_hosts,size)=:=0 end),
+            []=ets:lookup(parrot_admin_components,<<"guest">>),
+            {failed,_,<<"component not found">>}=parrot_gw:admin_stop(Path),
+            {ok,Expected}=file:read_file(Ledger),
+            {error,timeout}=gen_tcp:accept(L,50)
+        after gen_tcp:close(S) end
+    end) after gen_tcp:close(L) end.
+
+guest_commit(S,Path,N) ->
+    send(S,16#10,N,Path,<<"commit">>,parent(N),<<0:32>>),
+    {16#11,N,<<"committed">>,Id = <<1,N:128,Child:64>>}=read(S),
+    true=Child=/=0 andalso Child=/=N+1,
+    Id.
 
 os_pid_alive(Pid) ->
     true=binary_to_integer(Pid)>1,

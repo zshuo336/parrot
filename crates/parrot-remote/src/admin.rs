@@ -32,6 +32,7 @@ pub mod sys_event_tag {
     pub const MEMBERSHIP_PING_REQ: u8 = 0x12;
     pub const MEMBERSHIP_PONG: u8 = 0x13;
     pub const MEMBERSHIP_PING_REQ_ACK: u8 = 0x14;
+    pub const PREFIX_ROUTES: u8 = 0x15;
     pub const RECEPTIONIST_SYNC: u8 = 0x20;
     pub const RECEPTIONIST_SEGMENT: u8 = 0x21;
     pub const RECEPTIONIST_ROUTES: u8 = 0x22;
@@ -118,6 +119,9 @@ pub fn decode_sys_event(payload: &[u8]) -> Result<SysEvent, RemoteError> {
                 .map_err(|e| RemoteError::Codec(format!("admin reply decode: {e}")))?,
         )),
         sys_event_tag::MEMBERSHIP_GOSSIP => Ok(SysEvent::MembershipGossip(body.to_vec().into())),
+        sys_event_tag::PREFIX_ROUTES if body.len() <= crate::system::prefix_routes::MAX_BYTES => {
+            Ok(SysEvent::PrefixRoutes(bytes::Bytes::copy_from_slice(body)))
+        }
         tag @ (sys_event_tag::MEMBERSHIP_PING
         | sys_event_tag::MEMBERSHIP_PING_REQ
         | sys_event_tag::MEMBERSHIP_PONG
@@ -157,6 +161,7 @@ pub enum SysEvent {
     AdminCommandV2(crate::admin_v2::AdminCommandV2),
     AdminReplyV2(crate::admin_v2::AdminReplyV2),
     MembershipGossip(bytes::Bytes),
+    PrefixRoutes(bytes::Bytes),
     MembershipProbe(crate::swim::ProbeEvent),
     ReceptionistSync(bytes::Bytes),
     ReceptionistSegment(bytes::Bytes),

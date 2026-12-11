@@ -22,6 +22,7 @@ mod artifact;
 mod callback;
 mod operation;
 mod reference;
+mod wiring;
 pub use artifact::ArtifactChannel;
 use reference::{call_catching, drop_catching, ReferenceOwner};
 
@@ -52,6 +53,9 @@ struct Instance {
     cleanup_error: Option<String>,
 }
 impl Instance {
+    fn admits_business(&self) -> bool {
+        self.cleanup_error.is_none() && !self.actor.forwarding.is_closed()
+    }
     fn release(self) -> Result<(), String> {
         if ReferenceOwner::release(self.actor) {
             Ok(())
@@ -61,15 +65,62 @@ impl Instance {
     }
 }
 struct Deployment {
+    attempt: Option<[u8; 16]>,
+    wires: BTreeMap<String, wiring::Binding>,
+    wiring_barrier: wiring::WiringBarrier,
     command: ComponentDeploy,
     // One reservation through commit/failed cleanup; a redeploy gets a new token.
-    generation: Arc<()>,
+    generation: uuid::Uuid,
     committed: bool,
     instances: Vec<Instance>,
 }
-type Selection = BTreeMap<String, Arc<()>>;
+#[derive(Clone, Copy, PartialEq)]
+enum DeployMode {
+    Deploy,
+    Stage,
+    Attempt { id: [u8; 16], inspect_only: bool },
+}
+impl DeployMode {
+    fn attempt(self) -> Option<[u8; 16]> {
+        match self {
+            Self::Attempt { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+}
+impl Deployment {
+    fn root_for(&self, path: &str) -> Option<&Instance> {
+        self.instances.iter().find(|i| {
+            i.cleanup_error.is_none()
+                && !i.actor.targets_closed()
+                && (i.path == path
+                    || path
+                        .strip_prefix(&i.path)
+                        .is_some_and(|tail| tail.starts_with('/')))
+        })
+    }
+
+    fn target(
+        &self,
+        engine: &ThreadActorSystem,
+        path: &str,
+    ) -> Option<(uuid::Uuid, parrot_api::types::BoxedActorRef)> {
+        if !self.committed {
+            return None;
+        }
+        let root = self.root_for(path)?;
+        if root.path == path {
+            return Some((self.generation, root.actor.shared()));
+        }
+        let (id, child) = engine.owned_descendant(&root.path, root.actor.root_watch?, path)?;
+        Some((id, parrot_app::host::shared_actor_ref(child)))
+    }
+}
+type Selection = BTreeMap<String, uuid::Uuid>;
 struct Owner {
     records: Mutex<BTreeMap<String, Deployment>>,
+    wiring_permits:
+        Mutex<BTreeMap<[u8; 16], (parrot_remote::admin_v2::WiringFence, std::time::Instant)>>,
     mutations: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>,
     admission: Arc<tokio::sync::Semaphore>,
     spawner: ThreadPropsSpawner,
@@ -95,6 +146,7 @@ impl Owner {
     fn with_spawner(spawner: ThreadPropsSpawner, policy: HostPolicy) -> Self {
         Self {
             records: Mutex::default(),
+            wiring_permits: Mutex::default(),
             mutations: Mutex::default(),
             admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_OPERATIONS)),
             spawner,
@@ -112,8 +164,42 @@ impl Owner {
 pub struct NodeComponentExecutor {
     ts: Arc<ThreadActorSystem>,
     owner: Arc<Owner>,
+    pub(crate) remote: Weak<parrot_remote::RemoteActorSystem>,
 }
 impl NodeComponentExecutor {
+    pub(crate) fn mirror_mailbox_receipt(
+        address: &parrot_remote::component_instance::ComponentAddress,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), String>>> {
+        let actor = Arc::from(Self::node_instance(
+            &address.component,
+            address.generation,
+            &address.path,
+        )?);
+        Self::path_mailbox_receipt(&address.path, &actor)
+    }
+    pub(crate) fn path_mailbox_receipt(
+        path: &str,
+        actor: &Arc<dyn parrot_api::address::ActorRef>,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), String>>> {
+        use parrot_app::assemble::ParrotSpawner;
+        let receipt = NODE_OWNER
+            .get()?
+            .spawner
+            .mirror_mailbox_receipt(path, actor)?;
+        Some(Box::pin(
+            async move { receipt.await.map_err(|e| e.to_string()) },
+        ))
+    }
+    pub(crate) fn node_instance(
+        component: &str,
+        generation: [u8; 16],
+        path: &str,
+    ) -> Option<parrot_api::types::BoxedActorRef> {
+        let records = NODE_OWNER.get()?.records.lock().unwrap();
+        let entry = records.get(component)?;
+        let (id, reference) = entry.target(&crate::NODE.get()?.ts, path)?;
+        (id.as_bytes() == &generation).then_some(reference)
+    }
     pub fn new(ts: Arc<ThreadActorSystem>) -> Self {
         let owner = if is_node_engine(&ts) {
             NODE_OWNER
@@ -122,7 +208,11 @@ impl NodeComponentExecutor {
         } else {
             Arc::new(Owner::new(ts.clone()))
         };
-        Self { ts, owner }
+        Self {
+            ts,
+            owner,
+            remote: Weak::new(),
+        }
     }
 
     /// Install explicit process limits before any deployment owner is used.
@@ -219,7 +309,11 @@ impl NodeComponentExecutor {
                 "Node component owner was already initialized with a different host policy".into(),
             );
         }
-        Ok(Self { ts, owner })
+        Ok(Self {
+            ts,
+            owner,
+            remote: Weak::new(),
+        })
     }
 
     async fn owned(
@@ -312,7 +406,7 @@ impl NodeComponentExecutor {
                         |selected| selected == name.as_str(),
                     )
                 })
-                .map(|(name, entry)| (name.clone(), entry.generation.clone()))
+                .map(|(name, entry)| (name.clone(), entry.generation))
                 .collect()
         };
         let locks = self.operation_locks(selection.keys().cloned().collect());
@@ -334,7 +428,7 @@ impl NodeComponentExecutor {
             .filter(|(name, entry)| {
                 selection
                     .get(*name)
-                    .is_some_and(|generation| Arc::ptr_eq(generation, &entry.generation))
+                    .is_some_and(|generation| generation == &entry.generation)
             })
             .flat_map(|(name, entry)| {
                 entry
@@ -371,7 +465,29 @@ impl NodeComponentExecutor {
         }
     }
 
-    async fn deploy_owned(&self, req_id: u64, command: ComponentDeploy) -> R {
+    async fn start_deployment(
+        &self,
+        req_id: u64,
+        command: &ComponentDeploy,
+        mode: DeployMode,
+    ) -> R {
+        if let Err((code, detail)) = validate(command) {
+            return failed_v2(req_id, code, detail);
+        }
+        let owner = self.clone();
+        let command = command.clone();
+        let target = if mode == DeployMode::Deploy {
+            "node/deploy"
+        } else {
+            "node/stage"
+        };
+        self.owned(req_id, target, async move {
+            owner.deploy_owned(req_id, command, mode).await
+        })
+        .await
+    }
+
+    async fn deploy_owned(&self, req_id: u64, command: ComponentDeploy, mode: DeployMode) -> R {
         let _mutation = self
             .operation_locks(vec![command.name.clone()])
             .remove(0)
@@ -400,15 +516,32 @@ impl NodeComponentExecutor {
                 (
                     entry.committed && entry.command == command,
                     entry.instances.clone(),
+                    entry.attempt,
+                    entry.generation,
                 )
             })
         };
-        if let Some((same, instances)) = existing {
+        if let Some((same, instances, attempt, generation)) = existing {
+            if mode == DeployMode::Stage || (mode.attempt().is_some() && mode.attempt() != attempt)
+            {
+                return failed_v2(
+                    req_id,
+                    v2_err::SPAWN_FAILED,
+                    "candidate component already owned",
+                );
+            }
             let mut live = same && instances.len() == command.instances.instance_count();
             for instance in &instances {
-                live &= instance.cleanup_error.is_none() && instance_alive(instance, None).await;
+                live &= instance.admits_business() && instance_alive(instance, None).await;
             }
             return if live {
+                if mode.attempt().is_some() {
+                    return R::ComponentGeneration {
+                        req_id,
+                        generation: *generation.as_bytes(),
+                        remaining: instances.len() as u32,
+                    };
+                }
                 R::Deployed {
                     req_id,
                     instances: instances.into_iter().map(|i| i.path).collect(),
@@ -417,8 +550,17 @@ impl NodeComponentExecutor {
                 failed_v2(req_id, v2_err::SPAWN_FAILED, "component already owned with a different specification or unavailable instances; stop it before redeploying")
             };
         }
+        if matches!(
+            mode,
+            DeployMode::Attempt {
+                inspect_only: true,
+                ..
+            }
+        ) {
+            return not_found(req_id, &command.name);
+        }
         let paths = instance_paths(&command.name, command.instances);
-        let generation = Arc::new(());
+        let generation = uuid::Uuid::new_v4();
         {
             let mut records = self.owner.records.lock().unwrap();
             let root = format!("/user/{}", command.name);
@@ -454,8 +596,11 @@ impl NodeComponentExecutor {
             records.insert(
                 command.name.clone(),
                 Deployment {
+                    attempt: mode.attempt(),
+                    wires: BTreeMap::new(),
+                    wiring_barrier: Default::default(),
                     command: command.clone(),
-                    generation: generation.clone(),
+                    generation,
                     committed: false,
                     instances: vec![],
                 },
@@ -477,12 +622,22 @@ impl NodeComponentExecutor {
                 self.owner.records.lock().unwrap().insert(
                     command.name.clone(),
                     Deployment {
+                        attempt: mode.attempt(),
+                        wires: BTreeMap::new(),
+                        wiring_barrier: Default::default(),
                         command,
                         generation,
                         committed: true,
                         instances,
                     },
                 );
+                if mode != DeployMode::Deploy {
+                    return R::ComponentGeneration {
+                        req_id,
+                        generation: *generation.as_bytes(),
+                        remaining: paths.len() as u32,
+                    };
+                }
                 R::Deployed {
                     req_id,
                     instances: paths,
@@ -495,6 +650,9 @@ impl NodeComponentExecutor {
                     records.insert(
                         command.name.clone(),
                         Deployment {
+                            attempt: mode.attempt(),
+                            wires: BTreeMap::new(),
+                            wiring_barrier: Default::default(),
                             command,
                             generation,
                             committed: false,
@@ -655,6 +813,9 @@ impl NodeComponentExecutor {
             return not_found(req_id, &prefix);
         }
         let mut errors = Vec::new();
+        for (_, instance) in &selected {
+            instance.actor.close_admission();
+        }
         for (component, instance) in selected.into_iter().rev() {
             let error = stop_instance(&instance).await.err();
             self.retire_record(&component, &instance, error.clone());
@@ -686,6 +847,20 @@ impl NodeComponentExecutor {
         if selected.is_empty() {
             return not_found(req_id, &prefix);
         }
+        for (_, instance) in &selected {
+            instance.actor.close_admission();
+        }
+        self.drain_instances(req_id, selected, deadline, DrainMode::Node)
+            .await
+    }
+
+    async fn drain_instances(
+        &self,
+        req_id: u64,
+        selected: Vec<(String, Instance)>,
+        deadline: tokio::time::Instant,
+        mode: DrainMode,
+    ) -> R {
         let (mut drained, mut aborted) = (0, 0);
         let mut disposal_errors = Vec::new();
         for (component, instance) in selected.into_iter().rev() {
@@ -696,7 +871,13 @@ impl NodeComponentExecutor {
             } else {
                 match std::panic::AssertUnwindSafe(async {
                     let operation = async {
-                        health_check(&instance).await?;
+                        if !instance.actor.forwarding.wait().await {
+                            return Err("target completion of a forwarded call is unknown".into());
+                        }
+                        if !instance.actor.retired_after_barrier() {
+                            wait_for_business(&self.ts, &instance, mode).await?;
+                            instance.actor.record_drain_barrier();
+                        }
                         stop_instance(&instance).await
                     };
                     tokio::time::timeout_at(deadline, operation).await.ok()
@@ -767,6 +948,17 @@ impl NodeComponentExecutor {
                 } else {
                     for instance in &entry.instances {
                         if selected(&instance.path) {
+                            // Capture the management decision with the identity.
+                            // Liveness callbacks run later and may overlap stop.
+                            let state = if instance.cleanup_error.is_some() {
+                                Some("cleanup_failed")
+                            } else if instance.actor.targets_closed() {
+                                Some("draining")
+                            } else if instance.actor.forwarding.is_closed() {
+                                Some("forwarding_sealed")
+                            } else {
+                                None
+                            };
                             rows.push((
                                 instance.path.clone(),
                                 if entry.committed {
@@ -774,7 +966,7 @@ impl NodeComponentExecutor {
                                 } else {
                                     String::new()
                                 },
-                                Some(instance.clone()),
+                                Some((instance.clone(), state)),
                             ));
                         }
                     }
@@ -786,9 +978,14 @@ impl NodeComponentExecutor {
         for (path, version, instance) in rows {
             let state = match instance {
                 None => "deploying",
-                Some(instance) if instance.cleanup_error.is_some() => "cleanup_failed",
-                Some(instance) if instance_alive(&instance, Some(cleanup)).await => "running",
-                Some(_) => "unavailable",
+                Some((_, Some(state))) => state,
+                Some((instance, None)) => {
+                    if instance_alive(&instance, Some(cleanup)).await {
+                        "running"
+                    } else {
+                        "unavailable"
+                    }
+                }
             };
             result.push(ComponentStateReport {
                 path,
@@ -925,7 +1122,33 @@ async fn stop_instance(instance: &Instance) -> Result<(), String> {
     )
     .await
 }
-async fn health_check(instance: &Instance) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum DrainMode {
+    Node,
+    Deployment,
+}
+
+async fn wait_for_business(
+    engine: &ThreadActorSystem,
+    instance: &Instance,
+    mode: DrainMode,
+) -> Result<(), String> {
+    if let Some(drain) = instance.actor.custom_drain()? {
+        drain.seal();
+        return drain.wait().await.map_err(|error| error.to_string());
+    }
+    if let Some(watch) = instance.actor.root_watch {
+        return engine
+            .drain_dynamic_tree(&instance.path, watch)
+            .await
+            .map_err(|error| error.to_string());
+    }
+    if matches!(mode, DrainMode::Deployment) {
+        return Err(format!(
+            "cannot confirm business drain for {}",
+            instance.path
+        ));
+    }
     callback::discard(
         || {
             instance.actor.send(Box::new(
@@ -953,19 +1176,390 @@ async fn rollback(instances: Vec<Instance>) -> (Vec<Instance>, String) {
     (retained, errors)
 }
 
-#[async_trait::async_trait]
-impl ComponentExecutor for NodeComponentExecutor {
-    async fn deploy(&self, req_id: u64, command: &ComponentDeploy) -> R {
-        // Reject oversized requests before duplicating their storage into a task.
-        if let Err((code, detail)) = validate(command) {
-            return failed_v2(req_id, code, detail);
+impl NodeComponentExecutor {
+    async fn retirement_phase(
+        &self,
+        req_id: u64,
+        name: &str,
+        generation: [u8; 16],
+        timeout_ms: u64,
+        phase: Option<parrot_remote::admin_v2::ForwardingBarrier>,
+    ) -> R {
+        use parrot_remote::admin_v2::ForwardingBarrier;
+        if name.is_empty() || name.len() > 1024 {
+            return failed_v2(req_id, v2_err::COMPONENT_CHANGED, "invalid component name");
         }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(60_000));
+        let name = name.to_owned();
         let owner = self.clone();
-        let command = command.clone();
-        self.owned(req_id, "node/deploy", async move {
-            owner.deploy_owned(req_id, command).await
+        self.owned(req_id, "node/retire", async move {
+            let lock = owner.operation_locks(vec![name.clone()]).remove(0);
+            let Ok(_guard) = tokio::time::timeout_at(deadline, lock.lock_owned()).await else {
+                return failed_v2(
+                    req_id,
+                    v2_err::DRAIN_TIMEOUT,
+                    "component mutation lock timeout",
+                );
+            };
+            let selected: Vec<_> = {
+                let records = owner.owner.records.lock().unwrap();
+                let Some(entry) = records.get(&name) else {
+                    return not_found(req_id, &name);
+                };
+                if !entry.committed || *entry.generation.as_bytes() != generation {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "deployment generation changed",
+                    );
+                }
+                if entry.wiring_barrier.held {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "wiring is held for activation",
+                    );
+                }
+                // Serialize retirement admission with Hold's source-ready check.
+                for instance in &entry.instances {
+                    match phase {
+                        Some(ForwardingBarrier::Seal) => instance.actor.forwarding.close(),
+                        Some(ForwardingBarrier::Wait) if !instance.actor.forwarding.is_closed() => {
+                            return failed_v2(
+                                req_id,
+                                v2_err::COMPONENT_CHANGED,
+                                "forwarding admission is open",
+                            )
+                        }
+                        Some(ForwardingBarrier::SealRoots | ForwardingBarrier::WaitRoots)
+                            if !instance.actor.forwarding.is_drained() =>
+                        {
+                            return failed_v2(
+                                req_id,
+                                v2_err::DRAIN_TIMEOUT,
+                                "source forwarding is not drained",
+                            );
+                        }
+                        Some(_) => (),
+                        None => instance.actor.close_admission(),
+                    }
+                }
+                entry
+                    .instances
+                    .iter()
+                    .cloned()
+                    .map(|instance| (name.clone(), instance))
+                    .collect()
+            };
+            if let Some(phase) = phase {
+                if matches!(
+                    phase,
+                    ForwardingBarrier::SealRoots | ForwardingBarrier::WaitRoots
+                ) {
+                    for (_, instance) in &selected {
+                        let operation = owner.root_retirement_barrier(instance, phase);
+                        match tokio::time::timeout_at(deadline, operation).await {
+                            Ok(Ok(())) => (),
+                            Ok(Err(detail)) => {
+                                return failed_v2(req_id, v2_err::COMPONENT_CHANGED, detail)
+                            }
+                            Err(_) => {
+                                return failed_v2(
+                                    req_id,
+                                    v2_err::DRAIN_TIMEOUT,
+                                    format!(
+                                        "root retirement deadline expired for {}",
+                                        instance.path
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                if phase == ForwardingBarrier::Wait {
+                    for (_, instance) in &selected {
+                        match tokio::time::timeout_at(deadline, instance.actor.forwarding.wait())
+                            .await
+                        {
+                            Ok(true) => (),
+                            Ok(false) => {
+                                return failed_v2(
+                                    req_id,
+                                    v2_err::DRAIN_TIMEOUT,
+                                    "target completion of a forwarded call is unknown",
+                                )
+                            }
+                            Err(_) => {
+                                return failed_v2(
+                                    req_id,
+                                    v2_err::DRAIN_TIMEOUT,
+                                    "forwarding retirement deadline expired",
+                                )
+                            }
+                        }
+                    }
+                }
+                return R::ComponentGeneration {
+                    req_id,
+                    generation,
+                    remaining: selected.len() as u32,
+                };
+            }
+            owner
+                .drain_instances(req_id, selected, deadline, DrainMode::Deployment)
+                .await
         })
         .await
+    }
+
+    async fn root_retirement_barrier(
+        &self,
+        instance: &Instance,
+        phase: parrot_remote::admin_v2::ForwardingBarrier,
+    ) -> Result<(), String> {
+        use parrot_remote::admin_v2::ForwardingBarrier;
+        if instance.actor.retired_after_barrier() {
+            return Ok(());
+        }
+        if phase == ForwardingBarrier::SealRoots {
+            if let Some(drain) = instance.actor.custom_drain()? {
+                drain.seal();
+            } else {
+                let watch = instance.actor.root_watch.ok_or_else(|| {
+                    format!("cannot confirm the root mailbox for {}", instance.path)
+                })?;
+                self.ts
+                    .seal_dynamic_tree(&instance.path, watch)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            instance.actor.close_admission();
+            return Ok(());
+        }
+        if !instance.actor.targets_closed() {
+            return Err(format!("root admission is open for {}", instance.path));
+        }
+        wait_for_business(&self.ts, instance, DrainMode::Deployment).await?;
+        instance.actor.record_drain_barrier();
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ComponentExecutor for NodeComponentExecutor {
+    async fn resolve_wire_target(
+        &self,
+        req_id: u64,
+        expected: &ComponentDeploy,
+        path: &str,
+        source_node: &str,
+    ) -> R {
+        let Some(remote) = self.remote.upgrade() else {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "target node transport unavailable",
+            );
+        };
+        if source_node != remote.config.node_id && remote.component_peer(source_node).is_err() {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "target requires a direct mTLS source connection",
+            );
+        }
+        if remote
+            .config
+            .actor_acl
+            .as_ref()
+            .is_some_and(|acl| !acl.permits(path, source_node))
+        {
+            return failed_v2(
+                req_id,
+                parrot_remote::ErrCode::Forbidden as u16,
+                "target actor ACL denies the source node",
+            );
+        }
+        self.resolve_instance(req_id, expected, path).await
+    }
+    async fn reconcile_wiring(
+        &self,
+        req_id: u64,
+        wiring: &parrot_remote::component_instance::ComponentWiring,
+    ) -> R {
+        self.replace_manifest_wires(req_id, wiring)
+    }
+    async fn reconcile_node_wiring(
+        &self,
+        req_id: u64,
+        sources: &[parrot_remote::component_instance::ComponentWiring],
+        validate_only: bool,
+    ) -> R {
+        self.replace_node_wires(req_id, sources, validate_only)
+    }
+    async fn activate_node_wiring(
+        &self,
+        req_id: u64,
+        sources: &[parrot_remote::component_instance::ComponentWiring],
+        decision: [u8; 16],
+        phase: parrot_remote::admin_v2::WiringPhase,
+    ) -> R {
+        self.activate_wires(req_id, sources, decision, phase, None)
+    }
+    async fn request_wiring_permit(
+        &self,
+        req_id: u64,
+        fence: parrot_remote::admin_v2::WiringFence,
+    ) -> R {
+        let mut permits = self.owner.wiring_permits.lock().unwrap();
+        let now = std::time::Instant::now();
+        permits.retain(|_, (_, until)| *until > now);
+        if fence.epoch == 0 || permits.len() >= MAX_PENDING_OPERATIONS {
+            return failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "invalid epoch or wiring permit capacity reached",
+            );
+        }
+        let ticket = *uuid::Uuid::new_v4().as_bytes();
+        permits.insert(
+            ticket,
+            (fence, now + parrot_remote::admin_v2::WIRING_PERMIT_LIFETIME),
+        );
+        R::WiringPermitIssued {
+            req_id,
+            permit: parrot_remote::admin_v2::WiringPermit { fence, ticket },
+        }
+    }
+    async fn activate_permitted_node_wiring(
+        &self,
+        req_id: u64,
+        sources: &[parrot_remote::component_instance::ComponentWiring],
+        decision: [u8; 16],
+        phase: parrot_remote::admin_v2::WiringPhase,
+        permit: parrot_remote::admin_v2::WiringPermit,
+    ) -> R {
+        self.activate_wires(req_id, sources, decision, phase, Some(permit))
+    }
+    async fn bind_wire(
+        &self,
+        req_id: u64,
+        wire: &parrot_remote::component_instance::ComponentWire,
+    ) -> R {
+        self.install_wire(req_id, wire)
+    }
+    async fn resolve_instance(&self, req_id: u64, expected: &ComponentDeploy, path: &str) -> R {
+        if let Err((code, detail)) = validate(expected) {
+            return failed_v2(req_id, code, detail);
+        }
+        self.query(req_id, "node/resolve-instance", |cleanup| async move {
+            let (generation, instance, target_id) = {
+                let records = self.owner.records.lock().unwrap();
+                let Some(entry) = records.get(&expected.name) else {
+                    return not_found(req_id, &expected.name);
+                };
+                if !entry.committed || entry.command != *expected {
+                    return failed_v2(
+                        req_id,
+                        v2_err::COMPONENT_CHANGED,
+                        "component specification differs or deployment has not committed",
+                    );
+                }
+                if path.starts_with("/wiring/") {
+                    return if entry.wires.get(path).is_some_and(|wire| wire.managed) {
+                        R::InstanceResolved {
+                            req_id,
+                            generation: *entry.generation.as_bytes(),
+                        }
+                    } else {
+                        not_found(req_id, path)
+                    };
+                }
+                let Some(instance) = entry.root_for(path) else {
+                    return not_found(req_id, path);
+                };
+                let Some((id, _)) = entry.target(&self.ts, path) else {
+                    return not_found(req_id, path);
+                };
+                (entry.generation, instance.clone(), id)
+            };
+            if !instance_alive(&instance, Some(&cleanup)).await {
+                return not_found(req_id, path);
+            }
+            let records = self.owner.records.lock().unwrap();
+            if records.get(&expected.name).is_some_and(|e| {
+                e.generation == generation
+                    && e.target(&self.ts, path)
+                        .is_some_and(|(id, _)| id == target_id)
+            }) {
+                R::InstanceResolved {
+                    req_id,
+                    generation: *target_id.as_bytes(),
+                }
+            } else {
+                failed_v2(
+                    req_id,
+                    v2_err::COMPONENT_CHANGED,
+                    "instance changed during resolution",
+                )
+            }
+        })
+        .await
+    }
+    async fn inspect(&self, req_id: u64, expected: &ComponentDeploy) -> R {
+        if let Err((code, detail)) = validate(expected) {
+            return failed_v2(req_id, code, detail);
+        }
+        let records = self.owner.records.lock().unwrap();
+        match records.get(&expected.name) {
+            None => not_found(req_id, &expected.name),
+            Some(entry) if entry.committed && entry.command == *expected => {
+                R::ComponentGeneration {
+                    req_id,
+                    generation: *entry.generation.as_bytes(),
+                    remaining: entry.instances.len() as u32,
+                }
+            }
+            Some(_) => failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "component specification differs or deployment has not committed",
+            ),
+        }
+    }
+
+    async fn retire(&self, req_id: u64, name: &str, generation: [u8; 16], timeout_ms: u64) -> R {
+        self.retirement_phase(req_id, name, generation, timeout_ms, None)
+            .await
+    }
+    async fn prepare_component_retirement(
+        &self,
+        req_id: u64,
+        name: &str,
+        generation: [u8; 16],
+        phase: parrot_remote::admin_v2::ForwardingBarrier,
+        timeout_ms: u64,
+    ) -> R {
+        self.retirement_phase(req_id, name, generation, timeout_ms, Some(phase))
+            .await
+    }
+    async fn deploy(&self, req_id: u64, command: &ComponentDeploy) -> R {
+        self.start_deployment(req_id, command, DeployMode::Deploy)
+            .await
+    }
+    async fn stage(&self, req_id: u64, command: &ComponentDeploy) -> R {
+        self.start_deployment(req_id, command, DeployMode::Stage)
+            .await
+    }
+    async fn stage_attempt(
+        &self,
+        req_id: u64,
+        command: &ComponentDeploy,
+        id: [u8; 16],
+        inspect_only: bool,
+    ) -> R {
+        self.start_deployment(req_id, command, DeployMode::Attempt { id, inspect_only })
+            .await
     }
     async fn stop(&self, req_id: u64, prefix: &str) -> R {
         let owner = self.clone();
@@ -985,6 +1579,27 @@ impl ComponentExecutor for NodeComponentExecutor {
         .await
     }
     async fn status(&self, req_id: u64, prefix: &str) -> R {
+        if let Some((kind, name)) = prefix
+            .strip_prefix("/_wiring/")
+            .and_then(|p| p.split_once('/'))
+        {
+            let records = self.owner.records.lock().unwrap();
+            return match records.get(name).filter(|entry| match kind {
+                "held" => entry.wiring_barrier.held,
+                "managed" => entry.wires.values().any(|b| b.managed),
+                _ => false,
+            }) {
+                Some(entry) => R::Status {
+                    req_id,
+                    states: vec![ComponentStateReport {
+                        path: prefix.into(),
+                        state: kind.into(),
+                        version: entry.command.version.clone(),
+                    }],
+                },
+                None => not_found(req_id, prefix),
+            };
+        }
         self.query(req_id, "node/status", |cleanup| async move {
             let states = self.states(prefix, &cleanup).await;
             if states.is_empty() {
@@ -1056,8 +1671,106 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
     }
     let executor = NodeComponentExecutor::new(ts.clone());
     match command {
+        AdminCommandV2::PrepareComponentRetirement {
+            req_id,
+            name,
+            generation,
+            phase,
+            timeout_ms,
+        } => {
+            executor
+                .prepare_component_retirement(req_id, &name, generation, phase, timeout_ms)
+                .await
+        }
+        AdminCommandV2::RequestWiringPermit { req_id, fence } => {
+            executor.request_wiring_permit(req_id, fence).await
+        }
+        AdminCommandV2::ActivatePermittedNodeWiring {
+            req_id,
+            sources,
+            decision,
+            phase,
+            permit,
+        } => {
+            executor
+                .activate_permitted_node_wiring(req_id, &sources, decision, phase, permit)
+                .await
+        }
+        AdminCommandV2::BindComponentWire { req_id, wire } => {
+            executor.bind_wire(req_id, &wire).await
+        }
+        AdminCommandV2::ActivateNodeWiring {
+            req_id,
+            sources,
+            decision,
+            phase,
+        } => {
+            executor
+                .activate_node_wiring(req_id, &sources, decision, phase)
+                .await
+        }
+        AdminCommandV2::ActivateElectedNodeWiring {
+            req_id,
+            sources,
+            decision,
+            phase,
+            fence,
+        } => {
+            executor
+                .activate_elected_node_wiring(req_id, &sources, decision, phase, fence)
+                .await
+        }
+        AdminCommandV2::ReconcileComponentWiring { req_id, wiring } => {
+            executor.reconcile_wiring(req_id, &wiring).await
+        }
+        AdminCommandV2::ReconcileNodeWiring {
+            req_id,
+            sources,
+            validate_only,
+        } => {
+            executor
+                .reconcile_node_wiring(req_id, &sources, validate_only)
+                .await
+        }
+        AdminCommandV2::ResolveWireTarget {
+            req_id,
+            expected,
+            path,
+            source_node,
+        } => {
+            executor
+                .resolve_wire_target(req_id, &expected, &path, &source_node)
+                .await
+        }
+        AdminCommandV2::ResolveComponentInstance {
+            req_id,
+            expected,
+            path,
+        } => executor.resolve_instance(req_id, &expected, &path).await,
+        AdminCommandV2::InspectComponent { req_id, expected } => {
+            executor.inspect(req_id, &expected).await
+        }
+        AdminCommandV2::RetireComponent {
+            req_id,
+            name,
+            generation,
+            timeout_ms,
+        } => executor.retire(req_id, &name, generation, timeout_ms).await,
         AdminCommandV2::DeployComponent { req_id, component } => {
             executor.deploy(req_id, &component).await
+        }
+        AdminCommandV2::StageComponent { req_id, component } => {
+            executor.stage(req_id, &component).await
+        }
+        AdminCommandV2::StageAttempt {
+            req_id,
+            component,
+            attempt,
+            inspect_only,
+        } => {
+            executor
+                .stage_attempt(req_id, &component, attempt, inspect_only)
+                .await
         }
         AdminCommandV2::DrainComponent {
             req_id,
@@ -1077,6 +1790,11 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
             req_id,
             metrics: executor.measured_metrics().await,
         },
+        AdminCommandV2::DeployConnectionComponent { req_id, .. } => failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "connection-owned deployments require a supporting gateway",
+        ),
         AdminCommandV2::MirrorControl { req_id, .. } => failed_v2(
             req_id,
             v2_err::DIALECT_MISMATCH,

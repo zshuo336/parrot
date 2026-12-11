@@ -3,9 +3,15 @@ use serde::de::DeserializeOwned;
 
 const MAGIC_V2: &[u8; 8] = b"PRAFT02\0";
 const MAGIC_V3: &[u8; 8] = b"PRAFT03\0";
+const MAGIC_V4: &[u8; 8] = b"PRAFT04\0";
+pub(super) fn is_reconfigurable(path: &Path) -> Result<bool, RaftStorageError> {
+    let mut magic = [0; 8];
+    regular(path, Kind::Read)?.read_exact(&mut magic)?;
+    Ok(&magic == MAGIC_V4)
+}
 const HEADER: usize = 72;
-const MAX_RECORD: usize = MAX_SNAPSHOT + 64;
-const MAX_FILE: usize = 2 * MAX_SNAPSHOT + 4 * HEADER;
+const MAX_RECORD: usize = MAX_SNAPSHOT + RECOVERY_BYTES + 64;
+const MAX_FILE: usize = 2 * (MAX_SNAPSHOT + RECOVERY_BYTES) + 4 * HEADER;
 
 pub(super) struct Journal {
     length: usize,
@@ -37,11 +43,26 @@ impl Journal {
         directory: &Path,
         saved: &Saved,
     ) -> Result<(), RaftStorageError> {
+        self.checkpoint_state(directory, saved, saved)
+    }
+    fn checkpoint_state(
+        &mut self,
+        directory: &Path,
+        state: &impl serde::Serialize,
+        saved: &Saved,
+    ) -> Result<(), RaftStorageError> {
+        if saved.version == 4 {
+            return self.checkpoint_value(
+                directory,
+                &(state, &saved.membership_header, saved.snapshot.as_deref()),
+                MAGIC_V4,
+            );
+        }
         match &saved.snapshot {
             Some(snapshot) => {
-                self.checkpoint_value(directory, &(saved, snapshot.as_ref()), MAGIC_V3)
+                self.checkpoint_value(directory, &(state, snapshot.as_ref()), MAGIC_V3)
             }
-            None => self.checkpoint_value(directory, saved, MAGIC_V2),
+            None => self.checkpoint_value(directory, state, MAGIC_V2),
         }
     }
     fn checkpoint_value(
@@ -50,7 +71,7 @@ impl Journal {
         saved: &impl serde::Serialize,
         magic: &[u8; 8],
     ) -> Result<(), RaftStorageError> {
-        // Keep the logical v1 capacity, including its 40-byte envelope.
+        // Capacity preflight enforces the application-specific logical budget.
         bincode::serde::encode_into_std_write(saved, &mut Counter(40), bincode::config::standard())
             .map_err(|_| RaftStorageError::Capacity)?;
         let body = encode(saved)?;
@@ -96,12 +117,7 @@ impl Journal {
                 &node.log,
                 node.commit_index,
             );
-            return match &saved.snapshot {
-                Some(snapshot) => {
-                    self.checkpoint_value(directory, &(state, snapshot.as_ref()), MAGIC_V3)
-                }
-                None => self.checkpoint_value(directory, &state, MAGIC_V2),
-            };
+            return self.checkpoint_state(directory, &state, saved);
         }
         let (header, hash) = frame(&self.hash, &body);
         let mut file = regular(&directory.join("raft.state"), Kind::Append)?;
@@ -239,9 +255,8 @@ pub(super) fn deserialize_log<'de, D: serde::Deserializer<'de>>(
 pub(super) fn read(
     path: &Path,
     cluster: &str,
-    id: &str,
-    peers: &[NodeId],
-    validate_command: &impl Fn(&[u8]) -> Result<(), String>,
+    node: &mut RaftNode,
+    application: Application,
 ) -> Result<(Saved, Journal), RaftStorageError> {
     let mut bytes = Vec::new();
     regular(path, Kind::Read)?
@@ -258,24 +273,29 @@ pub(super) fn read(
             return Err(invalid("corrupt snapshot"));
         }
         saved = decode(&bytes[40..])?;
-    } else if (bytes.starts_with(MAGIC_V2) || bytes.starts_with(MAGIC_V3))
-        && bytes.len() <= MAX_FILE
+    } else if let Some(magic) = [MAGIC_V2, MAGIC_V3, MAGIC_V4]
+        .into_iter()
+        .find(|magic| bytes.starts_with(*magic) && bytes.len() <= MAX_FILE)
     {
-        let magic = if bytes.starts_with(MAGIC_V3) {
-            MAGIC_V3
-        } else {
-            MAGIC_V2
-        };
         let Frame { body, hash } = next(&bytes, 8, &seed(magic))?
             .ok_or_else(|| invalid("incomplete journal checkpoint"))?;
-        if magic == MAGIC_V3 {
+        if magic == MAGIC_V4 {
+            let (mut state, header, snapshot): (Saved, Vec<u8>, Option<RaftSnapshot>) =
+                decode(body)?;
+            if header.is_empty() {
+                return Err(invalid("missing voter configuration"));
+            }
+            state.membership_header = header;
+            state.snapshot = snapshot.map(Arc::new);
+            saved = state;
+        } else if magic == MAGIC_V3 {
             let (mut state, snapshot): (Saved, RaftSnapshot) = decode(body)?;
             state.snapshot = Some(Arc::new(snapshot));
             saved = state;
         } else {
             saved = decode(body)?;
         }
-        if body.len() + 40 > MAX_SNAPSHOT {
+        if body.len() + 40 > MAX_SNAPSHOT + RECOVERY_BYTES {
             return Err(RaftStorageError::Capacity);
         }
         journal.length = 8 + HEADER + body.len();
@@ -285,22 +305,42 @@ pub(super) fn read(
     } else {
         return Err(invalid("corrupt snapshot or journal magic"));
     }
-    let expected_version = if saved.snapshot.is_some() { 3 } else { 1 };
+    let expected_version = if node.membership.is_some() {
+        4
+    } else if saved.snapshot.is_some() {
+        3
+    } else {
+        1
+    };
     if saved.version != expected_version
         || saved.cluster != cluster
-        || saved.id != id
-        || saved.peers != peers
+        || saved.id != node.id
+        || saved.peers != node.peers
+        || node.membership.is_some() == saved.membership_header.is_empty()
     {
         return Err(invalid("snapshot cluster/node/membership mismatch"));
     }
     validate(&saved)?;
-    for entry in &saved.log {
-        validate_command(&entry.cmd).map_err(RaftStorageError::Invalid)?;
+    if let Some(m) = &mut node.membership {
+        let (size, config) = m
+            .decode_header(&saved.membership_header, (saved.base() == 0).then_some(0))
+            .ok_or_else(|| {
+                invalid("invalid bootstrap binding or checkpoint voter configuration")
+            })?;
+        if size != saved.membership_header.len() {
+            return Err(invalid("trailing checkpoint configuration bytes"));
+        }
+        m.install_base(saved.base(), config, false);
     }
+    replay_suffix(node, saved.base(), &saved.log, application)?;
     if journal.legacy {
         return Ok((saved, journal));
     }
-    let mut capacity = Capacity::new(&saved)?;
+    let mut capacity = Capacity::new(&saved, application)?;
+    if journal.checkpoint_length - 8 - HEADER + 40 > capacity.checkpoint_limit() {
+        return Err(RaftStorageError::Capacity);
+    }
+    capacity.check_saved(&saved, saved.log.len(), &[])?;
     while journal.length < bytes.len() {
         let Some(Frame { body, hash }) = next(&bytes, journal.length, &journal.hash)? else {
             journal.tail = true;
@@ -323,7 +363,7 @@ pub(super) fn read(
             || delta
                 .vote
                 .as_ref()
-                .is_some_and(|vote| vote != id && !peers.contains(vote))
+                .is_some_and(|vote| vote != &node.id && !node.peers.contains(vote))
         {
             return Err(invalid("invalid journal term, vote, commit or prefix"));
         }
@@ -344,8 +384,8 @@ pub(super) fn read(
                 return Err(invalid("invalid journal log transition"));
             }
             term = entry.term;
-            validate_command(&entry.cmd).map_err(RaftStorageError::Invalid)?;
         }
+        replay_suffix(node, base + delta.keep, &delta.entries, application)?;
         let sizes = capacity.project(keep, &delta.entries)?;
         saved.term = delta.term;
         saved.vote = delta.vote;
@@ -359,4 +399,24 @@ pub(super) fn read(
         journal.hash = hash;
     }
     Ok((saved, journal))
+}
+
+fn replay_suffix(
+    node: &mut RaftNode,
+    after: LogIndex,
+    entries: &[LogEntry],
+    application: Application,
+) -> Result<(), RaftStorageError> {
+    if let Some(m) = &mut node.membership {
+        let (keep, added) = m.replacement(after, entries)?;
+        m.replace(keep, added);
+    }
+    for entry in entries {
+        if let Some(bytes) =
+            super::super::membership::application_bytes(node.membership.is_some(), &entry.cmd)
+        {
+            (application.validate_command)(bytes).map_err(RaftStorageError::Invalid)?;
+        }
+    }
+    Ok(())
 }

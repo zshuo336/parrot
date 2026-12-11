@@ -26,16 +26,34 @@ def read_text(path):
     return path.read_text(encoding="utf-8")
 
 
-def read_json(path):
-    value = json.loads(read_text(path))
+def read_json_with_digest(path):
+    with path.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("读取来源超过4MiB：" + path.name)
+    value = json.loads(data.decode("utf-8"))
     if not isinstance(value, dict):
         raise ValueError("JSON 顶层必须是对象：" + path.name)
-    return value
+    return value, hashlib.sha256(data).hexdigest()
+
+
+def read_json(path):
+    return read_json_with_digest(path)[0]
 
 
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(stream.read()).hexdigest()
+
+
+def failed_stage_names(stages):
+    failed = []
+    for stage in stages:
+        actual = stage.get("exit_code", stage.get("code"))
+        expected = stage.get("expected_code", stage.get("expected_exit_code", 0))
+        if stage.get("passed") is False or stage.get("timed_out") or (actual is not None and actual != expected):
+            failed.append(stage.get("name", "未命名阶段"))
+    return failed
 
 
 def within(root, relative):
@@ -63,6 +81,8 @@ def parse_tasks(text):
             if len(values) != 1 or not values[0].strip():
                 raise ValueError(identity + " 缺少或重复字段：" + label)
             fields[label] = values[0].strip()
+        additions = re.findall(r"^已做补充：([^\n]+)$", body, re.M)
+        fields["已做"] = "\n".join([fields["已做"], *(item.strip() for item in additions)])
         effort = re.fullmatch(r"(\d+)-(\d+)", fields["剩余人日"])
         if fields["状态"] not in STATES or not effort:
             raise ValueError(identity + " 状态或工作量不合法")
@@ -212,12 +232,11 @@ def load_state(root):
         if batch["document"] not in documents:
             raise ValueError(identity + " 文档入口未配置")
         covered = task_ids(batch.get("task_ids", []), set(by_id), "批次任务")
-        task_ids(batch.get("verified_task_ids", []), set(covered), "完整验收裁定")
+        verified = task_ids(batch.get("verified_task_ids", []), set(covered), "完整验收裁定")
         path = within(repositories[batch["repository"]], batch["report"])
         batch.update(report_exists=path.is_file(), passed=False, failed_stages=[], check_count=0)
         if path.is_file():
-            raw = read_json(path)
-            batch["report_sha256"] = digest(path)
+            raw, batch["report_sha256"] = read_json_with_digest(path)
             if batch.get("sha256") is not None and batch["sha256"] != batch["report_sha256"]:
                 raise ValueError(identity + " 原始报告摘要已改变")
             batch["passed"] = raw.get("passed", raw.get("success")) is True
@@ -225,10 +244,13 @@ def load_state(root):
             stages = raw.get("stages", [])
             if not isinstance(stages, list) or any(not isinstance(stage, dict) for stage in stages):
                 raise ValueError(identity + " 报告stages须为对象数组")
-            for stage in stages:
-                code = stage.get("exit_code", stage.get("code"))
-                if stage.get("timed_out") or (code is not None and code != stage.get("expected_code", 0)):
-                    batch["failed_stages"].append(stage.get("name", "未命名阶段"))
+            batch["failed_stages"] = failed_stage_names(stages)
+            if verified:
+                report_ids = raw.get("verified_task_ids")
+                if (not isinstance(report_ids, list)
+                        or not all(task_id in report_ids for task_id in verified)
+                        or not batch["passed"] or batch["failed_stages"]):
+                    raise ValueError(identity + " 的完整验收裁定与原始报告不符")
             checks = raw.get("checks", [])
             batch["check_count"] = checks if type(checks) is int else len(checks) if isinstance(checks, list) else 0
         else:
@@ -246,14 +268,15 @@ def load_state(root):
         raise ValueError("限定成果或可选增强编号重复")
     current = re.search(r"^## 当前[：:]([^\n]+)\n(.*?)(?=^## |\Z)", text, re.M | re.S)
     now = datetime.now(timezone.utc).isoformat()
-    return dict(schema_version=1, project_name=config["project_name"], phases=config["phases"],
+    return dict(schema_version=1, project_name=config["project_name"],
+                source_path=config.get("source_path", str(root)), phases=config["phases"],
                 all_states=list(STATES), total=len(tasks), states=dict(Counter(t["status"] for t in tasks)),
                 tasks=tasks, remaining_person_days=[sum(t["remaining_person_days"][i] for t in tasks) for i in (0, 1)],
                 effort_is_uncalibrated=True, completed_scope_receipts=len(receipts), optional_enhancements=len(optional),
                 scope_revision=scope["revision"], removed_tasks=removed, generated_at=now, notes=notes,
                 source_updated_at=datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).isoformat(),
-                current_title=current[1].strip() if current else "以总任务清单为准",
-                current_text=current[2].strip() if current else "", warnings=warnings,
+                current_title=current[1].strip() if current else notes["headline"],
+                current_text=current[2].strip() if current else notes["current_detail"], warnings=warnings,
                 documents=[dict(id=key, name=config["documents"][key]["name"], available=path.is_file()) for key, path in documents.items()])
 
 

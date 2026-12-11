@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -18,10 +20,12 @@ int fsync(int fd) {
             const char *suffix = "/raft.state";
             size_t suffix_length = strlen(suffix);
             if ((size_t)length >= suffix_length &&
-                strcmp(path + length - suffix_length, suffix) == 0 &&
-                atomic_fetch_add(&state_syncs, 1) == 1) {
-                errno = EIO;
-                return -1;
+                strcmp(path + length - suffix_length, suffix) == 0) {
+                const char *marker = getenv("PARROT_TEST_FSYNC_MARKER");
+                if (marker ? unlink(marker) == 0 : atomic_fetch_add(&state_syncs, 1) == 1) {
+                    errno = EIO;
+                    return -1;
+                }
             }
         }
     }

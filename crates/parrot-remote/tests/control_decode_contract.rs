@@ -38,7 +38,7 @@ unsafe impl GlobalAlloc for Meter {
 #[global_allocator]
 static ALLOCATOR: Meter = Meter;
 
-fn bounded_rejection(run: impl FnOnce() -> bool) {
+fn largest_allocation<T>(run: impl FnOnce() -> T) -> (T, usize) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -48,14 +48,109 @@ fn bounded_rejection(run: impl FnOnce() -> bool) {
     LARGEST.set(0);
     ENABLED.set(true);
     let reset = Reset;
-    let rejected = run();
+    let result = run();
     drop(reset);
-    let largest = LARGEST.get();
+    (result, LARGEST.get())
+}
+
+fn bounded_rejection(run: impl FnOnce() -> bool) {
+    let (rejected, largest) = largest_allocation(run);
     assert!(rejected, "invalid input was accepted");
     assert!(
         largest < 16 * 1024,
         "tiny invalid input requested {largest} bytes"
     );
+}
+
+fn mixed_membership() -> parrot_remote::swim::Membership {
+    use parrot_remote::swim::{Member, MemberStatus, Membership, NodeAddrWire};
+    let mut membership = Membership::new(0);
+    for i in 0..200 {
+        let node = format!("node-{i}");
+        let (scheme, host, port) = match i % 4 {
+            0 => ("tcp", "192.0.2.1", 9001),
+            1 => ("quic", "2001:db8::1", 9002),
+            2 => ("tcp", "worker.example.", 9003),
+            _ => ("mem", "", 0),
+        };
+        membership.members.insert(
+            node.clone(),
+            Member {
+                node_id: node.clone(),
+                status: MemberStatus::Alive,
+                addr: NodeAddrWire {
+                    node_id: node,
+                    scheme: scheme.into(),
+                    host: host.into(),
+                    port,
+                },
+                incarnation: 1,
+                status_until_ms: 0,
+                metadata: Default::default(),
+            },
+        );
+    }
+    membership
+}
+
+#[test]
+fn unchanged_full_membership_sync_does_not_allocate_per_record() {
+    let mut membership = mixed_membership();
+    let full = MembershipGossip {
+        events: Vec::new(),
+        seen_from: "peer".into(),
+        digest: membership.digest(),
+        full_sync: Some(membership.members.values().cloned().collect()),
+    };
+    let (reply, largest) =
+        largest_allocation(|| parrot_remote::swim::handle_gossip(&mut membership, &full));
+    assert!(!reply);
+    assert_eq!(largest, 0, "unchanged full sync allocated");
+    assert_eq!(membership.digest(), full.digest);
+}
+
+#[test]
+fn unchanged_membership_projection_reuses_all_validated_routes() {
+    use parrot_remote::swim::sync_to_node_table;
+    let nodes = parrot_remote::NodeTable::new();
+    let membership = tokio::sync::Mutex::new(mixed_membership());
+    let project = || futures::executor::block_on(sync_to_node_table(&membership, &nodes));
+    project();
+    assert_eq!(nodes.len(), 200);
+    let (_, largest) = largest_allocation(project);
+    assert_eq!(
+        largest, 0,
+        "unchanged membership allocated during projection"
+    );
+    assert_eq!(nodes.endpoints().len(), 200);
+}
+
+#[test]
+fn membership_maintenance_allocates_only_when_reporting_changes() {
+    use parrot_remote::swim::MemberStatus;
+    use std::time::Duration;
+
+    let mut membership = mixed_membership();
+    let timeout = Duration::from_millis(5);
+    assert!(membership.mark_suspect_with_timeout("node-9", timeout));
+    membership.set_clock(4);
+    let ((changed, removed), largest) =
+        largest_allocation(|| membership.tick_with_retention(Duration::ZERO));
+    assert!(changed.is_empty() && removed.is_empty());
+    assert_eq!(largest, 0, "idle maintenance allocated with no transitions");
+
+    // With zero retention, observers still get the death before the removal.
+    membership.set_clock(5);
+    let (changed, removed) = membership.tick_with_retention(Duration::ZERO);
+    assert_eq!(changed, vec![membership.members["node-9"].clone()]);
+    assert_eq!(changed[0].status, MemberStatus::Dead);
+    assert_eq!(changed[0].status_until_ms, 5);
+    assert!(removed.is_empty());
+    let (changed, removed) = membership.tick_with_retention(Duration::ZERO);
+    assert!(changed.is_empty());
+    assert_eq!(removed, ["node-9"]);
+    assert_eq!(membership.members.len(), 199);
+    assert!(!membership.members.contains_key("node-9"));
 }
 
 fn length(value: u32) -> Vec<u8> {

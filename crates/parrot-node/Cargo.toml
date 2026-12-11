@@ -1,9 +1,10 @@
 [package]
+license = "AGPL-3.0-only"
+license-file = "../../LICENSE"
 name = "parrot-node"
 version = "0.1.0"
 edition = "2021"
 description = "Parrot standard node runtime: facade + thread engine + remote TCP (deployment unit)"
-license = "MIT"
 
 # 部署单元（应用层组装 crate）：parrot(facade) + parrot-remote(传输) 在此合流。
 # 这是 E5.2 分层的预期组装点——库 crate 之间互不依赖，部署产物统一组装。
@@ -26,12 +27,17 @@ bytes = "1"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 toml = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde_json = "1"
+tempfile = "3"
 tokio-util = { version = "0.7", features = ["codec"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 
 [features]
 # C 阶段（DEV_09 §3.3）：WasmActor 接线——wasmtime 重编译成本高（R1），
 # 默认关；开启共享 WasmActor、应用 manifest 和 Node Admin V2 Wasm 部署。
 default = []
+postgres = ["dep:sqlx"]
 wasm = ["dep:parrot-wasm", "parrot-wasm/runtime", "parrot-app/wasm"]
 # Native loader support only; execution additionally requires explicit NativeTrust.
 dylib = ["parrot-app/dylib"]
@@ -52,7 +58,6 @@ name = "parrot-probe"
 path = "src/bin/parrot-probe.rs"
 
 [dev-dependencies]
-tempfile = "3"
 rcgen = "0.14.10"
 hex = "0.4"
 sha2 = "0.10"

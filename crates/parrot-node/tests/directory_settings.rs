@@ -39,6 +39,7 @@ fn environment_overrides_directory_fields_without_inventing_voters() {
             ("PARROT_DIRECTORY_GROUP", "new"),
             ("PARROT_DIRECTORY_PEERS", ""),
             ("PARROT_DIRECTORY_HEARTBEAT_MS", "90"),
+            ("PARROT_DIRECTORY_COMPRESSED_SNAPSHOTS", "true"),
         ])
         .unwrap();
     let d = settings.resolved.remote.directory.unwrap();
@@ -47,6 +48,7 @@ fn environment_overrides_directory_fields_without_inventing_voters() {
     assert!(d.peers.is_empty());
     assert_eq!(d.election_ms, 1500);
     assert_eq!(d.heartbeat_ms, 90);
+    assert!(d.compressed_snapshots);
 }
 #[test]
 fn standard_node_rejects_role_service_mismatch_and_invalid_overrides() {
@@ -57,6 +59,7 @@ fn standard_node_rejects_role_service_mismatch_and_invalid_overrides() {
         vec![("PARROT_DIRECTORY_ELECTION_MS", "bad")],
         vec![("PARROT_DIRECTORY_PEERS", "mem://node-a")],
         vec![("PARROT_DIRECTORY_RPC_TIMEOUT_MS", "0")],
+        vec![("PARROT_DIRECTORY_COMPRESSED_SNAPSHOTS", "1")],
     ] {
         assert!(f.settings(&overrides).is_err());
     }

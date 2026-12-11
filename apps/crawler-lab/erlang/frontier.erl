@@ -69,7 +69,7 @@ crawl_push(<<Count:32/little, Entries/binary>>,Tab,Seen) when Count=<65536,byte_
      end||{Id,Url,Depth}<-Copies],
     ok;
 crawl_push(<<_:32/little,_/binary>>,_,_) -> erlang:error(component_overloaded);
-crawl_push(_,_,_) -> erlang:error(malformed_frontier_push).
+crawl_push(_,_,_) -> erlang:error({component_codec_error,<<"malformed_frontier_push">>}).
 crawl_fresh([],_,_,Acc) -> lists:reverse(Acc);
 crawl_fresh([{Id,_,_}=Entry|Rest],Seen,Local,Acc) ->
     case maps:is_key(Id,Local) orelse ets:member(Seen,Id) of
@@ -82,9 +82,9 @@ crawl_decode(N, <<Id:64/little, UrlLen:32/little, Url:UrlLen/binary,
                   Depth:16/little, Rest/binary>>, Acc) when N > 0 ->
     case unicode:characters_to_binary(Url,utf8,utf8) of
         B when is_binary(B) -> crawl_decode(N-1,Rest,[{Id,Url,Depth}|Acc]);
-        _ -> erlang:error(invalid_frontier_url_utf8)
+        _ -> erlang:error({component_codec_error,<<"invalid_frontier_url_utf8">>})
     end;
-crawl_decode(_, _, _) -> erlang:error(malformed_frontier_push).
+crawl_decode(_, _, _) -> erlang:error({component_codec_error,<<"malformed_frontier_push">>}).
 
 crawl_next(<<N:32/little>>,Tab,Seen,ReplyBytes) ->
     Remaining=ReplyBytes-byte_size(<<"bin:crawl/FrontierBatch">>)-4,
@@ -94,7 +94,7 @@ crawl_next(<<N:32/little>>,Tab,Seen,ReplyBytes) ->
         [[<<Id:64/little,(byte_size(Url)):32/little>>,Url,<<Depth:16/little>>]
          || {Id,Url,Depth} <- Batch]]),
     {<<"bin:crawl/FrontierBatch">>, Enc};
-crawl_next(_,_,_,_) -> erlang:error(malformed_frontier_next).
+crawl_next(_,_,_,_) -> erlang:error({component_codec_error,<<"malformed_frontier_next">>}).
 
 %% A batch contains only the shallowest available layer. Queue ties follow
 %% acceptance sequence, never URL or numeric document identifier ordering.

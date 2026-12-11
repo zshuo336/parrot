@@ -88,6 +88,7 @@ fn child(mode: &str) {
 #[test]
 fn last_library_owner_survives_timeout_and_cancellation() {
     if let Ok(mode) = std::env::var("PARROT_NATIVE_LIFETIME_CHILD") {
+        assert!(matches!(mode.as_str(), "timeout" | "cancel"));
         child(&mode);
         return;
     }
@@ -148,11 +149,15 @@ fn last_library_owner_survives_timeout_and_cancellation() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let output = process.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
+            output.status.success()
+                && stdout.lines().any(|line| {
+                    line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+                }),
             "child {mode}: {:?}\n{}\n{}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
+            stdout,
             String::from_utf8_lossy(&output.stderr)
         );
     }

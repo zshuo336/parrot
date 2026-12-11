@@ -386,16 +386,16 @@ mod tests {
         let (stop, stopped) = watch::channel(false);
         let driver = tokio::spawn(swim.run_observer(
             Box::new(|_| Box::pin(std::future::pending())),
+            Box::new(|| None),
             gossip,
             stopped,
         ));
         // This real driver tick happens after its first, never-completing probe expires.
-        let (snapshot, _) = receipts.recv().await.unwrap();
-        assert!(snapshot
-            .events
-            .iter()
-            .any(|event| matches!(event, MemberEvent::Upsert(member)
-            if member.node_id == "unknown" && member.status == MemberStatus::Alive)));
+        assert_eq!(receipts.recv().await.unwrap(), ["unknown"]);
+        assert_eq!(
+            membership.lock().await.members["unknown"].status,
+            MemberStatus::Alive
+        );
         stop.send(true).unwrap();
         driver.await.unwrap();
         assert_eq!(

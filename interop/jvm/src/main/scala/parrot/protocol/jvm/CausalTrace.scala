@@ -106,6 +106,35 @@ object CausalTrace {
     }
   }
 
+  /** The native transaction owns the eventual durable commit. This span ends at callback return. */
+  private[jvm] def inboxTransition(identity: Option[(Parent, String)], tracer: Option[Tracer], path: String)
+                                  (action: => Int): Int = (identity, tracer) match {
+    case (Some((transaction, requestSpan)), Some(sdk)) =>
+      val base = context(Some(transaction))
+      // Host SDK hooks can throw. Keep telemetry failures outside the state transition.
+      val started = scala.util.Try(sdk.spanBuilder("parrot.jvm.inbox.transition").setParent(base)
+        .setAttribute("parrot.target", boundedTarget(path)).setAttribute("parrot.inbox.request_span", requestSpan)
+        .startSpan()).toOption
+      started match {
+        case None => withParent(Some(transaction))(action)
+        case Some(span) =>
+          try {
+            val scope = scala.util.Try {
+              val id = span.getSpanContext
+              val active = if (id.isValid) base.`with`(span).`with`(Key, Parent(id.getTraceId, id.getSpanId)) else base
+              active.makeCurrent()
+            }.toOption
+            try {
+              val rc = if (scope.isDefined) action else withParent(Some(transaction))(action)
+              if (rc != 0) scala.util.Try(span.setStatus(StatusCode.ERROR))
+              rc
+            } catch { case error: Throwable => scala.util.Try(span.setStatus(StatusCode.ERROR)); throw error }
+            finally scope.foreach(s => scala.util.Try(s.close()))
+          } finally { scala.util.Try(span.end()); () }
+      }
+    case _ => withParent(identity.map(_._1))(action)
+  }
+
   /** The span covers one actual synchronous Akka receive callback, not reply delivery. */
   def behavior(underlying: Behavior[Any], system: ActorSystem[_], target: String): Behavior[Any] = {
     require(system != null && target != null, "null trace owner or target")
@@ -115,7 +144,11 @@ object CausalTrace {
       override def aroundReceive(ctx: TypedActorContext[Any], message: Any,
                                  next: BehaviorInterceptor.ReceiveTarget[Any]): Behavior[Any] = {
         val parent = message match { case value: Carrier => value.traceParent; case _ => None }
-        val kind = message match { case _: BridgeActor.BridgeAsk => "Ask"; case _: BridgeActor.BridgeTell => "Tell"; case _ => "Receive" }
+        val kind = message match {
+          case _: BridgeActor.BridgeAsk => "Ask"
+          case _: BridgeActor.BridgeTell | _: BridgeActor.BridgeDeliver => "Tell"
+          case _ => "Receive"
+        }
         receive(parent, target, kind, CausalTrace(system).tracer)(next(ctx, message))
       }
       override def aroundSignal(ctx: TypedActorContext[Any], signal: Signal,

@@ -17,7 +17,8 @@ class ComposeWrapperTests(unittest.TestCase):
             deploy.mkdir(parents=True)
             images = root / "deploy/images"
             images.mkdir(parents=True)
-            (app / "build.sh").write_text('touch "$TEST_ROOT/prebuilt"\n')
+            (root / "Makefile").write_text("build-jvm:\n\t@touch gateway-ready\n")
+            (app / "build.sh").write_text('test -f "$TEST_ROOT/gateway-ready" || exit 18\ntouch "$TEST_ROOT/prebuilt"\n')
             (images / "prep-jvm-libs.sh").write_text("exit 0\n")
             (deploy / "docker-compose.yml").write_text('services: {app: {image: example, command: ["--port", "8080", "--data", "/data"]}}\n')
             shutil.copyfile(Path(__file__).parents[1] / "deploy/compose.sh", deploy / "compose.sh")

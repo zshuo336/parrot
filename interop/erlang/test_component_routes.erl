@@ -67,7 +67,7 @@ fixture(F) ->
         {ok,Port}=parrot_gw:start(0),
         {ok,S}=gen_tcp:connect("127.0.0.1",Port,[binary,{active,false}]),
         try
-            H=iolist_to_binary(parrot_gw:handshake_body("route-test-client")),
+            H=iolist_to_binary(parrot_gw:handshake_body_with_caps("route-test-client",3 bor 256)),
             ok=gen_tcp:send(S,parrot_gw:build_frame(1,1,<<>>,<<>>,H)),{2,1,_,_}=recv(S),F(S)
         after gen_tcp:close(S) end
     after

@@ -54,7 +54,15 @@ public final class AkkaBench {
     }
   }
 
-  record Row(String name, long messages, double wall, Lat lat, String note) {}
+  record Row(String name, long messages, double wall, Lat lat, String note) {
+    String line() {
+      String p99 = lat.n == 0 ? "n/a" : String.format(Locale.ROOT, "%.3fms", lat.p99 / 1000.0);
+      return String.format(
+          Locale.ROOT,
+          "[akka] %s | msgs=%d | wall=%.6gs | tput=%.6g/s | samples=%d | p99=%s | correct=true | %s",
+          name, messages, wall, messages / wall, lat.n, p99, note);
+    }
+  }
 
   static void row(
       String name, long messages, double wall, List<Long> samples, boolean correct, String note) {
@@ -63,15 +71,7 @@ public final class AkkaBench {
         messages > 0 && Double.isFinite(wall) && wall > 0, "invalid measurement: " + name);
     Row r = new Row(name, messages, wall, Lat.of(samples), note);
     rows.add(r);
-    System.out.printf(
-        Locale.ROOT,
-        "[akka] %s | msgs=%d | wall=%.6fs | tput=%.0f/s | p99=%.3fms | correct=true | %s%n",
-        name,
-        messages,
-        wall,
-        messages / wall,
-        r.lat.p99 / 1000.0,
-        note);
+    System.out.println(r.line());
   }
 
   static double elapsed(long start) {
@@ -515,11 +515,10 @@ public final class AkkaBench {
     solid.retire();
     BenchRuntime.Handle ch = rt.spawn();
     CompletableFuture<Long> done = ch.track(new CompletableFuture<>());
-    BenchRuntime.Gate afterFirst =
-        new BenchRuntime.Gate(new CompletableFuture<>(), new CountDownLatch(1));
+    BenchRuntime.Gate afterFirst = new BenchRuntime.Gate(ch);
     long chunkStart = System.nanoTime();
     ch.ref.tell(new BenchRuntime.Chunk(total, size, 3, done, afterFirst));
-    BenchRuntime.get(afterFirst.entered());
+    afterFirst.awaitEntry();
     long probeStart = System.nanoTime();
     CompletableFuture<Long> probe = ch.ask(1000, 2);
     // Callback runs on completion inside the actor, before it can process a subsequent

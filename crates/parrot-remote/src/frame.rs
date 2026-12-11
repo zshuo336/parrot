@@ -24,6 +24,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::str::Utf8Error;
 
 use crate::error::ErrCode;
+mod actor_origin;
+mod ordered_batch;
 
 pub const PROTOCOL_VERSION: u8 = 0x01;
 pub const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024; // 16 MiB
@@ -34,6 +36,7 @@ pub const MAX_BATCH_ITEMS: usize = 1024;
 pub const TELL_COMPLETION_KEY: &str = "parrot:completion#v1";
 /// Remote shadow receipt confirms raw mailbox admission, not handler completion.
 pub const MIRROR_ADMISSION_KEY: &str = "parrot:mirror-admitted#v1";
+pub(crate) const MIRROR_PATH_DRAINED_KEY: &str = "parrot:mirror-path-drained#v1";
 /// v1 prefix: one version byte, 16 trace ID bytes, 8 parent span ID bytes.
 pub const TRACE_CONTEXT_BYTES: usize = 25;
 /// frame_len → reserved 定长段（不含 path_len）
@@ -46,6 +49,7 @@ pub mod frame_type {
     pub const HANDSHAKE_ACK: u8 = 0x02;
     pub const HEARTBEAT: u8 = 0x03;
     pub const HEARTBEAT_ACK: u8 = 0x04;
+    pub const TELL_CREDIT: u8 = 0x05;
     pub const ASK: u8 = 0x10;
     pub const REPLY: u8 = 0x11;
     pub const REPLY_ERR: u8 = 0x12;
@@ -65,7 +69,7 @@ pub mod frame_type {
 }
 
 pub mod flags {
-    pub const COMPRESSED_ZSTD: u16 = 1 << 0; // P2
+    pub const COMPRESSED_ZSTD: u16 = 1 << 0;
     pub const TRACING: u16 = 1 << 1; // P2
     pub const BATCH: u16 = 1 << 2; // P4
     pub const URGENT: u16 = 1 << 3; // P2
@@ -73,6 +77,12 @@ pub mod flags {
     pub const APP_ENCRYPTED: u16 = 1 << 5; // 1.0 可选
     pub const TRACE_CONTEXT: u16 = 1 << 6;
     pub const MIRROR_SHADOW: u16 = 1 << 7;
+    pub const ACTOR_ORIGIN: u16 = 1 << 8;
+    /// Negotiated ordinary direct TELL serial in the otherwise unused correlation field.
+    pub const DIRECT_SERIAL: u16 = 1 << 9;
+    pub const TELL_WINDOW: u16 = 1 << 10;
+    pub const PATH_SHADOW_DRAIN: u16 = 1 << 11;
+    pub const PATH_TARGET_JOURNAL: u16 = 1 << 12;
 }
 
 /// 端到端序列号哨兵：0 = 本帧不参与重排（旧实现/异构网关发的帧——
@@ -117,6 +127,8 @@ pub enum FrameError {
     HopExceeded { count: u8, limit: u8 },
     #[error("unsupported payload flags: 0x{flags:04x}")]
     UnsupportedFlags { flags: u16 },
+    #[error("invalid or oversized zstd wire payload")]
+    InvalidCompression,
     #[error("invalid causal trace context prefix")]
     InvalidTraceContext,
     #[error("batch exceeds {what} budget ({max})")]
@@ -133,7 +145,8 @@ impl FrameError {
         match self {
             FrameError::Io { .. } => ErrCode::ConnectionLost,
             FrameError::Truncated { .. } => ErrCode::ProtocolViolation,
-            FrameError::UnsupportedFlags { .. }
+            FrameError::InvalidCompression
+            | FrameError::UnsupportedFlags { .. }
             | FrameError::BatchLimit { .. }
             | FrameError::InvalidTraceContext => ErrCode::ProtocolViolation,
             FrameError::TooLarge { .. } => ErrCode::ProtocolViolation,
@@ -487,11 +500,19 @@ impl Frame {
         buf: &mut BytesMut,
         max_frame_len: u32,
     ) -> Result<Option<Frame>, FrameError> {
-        let max_frame_len = max_frame_len.min(MAX_FRAME_LEN);
         if buf.len() < 4 {
             return Ok(None);
         }
-        let body_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let body_len = Self::checked_body_len(buf[..4].try_into().unwrap(), max_frame_len)?;
+        if buf.len() < 4 + body_len as usize {
+            return Ok(None); // 半包
+        }
+        Self::decode_body(buf, body_len).map(Some)
+    }
+
+    pub(crate) fn checked_body_len(prefix: [u8; 4], limit: u32) -> Result<u32, FrameError> {
+        let max_frame_len = limit.min(MAX_FRAME_LEN);
+        let body_len = u32::from_le_bytes(prefix);
         if body_len > max_frame_len {
             tracing::warn!(
                 len = body_len,
@@ -510,9 +531,10 @@ impl Frame {
                 klen: 0,
             });
         }
-        if buf.len() < 4 + body_len as usize {
-            return Ok(None); // 半包
-        }
+        Ok(body_len)
+    }
+
+    fn decode_body(buf: &mut BytesMut, body_len: u32) -> Result<Frame, FrameError> {
         // Parse only this frame: malformed inner lengths must never consume a
         // following frame. Validate every variable field before slicing it.
         let mut body = buf.split_to(4 + body_len as usize);
@@ -541,6 +563,7 @@ impl Frame {
                 | frame_type::HANDSHAKE_ACK
                 | frame_type::HEARTBEAT
                 | frame_type::HEARTBEAT_ACK
+                | frame_type::TELL_CREDIT
                 | frame_type::ASK
                 | frame_type::REPLY
                 | frame_type::REPLY_ERR
@@ -640,12 +663,12 @@ impl Frame {
             hop_limit,
             seq,
         };
-        Ok(Some(Frame {
+        Ok(Frame {
             header,
             path,
             type_key: key,
             payload,
-        }))
+        })
     }
 
     /// PARROT_TRACE=frame 的单行摘要（E5.5：人类/机器/LLM 三态可读）。
@@ -697,78 +720,19 @@ impl Frame {
                 max: MAX_BATCH_ITEMS,
             });
         }
-        let malformed = || FrameError::BatchMalformed {
-            offset: 0,
-            total: frames.len(),
-        };
-        let mut encoded = 8usize;
-        let mut expanded = 0usize;
-        let mut hop_count = 0;
-        let mut hop_limit = u8::MAX;
+        let mut layout = BatchLayout::new();
         for frame in frames {
-            frame.validate_payload_flags()?;
-            if !matches!(
-                frame.header.frame_type,
-                frame_type::ASK | frame_type::TELL | frame_type::REPLY
-            ) || frame.header.frame_type != first.header.frame_type
-                || frame.path != first.path
-                || frame.type_key != first.type_key
-                || frame.header.flags != first.header.flags
-                || frame.header.flags & (flags::BATCH | flags::URGENT) != 0
-                || frame.header.version != PROTOCOL_VERSION
-                || frame.header.seq != SEQ_NONE
-            {
-                return Err(malformed());
-            }
-            hop_count = hop_count.max(frame.header.hop_count);
-            hop_limit = hop_limit.min(frame.header.hop_limit);
-            encoded = encoded
-                .checked_add(12)
-                .and_then(|n| n.checked_add(frame.payload.len()))
-                .ok_or_else(malformed)?;
-            expanded = batch_expanded_size(
-                expanded,
-                frame.path.len(),
-                frame.type_key.len(),
-                frame.payload.len(),
-            )?;
+            layout.push(first, frame, MAX_FRAME_LEN)?;
         }
-        if hop_count >= hop_limit {
-            return Err(FrameError::HopExceeded {
-                count: hop_count,
-                limit: hop_limit,
-            });
-        }
-        let body = encoded
-            .checked_add(BODY_FIXED_OVERHEAD)
-            .and_then(|n| n.checked_add(first.path.len()))
-            .and_then(|n| n.checked_add(first.type_key.len()))
-            .ok_or_else(malformed)?;
-        if body > MAX_FRAME_LEN as usize {
-            return Err(FrameError::BatchLimit {
-                what: "encoded bytes",
-                max: MAX_FRAME_LEN as usize,
-            });
-        }
-        let mut payload = BytesMut::with_capacity(encoded);
-        payload.put_u64_le(frames.len() as u64);
-        for frame in frames {
-            payload.put_u64_le(frame.header.correlation_id);
-            payload.put_u32_le(frame.payload.len() as u32);
-            payload.put_slice(&frame.payload);
-        }
-        let mut header = first.header.clone();
-        header.frame_len = 0;
-        header.flags |= flags::BATCH;
-        header.correlation_id = 0;
-        header.hop_count = hop_count;
-        header.hop_limit = hop_limit;
-        Ok(Frame {
-            header,
-            path: first.path.clone(),
-            type_key: first.type_key.clone(),
-            payload: payload.freeze(),
-        })
+        Ok(layout.encode(frames))
+    }
+
+    pub(crate) fn is_ordered_batch(&self) -> bool {
+        self.header.flags & flags::BATCH != 0
+            && matches!(
+                self.type_key.as_str(),
+                crate::ordered::DATA_KEY | crate::ordered::ADMIT_KEY
+            )
     }
 
     /// Reject flags whose payload transformations this runtime cannot interpret.
@@ -778,11 +742,89 @@ impl Frame {
             | flags::TELL_ACK
             | flags::BATCH
             | flags::TRACE_CONTEXT
-            | flags::MIRROR_SHADOW;
+            | flags::MIRROR_SHADOW
+            | flags::PATH_SHADOW_DRAIN
+            | flags::PATH_TARGET_JOURNAL
+            | flags::ACTOR_ORIGIN
+            | flags::DIRECT_SERIAL
+            | flags::TELL_WINDOW;
+        if self.header.flags & flags::TELL_WINDOW != 0
+            && (self.header.frame_type != frame_type::TELL
+                || self.header.hop_count != 0
+                || self.header.seq == SEQ_NONE
+                || self.header.flags
+                    & !(flags::TELL_WINDOW
+                        | flags::DIRECT_SERIAL
+                        | flags::URGENT
+                        | flags::TRACE_CONTEXT)
+                    != 0)
+        {
+            return Err(FrameError::UnsupportedFlags {
+                flags: self.header.flags,
+            });
+        }
+        if self.header.flags & flags::DIRECT_SERIAL != 0
+            && (self.header.frame_type != frame_type::TELL
+                || self.header.hop_count != 0
+                || self.header.seq != 1
+                || !(u64::from(u32::MAX) + 1..u64::MAX).contains(&self.header.correlation_id)
+                || self.header.flags
+                    & !(flags::DIRECT_SERIAL
+                        | flags::URGENT
+                        | flags::TRACE_CONTEXT
+                        | flags::TELL_WINDOW)
+                    != 0)
+        {
+            return Err(FrameError::UnsupportedFlags {
+                flags: self.header.flags,
+            });
+        }
+        if self.header.flags & flags::ACTOR_ORIGIN != 0 && self.actor_origin().is_none() {
+            return Err(FrameError::UnsupportedFlags {
+                flags: self.header.flags,
+            });
+        }
+        if (self.type_key == crate::ordered::CONTROL_KEY
+            && (self.header.frame_type != frame_type::ASK
+                || self.header.flags != 0
+                || self.header.seq != 0
+                || self.header.correlation_id == 0))
+            || (self.type_key == crate::ordered::ADMIT_KEY
+                && (self.header.frame_type != frame_type::TELL
+                    || self.header.seq != 0
+                    || self.header.flags & flags::TELL_ACK == 0
+                    || self.header.flags
+                        & !(flags::TRACING
+                            | flags::URGENT
+                            | flags::TRACE_CONTEXT
+                            | flags::TELL_ACK
+                            | flags::BATCH)
+                        != 0))
+            || (self.type_key == crate::ordered::DATA_KEY
+                && (self.header.frame_type != frame_type::TELL
+                    || self.header.seq != 0
+                    || self.header.correlation_id != 0
+                    || self.header.flags
+                        & !(flags::TRACING | flags::URGENT | flags::TRACE_CONTEXT | flags::BATCH)
+                        != 0))
+        {
+            return Err(FrameError::UnsupportedFlags {
+                flags: self.header.flags,
+            });
+        }
         if (self.type_key == crate::durable::DURABLE_KEY
             && (self.header.frame_type != frame_type::TELL
                 || self.header.flags & flags::TELL_ACK == 0))
             || self.header.flags & !supported != 0
+            || (self.header.flags & flags::PATH_TARGET_JOURNAL != 0
+                && (self.header.flags & flags::PATH_SHADOW_DRAIN == 0
+                    || self.header.hop_count != 0))
+            || (self.header.flags & flags::PATH_SHADOW_DRAIN != 0
+                && (self.header.flags & flags::MIRROR_SHADOW == 0
+                    || matches!(
+                        self.type_key.as_str(),
+                        crate::component_instance::KEY | crate::mirror_control::target::KEY
+                    )))
             || (self.header.flags & flags::MIRROR_SHADOW != 0
                 && (self.header.frame_type != frame_type::TELL
                     || self.header.flags & flags::TELL_ACK == 0
@@ -793,6 +835,7 @@ impl Frame {
                             | crate::roles::directory::client::READ_KEY
                             | crate::roles::directory::client::CLIENT_KEY
                             | crate::roles::directory::ownership::KEY
+                            | crate::roles::directory::membership::KEY
                             | crate::roles::directory::network::RAFT_KEY
                     )))
             || (self.header.flags & flags::TRACE_CONTEXT != 0
@@ -913,6 +956,7 @@ impl Frame {
         if self.header.flags & flags::BATCH == 0
             || self.header.version != PROTOCOL_VERSION
             || self.header.seq != SEQ_NONE
+            || (self.is_ordered_batch() && self.header.correlation_id != 0)
         {
             return Err(malformed(0));
         }
@@ -927,7 +971,8 @@ impl Frame {
                 got: self.payload.len(),
             });
         }
-        let count = u64::from_le_bytes(self.payload[..8].try_into().unwrap());
+        let raw_count = u64::from_le_bytes(self.payload[..8].try_into().unwrap());
+        let count = raw_count & !ordered_batch::SHARED;
         if count == 0 {
             return Err(FrameError::BatchEmpty { got: 0 });
         }
@@ -937,14 +982,18 @@ impl Frame {
                 max: MAX_BATCH_ITEMS,
             });
         }
+        if raw_count != count {
+            return ordered_batch::members(self, count as usize);
+        }
         let mut position = 8usize;
         let mut expanded = 0;
         for _ in 0..count {
             if self.payload.len() - position < 12 {
                 return Err(malformed(position));
             }
-            if self.header.flags & flags::TELL_ACK != 0
-                && u64::from_le_bytes(self.payload[position..position + 8].try_into().unwrap()) == 0
+            let cid = u64::from_le_bytes(self.payload[position..position + 8].try_into().unwrap());
+            if (self.header.flags & flags::TELL_ACK != 0 && cid == 0)
+                || (self.type_key == crate::ordered::DATA_KEY && cid != 0)
             {
                 return Err(malformed(position));
             }
@@ -970,6 +1019,7 @@ impl Frame {
             frame: self,
             position: 8,
             remaining: count as usize,
+            shared: None,
         })
     }
 
@@ -979,7 +1029,8 @@ impl Frame {
     }
 }
 
-fn decode_trace_parent(bytes: &[u8]) -> Result<parrot_api::trace::TraceParent, FrameError> {
+/// Decode the v1 causal prefix at the start of a Wire payload.
+pub fn decode_trace_parent(bytes: &[u8]) -> Result<parrot_api::trace::TraceParent, FrameError> {
     if bytes.len() < TRACE_CONTEXT_BYTES || bytes[0] != 1 {
         return Err(FrameError::InvalidTraceContext);
     }
@@ -988,6 +1039,108 @@ fn decode_trace_parent(bytes: &[u8]) -> Result<parrot_api::trace::TraceParent, F
         bytes[17..25].try_into().unwrap(),
     )
     .map_err(|_| FrameError::InvalidTraceContext)
+}
+
+/// Incremental preflight shared by explicit batches and the connection writer.
+/// A rejected member leaves the current batch intact.
+pub(crate) struct BatchLayout {
+    encoded: usize,
+    expanded: usize,
+    count: usize,
+    hops: u8,
+    limit: u8,
+}
+
+impl BatchLayout {
+    pub(crate) fn new() -> Self {
+        Self {
+            encoded: 8,
+            expanded: 0,
+            count: 0,
+            hops: 0,
+            limit: u8::MAX,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        first: &Frame,
+        frame: &Frame,
+        max_body: u32,
+    ) -> Result<(), FrameError> {
+        frame.validate_payload_flags()?;
+        if self.count >= MAX_BATCH_ITEMS {
+            return Err(FrameError::BatchLimit {
+                what: "item count",
+                max: MAX_BATCH_ITEMS,
+            });
+        }
+        if !matches!(
+            frame.header.frame_type,
+            frame_type::ASK | frame_type::TELL | frame_type::REPLY
+        ) || frame.header.frame_type != first.header.frame_type
+            || frame.path != first.path
+            || frame.type_key != first.type_key
+            || frame.header.flags != first.header.flags
+            || frame.header.flags & (flags::BATCH | flags::URGENT) != 0
+            || frame.header.version != PROTOCOL_VERSION
+            || frame.header.seq != SEQ_NONE
+        {
+            return Err(FrameError::BatchMalformed {
+                offset: 0,
+                total: self.count + 1,
+            });
+        }
+        let hops = self.hops.max(frame.header.hop_count);
+        let limit = self.limit.min(frame.header.hop_limit);
+        if hops >= limit {
+            return Err(FrameError::HopExceeded { count: hops, limit });
+        }
+        let expanded = batch_expanded_size(
+            self.expanded,
+            frame.path.len(),
+            frame.type_key.len(),
+            frame.payload.len(),
+        )?;
+        // expanded already bounds each addend and every accepted prefix to 16 MiB.
+        let encoded = self.encoded + 12 + frame.payload.len();
+        let max = max_body.min(MAX_FRAME_LEN) as usize;
+        if encoded + BODY_FIXED_OVERHEAD + first.path.len() + first.type_key.len() > max {
+            return Err(FrameError::BatchLimit {
+                what: "encoded bytes",
+                max,
+            });
+        }
+        self.encoded = encoded;
+        self.expanded = expanded;
+        self.count += 1;
+        self.hops = hops;
+        self.limit = limit;
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self, frames: &[Frame]) -> Frame {
+        debug_assert_eq!(self.count, frames.len());
+        let mut payload = BytesMut::with_capacity(self.encoded);
+        payload.put_u64_le(self.count as u64);
+        for frame in frames {
+            payload.put_u64_le(frame.header.correlation_id);
+            payload.put_u32_le(frame.payload.len() as u32);
+            payload.put_slice(&frame.payload);
+        }
+        let mut frame = frames[0].clone();
+        frame.header.frame_len = 0;
+        frame.header.flags |= flags::BATCH;
+        frame.header.correlation_id = 0;
+        frame.header.hop_count = self.hops;
+        frame.header.hop_limit = self.limit;
+        frame.payload = payload.freeze();
+        frame
+    }
+
+    pub(crate) fn encode_outbound(&self, frames: &[Frame]) -> Frame {
+        ordered_batch::encode(frames).unwrap_or_else(|| self.encode(frames))
+    }
 }
 
 fn batch_expanded_size(
@@ -1010,6 +1163,7 @@ pub struct BatchFrames<'a> {
     frame: &'a Frame,
     position: usize,
     remaining: usize,
+    shared: Option<ordered_batch::SharedHeader<'a>>,
 }
 impl Iterator for BatchFrames<'_> {
     type Item = Frame;
@@ -1018,14 +1172,22 @@ impl Iterator for BatchFrames<'_> {
             return None;
         }
         let bytes = &self.frame.payload;
-        let cid = u64::from_le_bytes(bytes[self.position..self.position + 8].try_into().unwrap());
-        let len = u32::from_le_bytes(
-            bytes[self.position + 8..self.position + 12]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        self.position += 12;
-        let payload = bytes.slice(self.position..self.position + len);
+        let cid = if self.shared.is_some() {
+            0
+        } else {
+            let cid =
+                u64::from_le_bytes(bytes[self.position..self.position + 8].try_into().unwrap());
+            self.position += 8;
+            cid
+        };
+        let len = u32::from_le_bytes(bytes[self.position..self.position + 4].try_into().unwrap())
+            as usize;
+        self.position += 4;
+        let body = bytes.slice(self.position..self.position + len);
+        let payload = match &self.shared {
+            Some(shared) => shared.restore(self.remaining, &body),
+            None => body,
+        };
         self.position += len;
         self.remaining -= 1;
         let mut header = self.frame.header.clone();
@@ -1064,7 +1226,7 @@ pub struct GoldenVector {
     pub bytes: &'static [u8],
 }
 
-/// 冻结向量集：`docs/vectors/wire1.json` 的唯一事实源（只增不改——
+/// 冻结向量集：`protocol/vectors/wire1.json` 的唯一事实源（只增不改——
 /// 修改 = 协议 break，必须走 version 协商）。dump-vectors 二进制从此导出。
 /// OnceLock 惰性构造（Frame 含 String 非 const-constructible；向量内容仍是冻结字面量）。
 pub fn golden_vectors() -> &'static [GoldenVector] {
@@ -1860,6 +2022,29 @@ pub fn golden_vectors() -> &'static [GoldenVector] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wide_direct_serial_is_reserved_for_negotiated_single_hop_ordinary_tell() {
+        use super::*;
+        let mut frame = Frame::tell_with_seq("/echo", "k", Bytes::new(), 1);
+        frame.header.flags = flags::DIRECT_SERIAL | flags::URGENT;
+        frame.header.correlation_id = u64::from(u32::MAX) + 1;
+        assert!(frame.validate_payload_flags().is_ok());
+        for case in 0..9 {
+            let mut invalid = frame.clone();
+            match case {
+                0 => invalid.header.correlation_id = u32::MAX.into(),
+                1 => invalid.header.correlation_id = u64::MAX,
+                2 => invalid.header.seq = 0,
+                3 => invalid.header.seq = 2,
+                4 => invalid.header.hop_count = 1,
+                5 => invalid.header.frame_type = frame_type::ASK,
+                6 => invalid.header.flags |= flags::TELL_ACK,
+                7 => invalid.header.flags |= flags::BATCH,
+                _ => invalid.header.flags |= flags::TRACING,
+            }
+            assert!(invalid.validate_payload_flags().is_err(), "case {case}");
+        }
+    }
     use super::*;
 
     #[test]

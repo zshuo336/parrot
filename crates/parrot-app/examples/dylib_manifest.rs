@@ -32,13 +32,14 @@ impl GatewayFactory for NoGateway {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [path, flag, digest] = args.as_slice() else {
         return Err("usage: dylib_manifest FILE --trust-native-sha256 EXPECTED_SHA256 (use the documented hostcomp fixture)".into());
     };
     if flag != "--trust-native-sha256" {
         return Err("explicit native trust flag required".into());
     }
+    let digest = digest.to_str().ok_or("expected a SHA-256 digest")?;
     let uri =
         url::Url::from_file_path(std::fs::canonicalize(path)?).map_err(|_| "invalid file path")?;
     let mut app = AppManifest::from_toml(
@@ -59,7 +60,7 @@ greeting = "hello from manifest"
     )?;
     app.components[0].artifact = parrot_app::manifest::ArtifactRef::Dylib {
         abi: 1,
-        digest: digest.clone(),
+        digest: digest.to_owned(),
         uri: uri.into(),
     };
     let engine = ThreadActorSystem::shared(Default::default());

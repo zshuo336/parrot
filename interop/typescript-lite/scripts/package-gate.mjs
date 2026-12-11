@@ -13,8 +13,9 @@ const server=net.createServer(sock=>{
       if(frame.ft===esm.FT.HANDSHAKE) {
         const caps = new Map(esm.parseTlv(frame.payload)).get(4);
         const value = new DataView(caps.buffer,caps.byteOffset,caps.byteLength).getUint32(0,true);
-        assert.ok(value===1 || value===2);
-        sock.write(esm.buildFrame(esm.FT.HANDSHAKE_ACK,frame.cid,'','',esm.handshakeAckBody('peer',value===1?'bin':'pb')));
+        const codec = value & 3;
+        assert.ok(codec===1 || codec===2);
+        sock.write(esm.buildFrame(esm.FT.HANDSHAKE_ACK,frame.cid,'','',esm.handshakeAckBody('peer',codec===1?'bin':'pb')));
       }
       else if(frame.ft===esm.FT.ASK)sock.write(esm.buildFrame(esm.FT.REPLY,frame.cid,'','',esm.splitReplyTo(frame.payload).payload));
     }

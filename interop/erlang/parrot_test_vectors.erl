@@ -2,8 +2,8 @@
 -module(parrot_test_vectors).
 -export([wire/0,admin/0,read/2]).
 
-wire() -> read(wire,"../../docs/vectors/wire1.json").
-admin() -> read(admin,"../../docs/vectors/admin_v2.json").
+wire() -> read(wire,"../../protocol/vectors/wire1.json").
+admin() -> read(admin,"../../protocol/vectors/admin_v2.json").
 
 read(Kind,Path) when Kind=:=wire; Kind=:=admin ->
     Python=case os:getenv("PARROT_VECTOR_PYTHON") of

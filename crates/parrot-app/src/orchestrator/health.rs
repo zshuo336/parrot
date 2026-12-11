@@ -45,10 +45,24 @@ impl StatusPoll {
         &self,
         remote: &Arc<RemoteActorSystem>,
     ) -> Result<Vec<ComponentStateReport>, String> {
-        remote
-            .component_status(&self.node, &format!("/user/{}", self.component))
-            .await
-            .map_err(|e| e.to_string())
+        observed_cohort(
+            remote
+                .component_status(&self.node, &format!("/user/{}", self.component))
+                .await,
+        )
+    }
+}
+
+pub(super) fn observed_cohort(
+    result: Result<Vec<ComponentStateReport>, parrot_remote::RemoteError>,
+) -> Result<Vec<ComponentStateReport>, String> {
+    match result {
+        Err(parrot_remote::RemoteError::AdminRejected {
+            operation: "status",
+            code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+            ..
+        }) => Ok(Vec::new()),
+        other => other.map_err(|e| e.to_string()),
     }
 }
 

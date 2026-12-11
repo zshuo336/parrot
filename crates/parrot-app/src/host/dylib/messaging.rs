@@ -244,9 +244,9 @@ impl Session<'_> {
         self.authorize(destination, key, reply_key)?;
         // Native dispatch runs on its own OS thread. The actor engine runtime
         // keeps polling target actors while this thread awaits the bounded call.
-        let result = self.binding.runtime.block_on(parrot_api::trace::scope(
-            self.context.clone(),
-            async {
+        self.binding
+            .runtime
+            .block_on(parrot_api::trace::scope(self.context.clone(), async {
                 tokio::time::timeout(Duration::from_millis(u64::from(timeout)), async {
                     let (actor, message) = self.target(destination, key, payload)?;
                     if let Some(reply_key) = reply_key {
@@ -258,9 +258,6 @@ impl Session<'_> {
                         let (_, bytes) = registry
                             .encode_outgoing(&response)
                             .map_err(|_| ABI_MESSAGE_CODEC)?;
-                        if bytes.len() > MAX_MESSAGE_BYTES {
-                            return Err(ABI_MESSAGE_LIMIT);
-                        }
                         Ok(bytes)
                     } else {
                         actor
@@ -272,19 +269,15 @@ impl Session<'_> {
                 })
                 .await
                 .map_err(|_| ABI_MESSAGE_TIMEOUT)?
-            },
-        ))?;
-        self.charge(result.len())?;
-        Ok(result)
+            }))
     }
 }
 
 unsafe fn text<'a>(value: AbiStr, max: usize) -> Result<&'a str, u32> {
-    if value.ptr.is_null() || value.len == 0 || value.len as usize > max {
+    if value.len == 0 || value.len as usize > max {
         return Err(ABI_MESSAGE_INVALID);
     }
-    std::str::from_utf8(unsafe { std::slice::from_raw_parts(value.ptr, value.len as usize) })
-        .map_err(|_| ABI_MESSAGE_INVALID)
+    unsafe { value.try_as_str() }.ok_or(ABI_MESSAGE_INVALID)
 }
 unsafe fn message<'a>(msg: AbiMsg) -> Result<(&'a str, &'a [u8]), u32> {
     let key = unsafe {
@@ -296,17 +289,21 @@ unsafe fn message<'a>(msg: AbiMsg) -> Result<(&'a str, &'a [u8]), u32> {
             MAX_CODEC_BYTES,
         )
     }?;
-    if msg.payload_len as usize > MAX_MESSAGE_BYTES
-        || (msg.payload.is_null() && msg.payload_len != 0)
-    {
+    if msg.payload_len as usize > MAX_MESSAGE_BYTES {
         return Err(ABI_MESSAGE_INVALID);
     }
-    let bytes = if msg.payload_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(msg.payload, msg.payload_len as usize) }
-    };
+    let bytes = unsafe { msg.try_bytes() }.ok_or(ABI_MESSAGE_INVALID)?;
     Ok((key, bytes))
+}
+
+// The caller has cleared written and validated the output view, including its
+// 4 MiB capacity limit. The request's business effect has already happened.
+unsafe fn publish_reply(budget: &budget::Budget, out: &mut AbiReplyBuf, bytes: &[u8]) -> u32 {
+    if budget.charge_encoded_reply(bytes.len()) && unsafe { out.write(bytes) } {
+        ABI_MESSAGE_OK
+    } else {
+        ABI_MESSAGE_LIMIT
+    }
 }
 
 unsafe extern "C" fn ask(
@@ -332,7 +329,6 @@ unsafe extern "C" fn ask(
         }
         // Live, aligned and disjoint pointers are the trusted ABI contract.
         let out = unsafe { &mut *out };
-        out.written = 0;
         if out.cap as usize > MAX_MESSAGE_BYTES || (out.buf.is_null() && out.cap != 0) {
             return ABI_MESSAGE_INVALID;
         }
@@ -343,18 +339,7 @@ unsafe extern "C" fn ask(
             session.request(destination, key, payload, Some(expected), timeout)
         })();
         match result {
-            Ok(bytes) => {
-                if bytes.len() > out.cap as usize {
-                    return ABI_MESSAGE_LIMIT;
-                }
-                if !bytes.is_empty() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.buf, bytes.len());
-                    }
-                }
-                out.written = bytes.len() as u32;
-                ABI_MESSAGE_OK
-            }
+            Ok(bytes) => unsafe { publish_reply(&session.budget, out, &bytes) },
             Err(code) => code,
         }
     })
@@ -377,12 +362,73 @@ unsafe extern "C" fn tell(context: *mut (), destination: AbiStr, msg: AbiMsg, ti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
-    #[tokio::test]
-    async fn invalid_ffi_views_count_attempts_and_clear_failed_output() {
-        let engine = ThreadActorSystem::shared(Default::default());
-        let binding = Binding::new(&engine, "/user/source", &"0".repeat(64), &[]);
-        let mut session = binding.session(None);
+    #[test]
+    fn borrowed_views_and_reply_publication_preserve_bounds_and_account_encoded_bytes() {
+        let budget = budget::Budget::default();
+        let key = "bin:消息#v1";
+        let source = [0x80, 0, 0xff, 0x81];
+        let msg = AbiMsg::new(key, &source[1..3]);
+        // SAFETY: input views remain live and immutable. Nonempty replies are
+        // written only inside the separate destination allocation.
+        let (read_key, payload) = unsafe { message(msg) }.unwrap();
+        assert_eq!((read_key, payload), (key, &source[1..3]));
+        let empty = AbiMsg {
+            payload: std::ptr::null(),
+            payload_len: 0,
+            ..msg
+        };
+        assert_eq!(unsafe { message(empty) }.unwrap(), (key, &[][..]));
+
+        assert!(budget.charge(16 * 1024 * 1024 - 5));
+        let mut no_space = AbiReplyBuf {
+            buf: std::ptr::null_mut(),
+            cap: 0,
+            written: 0,
+        };
+        assert_eq!(
+            unsafe { publish_reply(&budget, &mut no_space, &[]) },
+            ABI_MESSAGE_OK
+        );
+        assert_eq!(
+            unsafe { publish_reply(&budget, &mut no_space, payload) },
+            ABI_MESSAGE_LIMIT
+        );
+        assert_eq!(no_space.written, 0);
+
+        let mut bytes = [0xa5; 4];
+        let mut out = AbiReplyBuf::new(&mut bytes[1..3]);
+        assert_eq!(
+            unsafe { publish_reply(&budget, &mut out, payload) },
+            ABI_MESSAGE_OK
+        );
+        assert_eq!(out.written, 2);
+        assert_eq!(bytes, [0xa5, 0, 0xff, 0xa5]);
+
+        let mut untouched = [0x37; 4];
+        let mut out = AbiReplyBuf::new(&mut untouched[1..3]);
+        assert_eq!(
+            unsafe { publish_reply(&budget, &mut out, payload) },
+            ABI_MESSAGE_LIMIT
+        );
+        assert_eq!(out.written, 0);
+        assert_eq!(untouched, [0x37; 4]);
+        assert!(!budget.charge(1));
+    }
+
+    #[test]
+    fn invalid_ffi_views_count_attempts_and_clear_failed_output() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let binding = Binding {
+            engine: Weak::new(),
+            runtime: runtime.handle().clone(),
+            grants: Vec::new(),
+        };
+        let budget = budget::Budget::default();
+        let mut session = binding.session_with_budget(None, budget.clone());
         let host = session.host();
         let mut bytes = [0; 8];
         let mut out = AbiReplyBuf::new(&mut bytes);
@@ -455,7 +501,7 @@ mod tests {
                 ),
                 ABI_MESSAGE_INVALID
             );
-            assert_eq!(session.budget.calls(), 10);
+            assert_eq!(budget.calls(), 10);
             for _ in 10..64 {
                 assert_eq!(
                     (host.tell)(host.context, destination, msg, 1),
@@ -468,9 +514,8 @@ mod tests {
                 ABI_MESSAGE_LIMIT
             );
             assert_eq!(out.written, 0);
-            assert_eq!(session.budget.calls(), 64);
+            assert_eq!(budget.calls(), 64);
         }
-        engine.shutdown_internal().await.unwrap();
     }
 
     #[tokio::test]

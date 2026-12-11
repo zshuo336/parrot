@@ -53,6 +53,11 @@ try:
                 suite.corpus.assert_requests({'/robots.txt':1, '/root':1, '/child':1})
                 if name == 'direct':
                     original = dict(token=suite.token, scores=scores, data=str(directory/'run/data'))
+            token = original['token'] if name == 'serve-only' else suite.token
+            expected = web.results(port, token)
+            fragmented = web.fragmented_results(port, token)
+            web.require(fragmented == expected and len(fragmented[0]) == 2,
+                        f'fragmented search changed results: {fragmented} != {expected}')
             owner.child.send_signal(signal.SIGTERM)
             owner.child.wait(timeout=20)
             web.require(owner.child.returncode == 143, f'signal exit code: {owner.child.returncode}')
@@ -72,7 +77,7 @@ try:
                 web.require(all(next(child for child in terminal['children'] if child['name']==stage)['exit_code']==0 for stage in ['build-rust','build-gateways','build-search','build-frontier']), 'build stage did not succeed')
             web.require(terminal['binary'] == str(binary) and app_command[0] == str(binary),
                         'entrypoint did not reuse the selected executable')
-            report['cases'].append(dict(name=name, stats=stats, http_requests=dict(suite.corpus.requests),
+            report['cases'].append(dict(name=name, stats=stats, fragmented_search=fragmented, http_requests=dict(suite.corpus.requests),
                                         blocked_requests=suite.corpus.blocked, runtime_probes=suite.runtime_proxy.blocked, terminal=terminal))
         print('Passed actual entrypoint:', name, flush=True)
     report['status'] = 'passed'

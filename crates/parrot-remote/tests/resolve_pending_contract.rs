@@ -71,6 +71,115 @@ fn invalidation(key: &str, version: u64) -> Frame {
 }
 
 #[tokio::test]
+async fn overlapping_replies_obey_observed_versions_even_after_value_eviction() {
+    let ingress = Arc::new(
+        Ingress::new(Arc::new(Lookup), Arc::new(CallbackRegistry::default()))
+            .with_control_policy(ControlPolicy::InsecureDevelopment)
+            .with_resolve_cache_limits(1, 4096),
+    );
+    let (source, mut rx) = sender("directory", 8);
+    let lookup = |key| ingress.resolve_remote(&source, key, 0, Duration::from_secs(3));
+    let mut old = Box::pin(lookup("k"));
+    let mut absent = Box::pin(lookup("k"));
+    let mut latest = Box::pin(lookup("k"));
+    for request in [&mut old, &mut absent, &mut latest] {
+        assert!(futures::poll!(request).is_pending());
+    }
+    let old_query = rx.recv().await.unwrap();
+    let absent_query = rx.recv().await.unwrap();
+    let latest_query = rx.recv().await.unwrap();
+    ingress
+        .dispatch(reply(&latest_query, 9, 60), &source, "directory")
+        .await;
+    assert_eq!(latest.await.unwrap().unwrap().version, 9);
+    let mut registered_later = Box::pin(lookup("k"));
+    assert!(futures::poll!(&mut registered_later).is_pending());
+    let later_query = rx.recv().await.unwrap();
+    assert_eq!(
+        resolve::decode_query(&later_query.payload)
+            .unwrap()
+            .min_version,
+        9
+    );
+    let mut independent = Box::pin(lookup("other"));
+    assert!(futures::poll!(&mut independent).is_pending());
+    ingress
+        .dispatch(
+            reply(&rx.recv().await.unwrap(), 1, 60),
+            &source,
+            "directory",
+        )
+        .await;
+    assert_eq!(independent.await.unwrap().unwrap().version, 1);
+    assert!(ingress
+        .cached_resolve(&source, "k", Instant::now())
+        .is_none());
+    let mut missing = reply(&absent_query, 1, 60);
+    missing.payload = resolve::encode_response(&Response {
+        key: "k".into(),
+        entry: None,
+    })
+    .unwrap()
+    .into();
+    for (query, request) in [
+        (missing, absent),
+        (reply(&old_query, 8, 60), old),
+        (reply(&later_query, 8, 60), registered_later),
+    ] {
+        ingress.dispatch(query, &source, "directory").await;
+        assert!(request
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("DirectoryStale"));
+    }
+    assert!(ingress
+        .cached_resolve(&source, "k", Instant::now())
+        .is_none());
+}
+
+#[tokio::test]
+async fn absence_fences_overlapping_positive_and_fresh_query_can_revalidate() {
+    let ingress = ingress();
+    let (source, mut rx) = sender("dir", 2);
+    let lookup = || ingress.resolve_remote(&source, "k", 0, Duration::from_secs(3));
+    let mut old = Box::pin(lookup());
+    let mut current = Box::pin(lookup());
+    let mut same_absence = Box::pin(lookup());
+    assert!(futures::poll!(&mut old).is_pending());
+    assert!(futures::poll!(&mut current).is_pending());
+    let old_query = rx.recv().await.unwrap();
+    assert!(futures::poll!(&mut same_absence).is_pending());
+    let mut missing = reply(&rx.recv().await.unwrap(), 1, 60);
+    missing.payload = resolve::encode_response(&Response {
+        key: "k".into(),
+        entry: None,
+    })
+    .unwrap()
+    .into();
+    let mut other_missing = missing.clone();
+    other_missing.header.correlation_id = rx.recv().await.unwrap().header.correlation_id;
+    ingress.dispatch(missing, &source, "dir").await;
+    assert!(current.await.unwrap().is_none());
+    ingress.dispatch(other_missing, &source, "dir").await;
+    assert!(same_absence.await.unwrap().is_none());
+    ingress
+        .dispatch(reply(&old_query, 1, 60), &source, "dir")
+        .await;
+    assert!(old
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("DirectoryStale"));
+    let mut current = Box::pin(lookup());
+    assert!(futures::poll!(&mut current).is_pending());
+    ingress
+        .dispatch(reply(&rx.recv().await.unwrap(), 2, 60), &source, "dir")
+        .await;
+    assert_eq!(current.await.unwrap().unwrap().version, 2);
+}
+
+#[tokio::test]
 async fn cancelling_actual_resolve_during_send_or_reply_releases_pending_capacity() {
     let ingress = ingress();
     let (source, mut rx) = sender("a", 1);

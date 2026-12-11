@@ -191,167 +191,134 @@ pub(super) fn session_groups(session: u32, deadline: Instant) -> Result<Vec<u32>
 }
 
 #[cfg(target_os = "macos")]
-fn has_live_scope(group: u32, session_scope: bool, deadline: Instant) -> Result<bool, String> {
-    // Darwin sys/proc_info.h: PROC_PGRP_ONLY. No stored PID is signalled here.
+fn list_pids(group: Option<u32>, deadline: Instant) -> Result<Vec<i32>, String> {
+    // Darwin sys/proc_info.h. proc_listpids returns bytes for both filters.
+    const PROC_ALL_PIDS: u32 = 1;
     const PROC_PGRP_ONLY: u32 = 2;
-    let mut pids = vec![0i32; 256];
-    let count = loop {
-        check_deadline(deadline)?;
-        let bytes = std::mem::size_of_val(pids.as_slice());
-        let result = unsafe {
-            *libc::__error() = 0;
-            libc::proc_listpids(
-                if session_scope { 1 } else { PROC_PGRP_ONLY },
-                if session_scope { 0 } else { group },
-                pids.as_mut_ptr().cast(),
-                bytes as i32,
-            )
-        };
-        let error = std::io::Error::last_os_error();
-        if result < 0
-            || (result == 0 && !matches!(error.raw_os_error(), Some(0) | Some(libc::ESRCH)))
-        {
-            return Err(format!("list gateway group: {error}"));
-        }
-        if result as usize >= bytes {
-            if pids.len() >= 65536 {
-                return Err("gateway group exceeds retirement observation limit".into());
-            }
-            pids.resize(pids.len() * 2, 0);
-            continue;
-        }
-        if !(result as usize).is_multiple_of(std::mem::size_of::<i32>()) {
-            return Err("invalid group membership size".into());
-        }
-        break result as usize / std::mem::size_of::<i32>();
-    };
-    any_live_member(&pids[..count], deadline, |pid| {
-        if *pid <= 0 {
-            return Ok(false);
-        }
-        if session_scope {
-            // Filter before requesting BSD process details for unrelated users.
-            let sid = unsafe { libc::getsid(*pid) };
-            if sid == -1 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    return Ok(false);
-                }
-                return Err(format!("read gateway session: {error}"));
-            }
-            if sid != group as i32 {
-                return Ok(false);
-            }
-        }
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let expected = std::mem::size_of::<libc::proc_bsdinfo>();
-        let bytes = unsafe {
-            libc::proc_pidinfo(
-                *pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                expected as i32,
-            )
-        };
-        if bytes as usize != expected {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(false);
-            }
-            return Err(format!("read gateway group member: {error}"));
-        }
-        let info = unsafe { info.assume_init() };
-        let same_scope = if session_scope {
-            // Read-only observation: an ID from this scan never authorizes a signal.
-            let sid = unsafe { libc::getsid(*pid) };
-            if sid == -1 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    return Ok(false);
-                }
-                return Err(format!("read gateway session: {error}"));
-            }
-            sid == group as i32
-        } else {
-            info.pbi_pgid == group
-        };
-        Ok(same_scope && info.pbi_status != libc::SZOMB)
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn all_pids(deadline: Instant) -> Result<Vec<i32>, String> {
+    let (filter, id) = group.map_or((PROC_ALL_PIDS, 0), |id| (PROC_PGRP_ONLY, id));
     let mut pids = vec![0i32; 256];
     loop {
         check_deadline(deadline)?;
-        let bytes = std::mem::size_of_val(pids.as_slice());
-        let result = unsafe {
+        let capacity = std::mem::size_of_val(pids.as_slice());
+        let bytes = unsafe {
             *libc::__error() = 0;
-            libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes as i32)
+            libc::proc_listpids(filter, id, pids.as_mut_ptr().cast(), capacity as i32)
         };
-        let error = std::io::Error::last_os_error();
-        if result < 0
-            || (result == 0 && !matches!(error.raw_os_error(), Some(0) | Some(libc::ESRCH)))
-        {
-            return Err(format!("list gateway session processes: {error}"));
-        }
-        if result as usize >= bytes {
-            if pids.len() >= 65536 {
-                return Err("gateway session exceeds retirement observation limit".into());
+        if bytes <= 0 {
+            let error = std::io::Error::last_os_error();
+            if group.is_some()
+                && bytes == 0
+                && matches!(error.raw_os_error(), Some(0) | Some(libc::ESRCH))
+            {
+                return Ok(Vec::new());
             }
-            pids.resize(pids.len() * 2, 0);
-            continue;
+            return Err(format!(
+                "list gateway processes: {error} (returned {bytes})"
+            ));
         }
-        if !(result as usize).is_multiple_of(std::mem::size_of::<i32>()) {
-            return Err("invalid session process list size".into());
+        let bytes = bytes as usize;
+        if bytes > capacity || !bytes.is_multiple_of(size_of::<i32>()) {
+            return Err(format!("invalid gateway process list size: {bytes}"));
         }
-        return Ok(pids[..result as usize / std::mem::size_of::<i32>()].to_vec());
+        if bytes < capacity {
+            pids.truncate(bytes / size_of::<i32>());
+            return Ok(pids);
+        }
+        if pids.len() >= 65536 {
+            return Err("gateway process list exceeds retirement observation limit".into());
+        }
+        pids.resize(pids.len() * 2, 0);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn in_session(pid: i32, session: u32) -> Result<bool, String> {
+    let sid = unsafe { libc::getsid(pid) };
+    if sid != -1 {
+        return Ok(sid == session as i32);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(format!("read gateway session: {error}"))
+}
+
+#[cfg(target_os = "macos")]
+fn complete_bsd_info(bytes: i32) -> Result<bool, String> {
+    let expected = size_of::<libc::proc_bsdinfo>() as i32;
+    if bytes == expected {
+        return Ok(true);
+    }
+    if bytes > 0 {
+        return Err(format!(
+            "read gateway BSD info: returned {bytes} bytes, expected {expected}"
+        ));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(format!("read gateway BSD info: {error} (returned {bytes})"))
+}
+
+#[cfg(target_os = "macos")]
+fn live_member_group(pid: i32, session: Option<u32>) -> Result<Option<u32>, String> {
+    if pid <= 0 {
+        return Ok(None);
+    }
+    if let Some(sid) = session {
+        // Avoid requesting BSD process details for unrelated users.
+        if !in_session(pid, sid)? {
+            return Ok(None);
+        }
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let bytes = unsafe {
+        *libc::__error() = 0;
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size_of::<libc::proc_bsdinfo>() as i32,
+        )
+    };
+    if !complete_bsd_info(bytes)? {
+        return Ok(None);
+    }
+    // SAFETY: the kernel returned the complete PROC_PIDTBSDINFO structure.
+    let info = unsafe { info.assume_init() };
+    if info.pbi_status == libc::SZOMB || info.pbi_pgid == 0 {
+        return Ok(None);
+    }
+    if let Some(sid) = session {
+        if !in_session(pid, sid)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(info.pbi_pgid))
+}
+
+#[cfg(target_os = "macos")]
+fn has_live_scope(group: u32, session_scope: bool, deadline: Instant) -> Result<bool, String> {
+    let session = session_scope.then_some(group);
+    let pids = list_pids((!session_scope).then_some(group), deadline)?;
+    any_live_member(pids, deadline, |pid| {
+        Ok(live_member_group(pid, session)?.is_some_and(|pgid| session_scope || pgid == group))
+    })
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn session_groups(session: u32, deadline: Instant) -> Result<Vec<u32>, String> {
     let mut groups = BTreeSet::new();
-    for pid in all_pids(deadline)? {
+    for pid in list_pids(None, deadline)? {
         check_deadline(deadline)?;
-        if pid <= 0 {
-            continue;
-        }
-        let sid = unsafe { libc::getsid(pid) };
-        if sid == -1 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                continue;
-            }
-            return Err(format!("read gateway session: {error}"));
-        }
-        if sid != session as i32 {
-            continue;
-        }
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let expected = std::mem::size_of::<libc::proc_bsdinfo>();
-        let bytes = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                expected as i32,
-            )
-        };
-        if bytes as usize != expected {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                continue;
-            }
-            return Err(format!("read gateway session member: {error}"));
-        }
-        let info = unsafe { info.assume_init() };
-        if info.pbi_pgid > 0 && info.pbi_status != libc::SZOMB {
-            groups.insert(info.pbi_pgid);
+        if let Some(group) = live_member_group(pid, Some(session))? {
+            groups.insert(group);
         }
     }
+    check_deadline(deadline)?;
     Ok(groups.into_iter().collect())
 }
 
@@ -371,6 +338,44 @@ pub(super) fn has_live_session(session: u32, deadline: Instant) -> Result<bool, 
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn all_processes_includes_launchd_and_the_caller() {
+        let pids = list_pids(None, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(
+            pids.contains(&1),
+            "missing launchd from {} PID slots",
+            pids.len()
+        );
+        assert!(pids.contains(&(std::process::id() as i32)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bsd_info_interprets_errno_only_after_a_failed_read() {
+        let expected = size_of::<libc::proc_bsdinfo>() as i32;
+        unsafe {
+            *libc::__error() = libc::ESRCH;
+        }
+        assert_eq!(complete_bsd_info(expected), Ok(true));
+        unsafe {
+            *libc::__error() = libc::ESRCH;
+        }
+        assert!(complete_bsd_info(expected - 1)
+            .unwrap_err()
+            .contains("bytes"));
+        unsafe {
+            *libc::__error() = libc::ESRCH;
+        }
+        assert_eq!(complete_bsd_info(0), Ok(false));
+        unsafe {
+            *libc::__error() = libc::EPERM;
+        }
+        assert!(complete_bsd_info(0)
+            .unwrap_err()
+            .contains("read gateway BSD info"));
+    }
 
     fn scan(results: impl IntoIterator<Item = Result<bool, String>>) -> Result<bool, String> {
         any_live_member(results, Instant::now() + Duration::from_secs(5), |r| r)

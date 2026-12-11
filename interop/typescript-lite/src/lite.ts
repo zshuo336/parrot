@@ -1,17 +1,20 @@
 /** Single-connection Wire client. Each dial owns its decoder, timer and replies. */
 import {
   WireCodec, Frame, FrameDecoder, FT, MAX_FRAME_LEN, DEFAULT_HANDSHAKE_FRAME_LEN, buildFrame, handshakeBody,
-  decodeHandshakeAck, newCid, splitReplyTo, withReplyToPrefix,
+  decodeHandshakeAck, newCid, splitReplyTo,
   decodeErrPayload, encodeErrPayload, ErrCode, validateIdentity,
+  DurableDelivery, DurableMessage, durableEnvelope, decodeDurableEnvelope, TELL_ACK, TELL_COMPLETION, DURABLE_DELIVERY,
+  COMPLETION_KEY, DURABLE_KEY, DURABLE_RECEIPT_KEY,
 } from "./wire.js";
+import type { DurableInbox } from "./inbox.js";
 
 export interface ParrotLiteOptions {
   url: string;
   nodeId: string;
   /** Defaults to pb. bin requires the caller to supply correctly encoded binary payloads. */
   codec?: WireCodec;
-  /** Custom client certificates are not implemented; use platform wss TLS. */
-  tls?: { cert?: string; key?: string; ca?: string };
+  /** Node.js tls:// transport. Supply PEM contents and the expected remote node ID. */
+  tls?: { cert?: string; key?: string; ca?: string; serverName?: string };
   wsFactory?: (url: string) => MinimalWS;
   connectTimeoutMs?: number;
   reconnectDelayMs?: number;
@@ -21,6 +24,8 @@ export interface ParrotLiteOptions {
   maxActors?: number;
   maxRegistrations?: number;
   maxBufferedBytes?: number;
+  /** Direct, authenticated deliveries from the configured TLS peer to these local inboxes. */
+  durableInboxes?: readonly DurableInbox[];
 }
 export interface MinimalWS {
   readyState: number;
@@ -43,6 +48,7 @@ interface Connection {
   decoder: FrameDecoder;
   phase: "connecting" | "handshake" | "ready" | "closed";
   peerLimit: number;
+  peerCapabilities: number;
   deadline: number;
   timer?: ReturnType<typeof setTimeout>;
   resolve: () => void;
@@ -51,7 +57,7 @@ interface Connection {
 }
 interface Pending {
   connection: Connection;
-  resolve: (bytes: Uint8Array) => void;
+  resolve: (reply: Frame) => void;
   reject: (error: Error) => void;
 }
 function asError(error: unknown): Error {
@@ -86,15 +92,30 @@ export class ParrotLite {
   private readonly maxBufferedBytes: number;
   private readonly hello: Uint8Array;
   private readonly codec: WireCodec;
+  private readonly inboxes = new Map<string, DurableInbox>();
   private constructor(private readonly opts: ParrotLiteOptions) {
-    if (opts.tls !== undefined) throw new Error("custom TLS credentials are not supported");
-    if (!/^(tcp|parrot|ws|wss):\/\//.test(opts.url)) throw new Error("unsupported transport URL");
+    if (!/^(tcp|parrot|tls|ws|wss):\/\//.test(opts.url)) throw new Error("unsupported transport URL");
     const url = new URL(opts.url);
     if (!url.hostname || url.username || url.password || url.hash) throw new Error("invalid transport URL");
-    if (/^(tcp|parrot):/.test(opts.url) && (!url.port || url.search || (url.pathname && url.pathname !== "/")))
+    if (/^(tcp|parrot|tls):/.test(opts.url) && (!url.port || url.search || (url.pathname && url.pathname !== "/")))
       throw new Error("invalid TCP address");
+    if (url.protocol === "tls:") {
+      const tls = opts.tls;
+      if (opts.wsFactory || !tls || [tls.ca, tls.cert, tls.key, tls.serverName].some(
+        value => typeof value !== "string" || !value.trim()))
+        throw new Error("tls:// requires ca, cert, key and serverName with the native transport");
+      validateIdentity(tls.serverName!, true);
+      this.opts.tls = { ...tls };
+    } else if (opts.tls !== undefined) {
+      throw new Error("custom TLS credentials require a tls:// URL");
+    }
     this.codec = opts.codec === undefined ? "pb" : opts.codec;
-    this.hello = handshakeBody(opts.nodeId, this.codec);
+    for (const inbox of opts.durableInboxes ?? []) {
+      if (!opts.tls || inbox.receiver !== opts.nodeId || typeof inbox.commit !== "function" ||
+          !inbox.path.startsWith("/") || this.inboxes.has(inbox.path)) throw new Error("invalid durable inbox binding");
+      this.inboxes.set(inbox.path, inbox);
+    }
+    this.hello = handshakeBody(opts.nodeId, this.codec, TELL_COMPLETION | (this.inboxes.size ? DURABLE_DELIVERY : 0));
     this.connectTimeoutMs = positive(opts.connectTimeoutMs, 5000, "connect timeout");
     this.reconnectDelayMs = positive(opts.reconnectDelayMs, 1000, "reconnect delay");
     if (this.reconnectDelayMs > 30000) throw new Error("reconnect delay exceeds 30 seconds");
@@ -115,7 +136,7 @@ export class ParrotLite {
   private dial(): Promise<void> {
     if (this.closed) return Promise.reject(new Error("closed"));
     const c: Connection = {
-      decoder: new FrameDecoder(MAX_FRAME_LEN), phase: "connecting", peerLimit: MAX_FRAME_LEN,
+      decoder: new FrameDecoder(MAX_FRAME_LEN), phase: "connecting", peerLimit: MAX_FRAME_LEN, peerCapabilities: 0,
       deadline: now() + this.connectTimeoutMs, resolve: () => {}, reject: () => {}, abort: new AbortController(),
     };
     const result = new Promise<void>((resolve, reject) => { c.resolve = resolve; c.reject = reject; });
@@ -126,7 +147,7 @@ export class ParrotLite {
   }
   private async transport(c: Connection): Promise<MinimalWS> {
     if (this.opts.wsFactory) return this.opts.wsFactory(this.opts.url);
-    if (/^(tcp|parrot):/.test(this.opts.url)) {
+    if (/^(tcp|parrot|tls):/.test(this.opts.url)) {
       // Variable dynamic import keeps the browser bundle dependency-free and
       // works in Node 18 ESM, without eval or a Node-22-only builtin API.
       const moduleName = "node:net";
@@ -136,16 +157,42 @@ export class ParrotLite {
         destroy(): void;
         on(event: string, callback: (bytes?: Uint8Array) => void): void;
       };
-      const net = await import(moduleName) as { connect(options: { host: string; port: number }): Socket };
+      const net = await import(moduleName) as {
+        connect(options: { host: string; port: number }): Socket;
+        isIP(name: string): number;
+      };
       if (!this.live(c)) throw new Error("connection cancelled");
       const url = new URL(this.opts.url);
-      const sock = net.connect({ port: Number(url.port), host: url.hostname.replace(/^\[|\]$/g, "") });
+      const address = { port: Number(url.port), host: url.hostname.replace(/^\[|\]$/g, "") };
+      let sock: Socket;
+      const credentials = this.opts.tls;
+      if (credentials) {
+        const tlsModule = "node:tls";
+        type Peer = { subject?: { CN?: string | string[] }; subjectaltname?: string };
+        const tls = await import(tlsModule) as {
+          connect(options: object): Socket;
+          checkServerIdentity(name: string, peer: Peer): Error | undefined;
+        };
+        if (!this.live(c)) throw new Error("connection cancelled");
+        const name = credentials.serverName!;
+        sock = tls.connect({
+          ...address, ca: credentials.ca, cert: credentials.cert, key: credentials.key,
+          servername: net.isIP(name) ? undefined : name, rejectUnauthorized: true,
+          checkServerIdentity: (_host: string, peer: Peer) => {
+            if (peer.subject?.CN !== name) return new Error("unexpected Parrot certificate identity");
+            // Require the SAN independently of Parrot's exact CN binding.
+            return tls.checkServerIdentity(name, { ...peer, subject: {} });
+          },
+        });
+      } else {
+        sock = net.connect(address);
+      }
       const ws: MinimalWS = {
         readyState: 0, get bufferedAmount() { return sock.writableLength; },
         send: bytes => { sock.write(bytes); }, close: () => { ws.readyState = 3; sock.destroy(); },
         onopen: null, onclose: null, onerror: null, onmessage: null,
       };
-      sock.on("connect", () => { ws.readyState = 1; ws.onopen?.(); });
+      sock.on(credentials ? "secureConnect" : "connect", () => { ws.readyState = 1; ws.onopen?.(); });
       sock.on("data", bytes => { if (bytes) ws.onmessage?.({ data: Uint8Array.from(bytes).buffer }); });
       sock.on("error", () => { ws.onerror?.(); });
       sock.on("close", () => { ws.readyState = 3; ws.onclose?.(); });
@@ -201,7 +248,10 @@ export class ParrotLite {
     if (c.phase !== "ready") {
       if (c.phase !== "handshake" || f.ft !== FT.HANDSHAKE_ACK || f.flags || f.path || now() >= c.deadline)
         throw new Error("expected handshake ACK");
-      c.peerLimit = Math.min(DEFAULT_HANDSHAKE_FRAME_LEN, decodeHandshakeAck(f.payload, this.codec).maxFrameLen);
+      const ack = decodeHandshakeAck(f.payload, this.codec);
+      if (this.opts.tls && ack.nodeId !== this.opts.tls.serverName) throw new Error("unexpected Parrot ACK identity");
+      c.peerLimit = Math.min(DEFAULT_HANDSHAKE_FRAME_LEN, ack.maxFrameLen);
+      c.peerCapabilities = ack.capabilities;
       c.decoder.setMaxFrameLen(c.peerLimit);
       c.phase = "ready";
       // Restore registration before publishing readiness, exactly once for this
@@ -219,13 +269,20 @@ export class ParrotLite {
       return;
     }
     if (f.ft === 0x24 || f.ft === FT.SYSTEM_EVENT) return;
-    if (![FT.ASK,FT.TELL,FT.REPLY,FT.REPLY_ERR].some(type => type === f.ft) || (f.flags & ~10) || f.typeKey === "parrot:durable#v1")
+    if (f.typeKey === DURABLE_KEY && this.inboxes.size) {
+      if (f.ft !== FT.TELL || (f.flags & ~2) !== TELL_ACK) throw new Error("invalid durable TELL frame");
+      this.onDurable(c, f);
+      return;
+    }
+    const receiptRequested = f.ft === FT.TELL && (f.flags & TELL_ACK) !== 0;
+    if (![FT.ASK,FT.TELL,FT.REPLY,FT.REPLY_ERR].some(type => type === f.ft) ||
+        (f.flags & ~(receiptRequested ? 10 | TELL_ACK : 10)) || f.typeKey === DURABLE_KEY)
       throw new Error("unsupported execution envelope");
     if (f.ft === FT.REPLY || f.ft === FT.REPLY_ERR) {
       const error = f.ft === FT.REPLY_ERR ? decodeErrPayload(f.payload) : undefined;
       const p = this.pending.get(f.cid);
       if (p?.connection === c) {
-        if (error) p.reject(new Error(`remote err ${error.code}: ${error.detail}`)); else p.resolve(f.payload);
+        if (error) p.reject(new Error(`remote err ${error.code}: ${error.detail}`)); else p.resolve(f);
       }
       return;
     }
@@ -235,21 +292,24 @@ export class ParrotLite {
     if (path.startsWith("parrot://")) {
       const prefix = `parrot://${this.opts.nodeId}/`;
       if (!path.startsWith(prefix)) {
-        if (f.ft === FT.ASK) this.replyError(c, f, ErrCode.RouteUnreachable, "wrong destination node");
+        if (f.ft === FT.ASK || receiptRequested) this.replyError(c, f, ErrCode.RouteUnreachable, "wrong destination node");
         return;
       }
       path = "/" + path.slice(prefix.length);
     }
     const actor = this.actors.get(path) ?? this.actors.get(path.replace(/^\/(?:lite\/)?user\//, ""));
     if (this.activeHandlers >= this.maxHandlers) {
-      if (f.ft === FT.ASK) this.replyError(c, f, ErrCode.Overloaded, "handler limit reached");
+      if (f.ft === FT.ASK || receiptRequested) this.replyError(c, f, ErrCode.Overloaded, "handler limit reached");
       else throw new Error("handler limit reached");
       return;
     }
     if (f.ft === FT.ASK && !actor?.onAsk) {
       this.replyError(c, f, actor ? ErrCode.NotRemotable : ErrCode.ActorNotFound, "no ASK handler"); return;
     }
-    if (f.ft === FT.TELL && !actor?.onTell) return;
+    if (f.ft === FT.TELL && !actor?.onTell) {
+      if (receiptRequested) this.replyError(c, f, actor ? ErrCode.NotRemotable : ErrCode.ActorNotFound, "no TELL handler");
+      return;
+    }
     ++this.activeHandlers;
     void (async () => {
       try {
@@ -257,13 +317,50 @@ export class ParrotLite {
         if (f.ft === FT.ASK) {
           const bytes = await actor!.onAsk!(f.typeKey, request!.payload, context);
           if (this.live(c)) this.send(c, buildFrame(FT.REPLY, f.cid, "", f.typeKey, bytes, 0, 0, 8, 0, c.peerLimit));
-        } else await actor!.onTell!(f.typeKey, f.payload, context);
+        } else {
+          await actor!.onTell!(f.typeKey, f.payload, context);
+          if (receiptRequested && this.live(c))
+            this.send(c, buildFrame(FT.REPLY, f.cid, "", COMPLETION_KEY, new Uint8Array(), 0, 0, 8, 0, c.peerLimit));
+        }
       } catch (error) {
         if (this.live(c)) {
           try {
-            if (f.ft === FT.ASK) this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message);
+            if (f.ft === FT.ASK || receiptRequested) this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message);
             else this.retire(c, asError(error));
           } catch (failure) { this.retire(c, asError(failure)); }
+        }
+      } finally { --this.activeHandlers; }
+    })();
+  }
+  private onDurable(c: Connection, f: Frame): void {
+    let message: DurableMessage;
+    try { message = decodeDurableEnvelope(f.payload); }
+    catch (error) { this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message); return; }
+    if (f.hopCount !== 0 || message.source !== this.opts.tls!.serverName) {
+      this.replyError(c, f, ErrCode.Forbidden, "unauthorized durable source"); return;
+    }
+    if (message.receiver !== this.opts.nodeId || f.path !== `parrot://${message.receiver}${message.path}`) {
+      this.replyError(c, f, ErrCode.ProtocolViolation, "durable target mismatch"); return;
+    }
+    const inbox = this.inboxes.get(message.path);
+    if (!inbox) { this.replyError(c, f, ErrCode.ActorNotFound, "no durable receiver"); return; }
+    if (this.activeHandlers >= this.maxHandlers) {
+      this.replyError(c, f, ErrCode.Overloaded, "handler limit reached"); return;
+    }
+    ++this.activeHandlers;
+    const sequence = message.sequence;
+    void (async () => {
+      try {
+        await inbox.commit(message);
+        if (this.live(c)) {
+          const receipt = new Uint8Array(8);
+          new DataView(receipt.buffer).setBigUint64(0, sequence, true);
+          this.send(c, buildFrame(FT.REPLY, f.cid, "", DURABLE_RECEIPT_KEY, receipt, 0, 0, 8, 0, c.peerLimit));
+        }
+      } catch (error) {
+        if (this.live(c)) {
+          try { this.replyError(c, f, ErrCode.ProtocolViolation, asError(error).message); }
+          catch (failure) { this.retire(c, asError(failure)); }
         }
       } finally { --this.activeHandlers; }
     })();
@@ -309,25 +406,59 @@ export class ParrotLite {
     this.send(c, this.registrationFrame(key, path, c.peerLimit));
     if (!exists) this.registrations.push({ key, path });
   }
-  async ask(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000): Promise<Uint8Array> {
-    positive(timeoutMs, 5000, "ASK timeout");
+  /** Aborting releases the local wait. An already sent request can still run remotely. */
+  async ask(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<Uint8Array> {
+    return this.request(timeoutMs, signal, "ask", (c, cid, available) => buildFrame(FT.ASK, cid, path, typeKey,
+      payload, 0, 0, 8, 0, c.peerLimit, `${this.opts.nodeId}/lite`, available));
+  }
+  /** Wait for handler completion. Aborting after send leaves the remote outcome unknown. */
+  async tellWithAck(path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
+    await this.request(timeoutMs, signal, "tell", (c, cid, available) => {
+      if (!(c.peerCapabilities & TELL_COMPLETION)) throw new Error("peer lacks TELL completion");
+      return buildFrame(FT.TELL, cid, path, typeKey, payload, TELL_ACK, 0, 8, 0, c.peerLimit, undefined, available);
+    }, reply => reply.typeKey === COMPLETION_KEY && reply.payload.length === 0);
+  }
+  /** One attempt using a caller-persisted identity. Retry the identical delivery after an ambiguous result. */
+  async tellDurable(id: DurableDelivery, path: string, typeKey: string, payload: Uint8Array, timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
+    const sequence = id.sequence;
+    await this.request(timeoutMs, signal, "durable tell", (c, cid, available) => {
+      const required = TELL_COMPLETION | DURABLE_DELIVERY;
+      if ((c.peerCapabilities & required) !== required) throw new Error("peer lacks durable delivery");
+      const body = durableEnvelope(this.opts.nodeId, id, path, typeKey, payload, c.peerLimit, available);
+      return buildFrame(FT.TELL, cid, `parrot://${id.receiver}${path}`, DURABLE_KEY, body, TELL_ACK, 0, 8, 0, c.peerLimit, undefined, available);
+    }, reply => reply.typeKey === DURABLE_RECEIPT_KEY && reply.payload.length === 8 &&
+      new DataView(reply.payload.buffer, reply.payload.byteOffset, 8).getBigUint64(0, true) === sequence);
+  }
+  private request(timeoutMs: number, signal: AbortSignal | undefined, operation: string, encode: (c: Connection, cid: bigint, available: number) => Uint8Array,
+                  receipt?: (reply: Frame) => boolean): Promise<Uint8Array> {
+    positive(timeoutMs, 5000, operation + " timeout");
+    signal?.throwIfAborted();
     const deadline = now() + timeoutMs;
     const c = this.ready();
     if (this.pending.size >= this.maxPending) throw new Error("pending limit reached");
     const cid = newCid();
-    const frame = buildFrame(FT.ASK, cid, path, typeKey, withReplyToPrefix(`${this.opts.nodeId}/lite`, payload), 0, 0, 8, 0, c.peerLimit);
-    if (now() >= deadline) throw new Error("ask timeout");
+    const frame = encode(c, cid, this.maxPendingBytes - this.pendingBytes);
+    const timeout = () => new Error(operation + " timeout");
+    if (now() >= deadline) throw timeout();
     const charge = frame.length;
     if (charge > this.maxPendingBytes - this.pendingBytes) throw new Error("pending byte limit reached");
     return new Promise<Uint8Array>((resolve, reject) => {
-      const finish = (error?: Error, reply?: Uint8Array) => {
+      const finish = (error?: unknown, reply?: Uint8Array) => {
         if (this.pending.get(cid) !== p) return;
         this.pending.delete(cid); this.pendingBytes -= charge; clearTimeout(timer);
-        if (error) reject(error); else resolve(reply!);
+        signal?.removeEventListener("abort", abort);
+        if (reply === undefined) reject(error); else resolve(reply);
       };
-      const p: Pending = { connection: c, resolve: bytes => now() >= deadline ? finish(new Error("ask timeout")) : finish(undefined, bytes), reject: error => finish(error) };
-      const timer = setTimeout(() => finish(new Error("ask timeout")), Math.max(1, deadline - now()));
+      const p: Pending = { connection: c, resolve: reply => {
+        if (now() >= deadline) finish(timeout());
+        else if (receipt && !receipt(reply)) finish(new Error("invalid TELL receipt"));
+        else finish(undefined, reply.payload);
+      }, reject: error => finish(error) };
+      const abort = () => finish(signal?.reason);
+      const timer = setTimeout(() => finish(timeout()), Math.max(1, deadline - now()));
       this.pending.set(cid, p); this.pendingBytes += charge;
+      signal?.addEventListener("abort", abort, {once: true});
+      if (signal?.aborted) { abort(); return; }
       try { this.send(c, frame); } catch (error) { finish(asError(error)); }
     });
   }

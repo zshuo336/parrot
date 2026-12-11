@@ -1,11 +1,12 @@
 //! Bounded, path-aware shard hosting for an explicitly configured Node cluster.
 //!
-//! Only absent/released ownership is claimed. Ordinary messages are never
-//! replayed. Graceful handoff drains this router, retires the actual child,
-//! then releases its exact generation. Crash takeover and arbitrary external
-//! effects require a separate fencing policy; reachability is not retirement.
+//! Graceful handoff drains the router, retires the child and releases its exact
+//! generation. PostgreSQL-fenced hosts also converge placement on surviving
+//! routes and conditionally claim held generations on demand.
+pub(crate) mod fence;
 mod host;
 pub(crate) mod owned;
+mod reachability;
 
 use host::Host;
 use owned::{call, resolve, Owned};
@@ -34,7 +35,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
     },
     time::Duration,
 };
@@ -100,8 +101,52 @@ pub struct ShardEntity {
     pub generation: u64,
     pub value: Option<OwnershipValue>,
     authority: OwnershipClusterClient,
+    #[cfg(feature = "postgres")]
+    effect_ticket: Option<uuid::Uuid>,
 }
 impl ShardEntity {
+    /// Bearer ticket for this activation's PostgreSQL effect receiver. Pass it
+    /// to require_current in the same transaction as the matching business write.
+    #[cfg(feature = "postgres")]
+    pub fn postgres_effect_ticket(&self) -> Option<uuid::Uuid> {
+        self.effect_ticket
+    }
+    /// Commit a state write under an application-persisted window and opaque request ID.
+    /// Retry with the same window, ID, generation, expected revision and value.
+    pub async fn write_value_in_window(
+        &self,
+        window: u64,
+        request_id: &str,
+        expected_revision: Option<u64>,
+        value: Vec<u8>,
+        timeout: Duration,
+    ) -> ActorResult<OwnershipStatus> {
+        self.authority
+            .write_in_window(
+                window,
+                request_id,
+                &OwnershipCommand::WriteValue {
+                    resource: self.resource.clone(),
+                    generation: self.generation,
+                    expected_revision,
+                    value,
+                },
+                timeout,
+            )
+            .await
+            .map_err(|e| error(e.to_string()))
+    }
+    /// Permanently acknowledge all windows up to and including `through` on this host/resource.
+    pub async fn retire_write_windows(
+        &self,
+        through: u64,
+        timeout: Duration,
+    ) -> ActorResult<OwnershipStatus> {
+        self.authority
+            .retire_write_windows(&self.resource, through, timeout)
+            .await
+            .map_err(|e| error(e.to_string()))
+    }
     /// A fresh committed state observation. Inspect its ownership before using
     /// the value: an operator may have fenced this generation since activation.
     pub async fn read_value(&self, timeout: Duration) -> ActorResult<OwnershipStatus> {
@@ -149,19 +194,34 @@ impl ShardEntity {
 /// instance is a real runtime child; no detached actor task is created.
 pub type ShardFactory = Arc<dyn Fn(ShardEntity) -> ActorResult<RuntimeActor> + Send + Sync>;
 
+/// Source of availability for the configured PostgreSQL-fenced shard hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardMembership {
+    /// Probe and dial the configured addresses.
+    DirectProbes,
+    /// Use the local SWIM view. Confirmed Alive and Suspect configured
+    /// identities participate until declared Dead or removed from the view.
+    Swim,
+}
+
 struct Placement {
-    ring: HashRing,
-    routes: BTreeMap<String, NodeAddr>,
+    configured: Arc<HashRing>,
+    ring: Arc<HashRing>,
+    routes: Arc<BTreeMap<String, NodeAddr>>,
 }
 impl Placement {
-    fn new(members: Vec<NodeAddr>, scheme: &str) -> ActorResult<Self> {
+    async fn new(
+        members: Vec<NodeAddr>,
+        remote: &RemoteActorSystem,
+        source: ShardMembership,
+    ) -> ActorResult<Self> {
         if members.len() > 64 {
             return Err(error("at most 64 shard members are supported"));
         }
         let mut routes = BTreeMap::new();
         for member in members {
             if !member.identity_is_explicit
-                || member.scheme != scheme
+                || member.scheme != remote.config.scheme
                 || parrot_config::endpoint::validate_node_id(&member.node_id).is_err()
                 || routes.insert(member.node_id.clone(), member).is_some()
             {
@@ -170,7 +230,24 @@ impl Placement {
         }
         let ring = HashRing::try_new(&routes.keys().cloned().collect::<Vec<_>>(), 256)
             .map_err(|e| error(e.to_string()))?;
-        Ok(Self { ring, routes })
+        let configured = Arc::new(ring);
+        let active = match source {
+            ShardMembership::DirectProbes => configured.clone(),
+            ShardMembership::Swim => {
+                if !remote.config.membership_gossip_enabled() {
+                    return Err(error("SWIM shard placement requires membership gossip"));
+                }
+                Arc::new(
+                    HashRing::try_new(&reachability::swim_members(remote, &routes).await, 256)
+                        .map_err(|e| error(e.to_string()))?,
+                )
+            }
+        };
+        Ok(Self {
+            ring: active,
+            configured,
+            routes: Arc::new(routes),
+        })
     }
     fn route(&self, key: &str) -> Option<NodeAddr> {
         self.routes.get(self.ring.node(key)?).cloned()
@@ -214,11 +291,13 @@ enum Command {
     Work(Work),
     Passivate(String, Reply),
     Rebalance(Placement, Reply),
+    Refresh(Placement, Reply),
     Close(Reply),
 }
 
 struct Shared {
     remote: Arc<RemoteActorSystem>,
+    membership: ShardMembership,
     placement: Arc<RwLock<Placement>>,
     parent: Owned<BoxedActorRef>,
     permits: Arc<Semaphore>,
@@ -277,7 +356,7 @@ impl Shared {
 /// references remain bound to this host and reject work after close. Keep the
 /// runtime alive and retry close after an interrupted control operation.
 #[derive(Clone)]
-pub struct ShardRouter(Arc<Shared>);
+pub struct ShardRouter(Arc<Shared>, tokio::sync::watch::Sender<()>);
 impl ShardRouter {
     pub fn path(&self, key: &str) -> ActorResult<String> {
         if !segment(key, 256) {
@@ -295,9 +374,10 @@ impl ShardRouter {
     }
     /// Explicit graceful placement change. Install matching membership on every
     /// host; requests may fail during convergence and require application retry.
-    /// Empty membership drains all local entities. No automatic crash takeover.
+    /// Empty membership drains all local entities. Fenced routers monitor only
+    /// the endpoints in the latest operator-supplied membership.
     pub async fn update_members(&self, members: Vec<NodeAddr>) -> ActorResult<()> {
-        let replacement = Placement::new(members, self.0.remote.config.scheme)?;
+        let replacement = Placement::new(members, &self.0.remote, self.0.membership).await?;
         self.0
             .control(|tx| Command::Rebalance(replacement, tx), false)
             .await
@@ -310,6 +390,7 @@ impl ShardRouter {
         if *retired {
             return Ok(());
         }
+        self.reject();
         if !self.0.drained.load(Ordering::Acquire) {
             self.0.control(Command::Close, true).await?;
         }
@@ -322,6 +403,7 @@ impl ShardRouter {
     }
     pub(crate) fn reject(&self) {
         self.0.closed.store(true, Ordering::Release);
+        self.1.send_replace(());
     }
     pub(crate) fn resolve_local(&self, path: &str) -> Option<BoxedActorRef> {
         for direct in [true, false] {
@@ -340,6 +422,8 @@ impl ShardRouter {
         remote: Arc<RemoteActorSystem>,
         config: ShardConfig,
         factory: owned::Owned<ShardFactory>,
+        fencing: fence::Fencing,
+        membership: ShardMembership,
     ) -> ActorResult<Self> {
         if !segment(&config.name, 64)
             || !(1..=4096).contains(&config.max_entities)
@@ -349,7 +433,7 @@ impl ShardRouter {
         {
             return Err(error("invalid shard configuration"));
         }
-        let placement = Placement::new(config.members, remote.config.scheme)?;
+        let placement = Placement::new(config.members, &remote, membership).await?;
         let authority = OwnershipClusterClient::new(
             remote.clone(),
             config.directory_group,
@@ -358,6 +442,7 @@ impl ShardRouter {
         .map_err(|e| error(e.to_string()))?;
         let shared_placement = Arc::new(RwLock::new(placement));
         let drained = Arc::new(AtomicBool::new(false));
+        let monitor = fencing.allows_takeover();
         let parent = thread
             .spawn(
                 Box::new(Host {
@@ -365,6 +450,7 @@ impl ShardRouter {
                     prefix: format!("/shards/{}/", config.name),
                     authority,
                     factory,
+                    fencing: fencing.clone(),
                     placement: shared_placement.clone(),
                     entities: HashMap::new(),
                     limit: config.max_entities,
@@ -375,6 +461,7 @@ impl ShardRouter {
                     buckets: Vec::new(),
                     bucket_loads: Vec::new(),
                     authority_slots: Arc::new(Semaphore::new(16)),
+                    release_turn: Arc::new(Mutex::new(())),
                 }),
                 Box::new(()),
                 SpawnOptions::at(format!("/_shard_hosts/{}", config.name)),
@@ -382,8 +469,9 @@ impl ShardRouter {
             .await
             .map_err(|e| error(e.to_string()))?;
         // The parent and proxy must see the same placement, including updates.
-        Ok(Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             remote,
+            membership,
             placement: shared_placement,
             parent: Owned::new(parent),
             permits: Arc::new(Semaphore::new(config.max_inflight)),
@@ -394,7 +482,20 @@ impl ShardRouter {
             drained,
             name: config.name,
             timeout: config.authority_timeout,
-        })))
+        });
+        let (stop, mut stopped) = tokio::sync::watch::channel(());
+        if monitor {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => {}
+                    _ = reachability::monitor(shared.clone()) => {}
+                    _ = fencing.heartbeat(&shared.remote.config.node_id, shared.timeout) => {}
+                }
+            });
+        }
+        Ok(Self(shared, stop))
     }
     pub(crate) fn publish(&self, facade: &ParrotActorSystem) -> ActorResult<()> {
         for direct in [true, false] {
@@ -470,10 +571,20 @@ impl RoutedRef {
                     if self.direct {
                         return Err(error("stale shard destination"));
                     }
-                    tokio::time::timeout(self.shared.timeout, self.shared.remote.connect(&target))
+                    if !self
+                        .shared
+                        .remote
+                        .missing_direct_connections(&[&target.node_id])
+                        .is_empty()
+                    {
+                        tokio::time::timeout(
+                            self.shared.timeout,
+                            self.shared.remote.connect(&target),
+                        )
                         .await
                         .map_err(|_| ActorError::Timeout)?
                         .map_err(|e| error(e.to_string()))?;
+                    }
                     let remote = self
                         .shared
                         .remote
@@ -567,8 +678,12 @@ enum Entity {
     Claim {
         request: String,
         expected: Option<u64>,
+        replace: bool,
     },
     Owned(OwnershipRecord),
+    // The source generation was consumed elsewhere. This worker owns no
+    // child or ticket, including when its first CAS lost to another host.
+    WaitingForSuccessor(u64),
     Active {
         record: OwnershipRecord,
         actor: Owned<BoxedActorRef>,
@@ -580,6 +695,10 @@ enum Entity {
     },
 }
 struct EntityHost {
+    recycle: Arc<OnceLock<OwnershipRecord>>,
+    observed_pulse: Option<(u64, String, tokio::time::Instant)>,
+    placement: Arc<RwLock<Placement>>,
+    fencing: fence::Fencing,
     node: String,
     prefix: String,
     authority: OwnershipClusterClient,
@@ -588,13 +707,25 @@ struct EntityHost {
     limit: usize,
     timeout: Duration,
     authority_slots: Arc<Semaphore>,
+    release_turn: Arc<Mutex<()>>,
 }
 impl EntityHost {
+    fn discard_claim(&mut self, key: &str, expected: Option<u64>) {
+        if self.fencing.allows_takeover() {
+            self.entities.insert(
+                key.into(),
+                Entity::WaitingForSuccessor(expected.unwrap_or(0)),
+            );
+        } else {
+            self.entities.remove(key);
+        }
+    }
     async fn claim(&mut self, key: &str) -> ActorResult<()> {
         let _authority = if matches!(self.entities.get(key), None | Some(Entity::Claim { .. })) {
             Some(
                 self.authority_slots
-                    .acquire()
+                    .clone()
+                    .acquire_owned()
                     .await
                     .map_err(|_| ActorError::Stopped)?,
             )
@@ -608,16 +739,33 @@ impl EntityHost {
             }
             let view = self
                 .authority
-                .read_value(&resource, self.timeout)
+                .observe(&resource, self.timeout)
                 .await
-                .map_err(|e| error(e.to_string()))?;
-            let expected = match view {
+                .map_err(|e| error(format!("shard pre-claim observation for {resource}: {e}")))?;
+            let (expected, replace) = match view {
                 OwnershipStatus::Applied {
-                    outcome: OwnershipOutcome::ValueObserved { ownership, .. },
+                    outcome: OwnershipOutcome::Observed(ownership),
                     ..
                 } => match ownership {
-                    None => None,
-                    Some(record) if record.holder.is_none() => Some(record.generation),
+                    None => (None, false),
+                    Some(record) if record.holder.is_none() || self.fencing.allows_takeover() => {
+                        // The first failover may fence the configured primary. A
+                        // cold worker must also respect a live fallback owner.
+                        let fallback = record.holder.as_ref().is_some_and(|holder| {
+                            let placement =
+                                self.placement.read().unwrap_or_else(|e| e.into_inner());
+                            holder != &self.node
+                                && placement.configured.contains(holder)
+                                && placement.configured.node(key) != Some(holder)
+                        });
+                        if fallback
+                            && self.fencing.before_claim(&self.node, self.timeout).await?
+                            && !self.successor_unavailable(&record).await?
+                        {
+                            return Err(error("shard generation superseded"));
+                        }
+                        (Some(record.generation), record.holder.is_some())
+                    }
                     Some(_) => {
                         return Err(error("shard generation still held; retirement unconfirmed"))
                     }
@@ -629,22 +777,40 @@ impl EntityHost {
                 Entity::Claim {
                     request: id(),
                     expected,
+                    replace,
                 },
             );
         }
-        if let Some(Entity::Claim { request, expected }) = self.entities.get(key) {
-            let result = self
-                .authority
-                .submit_and_wait(
-                    request,
-                    &OwnershipCommand::Claim {
-                        resource,
-                        expected: *expected,
-                    },
-                    self.timeout,
-                )
-                .await
-                .map_err(|e| error(e.to_string()))?;
+        if let Some(Entity::Claim {
+            request,
+            expected,
+            replace,
+        }) = self.entities.get(key)
+        {
+            self.fencing.before_claim(&self.node, self.timeout).await?;
+            let result = if *replace {
+                self.authority
+                    .replace_shard_holder(
+                        request,
+                        &resource,
+                        expected.expect("observed holder"),
+                        self.timeout,
+                    )
+                    .await
+            } else {
+                self.authority
+                    .submit_shard_control(
+                        request,
+                        &OwnershipCommand::Claim {
+                            resource: resource.clone(),
+                            expected: *expected,
+                        },
+                        self.timeout,
+                    )
+                    .await
+            }
+            .map_err(|e| error(format!("shard claim for {resource}: {e}")))?;
+            drop(_authority);
             match result {
                 OwnershipStatus::Applied {
                     outcome: OwnershipOutcome::Changed(record),
@@ -652,8 +818,14 @@ impl EntityHost {
                 } if record.holder.as_deref() == Some(&self.node) => {
                     self.entities.insert(key.into(), Entity::Owned(record));
                 }
+                OwnershipStatus::Retired => {
+                    self.discard_claim(key, *expected);
+                    return Err(error(
+                        "shard claim receipt retired; ownership must be observed again",
+                    ));
+                }
                 OwnershipStatus::Applied { .. } | OwnershipStatus::Conflict => {
-                    self.entities.remove(key);
+                    self.discard_claim(key, *expected);
                     return Err(error("shard claim rejected"));
                 }
                 _ => return Err(error("shard claim is unresolved")),
@@ -667,7 +839,25 @@ impl EntityHost {
         message: &mut Owned<BoxedMessage>,
         ctx: &dyn ActorContext,
     ) -> ActorResult<BoxedMessage> {
+        if self.recycle.get().is_some() {
+            return Err(error("shard generation superseded"));
+        }
         self.claim(key).await?;
+        if self.fencing.allows_takeover() {
+            match self.entities.get(key) {
+                Some(Entity::WaitingForSuccessor(source)) => {
+                    let source = *source;
+                    let current = self.observe_generation(key).await?;
+                    self.wait_for_successor(key, source, &current).await?;
+                }
+                Some(Entity::Active { record, .. }) => {
+                    let record = record.clone();
+                    let current = self.observe_generation(key).await?;
+                    self.check_generation(key, &record, &current).await?;
+                }
+                _ => {}
+            }
+        }
         if let Some(Entity::Owned(record)) = self.entities.get(key) {
             let record = record.clone();
             let resource = record.resource.clone();
@@ -680,7 +870,9 @@ impl EntityHost {
                 self.authority
                     .read_value(&resource, self.timeout)
                     .await
-                    .map_err(|e| error(e.to_string()))?
+                    .map_err(|e| {
+                        error(format!("shard activation state read for {resource}: {e}"))
+                    })?
             };
             let value = match status {
                 OwnershipStatus::Applied {
@@ -690,15 +882,21 @@ impl EntityHost {
                             value,
                         },
                     ..
-                } if current == record => value,
+                } => {
+                    self.check_generation(key, &record, &current).await?;
+                    value
+                }
                 _ => return Err(error("shard generation changed before activation")),
             };
+            let _effect_ticket = self.fencing.install(&record, true, self.timeout).await?;
             let entity = ShardEntity {
                 key: key.into(),
                 resource,
                 generation: record.generation,
                 value,
                 authority: self.authority.clone(),
+                #[cfg(feature = "postgres")]
+                effect_ticket: _effect_ticket,
             };
             let mut actor = Owned::new(call(|| (self.factory.get())(entity))??);
             let spawner = ctx
@@ -720,7 +918,99 @@ impl EntityHost {
             _ => Err(error("shard generation is retiring")),
         }
     }
+    async fn observe_generation(&self, key: &str) -> ActorResult<OwnershipRecord> {
+        let resource = format!("{}{key}", self.prefix);
+        let _authority = self
+            .authority_slots
+            .acquire()
+            .await
+            .map_err(|_| ActorError::Stopped)?;
+        match self
+            .authority
+            .observe(&resource, self.timeout)
+            .await
+            .map_err(|e| error(e.to_string()))?
+        {
+            OwnershipStatus::Applied {
+                outcome: OwnershipOutcome::Observed(Some(current)),
+                ..
+            } if current.resource == resource => Ok(current),
+            _ => Err(error("invalid shard ownership observation")),
+        }
+    }
+    async fn check_generation(
+        &mut self,
+        key: &str,
+        record: &OwnershipRecord,
+        successor: &OwnershipRecord,
+    ) -> ActorResult<()> {
+        if successor == record {
+            return Ok(());
+        }
+        if !self.fencing.allows_takeover() {
+            return Err(error("shard generation changed before activation"));
+        }
+        if successor.resource != record.resource || successor.generation <= record.generation {
+            return Err(error("superseding shard generation not confirmed"));
+        }
+        if let Some(Entity::Active { actor, .. }) = self.entities.get(key) {
+            stop_for_owned_cleanup(actor.get().as_ref()).await?;
+        }
+        // Only a worker which held this generation may retire its ticket.
+        self.fencing.install(record, false, self.timeout).await?;
+        self.entities
+            .insert(key.into(), Entity::WaitingForSuccessor(record.generation));
+        self.wait_for_successor(key, record.generation, successor)
+            .await
+    }
+    async fn wait_for_successor(
+        &mut self,
+        key: &str,
+        source: u64,
+        successor: &OwnershipRecord,
+    ) -> ActorResult<()> {
+        if successor.generation <= source {
+            return Err(error("superseding shard generation not confirmed"));
+        }
+        if self.successor_unavailable(successor).await? {
+            self.entities.remove(key);
+            // The next worker may consume only this exact observed generation.
+            let _ = self.recycle.set(successor.clone());
+        }
+        Err(error("shard generation superseded"))
+    }
+    async fn successor_unavailable(&mut self, successor: &OwnershipRecord) -> ActorResult<bool> {
+        let Some(holder) = &successor.holder else {
+            return Ok(true);
+        };
+        if self
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ring
+            .contains(holder)
+        {
+            self.observed_pulse = None;
+            return Ok(false);
+        }
+        let pulse = self.fencing.pulse(holder, self.timeout).await?;
+        let Some(pulse) = pulse else {
+            self.observed_pulse = None;
+            return Ok(false);
+        };
+        if let Some((generation, previous, since)) = &self.observed_pulse {
+            if *generation == successor.generation && previous == &pulse {
+                return Ok(since.elapsed() >= Duration::from_secs(2));
+            }
+        }
+        self.observed_pulse = Some((successor.generation, pulse, tokio::time::Instant::now()));
+        Ok(false)
+    }
     async fn retire(&mut self, key: &str) -> ActorResult<()> {
+        if matches!(self.entities.get(key), Some(Entity::WaitingForSuccessor(_))) {
+            self.entities.remove(key);
+            return Ok(());
+        }
         if !self.entities.contains_key(key) {
             return Ok(());
         }
@@ -754,6 +1044,11 @@ impl EntityHost {
             record, request, ..
         }) = self.entities.get(key)
         {
+            self.fencing.install(record, false, self.timeout).await?;
+            // All releases reach the same durable Directory writer. Waiting here
+            // keeps a bulk drain from filling its queue with timed-out retries.
+            // Child shutdown and receiver fencing finish before taking the turn.
+            let _turn = self.release_turn.lock().await;
             let _authority = self
                 .authority_slots
                 .acquire()
@@ -761,7 +1056,7 @@ impl EntityHost {
                 .map_err(|_| ActorError::Stopped)?;
             let result = self
                 .authority
-                .submit_and_wait(
+                .submit_shard_control(
                     request,
                     &OwnershipCommand::Release {
                         resource: record.resource.clone(),
@@ -778,6 +1073,24 @@ impl EntityHost {
                 } if released.holder.is_none()
                     && released.resource == record.resource
                     && released.generation > record.generation => {}
+                OwnershipStatus::Retired
+                | OwnershipStatus::Conflict
+                | OwnershipStatus::Applied {
+                    outcome: OwnershipOutcome::Rejected { .. },
+                    ..
+                } => {
+                    // The child is already stopped. A newer committed generation
+                    // fences this instance even if its release reply was lost.
+                    let current = self
+                        .authority
+                        .observe(&record.resource, self.timeout)
+                        .await
+                        .map_err(|e| error(e.to_string()))?;
+                    if !matches!(current,OwnershipStatus::Applied{outcome:OwnershipOutcome::Observed(Some(owner)),..} if owner.resource==record.resource && owner.generation>record.generation)
+                    {
+                        return Err(error("superseding shard generation not confirmed"));
+                    }
+                }
                 _ => return Err(error("shard release not confirmed")),
             }
         } else {

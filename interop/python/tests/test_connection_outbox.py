@@ -16,7 +16,7 @@ def test_idle_writer_is_joined_and_late_replies_are_discarded():
         assert not out._thread.is_alive()
         for _ in range(100):
             out.put(b"late")
-        assert out._queue.qsize() <= 1  # At most the terminal sentinel.
+        assert out._pending_frames == out._pending_bytes == 0
         assert peer.recv(1) == b""
         out.close()  # Idempotent cleanup.
     finally:
@@ -35,7 +35,7 @@ def test_failed_writer_ends_session_without_thread_exception():
         assert not out._thread.is_alive()
         assert out._closed
         out.put(b"late reply")
-        assert out._queue.qsize() <= 1
+        assert out._pending_frames == out._pending_bytes == 0
     finally:
         out.close()
         local.close()
@@ -93,7 +93,7 @@ def test_pending_frame_limit_includes_the_write_already_in_progress():
         assert out._closed, 'slow peer retained more than 256 owned output frames'
         out.close()
         assert not out._thread.is_alive()
-        assert out._queue.qsize() <= 1
+        assert out._pending_frames == out._pending_bytes == 0
         assert peer.recv(1) == b''
     finally:
         out.close(); local.close(); peer.close()
@@ -116,7 +116,7 @@ def test_pending_byte_limit_includes_the_write_already_in_progress():
         assert out._closed, 'slow peer retained more than 16 MiB of owned output bytes'
         out.close()
         assert not out._thread.is_alive()
-        assert out._queue.qsize() <= 1
+        assert out._pending_frames == out._pending_bytes == 0
         assert peer.recv(1) == b''
     finally:
         out.close(); local.close(); peer.close()
@@ -199,3 +199,113 @@ def test_peer_frame_limit_rejection_discards_owned_output_without_accounting_lea
         assert peer.recv(1) == b''
     finally:
         out.close(); local.close(); peer.close()
+
+
+def test_gathered_short_write_keeps_order_and_releases_only_complete_frames(monkeypatch):
+    from parrot_protocol import ray_gw as gateway, wire
+    metrics = gateway._GatewayMetrics()
+    monkeypatch.setattr(gateway, 'METRICS', metrics)
+    first = wire.build_frame(wire.FT_REPLY, 0, '', 'reply', b'first')
+    frames = [wire.build_frame(wire.FT_REPLY, cid, '', 'reply', bytes([cid])) for cid in range(1, 34)]
+
+    class ShortWrite(HeldSocket):
+        def __init__(self, local):
+            super().__init__(local)
+            self.batches = []
+            self.partial = threading.Event()
+            self.resume = threading.Event()
+
+        def sendmsg(self, batch):
+            self.batches.append(tuple(batch))
+            if len(self.batches) == 1:
+                # Complete the first frame and half of the second.
+                part = batch[0] + batch[1][:len(batch[1]) // 2]
+                self.local.sendall(part)
+                return len(part)
+            self.local.sendall(b''.join(batch))
+            return sum(map(len, batch))
+
+        def sendall(self, data):
+            if self.batches and not self.partial.is_set():
+                self.partial.set()
+                assert self.resume.wait(5)
+            super().sendall(data)
+
+    local, peer = socket.socketpair()
+    peer.settimeout(2)
+    sock = ShortWrite(local)
+    out = _ConnectionOutbox(sock)
+    try:
+        assert out.put(first)
+        assert sock.entered.wait(2)
+        for frame in frames:
+            assert out.put(frame)
+        sock.release.set()
+        assert sock.partial.wait(2), 'writer never resumed the partially written frame'
+        assert metrics.snapshot()['replies_tx'] == 2
+        assert out._pending_frames == len(frames) - 1
+        assert out._pending_bytes == sum(map(len, frames[1:]))
+
+        sock.resume.set()
+        expected = first + b''.join(frames)
+        received = bytearray()
+        while len(received) < len(expected):
+            data = peer.recv(len(expected) - len(received))
+            assert data
+            received.extend(data)
+        out.close()
+        assert received == expected
+        assert metrics.snapshot()['bytes_tx'] == len(expected)
+        assert metrics.snapshot()['replies_tx'] == len(frames) + 1
+        assert out._pending_frames == out._pending_bytes == 0
+        assert [len(batch) for batch in sock.batches] == [16, 16]
+    finally:
+        sock.resume.set()
+        out.close()
+        local.close()
+        peer.close()
+
+
+def test_gather_boundary_and_failed_tail_retire_without_overcount(monkeypatch):
+    from parrot_protocol import ray_gw as gateway, wire
+    metrics = gateway._GatewayMetrics()
+    monkeypatch.setattr(gateway, 'METRICS', metrics)
+    first = wire.build_frame(wire.FT_REPLY, 0, '', '', b'first')
+    # Two complete 32 KiB frames fit the write budget exactly.
+    frames = [wire.build_frame(wire.FT_REPLY, i, '', '', b'x' * (32768 - 32)) for i in (1, 2, 3)]
+    class FailTail(HeldSocket):
+        def sendmsg(self, batch):
+            self.batch = list(batch)
+            self.local.sendall(batch[0] + batch[1][:4])
+            return len(batch[0]) + 4
+
+        def sendall(self, data):
+            if hasattr(self, 'batch'):
+                raise BrokenPipeError('injected failure after length prefix')
+            super().sendall(data)
+
+    local, peer = socket.socketpair()
+    peer.settimeout(2)
+    sock = FailTail(local)
+    out = _ConnectionOutbox(sock)
+    try:
+        assert out.put(first)
+        assert sock.entered.wait(2)
+        for frame in frames:
+            assert out.put(frame)
+        sock.release.set()
+        received = bytearray()
+        while data := peer.recv(65536):
+            received.extend(data)
+        out.close()
+        assert sock.batch == frames[:2]
+        assert received == first + frames[0] + frames[1][:4]
+        assert metrics.snapshot()['replies_tx'] == 2
+        assert metrics.snapshot()['bytes_tx'] == len(first) + len(frames[0])
+        assert out._pending_frames == out._pending_bytes == 0
+        assert not out.put(first)
+    finally:
+        sock.release.set()
+        out.close()
+        local.close()
+        peer.close()

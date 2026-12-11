@@ -83,6 +83,12 @@ pub(crate) async fn await_completion(mut completion: Completion) -> ActorResult<
     }
 }
 
+pub(super) enum TypedInterrupt {
+    Stopped,
+    Recovery(Arc<crate::children::recovery::Recovery>),
+    Escalated(crate::error_receipt::ActorReceipt),
+}
+
 pub(crate) struct ActorControl {
     // Hook failure and user-future disposal are actual cleanup failures,
     // independently of the execution outcome. Consume after ContextFut disposal.
@@ -487,20 +493,51 @@ impl ActorControl {
             changed.await;
         }
     }
+    pub(super) fn typed_interrupts(&self) -> impl futures::Stream<Item = TypedInterrupt> + '_ {
+        // A ready receive or handler leaves this wait pending for the next stage.
+        // A delivered interrupt starts a fresh wait with the same priority order.
+        futures::stream::unfold(self, |control| async move {
+            let interrupt = tokio::select! {
+                biased;
+                _ = control.channel.closed() => TypedInterrupt::Stopped,
+                group = control.group_recovery() => TypedInterrupt::Recovery(group),
+                error = control.typed_escalation() => TypedInterrupt::Escalated(error),
+            };
+            Some((interrupt, control))
+        })
+    }
+
     pub(super) async fn wait_typed_stage<F: std::future::Future>(
         &self,
         future: F,
         runtime: &tokio::runtime::Handle,
     ) -> crate::typed_supervision::Step<F::Output> {
+        self.wait_typed_stage_with(future, runtime, std::pin::pin!(self.typed_interrupts()))
+            .await
+    }
+
+    pub(super) async fn wait_typed_stage_with<F: std::future::Future>(
+        &self,
+        future: F,
+        runtime: &tokio::runtime::Handle,
+        mut interrupts: std::pin::Pin<&mut impl futures::Stream<Item = TypedInterrupt>>,
+    ) -> crate::typed_supervision::Step<F::Output> {
         use crate::typed_supervision::Step;
+        use futures::StreamExt;
         tokio::pin!(future);
         loop {
-            tokio::select! {
+            let interrupt = tokio::select! {
                 biased;
-                _ = self.channel.closed() => return Step::Stopped,
-                group = self.group_recovery() => return Step::Recovery(group),
-                error = self.typed_escalation() => {
-                    let deadline = self.cleanup_deadline().unwrap_or_else(|| tokio::time::Instant::now() + self.timeout);
+                signal = interrupts.next() => signal.expect("lifecycle interrupt stream is endless"),
+                result = &mut future => return Step::Ready(result),
+            };
+            match interrupt {
+                TypedInterrupt::Stopped => return Step::Stopped,
+                TypedInterrupt::Recovery(group) => return Step::Recovery(group),
+                TypedInterrupt::Escalated(error) => {
+                    let deadline = self
+                        .cleanup_deadline()
+                        .unwrap_or_else(|| tokio::time::Instant::now() + self.timeout);
                     let resume = tokio::select! {
                         biased;
                         _ = self.channel.closed() => false,
@@ -511,20 +548,34 @@ impl ActorControl {
                         // Coordinate clearing the signal and its timer with the
                         // producer. A concurrent signal cannot rearm a stale timer.
                         let mut signal = self.escalated.lock().unwrap();
-                        let completed = if signal.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &error)) {
+                        let completed = if signal
+                            .as_ref()
+                            .is_some_and(|pending| Arc::ptr_eq(pending, &error))
+                        {
                             self.construction_complete_quiet(deadline)
-                        } else { Ok(false) };
-                        let removed = if matches!(completed, Ok(true)) { signal.take() } else { None };
+                        } else {
+                            Ok(false)
+                        };
+                        let removed = if matches!(completed, Ok(true)) {
+                            signal.take()
+                        } else {
+                            None
+                        };
                         drop(signal);
                         self.changed.notify_waiters();
-                        if completed.is_err() { self.begin_cleanup(deadline); }
+                        if completed.is_err() {
+                            self.begin_cleanup(deadline);
+                        }
                         removed.is_some()
-                    } else { false };
-                    if !resumed { return Step::Escalated(error); }
+                    } else {
+                        false
+                    };
+                    if !resumed {
+                        return Step::Escalated(error);
+                    }
                     // Resume the same pinned future: no replay, lost reply,
                     // partial initialization activation or generation change.
-                },
-                result = &mut future => return Step::Ready(result),
+                }
             }
         }
     }
@@ -690,6 +741,109 @@ mod typed_signal_contracts {
             .unwrap();
         assert!(matches!(result, Step::Escalated(ref actual) if Arc::ptr_eq(actual, &error)));
         assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupt_published_between_two_ready_stages_preempts_the_second_stage() {
+        for seal in [false, true] {
+            let (control, _finished) = ActorControl::new(Duration::from_secs(5));
+            let runtime = tokio::runtime::Handle::current();
+            let mut interrupts = std::pin::pin!(control.typed_interrupts());
+            let first = control
+                .wait_typed_stage_with(std::future::ready(17), &runtime, interrupts.as_mut())
+                .await;
+            assert!(matches!(first, Step::Ready(17)));
+
+            let error = Arc::new(ActorError::InternalError("between stages".into()));
+            *control.escalated.lock().unwrap() = Some(error.clone().into());
+            control.typed_escalation_changed.notify_waiters();
+            if seal {
+                control.channel.seal();
+            }
+            let second = control
+                .wait_typed_stage_with(
+                    async { panic!("user stage ran before the published interrupt") },
+                    &runtime,
+                    interrupts.as_mut(),
+                )
+                .await;
+            if seal {
+                assert!(matches!(second, Step::Stopped));
+            } else {
+                assert!(
+                    matches!(second, Step::Escalated(ref actual) if Arc::ptr_eq(actual, &error))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_user_future_stays_paused_until_the_escalation_decision_returns() {
+        use parrot_api::supervisor::{
+            BasicDecisionFn, OneForOneStrategy, SupervisionDecision, SupervisorStrategyType,
+        };
+
+        let limit = Duration::from_secs(5);
+        let (control, _finished) = ActorControl::new(limit);
+        let runtime = tokio::runtime::Handle::current();
+        let entered = Arc::new(Notify::new());
+        let decider_entered = entered.clone();
+        let (release, decision) = std::sync::mpsc::channel();
+        let decision = Mutex::new(decision);
+        control
+            .lifetime
+            .set_strategy(Some(SupervisorStrategyType::OneForOne(OneForOneStrategy {
+                max_restarts: 0,
+                within: limit,
+                decider: BasicDecisionFn::new(move |_| {
+                    decider_entered.notify_one();
+                    decision
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(limit)
+                        .unwrap_or(SupervisionDecision::Stop)
+                }),
+            })));
+
+        let polls = AtomicUsize::new(0);
+        let ready = AtomicBool::new(false);
+        let user = std::future::poll_fn(|_| {
+            polls.fetch_add(1, Ordering::SeqCst);
+            if ready.load(Ordering::SeqCst) {
+                Poll::Ready(37)
+            } else {
+                Poll::Pending
+            }
+        });
+        let mut stage = std::pin::pin!(control.wait_typed_stage(user, &runtime));
+        assert!(futures::poll!(&mut stage).is_pending());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        control.begin_construction(Instant::now() + limit);
+        *control.escalated.lock().unwrap() =
+            Some(Arc::new(ActorError::InternalError("child escalation".into())).into());
+        control.typed_escalation_changed.notify_waiters();
+        assert!(futures::poll!(&mut stage).is_pending());
+        tokio::time::timeout(limit, entered.notified())
+            .await
+            .unwrap();
+        ready.store(true, Ordering::SeqCst);
+        assert!(
+            futures::poll!(&mut stage).is_pending(),
+            "user completed during escalation"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "user polled during escalation"
+        );
+
+        release.send(SupervisionDecision::Resume).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(limit, stage).await.unwrap(),
+            Step::Ready(37)
+        ));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

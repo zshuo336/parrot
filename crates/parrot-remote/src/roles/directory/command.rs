@@ -1,4 +1,4 @@
-use super::{DirCmd, DirectorySm};
+use super::{DirCmd, DirectoryState};
 use crate::raft::LogEntry;
 use std::io::Write;
 
@@ -34,12 +34,16 @@ impl DirCmd {
     }
     /// Encoding and decoding obey the same limits; reject before appending logs.
     pub fn encode(&self) -> Result<Vec<u8>, DirectoryApplyError> {
+        self.validate_encoded_size()?;
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .map_err(|e| DirectoryApplyError::Invalid(e.to_string()))
+    }
+    pub(super) fn validate_encoded_size(&self) -> Result<(), DirectoryApplyError> {
         self.validate()?;
         let mut counter = Counter(0);
         bincode::serde::encode_into_std_write(self, &mut counter, bincode::config::standard())
             .map_err(|_| DirectoryApplyError::Capacity)?;
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .map_err(|e| DirectoryApplyError::Invalid(e.to_string()))
+        Ok(())
     }
     fn validate(&self) -> Result<(), DirectoryApplyError> {
         let text = |s: &str, max: usize| {
@@ -78,7 +82,7 @@ impl DirCmd {
         Ok(())
     }
 }
-impl DirectorySm {
+impl<N> DirectoryState<N> {
     // Decode every entry before changing business state. A malformed later entry
     // must not apply a prefix or consume the host's pending committed queue.
     pub(super) fn prepare(&self, entries: &[LogEntry]) -> Result<Vec<DirCmd>, DirectoryApplyError> {

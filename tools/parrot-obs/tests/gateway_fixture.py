@@ -33,8 +33,9 @@ if args.mode in ('child', 'inline-child', 'inline-crash'):
     received,ready=os.pipe()
     child=subprocess.Popen([sys.executable,'-c','import os,signal,time,sys; signal.signal(signal.SIGTERM,signal.SIG_IGN); os.write(int(sys.argv[1]),b"ready"); time.sleep(120)',str(ready)],pass_fds=(listener.fileno(),ready))
     os.close(ready)
-    assert os.read(received,5)==b'ready'
-    os.close(received)
+    with os.fdopen(received, 'rb') as confirmation:
+        if confirmation.read(5) != b'ready':
+            raise RuntimeError('gateway child exited before taking ownership of the listener')
 if args.mode=='bad': print(args.marker+'not-a-port',flush=True)
 elif args.mode!='never': print(args.marker+str(listener.getsockname()[1]),flush=True)
 if args.mode=='crash':

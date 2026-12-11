@@ -67,14 +67,25 @@ extern "C" {
 // 返回 0 成功；负数为错误码（-1 参数错 / -2 未连接 / -3 超时 /
 // -4 协议错 / -5 内存）。
 
-/// 连接 parrot 节点（url 如 "parrot://node:7000"）。当前实现只支持明文；
+/// 连接 parrot 节点（url 如 "parrot://node:7000"）。
 /// parrot:// 和 tcp:// 均支持 host:port 或 [IPv6]:port，端口范围 1..65535。
 /// 不接受用户信息、路径、查询、片段、空白或 IPv6 zone；无效 URL 返回 -1，
 /// 不解析域名、不替换已有连接。合法的新连接尝试仍会取消旧连接。
-/// tls_dir 非 NULL 返回 -1，绝不静默降级。建立连接成功须通过完整 Wire 握手。
+/// mTLS 构建从 tls_dir 读取 ca.pem、cert.pem 和 key.pem，以 URL 主机名验证对端。
+/// 无 TLS 构建拒绝证书目录。连接成功须通过完整 Wire 握手。
 /// DNS、所有地址连接和握手共享 5 秒预算；pl_close 或新连接取消旧尝试。
+/// 证书准备期间发生关闭或后续有效连接时，旧尝试在准备返回后退出；凭据无效的尝试保留原连接。
 /// 最多一个 DNS 工作线程；系统解析不可强制取消，退出可能等待它完成。
 int pl_connect(const char *url, const char *node_id, const char *tls_dir);
+/// 以显式节点名验证证书和 Wire ACK，适用于地址和节点名不同的部署。
+int pl_connect_mtls(const char *url, const char *node_id, const char *peer, const char *tls_dir);
+/// Select exactly one Wire payload codec. The caller supplies encoded payload bytes.
+/// Both older connect functions select PL_CODEC_PB. For TLS, peer may be NULL
+/// to verify the URL host. A non-NULL peer requires a certificate directory.
+#define PL_CODEC_BIN 1u
+#define PL_CODEC_PB 2u
+int pl_connect_with_codec(const char *url, const char *node_id, const char *peer,
+                          const char *tls_dir, uint32_t codec);
 
 /// receptionist 注册（key/path 幂等；caps_json 当前未发送）。
 /// 本客户端不自动重连；显式 pl_connect 后调用方须重新注册。
@@ -94,6 +105,40 @@ int pl_ask(const char *target_path, const char *type_key,
 /// 成功仅表示帧已写入本地 socket；超时/断连不代表远端没有执行。
 int pl_tell(const char *target_path, const char *type_key,
             const uint8_t *payload, size_t len);
+
+/// 等待远端处理完成。超时/断线后业务可能已执行；不自动重发。
+/// 对端没有协商完成回执时返回 -104，不发送该消息。
+int pl_tell_with_ack(const char *target_path, const char *type_key,
+                     const uint8_t *payload, size_t len, int timeout_ms);
+
+/* A one-shot handle for a single ASK or acknowledged TELL. Cancellation is
+ * thread-safe and may precede the call. An already paired result wins.
+ * Free the handle after both the call and all cancellations have returned.
+ * A cancelled full write can still execute remotely. A cancelled partial
+ * write retires that connection. There is no automatic retry. */
+#define PL_CANCELLED (-6)
+#define PL_MAX_PENDING_CALLS 256u
+/* Per-connection ASK and acknowledged TELL calls, including encoding,
+ * writer admission, and synchronous callbacks until the call returns.
+ * The default is PL_MAX_PENDING_CALLS. Excess calls return -110.
+ * Lowering the cap leaves existing calls live. Reconnect restores the default. */
+int pl_set_pending_limit(size_t limit);
+int pl_pending_status(size_t *active, size_t *limit);
+typedef struct pl_cancel_token pl_cancel_token;
+pl_cancel_token *pl_cancel_new(void);
+void pl_cancel_request(pl_cancel_token *token);
+void pl_cancel_free(pl_cancel_token *token);
+int pl_ask_cancelable(const char *path, const char *key, const uint8_t *payload,
+                      size_t len, uint8_t **out, size_t *out_len, int timeout_ms,
+                      pl_cancel_token *token);
+int pl_tell_with_ack_cancelable(const char *path, const char *key,
+                                const uint8_t *payload, size_t len, int timeout_ms,
+                                pl_cancel_token *token);
+
+/// 处理请求回执的 TELL。返回 0 表示业务成功，1..13 表示 Wire 错误码。
+typedef int (*pl_on_tell_t)(const char *path, const char *type_key,
+                            const uint8_t *payload, size_t len, void *userdata);
+void pl_set_on_tell(pl_on_tell_t cb, void *userdata);
 
 /// 事件泵：收 TELL/ASK 派发给 on_ask 回调（阻塞至 timeout_ms 或事件到）。
 typedef void (*pl_on_ask_t)(const char *from_path, const char *type_key,

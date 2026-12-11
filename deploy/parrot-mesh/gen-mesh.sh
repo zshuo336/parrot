@@ -23,6 +23,8 @@ case "$ACTION" in gen|up|probe|down) ;; *) echo "未知动作：$ACTION（gen|up
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 COMPOSE_FILE="$HERE/docker-compose.mesh.yml"
+PROJECT="parrot-mesh-$N"
+IMAGE="parrot-node:latest"
 BASE_PORT="${PARROT_MESH_BASE_PORT:-21800}"     # host 暴露起始端口
 NET_CIDR="${PARROT_MESH_NET:-172.28.0.0/16}"
 [[ "$BASE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( BASE_PORT <= 65530 )) || { echo "PARROT_MESH_BASE_PORT 必须为 1..65530" >&2; exit 2; }
@@ -41,10 +43,10 @@ gen() {
     cat <<EOF
 # 由 gen-mesh.sh 生成（N=$N）——勿手改；重新生成：./gen-mesh.sh $N
 # 拓扑：每节点向全部前序节点建立链路；端点使用 compose 服务 DNS
-name: parrot-mesh-$N
+name: $PROJECT
 
 x-common: &common
-  image: parrot-node:latest
+  image: $IMAGE
   build:
     context: ../..
     dockerfile: deploy/Dockerfile
@@ -61,7 +63,9 @@ EOF
       cat <<EOF
   parrot-$i:
     <<: *common
-    container_name: mesh-parrot-$i
+EOF
+      if [[ "$ACTION" != probe ]]; then echo "    container_name: mesh-parrot-$i"; fi
+      cat <<EOF
     environment:
       PARROT_NODE_ID: parrot-$i
       PARROT_BIND: 0.0.0.0:9801
@@ -69,7 +73,7 @@ EOF
       PARROT_SEEDS: "$SEEDS"
       PARROT_ACTORS: echo,counter,kv,slow
 EOF
-      if [ "$i" -le 5 ]; then   # 前 5 个暴露 host 端口（调试/探测用）
+      if [[ "$ACTION" != probe && "$i" -le 5 ]]; then
         cat <<EOF
     ports:
       - "127.0.0.1:$((BASE_PORT + i)):9801"
@@ -86,7 +90,9 @@ EOF
     cat <<EOF
   probe:
     <<: *common
-    container_name: mesh-probe
+EOF
+    if [[ "$ACTION" != probe ]]; then echo "    container_name: mesh-probe"; fi
+    cat <<EOF
     profiles: ["probe"]
     entrypoint: ["/usr/local/bin/parrot-probe"]
     command:$PROBE_ARGS
@@ -96,22 +102,42 @@ EOF
 networks:
   mesh:
     driver: bridge
+EOF
+    if [[ "$ACTION" != probe || -n "${PARROT_MESH_NET:-}" ]]; then
+      cat <<EOF
     ipam:
       config:
         - subnet: $NET_CIDR
 EOF
+    fi
   } > "$COMPOSE_FILE"
-  echo "✓ 生成 $COMPOSE_FILE（$N 节点 + probe；host 端口 $((BASE_PORT+1))-$((BASE_PORT + (N<5?N:5)))）"
+  echo "生成 $COMPOSE_FILE（$N 节点 + probe）"
+}
+
+probe_compose() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
+cleanup_probe() {
+  local result=$?
+  trap - EXIT
+  if ! probe_compose down --rmi all; then
+    if (( result == 0 )); then result=1; fi
+  fi
+  rm -f -- "$COMPOSE_FILE"
+  exit "$result"
 }
 
 case "$ACTION" in
   gen)   gen ;;
   up)    gen && docker compose -f "$COMPOSE_FILE" up -d --build ;;
   probe)
+    COMPOSE_FILE=$(mktemp "$HERE/.parrot-mesh-probe.XXXXXXXXXX")
+    PROJECT="parrot-mesh-probe-$(printf '%s' "${COMPOSE_FILE##*.}" | tr '[:upper:]' '[:lower:]')"
+    IMAGE="$PROJECT:local"
+    trap 'rm -f -- "$COMPOSE_FILE"' EXIT
     gen
-    trap 'result=$?; trap - EXIT; docker compose -f "$COMPOSE_FILE" down || { if [ "$result" -eq 0 ]; then result=1; fi; }; exit "$result"' EXIT
-    docker compose -f "$COMPOSE_FILE" up -d --build --wait --wait-timeout 120
-    docker compose -f "$COMPOSE_FILE" run --rm probe
+    trap cleanup_probe EXIT
+    probe_compose build parrot-1
+    probe_compose up -d --no-build --pull never --wait --wait-timeout 120
+    probe_compose run --rm --no-deps probe
     ;;
   down) docker compose -f "$COMPOSE_FILE" down -v --remove-orphans ;;
   *) echo "未知动作：$ACTION（gen|up|probe|down）" >&2; exit 2 ;;

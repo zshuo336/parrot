@@ -1,0 +1,165 @@
+{
+  "jna": {
+    "components": [
+      "pkg:maven/net.java.dev.jna/jna@5.13.0"
+    ],
+    "source": "https://raw.githubusercontent.com/java-native-access/jna/4962fd7758493b7395e86578705d8a32f6238872/",
+    "files": {
+      "AL2.0": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "LGPL2.1": "eea173a556abac0370461e57e12aab266894ea6be3874c2be05fd87871f75449",
+      "LICENSE": "521bb271ac56e0e29a1b1b688b94af17d00d378fc8e63478d8c8b2a7c4a229d0",
+      "native/libffi/LICENSE": "2c9c2acb9743e6b007b91350475308aee44691d96aa20eacef8e199988c8c388"
+    }
+  },
+  "scala-library": {
+    "components": [
+      "pkg:maven/org.scala-lang/scala-library@2.13.16"
+    ],
+    "source": "https://repo.maven.apache.org/maven2/org/scala-lang/scala-library/2.13.16/scala-library-2.13.16.jar!/",
+    "files": {
+      "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "NOTICE": "50ce10d50898ba07e632c8913b34098521416d6eed480d44edca93bd92344a45"
+    }
+  },
+  "akka": {
+    "components": [
+      "pkg:maven/com.typesafe.akka/akka-actor-typed_2.13@2.6.20",
+      "pkg:maven/com.typesafe.akka/akka-actor_2.13@2.6.20",
+      "pkg:maven/com.typesafe.akka/akka-slf4j_2.13@2.6.20"
+    ],
+    "source": "https://raw.githubusercontent.com/akka/akka/044bb2dc0a3804d7fe33a1d3e988830256c108fa/",
+    "files": {
+      "COPYING.protobuf": "31c7505c31a1ea8557a5362cd69946dc9f5ee80fac8fa1d1b1531c08530497b0",
+      "LICENSE": "406a58c23092a8c688440f3980de3800618db8c1379e551fccda111fb01a170b",
+      "akka-docs/src/main/paradox/project/licenses.md": "eeb2a205dd504d2e969df0695db22e56e7bc2e6abcd3100525fe07b075c6d123"
+    }
+  },
+  "config": {
+    "components": [
+      "pkg:maven/com.typesafe/config@1.4.2"
+    ],
+    "source": "https://raw.githubusercontent.com/lightbend/config/15ab2f0c27c44c32f090b667dcd7def5b574f700/",
+    "files": {
+      "LICENSE-2.0.txt": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe"
+    }
+  },
+  "compat": {
+    "components": [
+      "pkg:maven/org.scala-lang.modules/scala-java8-compat_2.13@1.0.0"
+    ],
+    "source": "https://raw.githubusercontent.com/scala/scala-java8-compat/ee3b9783f19d1b68444d4340096869e04c37094a/",
+    "files": {
+      "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "NOTICE": "72be7d28df919e50946eb08b7880fa0637fd66a34982573dbf03d4b397c91c16"
+    }
+  },
+  "slf4j": {
+    "components": [
+      "pkg:maven/org.slf4j/slf4j-api@1.7.36"
+    ],
+    "source": "https://raw.githubusercontent.com/qos-ch/slf4j/e9ee55cca93c2bf26f14482a9bdf961c750d2a56/",
+    "files": {
+      "slf4j-api/LICENSE.txt": "6fbe2eaf44b193b8a40eed9208f52848572224ad8d7672dd09418aa174847e73"
+    }
+  },
+  "protobuf": {
+    "components": [
+      "pkg:maven/com.google.protobuf/protobuf-java@3.25.5"
+    ],
+    "source": "https://raw.githubusercontent.com/protocolbuffers/protobuf/9d0ec0f92b5b5fdeeda11f9dcecc1872ff378014/",
+    "files": {
+      "LICENSE": "6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d"
+    }
+  },
+  "netty": {
+    "components": [
+      "pkg:maven/io.netty/netty-handler@4.1.115.Final",
+      "pkg:maven/io.netty/netty-common@4.1.115.Final",
+      "pkg:maven/io.netty/netty-resolver@4.1.115.Final",
+      "pkg:maven/io.netty/netty-buffer@4.1.115.Final",
+      "pkg:maven/io.netty/netty-transport@4.1.115.Final",
+      "pkg:maven/io.netty/netty-transport-native-unix-common@4.1.115.Final",
+      "pkg:maven/io.netty/netty-codec@4.1.115.Final",
+      "pkg:maven/org.jctools/jctools-core@4.0.5"
+    ],
+    "source": "https://raw.githubusercontent.com/netty/netty/04f9b4a827d992ad439823eeba85d65d3a89c265/",
+    "files": {
+      "LICENSE.txt": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
+      "NOTICE.txt": "64e368e79be71463922ebb102b33088667cf975edeed8df7f68efe9f89835ca1",
+      "license/LICENSE.aalto-xml.txt": "2dca650805d8e96b8fcd3c2ac8bd17a8813fee479caefce929c75528710f35df",
+      "license/LICENSE.base64.txt": "922754f715103e9366d1099f85bfea7df192d3d457cd7e222786321c9ab01954",
+      "license/LICENSE.bouncycastle.txt": "3ad769df48f54692f561debc1be6134efb95b63b6e5031b8167f821bd82a204f",
+      "license/LICENSE.brotli4j.txt": "c1b9df1275e769f3dbab000d1e457a2d4b0f28eb5da6c77e48dc37eeba202ed7",
+      "license/LICENSE.caliper.txt": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
+      "license/LICENSE.commons-lang.txt": "3e4af21da9cb8a50d6a8f32225d7630fbf94a263e89945489d4863585f4aca4e",
+      "license/LICENSE.commons-logging.txt": "3e4af21da9cb8a50d6a8f32225d7630fbf94a263e89945489d4863585f4aca4e",
+      "license/LICENSE.compress-lzf.txt": "95eab05f6010cc64dedb668523c01fc9f48665cded448de86404b14a7a557ddd",
+      "license/LICENSE.dnsinfo.txt": "f0bdf5682bf317b1f85c80ed32cb4c7bf77b5a231dee485aa92d983673b7c58f",
+      "license/LICENSE.harmony.txt": "3e4af21da9cb8a50d6a8f32225d7630fbf94a263e89945489d4863585f4aca4e",
+      "license/LICENSE.hpack.txt": "62fb8a3a9621dc2388174caaabe9c2317b694bb9a1d46c98bcf5655b68f51be3",
+      "license/LICENSE.hyper-hpack.txt": "763a9342a04df62046c9dc748a5287934eb0a5331c6863b3ca0aee20e18cb4ed",
+      "license/LICENSE.jboss-marshalling.txt": "ff420781e0005270cd1894a265e526dec4eb332f99df62a481b06672db202290",
+      "license/LICENSE.jbzip2.txt": "77edfb9953d4a58f573c40280f9703df301b1f28e68b556914a561b03559c5e9",
+      "license/LICENSE.jctools.txt": "3e4af21da9cb8a50d6a8f32225d7630fbf94a263e89945489d4863585f4aca4e",
+      "license/LICENSE.jfastlz.txt": "06c1bf4cd5304c64bb72a6e03b461c389c35af26d623e3add7d828c398482e1d",
+      "license/LICENSE.jsr166y.txt": "17869cb6184447de9663a752a7663c118a9ed0d4ce0a2208986afc75206e1bbb",
+      "license/LICENSE.jzlib.txt": "2ce9cdc96c015e5bb03fb1b565f33ffc7590c35ff2a33abe923e299135c01ce1",
+      "license/LICENSE.libdivsufsort.txt": "a801f489b279d91b8afc67d41e3769ec4df476fda218d63f4326c005db881541",
+      "license/LICENSE.log4j.txt": "3e4af21da9cb8a50d6a8f32225d7630fbf94a263e89945489d4863585f4aca4e",
+      "license/LICENSE.lz4.txt": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
+      "license/LICENSE.lzma-java.txt": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
+      "license/LICENSE.mvn-wrapper.txt": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
+      "license/LICENSE.nghttp2-hpack.txt": "6b94f3abc1aabd0c72a7c7d92a77f79dda7c8a0cb3df839a97890b4116a2de2a",
+      "license/LICENSE.protobuf.txt": "8fa16eae6ec99dfa982ab552ecbf9e98421bf5062356538cac4cd0c7bacd0093",
+      "license/LICENSE.slf4j.txt": "e45deaad2824e38410545e2ed8ced91eccd13bc03b41643a4bd79c96e106e106",
+      "license/LICENSE.snappy.txt": "38139f9e51ce002fccec3b6cf2011a24e18e5096b8e6ad715f718828fa0b57d1",
+      "license/LICENSE.webbit.txt": "9a746c7a218e6ee1ef719a39a0a66454c82ada93c60f06f9f819b505f6401046",
+      "license/LICENSE.zstd-jni.txt": "101b8b218e3784b326bcbf7fb4a6b0138f63e8df53242d9b10eb80a0056a1133",
+      "license/NOTICE.harmony.txt": "9cea0d3fe0550735946cec78eaf6cfccce153ae06bdcdf17fa3b9f8d9b22196a"
+    }
+  },
+  "otel": {
+    "components": [
+      "pkg:maven/io.opentelemetry/opentelemetry-api@1.67.0",
+      "pkg:maven/io.opentelemetry/opentelemetry-context@1.67.0",
+      "pkg:maven/io.opentelemetry/opentelemetry-common@1.67.0"
+    ],
+    "source": "https://raw.githubusercontent.com/open-telemetry/opentelemetry-java/b4b3a1b354425c3f1411173c0e48cb24a1cba224/",
+    "files": {
+      "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    }
+  },
+  "jackson-databind": {
+    "components": [
+      "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.22.4"
+    ],
+    "source": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar!/",
+    "files": {
+      "META-INF/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "META-INF/NOTICE": "612b14bc77c944ce229cbba0d14919162cfea8ed802cbf06a8e865e032d03201"
+    }
+  },
+  "jackson-annotations": {
+    "components": [
+      "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.22"
+    ],
+    "source": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar!/",
+    "files": {
+      "META-INF/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "META-INF/NOTICE": "612b14bc77c944ce229cbba0d14919162cfea8ed802cbf06a8e865e032d03201"
+    }
+  },
+  "jackson-core": {
+    "components": [
+      "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.22.4"
+    ],
+    "source": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar!/",
+    "files": {
+      "META-INF/FastDoubleParser-LICENSE": "59067508e44346bf93dc9c5e4d673a67ecd77988c2020bb5e0f8667eb199f396",
+      "META-INF/FastDoubleParser-ThirdParty-LICENSE": "dbc36f9422a40d58d1a214080583667cfd37d61c2fae1657d981edda2a60727f",
+      "META-INF/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "META-INF/NOTICE": "e6aef1c0f4cf5b0f802c16b31fce309b3c3737450b93c40d6291bf6540aae3d1",
+      "META-INF/Schubfach-LICENSE": "12d39a6615219d73202300715e365bec2b958f858d1e837c8f2dace57f905969"
+    }
+  }
+}

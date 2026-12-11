@@ -1,5 +1,22 @@
 #[path = "common/build.rs"]
+#[cfg_attr(not(feature = "loader"), allow(dead_code))]
 mod build;
+
+#[cfg(feature = "loader")]
+#[test]
+fn produces_a_loadable_fixture_outside_the_fixture_sources() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let library = build::build_fixtures(&root)
+        .join(format!(
+            "libparrot_abi_testcomp.{}",
+            std::env::consts::DLL_EXTENSION
+        ))
+        .canonicalize()
+        .unwrap();
+    assert!(!library.starts_with(root.canonicalize().unwrap()));
+    // SAFETY: the fixture is built here from the workspace's trusted source.
+    let _handle = unsafe { parrot_abi::DylibLoader::load(&library, "") }.unwrap();
+}
 
 fn flags(ordinary: Option<&str>, encoded: Option<&str>) -> Vec<String> {
     let command = build::with_flags(ordinary, encoded);

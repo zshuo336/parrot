@@ -14,6 +14,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 DEPLOY = ROOT/'apps/websearch/deploy'
+sys.path.insert(0, str(ROOT/'scripts/tests'))
+from jvm_release_fixture import write_gateway
 
 
 def module(name):
@@ -35,12 +37,16 @@ def checkout(root):
     put('apps/websearch/build.sh', '#!/bin/sh\nexit "${WS_TEST_BUILD_EXIT:-0}"\n', True)
     for name in ['jvm/target/websearch-jvm-1.0.0.jar','erlang/frontier.erl','python/tokenizer.py']:
         put('apps/websearch/'+name)
-    put('interop/jvm/target/parrot-protocol-jvm-0.1.0.jar')
+    gateway = put('interop/jvm/target/parrot-protocol-jvm-0.1.0.jar')
+    shutil.copyfile(ROOT/'interop/jvm/runtime_dependencies.py', root/'interop/jvm/runtime_dependencies.py')
     # Same basename must not collapse distinct dependencies, including last line
     # without a newline (Maven commonly produces this format).
     a=put('cache/a/same.jar','first');b=put('cache/b/same.jar','second')
-    put('interop/jvm/target/cp.txt',str(a)+':'+str(b))
-    for name in ['parrot_gw','parrot_trace','parrot_component_runtime','parrot_beam_snapshot','parrot_beam_guest','parrot_beam_host']:
+    write_gateway(gateway, [a, b])
+    put('interop/jvm/target/runtime-cp.txt',str(a)+':'+str(b))
+    test_only = put('cache/test-only.jar')
+    put('interop/jvm/target/cp.txt',str(test_only))
+    for name in ['parrot_gw','parrot_trace','parrot_component_runtime','parrot_tls_crl', 'parrot_tls_runtime','parrot_beam_snapshot','parrot_beam_guest','parrot_beam_host']:
         put('interop/erlang/'+name+'.erl')
     put('interop/python/parrot_protocol/__init__.py')
     put('interop/python/parrot_protocol/nested/helper.py')
@@ -57,6 +63,8 @@ class DistributionContracts(unittest.TestCase):
         return path,sha,count
 
     def test_bundle_is_portable_and_preserves_dependency_order_and_collisions(self):
+        sidecar = self.repo/'interop/python/parrot_protocol/nested/._helper.py'
+        sidecar.write_bytes(bytes.fromhex('0005160700020000'))
         archive,sha,count=self.packed()
         shutil.rmtree(self.repo/'cache')
         with archive.open('rb') as stream: result=INSTALL.receive(self.root/'installed',sha,stream)
@@ -64,6 +72,7 @@ class DistributionContracts(unittest.TestCase):
         self.assertEqual([(release/'gw'/entry).read_text() for entry in entries],['first','second'])
         self.assertEqual(result['files'],count)
         self.assertTrue((release/'gw_py/parrot_protocol/nested/helper.py').is_file())
+        self.assertFalse((release/'gw_py/parrot_protocol/nested/._helper.py').exists())
         self.assertFalse((release/'gw_py/parrot_protocol/__pycache__').exists())
         self.assertFalse((release/'erlang/frontier.beam').exists())
         self.assertTrue(os.access(release/'start-remote.sh',os.X_OK))
@@ -72,6 +81,13 @@ class DistributionContracts(unittest.TestCase):
         (self.repo/'cache/b/same.jar').unlink()
         with self.assertRaisesRegex(ValueError,'release input'):self.packed()
         self.assertFalse((self.root/'bundle.tar.gz').exists())
+
+    def test_changed_library_rejected_with_previous_bundle_intact(self):
+        archive, digest, _ = self.packed()
+        (self.repo/'cache/b/same.jar').write_bytes(b'changed test fixture')
+        with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+            DIST.bundle(self.repo, archive)
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest)
 
     def test_integrity_failure_preserves_destination_and_releases_own_lock(self):
         archive,sha,_=self.packed();target=self.root/'release'

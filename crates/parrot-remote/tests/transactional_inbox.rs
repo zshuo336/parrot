@@ -1,3 +1,7 @@
+#[cfg(unix)]
+#[path = "support/storage_probe.rs"]
+mod storage_probe;
+
 use bytes::Bytes;
 use parrot_remote::{
     durable::*, frame::Frame, registry::ReplyPayload, LocalLookup, NodeAddr, RemoteActorSystem,
@@ -375,6 +379,120 @@ async fn corrupt_snapshot_is_preserved_and_abandoned_temporary_is_safe_only_with
     .await
     .is_err());
 }
+#[tokio::test]
+async fn missing_committed_snapshot_refuses_reset_and_restored_replay_is_idempotent() {
+    for legacy_lock in [false, true] {
+        let dir = Scratch::new();
+        let mut original = inbox(&dir, "receiver").await;
+        original.handle().apply(message(1)).await.unwrap();
+        original.close().await.unwrap();
+        if legacy_lock {
+            // Earlier inbox owners kept an empty lock file.
+            std::fs::write(dir.0.join(".parrot-inbox.lock"), []).unwrap();
+        }
+        let snapshot = dir.0.join("inbox.state");
+        let backup = dir.0.join("saved.snapshot");
+        std::fs::rename(&snapshot, &backup).unwrap();
+        let result = TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::copy_from_slice(&0u64.to_le_bytes()),
+            InboxLimits::default(),
+            add,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(InboxError::Storage(ref e)) if e.contains("missing committed snapshot")),
+            "an existing inbox must refuse a missing committed snapshot"
+        );
+        assert!(!snapshot.exists());
+        std::fs::rename(backup, snapshot).unwrap();
+        let mut recovered = inbox(&dir, "receiver").await;
+        recovered.handle().apply(message(1)).await.unwrap();
+        assert_eq!(recovered.handle().snapshot().revision, 1);
+        assert_eq!(value(&recovered.handle().snapshot().state), 7);
+        recovered.handle().apply(message(2)).await.unwrap();
+        assert_eq!(value(&recovered.handle().snapshot().state), 14);
+        recovered.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn first_snapshot_capacity_failure_can_retry_but_unknown_lock_cannot_bootstrap() {
+    let dir = Scratch::new();
+    let limits = InboxLimits {
+        max_state_bytes: 8,
+        max_snapshot_bytes: 12,
+        ..Default::default()
+    };
+    assert!(matches!(
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::copy_from_slice(&0u64.to_le_bytes()),
+            limits,
+            add
+        )
+        .await,
+        Err(InboxError::Capacity)
+    ));
+    assert!(!dir.0.join("inbox.state").exists());
+    let mut owner = inbox(&dir, "receiver").await;
+    owner.handle().apply(message(1)).await.unwrap();
+    owner.close().await.unwrap();
+    let lock = dir.0.join(".parrot-inbox.lock");
+    assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0);
+    std::fs::remove_file(dir.0.join("inbox.state")).unwrap();
+    std::fs::write(&lock, b"unknown").unwrap();
+    assert!(matches!(
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::new(),
+            InboxLimits::default(),
+            add
+        )
+        .await,
+        Err(InboxError::Storage(_))
+    ));
+    assert_eq!(std::fs::read(lock).unwrap(), b"unknown");
+    assert!(!dir.0.join("inbox.state").exists());
+}
+
+#[tokio::test]
+async fn simultaneous_first_open_has_one_owner_and_preserves_its_commit() {
+    let dir = Scratch::new();
+    let opens = (0..8).map(|_| {
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::copy_from_slice(&0u64.to_le_bytes()),
+            InboxLimits::default(),
+            add,
+        )
+    });
+    let mut owners = Vec::new();
+    for result in futures::future::join_all(opens).await {
+        match result {
+            Ok(owner) => owners.push(owner),
+            Err(InboxError::Storage(e)) if e.contains("inbox owner lock") => {}
+            Err(e) => panic!("unexpected open failure: {e}"),
+        }
+    }
+    assert_eq!(owners.len(), 1);
+    owners[0].handle().apply(message(1)).await.unwrap();
+    owners[0].close().await.unwrap();
+    let mut next = inbox(&dir, "receiver").await;
+    next.handle().apply(message(1)).await.unwrap();
+    assert_eq!(next.handle().snapshot().revision, 1);
+    assert_eq!(value(&next.handle().snapshot().state), 7);
+    next.close().await.unwrap();
+}
+
 struct LostReceipt {
     handle: InboxHandle,
     lose: AtomicBool,
@@ -502,6 +620,53 @@ async fn real_connection_origin_spoof_destination_rewrite_and_untrusted_relay_ar
     source.shutdown().await.unwrap();
     receiver.close().await.unwrap();
 }
+#[path = "ordered_sessions/pki.rs"]
+mod pki;
+
+#[tokio::test]
+async fn actor_acl_checks_the_durable_source_before_committing() {
+    let ca = pki::Pki::new().with_hub("hub.test");
+    let config = |name| {
+        RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap())).with_mtls(ca.node(name), [])
+    };
+    let dir = Scratch::new();
+    let mut receiver = inbox(&dir, "inbox.test").await;
+    let mut cfg = config("inbox.test");
+    cfg.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
+        [("/state".into(), ["writer.test".into()].into())].into(),
+    ));
+    let target = node(cfg, Some(Arc::new(receiver.handle()))).await;
+    let hub = node(
+        config("hub.test").with_role(parrot_remote::handshake::TopologyRole::Hub),
+        None,
+    )
+    .await;
+    let writer = node(config("writer.test"), None).await;
+    let reader = node(config("reader.test"), None).await;
+    let hub_addr = NodeAddr::tcp("hub.test", hub.local_addr().unwrap());
+    for client in [&writer, &reader, &target] {
+        client.connect(&hub_addr).await.unwrap();
+    }
+    target
+        .ingress
+        .set_durable_relays(["hub.test".into()].into())
+        .unwrap();
+    let mut envelope = message(1);
+    envelope.receiver = "inbox.test".into();
+    envelope.source = "reader.test".into();
+    assert!(matches!(raw(&reader, "hub.test", &envelope, 0, None).await,
+        ReplyPayload::Err(parrot_remote::error::ErrCode::Forbidden, detail) if detail == "actor access denied"));
+    assert_eq!(receiver.handle().snapshot().revision, 0);
+    envelope.source = "writer.test".into();
+    success(raw(&writer, "hub.test", &envelope, 0, None).await, 1);
+    assert_eq!(receiver.handle().snapshot().revision, 1);
+    assert_eq!(value(&receiver.handle().snapshot().state), 7);
+    for instance in [&reader, &writer, &hub, &target] {
+        instance.shutdown().await.unwrap();
+    }
+    receiver.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn real_hub_requires_explicit_receiver_trust_and_preserves_durable_identity() {
     let dir = Scratch::new();
@@ -743,6 +908,63 @@ async fn legacy_completion_capability_cannot_be_mistaken_for_transactional_suppo
     peer.shutdown().await;
 }
 #[tokio::test]
+async fn local_admission_precedes_completion_and_storage_failure_prevents_the_callback() {
+    let dir = Scratch::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut owner = TransactionalInbox::open(
+        &dir.0,
+        "receiver",
+        "/state",
+        Bytes::copy_from_slice(&0u64.to_le_bytes()),
+        InboxLimits::default(),
+        move |prior, m| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            gate.recv_timeout(Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+            add(prior, m)
+        },
+    )
+    .await
+    .unwrap();
+    let handle = owner.handle();
+    let accepted = handle.accept(message(1)).await.unwrap();
+    assert_eq!(handle.snapshot().revision, 0);
+    let mut completed = Box::pin(accepted.completed());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut completed)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    completed.await.unwrap();
+    assert_eq!(value(&handle.snapshot().state), 7);
+    // A duplicate can complete using the committed snapshot without any write.
+    std::fs::write(dir.0.join("inbox.next"), b"prevent admission").unwrap();
+    handle
+        .accept(message(1))
+        .await
+        .unwrap()
+        .completed()
+        .await
+        .unwrap();
+    assert!(matches!(
+        handle.accept(message(3)).await,
+        Err(InboxError::Gap { .. })
+    ));
+    assert!(matches!(
+        handle.accept(message(2)).await,
+        Err(InboxError::Storage(_))
+    ));
+    assert!(matches!(owner.close().await, Err(InboxError::Storage(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut owner = inbox(&dir, "receiver").await;
+    assert_eq!(owner.handle().snapshot().revision, 1);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_waiter_does_not_interrupt_a_started_atomic_commit() {
     let dir = Scratch::new();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -881,7 +1103,7 @@ fn partial_snapshot_write_never_publishes_half_a_business_dedup_transaction() {
         return;
     }
     let dir = Scratch::new();
-    probe(
+    storage_probe::run_blocking(
         "partial_snapshot_write_never_publishes_half_a_business_dedup_transaction",
         ENV,
         &dir.0,
@@ -891,39 +1113,43 @@ fn partial_snapshot_write_never_publishes_half_a_business_dedup_transaction() {
         .build()
         .unwrap()
         .block_on(async {
-            let mut owner = inbox(&dir, "receiver").await;
-            assert_eq!(value(&owner.handle().snapshot().state), 7);
-            assert_eq!(owner.handle().snapshot().revision, 1);
+            let path = dir.0.join("inbox.state");
+            let pending = std::fs::read(&path).unwrap();
+            // The admitted "large" input survives both the failed write and an
+            // unsuccessful replay by a receiver with an incompatible transition.
+            assert!(matches!(
+                TransactionalInbox::open(
+                    &dir.0,
+                    "receiver",
+                    "/state",
+                    Bytes::new(),
+                    InboxLimits::default(),
+                    add
+                )
+                .await,
+                Err(InboxError::Business(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), pending);
+            let mut owner = TransactionalInbox::open(
+                &dir.0,
+                "receiver",
+                "/state",
+                Bytes::new(),
+                InboxLimits::default(),
+                |prior, m| {
+                    assert_eq!(value(prior), 7);
+                    assert_eq!((m.type_key.as_str(), m.sequence), ("large", 2));
+                    Ok(vec![0; 4096].into())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(owner.handle().snapshot().revision, 2);
+            assert_eq!(owner.handle().snapshot().state.as_ref(), &[0; 4096]);
             owner.handle().apply(message(2)).await.unwrap();
-            assert_eq!(value(&owner.handle().snapshot().state), 14);
+            assert_eq!(owner.handle().snapshot().revision, 2);
             owner.close().await.unwrap();
         });
-}
-#[cfg(unix)]
-fn probe(test: &str, key: &str, dir: &std::path::Path) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(key, dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            let output = child.wait_with_output().unwrap();
-            print!("{}", String::from_utf8_lossy(&output.stdout));
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-            assert!(output.status.success(), "{test}: {}", output.status);
-            return;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child {test} stalled");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[tokio::test]
@@ -1011,7 +1237,7 @@ fn special_snapshot_paths_fail_without_following_symlinks_or_blocking() {
         return;
     }
     let dir = Scratch::new();
-    probe(
+    storage_probe::run_blocking(
         "special_snapshot_paths_fail_without_following_symlinks_or_blocking",
         ENV,
         &dir.0,
@@ -1078,6 +1304,175 @@ async fn command_and_snapshot_budgets_reject_without_publishing_a_new_revision()
         std::fs::metadata(dir.0.join("inbox.state")).unwrap().len() as usize,
         before
     );
+}
+
+#[tokio::test]
+async fn retirement_preserves_late_receipts_and_refuses_atomic_batch_and_archive_overflow() {
+    let dir = Scratch::new();
+    let limits = InboxLimits {
+        max_streams: 1,
+        ..InboxLimits::default()
+    };
+    let open = || {
+        TransactionalInbox::open(
+            &dir.0,
+            "receiver",
+            "/state",
+            Bytes::from_static(&[0; 8]),
+            limits,
+            add,
+        )
+    };
+    let mut owner = open().await.unwrap();
+    let handle = owner.handle();
+    let fence = |session: &str, through| StreamRetirement {
+        source: "source".into(),
+        session: session.into(),
+        through,
+    };
+    handle.apply(message(1)).await.unwrap();
+    handle.apply(message(2)).await.unwrap();
+    let state = dir.0.join("inbox.state");
+    let v1 = std::fs::read(&state).unwrap();
+    for invalid in [
+        fence("unknown", 1),
+        fence("session", 1),
+        fence("session", 3),
+    ] {
+        assert!(matches!(
+            handle.retire_streams(&[fence("session", 2), invalid]).await,
+            Err(InboxError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read(&state).unwrap(), v1);
+    }
+    handle.retire_streams(&[fence("session", 2)]).await.unwrap();
+    let retired = std::fs::read(&state).unwrap();
+    assert_ne!(v1, retired);
+    handle.retire_streams(&[fence("session", 2)]).await.unwrap();
+    assert_eq!(std::fs::read(&state).unwrap(), retired);
+    owner.close().await.unwrap();
+    let mut owner = open().await.unwrap();
+    let h = owner.handle();
+    assert_eq!(
+        (
+            h.snapshot().streams,
+            h.snapshot().retired_streams,
+            h.snapshot().revision
+        ),
+        (0, 1, 2)
+    );
+    for seq in [2, 1] {
+        h.apply(message(seq)).await.unwrap();
+    }
+    assert!(matches!(
+        h.apply(message(3)).await,
+        Err(InboxError::Invalid(_))
+    ));
+    let mut fresh = message(1);
+    fresh.session = "new".into();
+    h.apply(fresh.clone()).await.unwrap();
+    assert!(matches!(
+        h.retire_streams(&[fence("new", 1)]).await,
+        Err(InboxError::Capacity)
+    ));
+    fresh.sequence = 2;
+    h.apply(fresh).await.unwrap();
+    owner.close().await.unwrap();
+    let mut owner = open().await.unwrap();
+    let h = owner.handle();
+    assert_eq!(
+        (
+            h.snapshot().streams,
+            h.snapshot().retired_streams,
+            h.snapshot().revision
+        ),
+        (1, 1, 4)
+    );
+    assert_eq!(value(&h.snapshot().state), 28);
+    assert!(h.apply(message(3)).await.is_err());
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_work_from_another_source_recovers_with_the_retirement_fence_intact() {
+    let dir = Scratch::new();
+    let next = dir.0.join("inbox.next");
+    let mut owner = TransactionalInbox::open(
+        &dir.0,
+        "receiver",
+        "/state",
+        Bytes::from_static(&[0; 8]),
+        InboxLimits::default(),
+        move |prior, m| {
+            if m.source == "other" {
+                // Fail the commit after admission of an unrelated stream.
+                std::fs::write(&next, b"interrupt commit").unwrap();
+            }
+            add(prior, m)
+        },
+    )
+    .await
+    .unwrap();
+    let handle = owner.handle();
+    handle.apply(message(1)).await.unwrap();
+    handle
+        .retire_streams(&[StreamRetirement {
+            source: "source".into(),
+            session: "session".into(),
+            through: 1,
+        }])
+        .await
+        .unwrap();
+    let mut other = message(1);
+    other.source = "other".into();
+    let admission = handle.accept(other.clone()).await.unwrap();
+    assert!(matches!(
+        admission.completed().await,
+        Err(InboxError::Storage(_))
+    ));
+    assert!(owner.close().await.is_err());
+    let mut owner = inbox(&dir, "receiver").await;
+    let h = owner.handle();
+    assert_eq!(
+        (
+            h.snapshot().revision,
+            h.snapshot().streams,
+            h.snapshot().retired_streams
+        ),
+        (2, 1, 1)
+    );
+    h.apply(other).await.unwrap();
+    h.apply(message(1)).await.unwrap();
+    assert!(matches!(
+        h.apply(message(2)).await,
+        Err(InboxError::Invalid(_))
+    ));
+    assert_eq!(value(&h.snapshot().state), 14);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retirement_write_failure_preserves_an_active_stream_for_recovery() {
+    let dir = Scratch::new();
+    let mut owner = inbox(&dir, "receiver").await;
+    let handle = owner.handle();
+    handle.apply(message(1)).await.unwrap();
+    std::fs::write(dir.0.join("inbox.next"), b"prevent retirement rename").unwrap();
+    let fence = StreamRetirement {
+        source: "source".into(),
+        session: "session".into(),
+        through: 1,
+    };
+    assert!(matches!(
+        handle.retire_streams(&[fence]).await,
+        Err(InboxError::Storage(_))
+    ));
+    assert!(owner.close().await.is_err());
+    let mut owner = inbox(&dir, "receiver").await;
+    assert_eq!(owner.handle().snapshot().retired_streams, 0);
+    owner.handle().apply(message(2)).await.unwrap();
+    assert_eq!(value(&owner.handle().snapshot().state), 14);
+    owner.close().await.unwrap();
 }
 
 #[tokio::test]

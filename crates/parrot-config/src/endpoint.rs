@@ -33,6 +33,21 @@ pub fn validate_node_id(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Check a DNS hostname without resolving it or allocating an endpoint.
+pub fn is_valid_hostname(host: &str) -> bool {
+    let labels = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && labels.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
 impl SeedEndpoint {
     /// Parse scheme://node@host:port, host:port, or mem://node.
     /// Hostnames remain unresolved so parsing never blocks on DNS.
@@ -59,19 +74,7 @@ impl SeedEndpoint {
             (ip.to_string(), port)
         } else {
             let (host, port) = address.rsplit_once(':').ok_or("seed requires host:port")?;
-            let labels = host.strip_suffix('.').unwrap_or(host);
-            if host.is_empty()
-                || host.len() > 253
-                || labels.split('.').any(|label| {
-                    label.is_empty()
-                        || label.len() > 63
-                        || label.starts_with('-')
-                        || label.ends_with('-')
-                        || !label
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                })
-            {
+            if !is_valid_hostname(host) {
                 return Err("invalid seed hostname; IPv6 addresses require brackets".into());
             }
             (host.to_owned(), port)

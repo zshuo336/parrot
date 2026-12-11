@@ -33,18 +33,7 @@ fn build_fixtures() -> PathBuf {
     }
     // Always let Cargo check source/dependency freshness. Existing binaries do
     // not prove they were built from the current fixture and ABI source.
-    let out = build::cargo()
-        .args(["build", "--locked", "--release", "--target-dir"])
-        .arg(root.join("target"))
-        .current_dir(&root)
-        .output()
-        .expect("spawn cargo for fixture build");
-    assert!(
-        out.status.success(),
-        "fixture build failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    root.join("target/release")
+    build::build_fixtures(&root)
 }
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();

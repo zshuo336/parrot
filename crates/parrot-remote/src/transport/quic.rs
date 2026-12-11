@@ -45,8 +45,9 @@ pub struct QuicTransport {
     endpoint: std::sync::Mutex<Option<quinn::Endpoint>>,
     address: SocketAddr,
     runtime_tasks: tokio_util::task::TaskTracker,
+    stop_drivers: tokio_util::sync::CancellationToken,
     clients: ClientEndpoints,
-    client_cfg: quinn::ClientConfig,
+    crypto: crate::tls::LiveCredentials<QuicCrypto>,
 }
 
 impl Drop for QuicTransport {
@@ -58,6 +59,10 @@ impl Drop for QuicTransport {
 }
 
 impl QuicTransport {
+    pub(crate) fn with_actor_relays(mut self, relays: std::collections::BTreeSet<String>) -> Self {
+        self.tasks.actor_relays = relays;
+        self
+    }
     pub(crate) fn with_admission(mut self, admission: super::ConnectionAdmission) -> Self {
         self.tasks.admission = admission;
         self
@@ -80,15 +85,15 @@ impl QuicTransport {
         crypto: QuicCrypto,
         knobs: Option<crate::transport::RuntimeKnobs>,
     ) -> Result<Self, RemoteError> {
-        let client = crypto.client; // ALPN 已在构造侧设置
         let runtime_tasks = tokio_util::task::TaskTracker::new();
+        let stop_drivers = tokio_util::sync::CancellationToken::new();
         let socket = std::net::UdpSocket::bind(bind)
             .map_err(|e| RemoteError::Transport(format!("quic bind {bind}: {e}")))?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
-            Some(crypto.server),
+            Some(crypto.server.clone()),
             socket,
-            Arc::new(OwnedRuntime(runtime_tasks.clone())),
+            Arc::new(OwnedRuntime(runtime_tasks.clone(), stop_drivers.clone())),
         )
         .map_err(|e| RemoteError::Transport(format!("quic endpoint: {e}")))?;
         let address = endpoint
@@ -106,8 +111,9 @@ impl QuicTransport {
             endpoint: std::sync::Mutex::new(Some(endpoint)),
             address,
             runtime_tasks,
+            stop_drivers,
             clients: Arc::new(std::sync::Mutex::new(Some(Default::default()))),
-            client_cfg: client,
+            crypto: crate::tls::LiveCredentials::new(crypto, Default::default()),
         })
     }
 
@@ -137,12 +143,19 @@ impl QuicTransport {
             knobs,
         )?;
         transport.verified_mtls = verified;
+        if let Some(cfg) = security.credentials() {
+            transport.crypto = crate::tls::LiveCredentials::new(
+                transport.crypto.current().crypto.clone(),
+                cfg.crl_versions()?,
+            );
+        }
         Ok(transport)
     }
 
     fn peer_trust(
         &self,
         conn: &quinn::Connection,
+        retired: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::security::PeerTrust, RemoteError> {
         if !self.verified_mtls {
             return Ok(crate::security::PeerTrust::Unauthenticated);
@@ -155,7 +168,10 @@ impl QuicTransport {
                     .ok()
             })
             .ok_or_else(|| RemoteError::Transport("QUIC peer certificate missing".into()))?;
-        Ok(crate::security::PeerTrust::Certificates(*certs))
+        Ok(crate::security::PeerTrust::Certificates(
+            *certs,
+            retired.clone(),
+        ))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -168,6 +184,19 @@ impl QuicTransport {
 }
 
 impl super::OwnedTransport for QuicTransport {
+    fn reload_mtls(&self, cfg: &crate::tls::TlsConfig) -> Result<(), RemoteError> {
+        if !self.verified_mtls {
+            return Err(RemoteError::Transport(
+                "credential reload requires mTLS".into(),
+            ));
+        }
+        crate::tls::validate_replacement(
+            cfg,
+            &self.handshake.node_id,
+            self.handshake.topology_role,
+        )?;
+        self.crypto.replace(mtls_crypto(cfg)?, cfg.crl_versions()?)
+    }
     fn close_admission(&self) {
         self.tasks.close_admission();
     }
@@ -197,7 +226,10 @@ impl Transport for QuicTransport {
                     quinn::EndpointConfig::default(),
                     None,
                     socket,
-                    Arc::new(OwnedRuntime(self.runtime_tasks.clone())),
+                    Arc::new(OwnedRuntime(
+                        self.runtime_tasks.clone(),
+                        self.stop_drivers.clone(),
+                    )),
                 )
                 .map_err(|e| RemoteError::Transport(format!("quic client endpoint: {e}")))?;
                 let local = endpoint.local_addr().map_err(|e| {
@@ -213,10 +245,11 @@ impl Transport for QuicTransport {
                     local,
                     clients: self.clients.clone(),
                 };
-                let conn = client
+                let generation = self.crypto.current();
+                let connecting = client
                     .endpoint
                     .connect_with(
-                        self.client_cfg.clone(),
+                        generation.crypto.client.clone(),
                         addr.addr,
                         if self.verified_mtls {
                             &addr.node_id
@@ -226,20 +259,22 @@ impl Transport for QuicTransport {
                     )
                     .map_err(|e| {
                         RemoteError::Transport(format!("quic connect {}: {e}", addr.addr))
-                    })?
-                    .await
+                    })?;
+                let conn = generation
+                    .during_handshake(connecting)
+                    .await?
                     .map_err(|e| {
                         RemoteError::Transport(format!("quic handshake {}: {e}", addr.addr))
                     })?;
-                let trust = self.peer_trust(&conn)?;
+                let trust = self.peer_trust(&conn, &generation.retired)?;
                 let trust = if addr.identity_is_explicit {
                     trust.expecting(&addr.node_id)
                 } else {
                     trust
                 };
-                let (send, recv) = conn
-                    .open_bi()
-                    .await
+                let (send, recv) = generation
+                    .during_handshake(conn.open_bi())
+                    .await?
                     .map_err(|e| RemoteError::Transport(format!("quic open_bi: {e}")))?;
                 run_connection_captured(
                     super::AdmittedIo::new(
@@ -291,14 +326,22 @@ impl Transport for QuicTransport {
                     return Err(RemoteError::Transport("quic endpoint closed".into()));
                 };
                 let (connection, _handshake) = self.tasks.admit()?;
-                crate::security::handshake_deadline(async {
-                    let conn = incoming
-                        .await
+                // Idle accepts only need the endpoint. Allocate handshake state after admission.
+                let handshake = async {
+                    let generation = self.crypto.current();
+                    // An Initial may have arrived before reload. Bind this
+                    // handshake to the same generation as its Parrot driver.
+                    let connecting = incoming
+                        .accept_with(Arc::new(generation.crypto.server.clone()))
                         .map_err(|e| RemoteError::Transport(format!("quic accept: {e}")))?;
-                    let trust = self.peer_trust(&conn)?;
-                    let (send, recv) = conn
-                        .accept_bi()
-                        .await
+                    let conn = generation
+                        .during_handshake(connecting)
+                        .await?
+                        .map_err(|e| RemoteError::Transport(format!("quic accept: {e}")))?;
+                    let trust = self.peer_trust(&conn, &generation.retired)?;
+                    let (send, recv) = generation
+                        .during_handshake(conn.accept_bi())
+                        .await?
                         .map_err(|e| RemoteError::Transport(format!("quic accept_bi: {e}")))?;
                     let peer = conn.remote_address();
                     run_connection_captured(
@@ -326,8 +369,8 @@ impl Transport for QuicTransport {
                         self.capture.as_ref(),
                     )
                     .await
-                })
-                .await
+                };
+                crate::security::handshake_deadline(Box::pin(handshake)).await
             })
             .await
     }
@@ -349,13 +392,12 @@ impl Transport for QuicTransport {
             }
         }
         let _ = cleanup.call(|| self.runtime_tasks.close());
+        self.stop_drivers.cancel();
     }
 
     async fn shutdown(&self) {
         self.close();
         self.tasks.wait().await;
-        // Quinn's endpoint and connection drivers own the UDP socket even
-        // after Endpoint::close. Observe their actual destruction.
         self.runtime_tasks.wait().await;
     }
 
@@ -370,13 +412,28 @@ impl Transport for QuicTransport {
 
 /// Track Quinn's own endpoint/connection drivers, including UDP ownership.
 #[derive(Debug)]
-struct OwnedRuntime(tokio_util::task::TaskTracker);
+struct OwnedRuntime(
+    tokio_util::task::TaskTracker,
+    tokio_util::sync::CancellationToken,
+);
 impl quinn::Runtime for OwnedRuntime {
     fn new_timer(&self, at: std::time::Instant) -> std::pin::Pin<Box<dyn quinn::AsyncTimer>> {
         quinn::TokioRuntime.new_timer(at)
     }
     fn spawn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
-        self.0.spawn(future);
+        let stop = self.1.clone();
+        self.0.spawn(async move {
+            tokio::select! {
+                biased;
+                // Poll Quinn while the endpoint transmits CONNECTION_CLOSE.
+                // Bound the drain even when Drop is the only shutdown signal.
+                _ = async {
+                    stop.cancelled().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                } => (),
+                _ = future => (),
+            }
+        });
     }
     fn wrap_udp_socket(
         &self,
@@ -579,6 +636,17 @@ mod tests {
         let mut accepted = accepted.unwrap();
         let mut connected = connected.unwrap();
         let outgoing = connected.info.local.unwrap();
+        // An unresponsive driver must release its actual owned resource before
+        // shutdown reports success, even if Quinn's close timer never fires.
+        let (owned, released) = tokio::sync::oneshot::channel::<()>();
+        let runtime = OwnedRuntime(client.runtime_tasks.clone(), client.stop_drivers.clone());
+        quinn::Runtime::spawn(
+            &runtime,
+            Box::pin(async move {
+                let _resource = owned;
+                std::future::pending::<()>().await;
+            }),
+        );
         assert_eq!(outgoing.port(), accepted.info.peer.unwrap().port());
         assert_ne!(outgoing.port(), client_listener.port());
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -589,6 +657,7 @@ mod tests {
         assert!(accepted.closed.try_recv().is_ok());
         assert!(connected.closed.try_recv().is_ok());
         assert!(client.runtime_tasks.is_empty());
+        assert!(released.await.is_err());
         assert!(server.runtime_tasks.is_empty());
         let _outgoing = tokio::net::UdpSocket::bind(outgoing)
             .await

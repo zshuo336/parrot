@@ -1,5 +1,9 @@
 # Node builds need the complete Cargo workspace and its patched dependencies.
 **
+!LICENSE
+!deploy
+deploy/**
+!deploy/parrot-fold
 !Cargo.toml
 !Cargo.lock
 !crates

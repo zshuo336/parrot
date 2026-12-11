@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "parrot-api-consumer-tests"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+license-file = "../../LICENSE"
+publish = false
+
+[features]
+remote = ["actor-api/remote", "dep:serde"]
+remote-protobuf = ["remote", "actor-api/remote-protobuf", "dep:prost"]
+
+[dependencies]
+actor-api = { package = "parrot-api", path = "../parrot-api", default-features = false }
+serde = { workspace = true, optional = true }
+prost = { version = "0.14.4", optional = true }
+
+[dev-dependencies]
+parrot-api-derive = { path = "../parrot-api-derive" }
+tokio = { workspace = true }

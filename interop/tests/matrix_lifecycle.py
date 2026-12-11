@@ -122,7 +122,13 @@ def run(out):
             if os.environ.get('PARROT_MATRIX_CASE') and mode!=os.environ['PARROT_MATRIX_CASE']:continue
             record=out/(mode+'-pid.json');child=out/(mode+'-child.json');drained=out/(mode+'-drained');requests=out/(mode+'-requests.json')
             env=dict(os.environ,PATH=str(tools)+os.pathsep+os.environ['PATH'],PARROT_SOURCE_ROOT=str(root),PARROT_JVM_CP='fixture classpath with spaces',PROBE_PID_FILE=str(record),PROBE_CHILD_FILE=str(child),PROBE_DRAINED=str(drained),PROBE_REQUESTS=str(requests),PROBE_WIRE_ROOT=str(ROOT/'interop/python'),PROBE_MODE=mode)
-            if mode=='raw-classpath':env['PARROT_JVM_CP']=b'fixture-\xff-classpath'
+            if mode == 'raw-classpath':
+                env['PARROT_JVM_CP'] = b'fixture-\xff-classpath'
+                raw_directory = out / os.fsdecode(b'paths-\xff')
+                raw_directory.mkdir()
+                raw_root = raw_directory / 'source'
+                shutil.copytree(root, raw_root)
+                env.update(PARROT_SOURCE_ROOT=str(raw_root), TMPDIR=str(raw_directory))
             path=out/(mode+'.log');start=time.monotonic()
             with path.open('wb') as log,OwnedProcess([binary,'--startup-timeout-ms','1500','--business-timeout-ms',('1000' if mode=='business-stall' else '6000')],env=env,cwd=out,stdout=log,stderr=log) as process:
                 until(lambda:record.exists() and child.exists())

@@ -1,5 +1,7 @@
 # Crawler 应用契约
 
+Linux CI 还执行 `python3 apps/crawler-lab/tests/run_launcher_integration.py`。直连的 TypeScript 查询逐项比较 Rust 本地索引算出的文档、顺序和分数。合法零页工作负载应得到空数组；只改动首条预期分数时客户端必须报错。注册组网核对四个运行时的业务结果。每个场景另外检查所观察的进程退出和监听端口释放。
+
 `make test-crawler-app`从当前源码构建Rust应用、通用JVM网关及crawler的JVM／Erlang组件，再运行真实业务。依赖Ray、Java／Maven、Erlang与Rust工具链，缺失即失败。现有CI在安装这些工具后调用该目标；它与test-app-polyglot共用组件构建前置。
 
 `run_integration.py`使用正式网关owner启动三网关，全部监听动态端口，实际运行crawler-lab CLI。正常用例要求四运行时业务对账和退出成功；18个场景分别使用独立进程／状态。除正常业务和合法空白JSON外，自有TCP代理注入FrontierBatch、FrontierAck、两种IndexAck、IndexStats、Healthz和Search回复故障；包含截断、合法但错误的方言/计数/type-key，以及假空搜索结果。异常必须非零退出、有应用错误、没有panic和PASS标记，代理必须确实命中一次；判据不会因Python -O消失。日志保留于打印的/tmp/crawler-contract-*目录。

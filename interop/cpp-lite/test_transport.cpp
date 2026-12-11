@@ -73,6 +73,18 @@ int main(int argc, char **argv) {
   if (argc != 3) return 2;
   const std::string mode = argv[1];
   current_mode = mode;
+  if (mode == "codec-bin" || mode == "codec-bin-refused") {
+    const int rc = pl_connect_with_codec(argv[2], "cpp-contract", nullptr, nullptr, PL_CODEC_BIN);
+    if (mode == "codec-bin-refused")
+      return rc == -4 && pl_tell("/ledger", "bin:k", nullptr, 0) == -2 ? 0 : fail("codec disagreement", rc);
+    if (rc != 0) return fail("bin handshake", rc);
+    if (pl_connect_with_codec(argv[2], "cpp-contract", nullptr, nullptr, 3) != -1 ||
+        pl_connect_with_codec(argv[2], "cpp-contract", "peer", nullptr, PL_CODEC_BIN) != -1)
+      return fail("invalid codec or plaintext peer accepted");
+    const int written = pl_tell("/ledger", "bin:k", nullptr, 0);
+    pl_close();
+    return written == 0 ? 0 : fail("original bin connection lost", written);
+  }
   if (mode == "close-handshake") {
     int rc = 0;
     std::thread connecting([&] { rc = pl_connect(argv[2], "cpp-contract", nullptr); });
@@ -94,6 +106,9 @@ int main(int argc, char **argv) {
     pl_set_on_ask(on_message, nullptr);
     const bool late = mode.find("late-") != std::string::npos;
     const bool error = mode.find("-error") != std::string::npos;
+    const bool cancel_after_pair = mode.find("-cancel-") != std::string::npos;
+    pl_cancel_token *token = cancel_after_pair ? pl_cancel_new() : nullptr;
+    if (cancel_after_pair && !token) return fail("cancel handle");
     const auto begin = std::chrono::steady_clock::now();
     std::thread poller([&] {
       {
@@ -113,18 +128,21 @@ int main(int argc, char **argv) {
         }
         pl_poll(10);
       }
+      if (cancel_after_pair) pl_cancel_request(token);
       if (!late) std::this_thread::sleep_until(begin + std::chrono::milliseconds(800));
       std::lock_guard<std::mutex> lock(gate_mu);
       gate_release = true; gate_changed.notify_all();
     });
     uint8_t *out = reinterpret_cast<uint8_t *>(1); size_t len = 99;
-    const int rc = pl_ask("/deadline", "pb:k", nullptr, 0, &out, &len, 500);
+    const int rc = token ? pl_ask_cancelable("/deadline", "pb:k", nullptr, 0, &out, &len, 500, token)
+                         : pl_ask("/deadline", "pb:k", nullptr, 0, &out, &len, 500);
     const auto returned = std::chrono::steady_clock::now();
     {
       std::lock_guard<std::mutex> lock(gate_mu);
       gate_cancelled = true; gate_changed.notify_all();
     }
     poller.join();
+    pl_cancel_free(token);
     const int expected = late ? -3 : (error ? -103 : 0);
     const bool correct = rc == expected && (expected == 0 ? (out && len == 1 && out[0] == 42) : (!out && len == 0));
     pl_free(out); out = nullptr; len = 0;
@@ -175,6 +193,47 @@ int main(int argc, char **argv) {
     if (rc != -(100 + PL_ERR_CONNECTION_LOST)) return fail("EOF must fail pending ask", rc);
     if (out != nullptr || len != 0) return fail("failure must clear output parameters");
     return 0;
+  }
+  if (mode == "cancel-partial" || mode == "cancel-queued") {
+    if (!constrain_send_buffer(argv[2])) return fail("fixture send buffer");
+    const std::vector<uint8_t> large(512 * 1024, 0x5a);
+    auto *token = pl_cancel_new();
+    if (!token) return fail("cancel handle");
+    int owner_status = 0, queued_status = 0;
+    std::thread owner([&] {
+      if (mode == "cancel-queued")
+        owner_status = pl_tell("/large", "pb:k", large.data(), large.size());
+      else {
+        uint8_t *out = nullptr; size_t size = 0;
+        owner_status = pl_ask_cancelable("/large", "pb:k", large.data(), large.size(), &out, &size, 8000, token);
+        if (out || size) std::abort();
+      }
+    });
+    if (std::getchar() != 'g') std::abort(); // Peer has read the first frame prefix.
+    if (mode == "cancel-queued") {
+      std::thread queued([&] {
+        uint8_t *out = nullptr; size_t size = 0;
+        queued_status = pl_ask_cancelable("/queued", "pb:k", nullptr, 0, &out, &size, 8000, token);
+        if (out || size) std::abort();
+      });
+      size_t active = 0, limit = 0;
+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (!active && std::chrono::steady_clock::now() < until) {
+        if (pl_pending_status(&active, &limit)) std::abort();
+        std::this_thread::yield();
+      }
+      if (active != 1) std::abort();
+      pl_cancel_request(token);
+      queued.join();
+      std::putchar('r'); std::fflush(stdout);
+    } else pl_cancel_request(token);
+    owner.join();
+    pl_cancel_free(token);
+    const int next = pl_tell("/after", "pb:k", nullptr, 0);
+    pl_close();
+    if (mode == "cancel-queued")
+      return queued_status == PL_CANCELLED && owner_status == 0 && next == 0 ? 0 : fail("queued cancellation", queued_status);
+    return owner_status == PL_CANCELLED && next == -2 ? 0 : fail("partial frame cancellation", owner_status);
   }
   if (mode == "ask-write-deadline" || mode == "close-write" || mode == "queued-deadline" || mode == "queued-recovery" || mode == "heartbeat-backpressure" || mode == "reconnect-write" || mode == "tell-write-deadline" || mode == "register-write-deadline") {
     if (!constrain_send_buffer(argv[2])) return fail("fixture send buffer");

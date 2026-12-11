@@ -5,6 +5,7 @@ are required. PARROT_LIFECYCLE_GATE selects a saved gate for counterexamples.
 """
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m')
 GATE = Path(os.environ.get('PARROT_LIFECYCLE_GATE', ROOT / 'scripts/check_typed_lifecycle.sh'))
 
 
@@ -53,6 +55,12 @@ class GateContracts(unittest.TestCase):
         # Invoking from outside the package is part of the public script contract.
         return subprocess.run(['sh', str(self.gate), *args], cwd=self.root.parent,
                               env=env, text=True, capture_output=True, timeout=120)
+
+    @staticmethod
+    def output(result):
+        # Cargo colors section titles; a plain substring check must not depend
+        # on whether CARGO_TERM_COLOR was set by the surrounding CI job.
+        return ANSI_ESCAPE.sub('', result.stdout + result.stderr)
 
     def commands(self):
         return [json.loads(line) for line in self.events.read_text().splitlines()] if self.events.exists() else []
@@ -129,13 +137,13 @@ class GateContracts(unittest.TestCase):
                     self.environment.update(PARROT_EXPECT_LEGACY=str(envelope == 'legacy').lower(),
                                             PARROT_EXPECT_DEBUG=str(profile == 'debug').lower())
                     result = self.run_gate(profile, envelope, failure='integration')
-                    log = result.stdout + result.stderr
+                    log = self.output(result)
                     self.assertEqual(result.returncode, 101, log)
                     self.assertIn('INTEGRATION_FAILURE', log)
                     self.assertIn('future_runtime_contract ... FAILED', log)
                     self.assertNotIn('could not compile', log)
                     result = self.run_gate(profile, envelope)
-                    log = result.stdout + result.stderr
+                    log = self.output(result)
                     self.assertEqual(result.returncode, 0, log)
                     self.assertIn('future_runtime_contract ... ok', log)
                     self.assertIn('library_contract ... ok', log)
@@ -147,7 +155,7 @@ class GateContracts(unittest.TestCase):
         for kind in ['lib', 'doc']:
             with self.subTest(kind=kind):
                 result = self.run_gate(failure=kind)
-                log = result.stdout + result.stderr
+                log = self.output(result)
                 self.assertEqual(result.returncode, 101, log)
                 self.assertIn(kind.upper() + '_FAILURE', log)
                 self.assertNotIn('could not compile', log)

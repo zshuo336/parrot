@@ -3,7 +3,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use parrot_remote::{
     frame::Frame,
-    handshake::{HandshakeAckBody, HandshakeBody, HandshakeError},
+    handshake::{tlv_tag, HandshakeAckBody, HandshakeBody, HandshakeError},
     transport::{run_connection, ConnParams, ConnSide, FrameCodec, RuntimeKnobs},
 };
 use std::{
@@ -92,7 +92,7 @@ fn repeated_unknown_fields_use_constant_decoder_storage() {
             let mut extended = plain.clone();
             flood(&mut extended, 255, payload);
             // Include every other unknown tag, including reserved zero.
-            for tag in std::iter::once(0).chain(10..255) {
+            for tag in std::iter::once(0).chain(tlv_tag::MEMBERSHIP_RECORD_DIGEST + 1..255) {
                 extended.extend_from_slice(&[tag, 0, 0]);
             }
             if ack {
@@ -112,7 +112,7 @@ fn repeated_unknown_fields_use_constant_decoder_storage() {
 
 #[test]
 fn known_duplicate_flood_is_rejected_with_bounded_storage() {
-    for tag in 1..=9 {
+    for tag in tlv_tag::NODE_ID..=tlv_tag::MEMBERSHIP_RECORD_DIGEST {
         let mut bytes = wire(true);
         flood(&mut bytes, tag, b"duplicate");
         assert_eq!(

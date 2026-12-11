@@ -14,6 +14,7 @@ pub struct TracingSection {
     pub otlp_endpoint: Option<String>,
     pub allow_insecure_http: Option<bool>,
     pub capacity: Option<usize>,
+    pub sample_per_million: Option<u32>,
     pub socket: Option<PathBuf>,
     pub interval_ms: Option<u64>,
     pub request_timeout_ms: Option<u64>,
@@ -26,6 +27,7 @@ pub struct TracingResolved {
     pub otlp_endpoint: Option<String>,
     pub allow_insecure_http: bool,
     pub capacity: usize,
+    pub sample_per_million: u32,
     pub socket: Option<PathBuf>,
     pub interval_ms: u64,
     pub request_timeout_ms: u64,
@@ -46,6 +48,7 @@ impl TracingSection {
             && self.otlp_endpoint.is_none()
             && (self.allow_insecure_http.is_some()
                 || self.capacity.is_some()
+                || self.sample_per_million.is_some()
                 || self.socket.is_some()
                 || self.interval_ms.is_some()
                 || self.request_timeout_ms.is_some()
@@ -74,6 +77,11 @@ impl TracingSection {
             ));
         }
         let capacity = self.capacity.unwrap_or(DEFAULT_CAPACITY);
+        let full_rate = parrot_api::trace::TraceRecorder::FULL_SAMPLE_RATE;
+        let sample_per_million = self.sample_per_million.unwrap_or(full_rate);
+        if sample_per_million > full_rate {
+            return Err(invalid("sample_per_million", "must be in 0..=1000000"));
+        }
         if !(1..=parrot_api::trace::MAX_RECORD_CAPACITY).contains(&capacity) {
             return Err(invalid("capacity", "must be in 1..=65536"));
         }
@@ -98,6 +106,7 @@ impl TracingSection {
             otlp_endpoint: self.otlp_endpoint,
             allow_insecure_http: self.allow_insecure_http.unwrap_or(false),
             capacity,
+            sample_per_million,
             socket: self.socket,
             interval_ms,
             request_timeout_ms,

@@ -1,6 +1,6 @@
 %% Public gateway operations backed by actual child OS processes and source copies.
 -module(test_beam_hosts).
--export([run/0,run_reply_validation/0,run_root_collision/0]).
+-export([run/0,run_reply_validation/0,run_root_collision/0,run_shutdown_status/0]).
 run() ->
     Tests=[{"same module versions coexist and gateway code path stays unchanged",fun() ->
         Before=code:get_path(),ok=deploy(<<"old">>,singleton,<<"normal">>),
@@ -51,6 +51,8 @@ run() ->
         P=identity(<<"/user/bad">>),rejected_call(<<"/user/bad">>,<<"halt">>),dead(P),
         until(fun()->parrot_gw:admin_status(<<"/user/bad">>)=:={status_reply,[{<<"/user/bad">>,<<"failed">>,<<"1">>}]} end,2000),
         1=count(<<"/user/good">>,<<"inc">>),stopped=parrot_gw:admin_stop(<<"/user/bad">>) end},
+      {"Stop reports a nonzero guest shutdown status",fun() -> shutdown_status(stop) end},
+      {"Drain reports a nonzero guest shutdown status",fun() -> shutdown_status(drain) end},
       {"gateway owner death retires the VM and its snapshot",fun() ->
         {P,T}=busy(),#{dir:=Dir}=parrot_beam_host:describe(host(<<"pool">>)),
         exit(get(root),kill),stopped_task(T),dead(P),until(fun()->not filelib:is_dir(Dir) end,3000) end},
@@ -130,6 +132,21 @@ run() ->
         catch C:R:Stack -> io:format("BEAM_HOST_FAIL ~s ~p:~p ~p~n",[Name,C,R,Stack]),N+1 end
     end,0,Tests),
     case Fail of 0 -> ok; _ -> error({beam_host_failures,Fail}) end.
+run_shutdown_status() ->
+    [fixture(fun() -> shutdown_status(Mode) end) || Mode <- [stop,drain]],ok.
+
+shutdown_status(Mode) ->
+    Name= <<"shutdown-status">>,Path= <<"/user/shutdown-status">>,
+    ok=deploy(Name,singleton,<<"fail-vm-shutdown">>),
+    Pid=identity(Path),#{dir:=Dir}=parrot_beam_host:describe(host(Name)),
+    Reply=case Mode of stop -> parrot_gw:admin_stop(Path); drain -> parrot_gw:admin_drain(Path,3000) end,
+    {failed,16#0A06,Reason}=Reply,
+    {_,_}=binary:match(Reason,<<"guest_exit_status">>),
+    {_,_}=binary:match(Reason,<<"23">>),
+    dead(Pid),false=filelib:is_dir(Dir),0=ets:info(parrot_beam_hosts,size),
+    ok=deploy(Name,singleton,<<"normal">>),0=count(Path,<<"count">>),
+    stopped=parrot_gw:admin_stop(Path).
+
 fixture(F) ->
     Dir="/tmp/parrot-host-test-"++os:getpid()++"-"++integer_to_list(erlang:unique_integer([positive])),
     ok=file:make_dir(Dir),Source=filename:join(Dir,"source"),Control=filename:join(Dir,"control"),

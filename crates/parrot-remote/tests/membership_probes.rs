@@ -127,6 +127,52 @@ async fn real_tcp_helper_requires_target_pong_without_dialing_a_direct_link() {
         && r.request_id == ping.request_id && r.target == "probe-c" && r.outcome == ProbeOutcome::Reachable)));
 }
 #[tokio::test]
+async fn direct_success_does_not_consume_an_indirect_helpers_turn() {
+    let (capture, mut receiver) = FrameCapture::channel(CaptureLimits::default()).unwrap();
+    let mut cfg = config("rotation-observer").with_capture(capture.clone());
+    cfg.swim.indirect_probes = 1;
+    let observer = RemoteActorSystem::new(cfg, Arc::new(Empty)).unwrap();
+    observer.start().await.unwrap();
+    let a = node("helper-a").await;
+    let b = node("helper-b").await;
+    connect(&observer, &a).await;
+    connect(&observer, &b).await;
+    let collector = std::thread::spawn(move || {
+        let mut helpers = Vec::new();
+        while let Some(event) = receiver.blocking_recv() {
+            if event.direction == CaptureDirection::Tx
+                && matches!(decode_sys_event(&event.frame.payload),
+                    Ok(SysEvent::MembershipProbe(ProbeEvent::PingReq(r))) if r.target == "unrouted")
+            {
+                helpers.push(event.wire.peer_node.unwrap());
+            }
+        }
+        assert_eq!(receiver.final_stats().lost, 0);
+        helpers
+    });
+    for _ in 0..4 {
+        assert_eq!(
+            observer.probe_member("helper-a").await,
+            ProbeOutcome::Reachable
+        );
+        assert_eq!(
+            observer.probe_member("unrouted").await,
+            ProbeOutcome::Unavailable
+        );
+    }
+    capture.close();
+    let helpers = collector.join().unwrap();
+    for node in [observer, a, b] {
+        node.shutdown().await.unwrap();
+    }
+    assert_eq!(helpers.len(), 4);
+    assert!(
+        helpers.windows(2).all(|pair| pair[0] != pair[1]),
+        "direct probes starved an eligible helper: {helpers:?}"
+    );
+}
+
+#[tokio::test]
 async fn helper_without_a_target_route_does_not_invent_reachability_or_failure() {
     let a = node("unknown-a").await;
     let b = node("unknown-b").await;
@@ -183,6 +229,107 @@ async fn a_connected_but_unresponsive_target_is_not_indirectly_reachable() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn indirect_failure_cannot_condemn_a_new_direct_route() {
+    let mut cfg = config("route-observer");
+    cfg.swim.probe_timeout = Duration::from_secs(2);
+    let observer = RemoteActorSystem::new(cfg, Arc::new(Empty)).unwrap();
+    observer.start().await.unwrap();
+    let helper = node("route-helper").await;
+    let replacement = node("moving-target").await;
+    connect(&observer, &helper).await;
+    let mut old_target = raw_peer(&helper, "moving-target", caps::MEMBERSHIP_PROBES).await;
+    let pending = tokio::spawn({
+        let observer = observer.clone();
+        async move { observer.probe_member("moving-target").await }
+    });
+    // The helper's own periodic probes get at most 300 ms. Wait for the
+    // forwarded observation to reach the old endpoint before attaching the new one.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(next_probe(&mut old_target).await, ProbeEvent::Ping(r)
+                if r.target == "moving-target" && r.budget_ms > 300)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    connect(&replacement, &observer).await;
+    assert_eq!(
+        observer.probe_member("moving-target").await,
+        ProbeOutcome::Reachable
+    );
+    assert_eq!(pending.await.unwrap(), ProbeOutcome::Unavailable);
+    drop(old_target);
+    for system in [observer, helper, replacement] {
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn periodic_membership_detects_a_stalled_peer_on_a_live_tcp_link() {
+    use parrot_remote::swim::MemberStatus;
+
+    let mut cfg = config("heartbeat-observer");
+    cfg.swim.probe_interval = Duration::from_millis(90);
+    cfg.swim.probe_timeout = Duration::from_millis(60);
+    cfg.swim.suspect_timeout = Duration::from_millis(300);
+    cfg.knobs
+        .get_or_insert_with(Default::default)
+        .heartbeat_interval = Duration::from_millis(40);
+    let observer = RemoteActorSystem::new(cfg, Arc::new(Empty)).unwrap();
+    observer.start().await.unwrap();
+    let target = "heartbeat-peer";
+    let mut peer = raw_peer(&observer, target, caps::MEMBERSHIP_PROBES).await;
+
+    let mut probes = 0;
+    let mut heartbeats = 0;
+    let mut saw_suspect = false;
+    let mut sent_after_death = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = peer
+                .next()
+                .await
+                .expect("original TCP link remains open")
+                .unwrap();
+            match frame.header.frame_type {
+                frame_type::HEARTBEAT => {
+                    peer.send(Frame::heartbeat_ack()).await.unwrap();
+                    heartbeats += 1;
+                }
+                frame_type::SYSTEM_EVENT => {
+                    if let Ok(SysEvent::MembershipProbe(ProbeEvent::Ping(request))) =
+                        decode_sys_event(&frame.payload)
+                    {
+                        assert_eq!(request.target, target);
+                        probes += 1;
+                    }
+                }
+                frame_type::HEARTBEAT_ACK if sent_after_death => break,
+                _ => {}
+            }
+            let membership = observer.membership.lock().await;
+            let status = membership.members.get(target).map(|member| member.status);
+            drop(membership);
+            saw_suspect |= status == Some(MemberStatus::Suspect);
+            if status == Some(MemberStatus::Dead) && !sent_after_death {
+                // Only this side initiates this final round trip after observing death.
+                peer.send(Frame::heartbeat()).await.unwrap();
+                sent_after_death = true;
+            }
+        }
+    })
+    .await
+    .expect("periodic SWIM must retire a silent member while transport heartbeats still succeed");
+    assert!(saw_suspect && probes > 0 && heartbeats > 0);
+    assert!(observer.missing_direct_connections(&[target]).is_empty());
+    drop(peer);
+    observer.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn helper_count_zero_disables_indirect_queries() {
     let mut cfg = config("disabled-a");

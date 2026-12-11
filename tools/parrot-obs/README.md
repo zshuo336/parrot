@@ -9,6 +9,8 @@ cargo run --locked -p parrot-obs -- --help
 ./target/debug/parrot-obs load ray=127.0.0.1:19873 --seconds 10 --conc 4 --insecure-development
 ```
 
+直接启动 `deploy/images/gw-jvm.Dockerfile` 构建的镜像时，网关默认身份为 `jvm-gw-1`。连接该镜像时使用 `jvm@jvm-gw-1=127.0.0.1:19872`。上例中的 `jvm=` 对应 `gw.sh up` 配置的 `jvm-search-1`。
+
 `--insecure-development` 显式启用这些演示网关的无加密连接，不是生产认证设置。此 CLI 尚未提供 mTLS 配置入口。
 
 `ask` 与 `load` 验证协议身份和精确业务值：Erlang 返回 `Ping+3`，Ray 返回 `Ping+2`，JVM 原值回显。错误类型、错误值、畸形载荷和请求失败都算失败；任何失败令有限命令非零退出。管理 `ping` 验证管理回复，不代表业务路径正常。有限命令无论成功、错误或中断都执行远程系统关闭。
@@ -23,7 +25,9 @@ cargo run --locked -p parrot-obs -- --help
 cargo test --locked -p parrot-obs --all-targets
 cargo clippy --locked -p parrot-obs --all-targets -- -D warnings
 node --test tools/parrot-obs/tests/dashboard.test.cjs
-# 需先构建 JVM / Erlang 网关并安装 interop/python[ray]：
+# 需先为运行脚本的 Python 安装 interop/python[ray]
+make build-jvm build-erl
+cargo build --locked -p parrot-obs
 python3 tools/parrot-obs/tests/run_gateways.py
 ```
 
@@ -77,6 +81,6 @@ Ray 所有权补充（第185批）：正式配置使用独立 `ray_gateway.py` �
 
 Ray 在 guardian 的 session leader 主线程运行，避免 macOS Ray 启动 reaper 时 setpgrp 逃离外层进程组。独立 watchdog 在运行时的致命信号处理器或直接退出后仍持有会话 lease，直到组清理结束；它显式报告 runtime 死亡，不能因为其副本 control socket 仍打开而将已死的网关继续显示为running。管理器被 SIGKILL 后通过 EOF 独立清理；正常down必须取得真实guardian终态。此前仅终止外层guardian可能留下活跃Ray，该路径不能用历史正常up/down日志追认为正确。
 
-`python3 tools/parrot-obs/tests/run_owner_retirement.py` 使用实际 Erlang/JVM/Ray 与 parrot-obs，验证幂等公开up/down、三方业务值、Ray制品部署／跨连接状态／停止与重新部署、管理器SIGKILL、Ray运行时SIGKILL、并发私有集群和停止一个owner不影响另一个。采样进程PID＋创建时间，结束后独立核对活进程、端口与lease；输出目录及原始日志保留。外层使用明确异常判据，`python -O` 不会移除这些检查；现有Ray业务helper另用未启用优化的子进程执行。该真实矩阵加入Linux CI，本机与Linux的实际验收状态以修复台账为准。
+`python3 tools/parrot-obs/tests/run_owner_retirement.py` 使用实际 Erlang/JVM/Ray 与 parrot-obs，验证幂等公开up/down、三方业务值、Ray制品部署／跨连接状态／停止与重新部署、管理器SIGKILL、Ray运行时SIGKILL、并发私有集群和停止一个owner不影响另一个。采样进程PID＋创建时间，结束后独立核对活进程、端口与lease；输出目录及原始日志保留。Ray 业务子进程沿用父进程的 Python 优化级别。握手、部署、业务回复、停止和排空的结果在普通模式与优化模式下都会核对。该真实矩阵加入Linux CI，本机与Linux的实际验收状态以修复台账为准。
 
 最后组信号失败也不能中断其他组清理或跳过guardian的wait。管理器保存每个guardian的实际退出码，无法完成的信号／等待明确记为failed，并继续关闭控制通道。macOS上Ray自带reaper先清空进程组时，最后信号可能报EPERM；该错误仍保留，不伪装为成功，后续回收／终态写入必须完成。

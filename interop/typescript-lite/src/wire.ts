@@ -71,6 +71,8 @@ export function buildFrame(
   hopLimit = 8,
   sequence = 0,
   maxFrameLen = MAX_FRAME_LEN,
+  replyTo?: string,
+  availableWireBytes = Infinity,
 ): Uint8Array {
   validateIdentity(path); validateIdentity(typeKey); bytes(payload);
   if (!knownFrameTypes.has(ft)) throw new Error("unknown frame type");
@@ -82,8 +84,16 @@ export function buildFrame(
   if (maxFrameLen < BODY_FIXED_OVERHEAD) throw new Error("invalid frame limit");
   const pathB = enc.encode(path);
   const keyB = enc.encode(typeKey);
-  const bodyLen = BODY_FIXED_OVERHEAD + pathB.length + keyB.length + payload.length;
+  let replyToBytes: Uint8Array | undefined;
+  if (replyTo !== undefined) {
+    if (ft !== FT.ASK) throw new Error("reply address requires an ASK");
+    validateIdentity(replyTo);
+    replyToBytes = enc.encode(replyTo);
+  }
+  const prefixLen = replyToBytes ? 4 + replyToBytes.length : 0;
+  const bodyLen = BODY_FIXED_OVERHEAD + pathB.length + keyB.length + prefixLen + payload.length;
   if (bodyLen > maxFrameLen) throw new Error(`frame too large: ${bodyLen}`);
+  if (bodyLen + 4 > availableWireBytes) throw new Error("pending byte limit reached");
   const out = new Uint8Array(4 + bodyLen);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, bodyLen, true);
@@ -100,7 +110,12 @@ export function buildFrame(
   const keyOff = 28 + pathB.length;
   dv.setUint32(keyOff, keyB.length, true);
   out.set(keyB, keyOff + 4);
-  out.set(payload, keyOff + 4 + keyB.length);
+  const dataOff = keyOff + 4 + keyB.length;
+  if (replyToBytes) {
+    dv.setUint32(dataOff, replyToBytes.length, true);
+    out.set(replyToBytes, dataOff + 4);
+  }
+  out.set(payload, dataOff + prefixLen);
   return out;
 }
 
@@ -316,11 +331,18 @@ function u32le(v: number): Uint8Array {
   return out;
 }
 
-export function handshakeBody(nodeId: string, codec: WireCodec = "pb"): Uint8Array {
+export const TELL_COMPLETION = 1 << 8;
+export const DURABLE_DELIVERY = 1 << 9;
+export const TELL_ACK = 1 << 4;
+export const COMPLETION_KEY = "parrot:completion#v1";
+export const DURABLE_KEY = "parrot:durable#v1";
+export const DURABLE_RECEIPT_KEY = "parrot:durable-completed#v1";
+
+export function handshakeBody(nodeId: string, codec: WireCodec = "pb", capabilities = 0): Uint8Array {
   validateIdentity(nodeId, true);
   const parts = [
     tlv(TlvTag.NODE_ID, enc.encode(nodeId)),
-    tlv(TlvTag.CAPABILITIES, u32le(codecCapability(codec))),
+    tlv(TlvTag.CAPABILITIES, u32le(codecCapability(codec) | capabilities)),
     tlv(TlvTag.MAX_FRAME_LEN, u32le(DEFAULT_HANDSHAKE_FRAME_LEN)),
     tlv(TlvTag.TOPOLOGY_ROLE, new Uint8Array([0])),
     tlv(TlvTag.HOP_LIMIT, new Uint8Array([8])),
@@ -362,7 +384,7 @@ export function parseTlv(body: Uint8Array): Array<[number, Uint8Array]> {
 }
 
 /** Strict ACK negotiation for the explicitly selected payload stack. */
-export function decodeHandshakeAck(body: Uint8Array, codec: WireCodec = "pb"): { maxFrameLen: number; nodeId: string } {
+export function decodeHandshakeAck(body: Uint8Array, codec: WireCodec = "pb"): { maxFrameLen: number; nodeId: string; capabilities: number } {
   const capability = codecCapability(codec);
   const fields = new Map<number, Uint8Array>();
   // Retain at most nine borrowed fields. Unknown/duplicate extensions must
@@ -394,5 +416,75 @@ export function decodeHandshakeAck(body: Uint8Array, codec: WireCodec = "pb"): {
   // Historical missing choice means bin; it is valid only for a bin caller.
   const chosen = fields.has(9) ? identityDecoder.decode(field(9)) : "bin";
   if (!(caps & capability) || chosen !== codec) throw new Error("no negotiated payload codec");
-  return { nodeId, maxFrameLen: Math.min(limit, MAX_FRAME_LEN) };
+  return { nodeId, maxFrameLen: Math.min(limit, MAX_FRAME_LEN), capabilities: caps };
+}
+
+/** Stable receiver-scoped identity. Persist the same sequence and message before sending. */
+export interface DurableDelivery {
+  receiver: string;
+  session: string;
+  sequence: bigint;
+}
+
+export interface DurableMessage extends DurableDelivery {
+  source: string;
+  path: string;
+  typeKey: string;
+  payload: Uint8Array;
+}
+const durableLimits = [1024, 1024, 1024, 4096, 1024];
+function checkDurableRouting(source: string, id: DurableDelivery, path: string, key: string): void {
+  const invalidNode = /[\p{White_Space}\p{Cc}/@?#]/u;
+  if (invalidNode.test(source) || invalidNode.test(id.receiver) || !path.startsWith("/") ||
+      [DURABLE_KEY, DURABLE_RECEIPT_KEY, "#ack"].includes(key)) throw new Error("invalid durable routing identity");
+  if (typeof id.sequence !== "bigint" || id.sequence <= 0n || id.sequence > 0xffffffffffffffffn)
+    throw new Error("invalid durable sequence");
+}
+
+export function decodeDurableEnvelope(body: Uint8Array): DurableMessage {
+  if (body.length < 19 || body.length > MAX_FRAME_LEN || body[0] !== 1) throw new Error("invalid durable envelope");
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  let offset = 19;
+  const [source, session, receiver, path, typeKey] = durableLimits.map((limit, i) => {
+    const size = view.getUint16(9 + 2*i, true);
+    if (!size || size > limit || size > body.length - offset) throw new Error("invalid durable field length");
+    const field = identityDecoder.decode(body.subarray(offset, offset + size));
+    if (field.includes("\0")) throw new Error("invalid durable identity");
+    offset += size;
+    return field;
+  });
+  const message = {source, session, receiver, path, typeKey, sequence:view.getBigUint64(1, true), payload:body.subarray(offset)};
+  checkDurableRouting(source, message, path, typeKey);
+  return message;
+}
+
+export function durableEnvelope(source: string, id: DurableDelivery, path: string, key: string,
+                               payload: Uint8Array, frameLimit: number, availableWireBytes = Infinity): Uint8Array {
+  const fields = [source, id.session, id.receiver, path, key];
+  const limits = durableLimits;
+  const encoded = fields.map((v, i) => {
+    if (typeof v !== "string" || v.length > limits[i]) throw new Error("invalid durable field length");
+    validateIdentity(v, true);
+    const data = enc.encode(v);
+    if (data.length > limits[i]) throw new Error("invalid durable field length");
+    return data;
+  });
+  checkDurableRouting(source, id, path, key);
+  bytes(payload);
+  const length = encoded.reduce((n, f) => n + f.length, 19 + payload.length);
+  const outer = BODY_FIXED_OVERHEAD + "parrot://".length + encoded[2].length + encoded[3].length + DURABLE_KEY.length;
+  if (length + outer > Math.min(frameLimit, MAX_FRAME_LEN)) throw new Error("durable frame too large");
+  if (length + outer + 4 > availableWireBytes) throw new Error("pending byte limit reached");
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  out[0] = 1;
+  view.setBigUint64(1, id.sequence, true);
+  let pos = 19;
+  encoded.forEach((f, i) => {
+    view.setUint16(9 + 2 * i, f.length, true);
+    out.set(f, pos);
+    pos += f.length;
+  });
+  out.set(payload, pos);
+  return out;
 }

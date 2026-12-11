@@ -23,7 +23,7 @@ import scala.util.Try
 /** B5（DEV_09）：admin-v2 JVM 方言全套断言。
   *
   * 覆盖：
-  *  1. 冻结向量逐字节对齐（docs/vectors/admin_v2.json 六条）
+  *  1. 冻结向量逐字节对齐（protocol/vectors/admin_v2.json 六条）
   *  2. varint 边界（250/251/65535/65536/2^32）
   *  3. 编解码 roundtrip 全形态 + 解码防御
   *  4. AdminPort 四命令生命周期（deploy/status/drain/stop + 错误分支 + 前缀规则）

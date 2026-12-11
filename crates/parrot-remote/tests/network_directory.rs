@@ -1216,17 +1216,19 @@ async fn snapshot_capacity_over_mtls_keeps_reads_deduplication_and_smaller_write
     .await
     .unwrap();
     let limit = Duration::from_secs(10);
-    let large = DirCmd::Upsert {
-        node: "large".into(),
+    // Every key stays live across compaction, so exhausting the budget tests
+    // the retained application state even with automatic snapshots enabled.
+    let large = |index| DirCmd::Upsert {
+        node: format!("large-{index}"),
         endpoints: vec!["x".repeat(4096); 240],
     };
-    let digest = directory_command_digest(&large).unwrap();
     let mut accepted = 0;
     let mut rejected = None;
     for index in 0..20 {
         let id = format!("large-{index}");
         let before = std::fs::read(dir.0.join("raft.state")).unwrap();
-        match client.submit(&route, &id, &large, limit).await {
+        let command = large(index);
+        match client.submit(&route, &id, &command, limit).await {
             Ok(Status::Applied { revision, .. }) => {
                 accepted += 1;
                 assert_eq!(revision, accepted);
@@ -1238,13 +1240,13 @@ async fn snapshot_capacity_over_mtls_keeps_reads_deduplication_and_smaller_write
                 );
                 assert!(!host.handle().observation().closed);
                 assert_eq!(std::fs::read(dir.0.join("raft.state")).unwrap(), before);
-                rejected = Some(id);
+                rejected = Some((id, directory_command_digest(&command).unwrap()));
                 break;
             }
             result => panic!("unexpected result: {result:?}"),
         }
     }
-    let rejected = rejected.expect("cumulative snapshot bound must be enforced");
+    let (rejected, digest) = rejected.expect("cumulative snapshot bound must be enforced");
     assert!(accepted > 0);
     assert_eq!(
         client
@@ -1255,7 +1257,7 @@ async fn snapshot_capacity_over_mtls_keeps_reads_deduplication_and_smaller_write
     );
     assert!(matches!(
         client
-            .submit(&route, "large-0", &large, limit)
+            .submit(&route, "large-0", &large(0), limit)
             .await
             .unwrap(),
         Status::Applied { revision: 1, .. }
@@ -1782,6 +1784,9 @@ async fn linear_read_wire_requires_fresh_quorum_without_mutating_business_revisi
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_admission() {
     use parrot_remote::roles::directory::client::DirectoryClient;
+    use parrot_remote::roles::directory::ownership::{
+        OwnershipClient, OwnershipOutcome, OwnershipStatus,
+    };
     let names = ["read-a", "read-b", "read-c"];
     let dirs: Vec<_> = (0..3).map(|_| Scratch::new()).collect();
     let start = |i: usize| {
@@ -1811,8 +1816,43 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
     let source = RemoteActorSystem::new(RemoteConfig::mem("read-client"), Arc::new(Empty)).unwrap();
     source.start().await.unwrap();
     let client = DirectoryClient::new(source.clone(), "read-minority").unwrap();
+    let ownership = OwnershipClient::new(source.clone(), "read-minority").unwrap();
     let route = NodeAddr::mem(names[selected]);
     let handle = nodes[selected].as_ref().unwrap().handle();
+    use parrot_remote::roles::directory::ownership::{OwnershipClusterClient, OwnershipCommand};
+    let windows =
+        OwnershipClusterClient::new(source.clone(), "read-minority", vec![route.clone()]).unwrap();
+    let write = OwnershipCommand::WriteValue {
+        resource: "unallocated".into(),
+        generation: 1,
+        expected_revision: None,
+        value: vec![42],
+    };
+    let prior = windows
+        .write_in_window(1, "retry", &write, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let control = OwnershipCommand::Claim {
+        resource: "control".into(),
+        expected: None,
+    };
+    assert!(matches!(
+        windows
+            .submit_shard_control("nonce", &control, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        OwnershipStatus::Applied {
+            outcome: OwnershipOutcome::Changed(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        prior,
+        OwnershipStatus::Applied {
+            outcome: OwnershipOutcome::Rejected { .. },
+            ..
+        }
+    ));
     client
         .submit_and_wait(
             &route,
@@ -1830,6 +1870,16 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
     assert!(present.barrier_index >= 1);
     let follower = (selected + 1) % 3;
     assert!(matches!(
+        ownership
+            .observe(
+                &NodeAddr::mem(names[follower]),
+                "worker",
+                Duration::from_secs(2)
+            )
+            .await,
+        Err(NetworkDirectoryError::NotLeader(_))
+    ));
+    assert!(matches!(
         client
             .query_linearizable(
                 &NodeAddr::mem(names[follower]),
@@ -1845,6 +1895,24 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
         }
     }
     assert_eq!(handle.observation().role, Role::Leader);
+    assert!(
+        matches!(
+            windows
+                .write_in_window(1, "retry", &write, Duration::from_millis(200))
+                .await,
+            Err(NetworkDirectoryError::Timeout)
+        ),
+        "an isolated leader returned its cached window receipt"
+    );
+    assert!(
+        matches!(
+            windows
+                .submit_shard_control("nonce", &control, Duration::from_millis(200))
+                .await,
+            Err(NetworkDirectoryError::Timeout)
+        ),
+        "an isolated leader returned its cached control receipt"
+    );
     assert!(handle
         .query_local(&query("worker"))
         .await
@@ -1857,6 +1925,12 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
         Err(NetworkDirectoryError::Timeout)
     ));
     assert_eq!(source.callbacks.len(), 0);
+    assert!(matches!(
+        ownership
+            .read_value(&route, "worker", Duration::from_millis(100))
+            .await,
+        Err(NetworkDirectoryError::Timeout)
+    ));
     // Polling creates actual in-flight reads without creating uncontrolled tasks.
     tokio::time::timeout(Duration::from_secs(2), async {
         while handle.pending_linear_reads() != 0 {
@@ -1866,8 +1940,38 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
     .await
     .unwrap();
     let query = query("worker");
+    let stopped = handle
+        .last_interrupted_read()
+        .expect("minority quorum diagnostic");
+    assert!(stopped.context > 0);
+    assert_eq!(stopped.read_term, present.term);
+    assert_eq!(stopped.current_term, present.term);
+    assert_eq!(stopped.leader.as_deref(), Some(names[selected]));
+    assert_eq!(stopped.confirmations, 1);
+    assert!(!stopped.quorum_confirmed);
+    assert!(
+        stopped.applied_index >= stopped.barrier_index
+            && stopped.barrier_index >= present.barrier_index
+    );
+    eprintln!("isolated read {stopped:?}");
+    let pending_owner = tokio::spawn({
+        let route = route.clone();
+        let ownership = ownership.clone();
+        async move {
+            ownership
+                .observe(&route, "worker", Duration::from_secs(2))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while handle.pending_linear_reads() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     let mut waiters = Vec::new();
-    for _ in 0..64 {
+    for _ in 0..63 {
         let mut future = Box::pin(handle.query_linearizable(&query, Duration::from_secs(10)));
         assert!(futures::poll!(&mut future).is_pending());
         waiters.push(future);
@@ -1879,7 +1983,17 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
         Err(NetworkDirectoryError::Capacity)
     ));
     assert_eq!(handle.pending_linear_reads(), 64);
+    assert!(matches!(
+        ownership
+            .observe(&route, "worker", Duration::from_secs(1))
+            .await,
+        Err(NetworkDirectoryError::Capacity)
+    ));
     drop(waiters);
+    assert!(matches!(
+        pending_owner.await.unwrap(),
+        Err(NetworkDirectoryError::Timeout)
+    ));
     tokio::time::timeout(Duration::from_secs(5), async {
         while handle.pending_linear_reads() != 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1928,6 +2042,24 @@ async fn minority_linear_reads_timeout_and_bounded_cancelled_waiters_release_adm
     })
     .await
     .unwrap();
+    let recovered_leader = leader(&nodes).await;
+    assert!(matches!(
+        ownership
+            .read_value(
+                &NodeAddr::mem(names[recovered_leader]),
+                "worker",
+                Duration::from_secs(3)
+            )
+            .await
+            .unwrap(),
+        OwnershipStatus::Applied {
+            outcome: OwnershipOutcome::ValueObserved {
+                ownership: None,
+                value: None
+            },
+            ..
+        }
+    ));
     for n in nodes.iter_mut().flatten() {
         n.close().await.unwrap();
     }

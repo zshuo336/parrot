@@ -4,6 +4,7 @@
 Uses a private build context and uniquely named images/containers. No host ports,
 shared source artifacts, existing containers or builder caches are removed.
 """
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import struct
 import subprocess
 import tempfile
 import uuid
+
+from image_license import verify_image_license
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +48,7 @@ def verify():
                 shutil.copyfile(ROOT / "deploy/images" / filename, dest)
             # Reproduce the repository's competing root ignore policy as well.
             shutil.copyfile(ROOT / ".dockerignore", context / ".dockerignore")
+            shutil.copyfile(ROOT / "LICENSE", context / "LICENSE")
             source = context / "probe.c"
             source.write_text('#include <stdio.h>\nint main(void) { puts("PARROT_APP_IMAGE_OK"); return 0; }\n')
             binary = context / f"target/{rust_arch}-unknown-linux-musl/release/websearch"
@@ -65,7 +69,8 @@ def verify():
                 metadata = json.loads(run("docker", "image", "inspect", image).stdout)[0]
                 if (metadata["Os"], metadata["Architecture"]) != ("linux", arch):
                     raise RuntimeError("built image platform mismatch")
-                result = run("docker", "run", "--rm", "--name", container, "--network", "none", image, timeout=30)
+                verify_image_license(metadata["Id"], partial(run, "docker"))
+                result = run("docker", "run", "--rm", "--name", container, "--network", "none", metadata["Id"], timeout=30)
                 if result.stdout.strip() != "PARROT_APP_IMAGE_OK":
                     raise RuntimeError(f"unexpected application output: {result.stdout!r}")
                 print(f"PASS actual image build and native execution: TRIPLE={triple!r}", flush=True)

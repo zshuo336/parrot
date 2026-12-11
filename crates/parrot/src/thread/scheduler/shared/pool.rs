@@ -9,12 +9,13 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use super::worker::{IsolatedCleanupTracker, Worker, WorkerConfig};
-use super::worker_manager::WorkerManager;
+use super::worker_manager::{ScheduledMailbox, ScheduledPaths, WorkerManager};
 use crate::thread::config::ThreadActorConfig;
 use crate::thread::error::SystemError;
 use crate::thread::mailbox::Mailbox;
 use crate::thread::scheduler::ThreadScheduler;
-use crate::thread::scheduler::queue::SchedulingQueue;
+use crate::thread::scheduler::queue::{Lane, SchedulingQueue, WakeAdmission};
+use parrot_api::runtime::LoadBalancingStrategy;
 
 #[cfg(test)]
 #[path = "configuration_contracts.rs"]
@@ -428,7 +429,7 @@ pub struct SharedThreadPool {
     status: Arc<AtomicUsize>,
 
     /// Scheduled actor paths (registered by path, executed via queue)
-    scheduled_paths: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<dyn Mailbox>>>>,
+    scheduled_paths: Arc<ScheduledPaths>,
 
     shutdown_receipt: std::sync::Mutex<Option<Receipt>>,
     failures: Arc<Failures>,
@@ -466,9 +467,17 @@ impl SharedThreadPool {
         config: Option<SharedThreadPoolConfig>,
         runtime_handle: Handle,
     ) -> Result<Self, SystemError> {
+        Self::try_new_with_strategy(config, runtime_handle, LoadBalancingStrategy::RoundRobin)
+    }
+
+    pub fn try_new_with_strategy(
+        config: Option<SharedThreadPoolConfig>,
+        runtime_handle: Handle,
+        worker_strategy: LoadBalancingStrategy,
+    ) -> Result<Self, SystemError> {
         let config = config.unwrap_or_default();
         config.validate()?;
-        Ok(Self::start(config, runtime_handle))
+        Ok(Self::start(config, runtime_handle, worker_strategy))
     }
 
     #[cfg(test)]
@@ -476,17 +485,29 @@ impl SharedThreadPool {
         config: Option<SharedThreadPoolConfig>,
         runtime_handle: Handle,
     ) -> Self {
-        Self::start(config.unwrap_or_default(), runtime_handle)
+        Self::start(
+            config.unwrap_or_default(),
+            runtime_handle,
+            LoadBalancingStrategy::RoundRobin,
+        )
     }
 
-    fn start(config: SharedThreadPoolConfig, runtime_handle: Handle) -> Self {
-        let scheduling_queue = Arc::new(SchedulingQueue::with_workers(
+    fn start(
+        config: SharedThreadPoolConfig,
+        runtime_handle: Handle,
+        worker_strategy: LoadBalancingStrategy,
+    ) -> Self {
+        let local_workers = if config.work_stealing
+            || !matches!(worker_strategy, LoadBalancingStrategy::RoundRobin)
+        {
+            config.pool_size
+        } else {
+            0
+        };
+        let scheduling_queue = Arc::new(SchedulingQueue::with_workers_and_strategy(
             config.max_queue_capacity,
-            if config.work_stealing {
-                config.pool_size
-            } else {
-                0
-            },
+            local_workers,
+            worker_strategy,
         ));
         let is_shutting_down = Arc::new(AtomicBool::new(false));
         let status = Arc::new(AtomicUsize::new(SchedulerStatus::Initializing as usize));
@@ -566,7 +587,7 @@ impl SharedThreadPool {
 
             self.worker_manager.track_worker(worker.status());
 
-            let handle = worker.spawn();
+            let handle = worker.spawn_pool_core();
             self.workers.lock().unwrap().push(handle);
         }
     }
@@ -611,7 +632,33 @@ impl SharedThreadPool {
             )));
         }
 
-        {
+        let queue = self.scheduling_queue.clone();
+        let weak_mailbox = Arc::downgrade(&mailbox);
+        let shutting_down = self.is_shutting_down.clone();
+        // Elastic-scaling probe: every wake (message arrival under load)
+        // feeds the burst-worker controller.
+        let elastic = self.elastic_controller();
+        let hook = Arc::new(move || {
+            if shutting_down.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(strong) = weak_mailbox.upgrade() {
+                if strong.schedule_state().wake_if_owned() {
+                    return;
+                }
+                // M2: wake path also honors the priority lane.
+                let lane = if strong.has_high_priority_messages() {
+                    Lane::High
+                } else {
+                    Lane::Normal
+                };
+                if queue.wake_registered(&strong, lane) == WakeAdmission::Queued {
+                    elastic.probe();
+                }
+            }
+        });
+        let schedule = mailbox.schedule_state();
+        let (registration, (hook, previous)) = {
             let mut paths = self.scheduled_paths.lock().unwrap();
             if paths.contains_key(path) {
                 return Err(SystemError::RegistrationError(format!(
@@ -621,71 +668,39 @@ impl SharedThreadPool {
             if !self.scheduling_queue.register(&mailbox) {
                 return Err(SystemError::ShuttingDown);
             }
-            paths.insert(path.to_string(), mailbox.clone());
-        }
+            let registration = Arc::new(ScheduledMailbox(mailbox.clone()));
+            paths.insert(path.to_string(), registration.clone());
+            (registration, schedule.publish_wake(hook))
+        };
+        drop(previous);
 
         // Every admission after this point can race with shutdown. Keep the
         // rollback in one place so a failed initial enqueue never leaves a
         // path that claims to be scheduled after the queue is closed.
-        let rollback = || {
-            self.scheduling_queue.unregister(&mailbox);
-            let mut paths = self.scheduled_paths.lock().unwrap();
-            if paths
-                .get(path)
-                .is_some_and(|registered| Arc::ptr_eq(registered, &mailbox))
-            {
-                paths.remove(path);
-            }
-        };
+        let rollback =
+            || registration.rollback(&self.scheduled_paths, path, &self.scheduling_queue);
 
         // Install the wake hook: whenever a push succeeds after this actor is
         // scheduled, (re-)enqueue the mailbox so a worker picks it up even if
         // it had previously drained it to empty. The schedule slot ensures at
         // most one queue entry per mailbox.
-        {
-            let queue = self.scheduling_queue.clone();
-            let weak_mailbox = Arc::downgrade(&mailbox);
-            let shutting_down = self.is_shutting_down.clone();
-            // Elastic-scaling probe: every wake (message arrival under load)
-            // feeds the burst-worker controller.
-            let elastic = self.elastic_controller();
-            let hook = Arc::new(move || {
-                if shutting_down.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Some(strong) = weak_mailbox.upgrade()
-                    && strong.schedule_state().try_enqueue()
-                {
-                    // M2: wake path also honors the priority lane.
-                    let lane = if strong.has_high_priority_messages() {
-                        crate::thread::scheduler::queue::Lane::High
-                    } else {
-                        crate::thread::scheduler::queue::Lane::Normal
-                    };
-                    queue.enqueue_registered(strong, lane);
-                    elastic.probe();
-                }
-            });
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mailbox.set_wake_hook(hook);
-            })) {
-                rollback();
-                return Err(SystemError::Other(anyhow::anyhow!(
-                    "failed to install scheduler wake hook for {path}: {}",
-                    crate::owned_payload::panic_message(payload)
-                )));
-            }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mailbox.set_wake_hook(hook);
+        })) {
+            rollback();
+            return Err(SystemError::Other(anyhow::anyhow!(
+                "failed to install scheduler wake hook for {path}: {}",
+                crate::owned_payload::panic_message(payload)
+            )));
         }
 
-        if mailbox.schedule_state().try_enqueue() {
-            let admitted = self.scheduling_queue.enqueue_registered(
-                mailbox.clone(),
-                crate::thread::scheduler::queue::Lane::Normal,
-            );
-            if !admitted {
-                rollback();
-                return Err(SystemError::ShuttingDown);
-            }
+        if self
+            .scheduling_queue
+            .wake_registered(&mailbox, Lane::Normal)
+            == WakeAdmission::Detached
+        {
+            rollback();
+            return Err(SystemError::ShuttingDown);
         }
 
         // Shutdown may have closed the queue immediately after the hook was
@@ -701,12 +716,16 @@ impl SharedThreadPool {
 
     /// Deschedule an actor from the thread pool
     pub async fn deschedule(&self, path: &str) -> Result<(), SystemError> {
+        self.deschedule_now(path)
+    }
+
+    fn deschedule_now(&self, path: &str) -> Result<(), SystemError> {
         let removed = {
             let mut paths = self.scheduled_paths.lock().unwrap();
             paths.remove(path)
         };
         let mailbox = removed.ok_or_else(|| SystemError::ActorNotFound(path.to_string()))?;
-        self.scheduling_queue.unregister(&mailbox);
+        self.scheduling_queue.unregister(&mailbox.0);
         // Keep the hook: queue registration checks make stale wakes harmless.
         // Clearing it here could overwrite a concurrently installed hook when
         // the same mailbox is registered again.
@@ -732,6 +751,7 @@ impl SharedThreadPool {
         timeout_ms: u64,
         runtime: &Handle,
     ) -> Result<(), SystemError> {
+        self.cleanups.check_wait()?;
         let mut receipt = self.ensure_shutdown_on(timeout_ms, runtime);
         loop {
             if let Some(result) = receipt.borrow_and_update().clone() {
@@ -771,59 +791,61 @@ impl SharedThreadPool {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         drop(_gate);
         drop(receipt);
-        runtime.spawn(async move {
-            let mut closing = FuturesUnordered::new();
-            // Close the queue BEFORE taking the path index: a concurrent schedule
-            // holding that index must either finish registration or see closed.
-            for mailbox in queue.close_and_take() {
-                failures.isolate("mailbox schedule release", || {
-                    mailbox.schedule_state().force_release()
-                });
-                closing.push(MailboxClose::new(
-                    mailbox,
-                    failures.clone(),
-                    "queued mailbox close",
-                ));
-            }
-            let registrations = std::mem::take(&mut *registrations.lock().unwrap());
-            for mailbox in registrations.into_values() {
-                closing.push(MailboxClose::new(
-                    mailbox,
-                    failures.clone(),
-                    "registered mailbox close",
-                ));
-            }
-            // A grace expiry stops waiting here, not the individual close
-            // operations. Join/abort workers before awaiting the remaining drain,
-            // since a mailbox destructor can depend on worker retirement.
-            while let Ok(Some(())) = tokio::time::timeout_at(deadline, closing.next()).await {}
-            if let Some(patrol) = patrol {
-                let already_finished = patrol.is_finished();
-                patrol.abort();
-                failures.join(patrol.await, !already_finished);
-            }
-            for mut worker in workers.into_iter().rev() {
-                let result = tokio::time::timeout_at(deadline, &mut worker).await;
-                match result {
-                    Ok(result) => failures.join(result, false),
-                    Err(_) => {
-                        let already_finished = worker.is_finished();
-                        worker.abort();
-                        failures.join(worker.await, !already_finished);
+        runtime.spawn(
+            super::worker::RETIRING_POOL.scope(cleanups.id(), async move {
+                let mut closing = FuturesUnordered::new();
+                // Close the queue BEFORE taking the path index: a concurrent schedule
+                // holding that index must either finish registration or see closed.
+                for mailbox in queue.close_and_take() {
+                    failures.isolate("mailbox schedule release", || {
+                        mailbox.schedule_state().force_release()
+                    });
+                    closing.push(MailboxClose::new(
+                        mailbox,
+                        failures.clone(),
+                        "queued mailbox close",
+                    ));
+                }
+                let registrations = std::mem::take(&mut *registrations.lock().unwrap());
+                for mailbox in registrations.into_values() {
+                    closing.push(MailboxClose::new(
+                        mailbox.0.clone(),
+                        failures.clone(),
+                        "registered mailbox close",
+                    ));
+                }
+                // A grace expiry stops waiting here, not the individual close
+                // operations. Join/abort workers before awaiting the remaining drain,
+                // since a mailbox destructor can depend on worker retirement.
+                while let Ok(Some(())) = tokio::time::timeout_at(deadline, closing.next()).await {}
+                if let Some(patrol) = patrol {
+                    let already_finished = patrol.is_finished();
+                    patrol.abort();
+                    failures.join(patrol.await, !already_finished);
+                }
+                for mut worker in workers.into_iter().rev() {
+                    let result = tokio::time::timeout_at(deadline, &mut worker).await;
+                    match result {
+                        Ok(result) => failures.join(result, false),
+                        Err(_) => {
+                            let already_finished = worker.is_finished();
+                            worker.abort();
+                            failures.join(worker.await, !already_finished);
+                        }
                     }
                 }
-            }
-            if let Some(retirement) = retirement {
-                failures.join(retirement.await, false);
-            }
-            while closing.next().await.is_some() {}
-            // Worker task joins do not imply that a cancelled user future's
-            // destructor has run. Wait for this pool's actual poll/disposal
-            // owners before publishing its terminal shutdown state.
-            cleanups.wait().await;
-            status.store(SchedulerStatus::Shutdown as usize, Ordering::Release);
-            crate::owned_payload::publish_watch(&sender, failures.result());
-        });
+                if let Some(retirement) = retirement {
+                    failures.join(retirement.await, false);
+                }
+                while closing.next().await.is_some() {}
+                // Worker task joins do not imply that a cancelled user future's
+                // destructor has run. Wait for this pool's actual poll/disposal
+                // owners before publishing its terminal shutdown state.
+                cleanups.wait().await;
+                status.store(SchedulerStatus::Shutdown as usize, Ordering::Release);
+                crate::owned_payload::publish_watch(&sender, failures.result());
+            }),
+        );
         receiver
     }
 
@@ -917,15 +939,11 @@ impl ThreadScheduler for SharedThreadPool {
         mailbox: Arc<dyn Mailbox>,
         config: Option<ThreadActorConfig>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.runtime_handle
-            .block_on(async { self.schedule(path, mailbox, config).await })
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        Ok(self.schedule_now(path, mailbox, config)?)
     }
 
     fn deschedule(&self, path: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.runtime_handle
-            .block_on(async { self.deschedule(path).await })
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        Ok(self.deschedule_now(path)?)
     }
 
     fn is_scheduled(&self, path: &str) -> bool {
@@ -933,9 +951,42 @@ impl ThreadScheduler for SharedThreadPool {
     }
 
     fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.runtime_handle
-            .block_on(async { self.shutdown(5000).await })
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        self.cleanups.check_wait()?;
+        if let Some(result) = self
+            .shutdown_receipt
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|receipt| receipt.borrow().clone())
+        {
+            return Ok(result.map_err(SystemError::ShutdownError)?);
+        }
+        if !Handle::parrot_allows_block_in_place() {
+            return Err(Box::new(SystemError::WorkerStateError(
+                "shared scheduler shutdown needs executor progress; await shutdown_async() in this context".into(),
+            )));
+        }
+        // A current-thread host can be alive but undriven. Its own timer
+        // cannot bound the synchronous wait. Cleanup remains on the host
+        // and keeps its receipt if this caller's deadline expires.
+        let clock = crate::thread::native_budget::join_runtime()?;
+        tokio::task::block_in_place(|| {
+            clock.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), self.shutdown(5000))
+                    .await
+                    .map_err(|_| SystemError::Timeout(
+                        "shared scheduler shutdown is still pending; drive its host and await shutdown_async()".into(),
+                    ))?
+            })
+        })?;
+        Ok(())
+    }
+
+    fn shutdown_async(
+        &self,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<(), Box<dyn std::error::Error + Send + Sync>>>
+    {
+        Box::pin(async move { Ok(self.shutdown(5000).await?) })
     }
 }
 
@@ -1008,6 +1059,29 @@ mod tests {
             }),
             tokio::runtime::Handle::current(),
         )
+    }
+
+    #[tokio::test]
+    async fn synchronous_registration_from_runtime_preserves_path_and_errors() {
+        let pool = make_pool(1);
+        let scheduler: &dyn ThreadScheduler = &pool;
+        let path = "/sync/registration";
+        let mailbox = build_mailbox(path);
+        scheduler.schedule(path, mailbox.clone(), None).unwrap();
+        assert!(scheduler.is_scheduled(path));
+        let duplicate = scheduler.schedule(path, mailbox, None).unwrap_err();
+        assert!(matches!(
+            duplicate.downcast_ref::<SystemError>(),
+            Some(SystemError::RegistrationError(_))
+        ));
+        scheduler.deschedule(path).unwrap();
+        assert!(!scheduler.is_scheduled(path));
+        let missing = scheduler.deschedule(path).unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref::<SystemError>(),
+            Some(SystemError::ActorNotFound(missing_path)) if missing_path == path
+        ));
+        pool.shutdown(5000).await.unwrap();
     }
 
     #[tokio::test]

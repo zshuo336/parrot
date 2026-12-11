@@ -43,13 +43,13 @@ class ReceiptRunner(unittest.TextTestRunner):
 def tlv(tag, value):
     return bytes([tag]) + struct.pack('<H', len(value)) + value
 
-def ack_payload():
-    return (tlv(1, b'peer') + tlv(4, struct.pack('<I', 2)) +
+def ack_payload(caps=2):
+    return (tlv(1, b'peer') + tlv(4, struct.pack('<I', caps)) +
             tlv(5, struct.pack('<I', 1 << 20)) + tlv(6, b'\0') +
             tlv(7, b'\x08') + tlv(9, b'pb'))
 
-def frame(ft, payload=b'', path=b'', key=b'', flags=0, cid=42):
-    body = (struct.pack('<BBHQBB', 1, ft, flags, cid, 0, 8) + bytes(6) +
+def frame(ft, payload=b'', path=b'', key=b'', flags=0, cid=42, sequence=0):
+    body = (struct.pack('<BBHQBBI2x', 1, ft, flags, cid, 0, 8, sequence) +
             struct.pack('<I', len(path)) + path + struct.pack('<I', len(key)) + key + payload)
     return struct.pack('<I', len(body)) + body
 
@@ -131,7 +131,7 @@ class TransportContracts(unittest.TestCase):
 
     def test_terminal_error_payload_vectors_still_close(self):
         rows = [line.split('\t') for line in
-                (HERE.parent.parent/'docs/vectors/error-payloads.tsv').read_text().splitlines()
+                (HERE.parent.parent/'protocol/vectors/error-payloads.tsv').read_text().splitlines()
                 if not line.startswith('#')]
         self.assertEqual(len(rows), 30)
         for name, _, payload, _, _ in rows:
@@ -526,6 +526,11 @@ class TransportContracts(unittest.TestCase):
     def test_timely_reply_survives_delayed_callback_return(self):
         self.reply_deadline('reply-deadline-timely-reply')
 
+    def test_paired_results_survive_later_cancel(self):
+        for result in ('reply', 'error'):
+            with self.subTest(result=result):
+                self.reply_deadline('reply-deadline-cancel-' + result)
+
     def test_timely_error_survives_delayed_callback_return(self):
         self.reply_deadline('reply-deadline-timely-error')
 
@@ -547,6 +552,9 @@ class TransportContracts(unittest.TestCase):
                     if mode == 'tls':
                         raise AssertionError('TLS request sent a plaintext HELLO')
                     self.assertEqual(hello[1], 1)
+                    if mode.startswith('codec-bin'):
+                        # The offer carries only BIN and TELL_COMPLETION.
+                        self.assertIn(tlv(4, struct.pack('<I', 1 | 256)), hello[28:])
                     sock.sendall(frame(ft, ack_payload() if handshake is None else handshake) + (payload if mode == 'coalesced' or mode.startswith('negotiated-coalesced-') else b''))
                     if mode.startswith('completion-'):
                         ask = receive(sock)
@@ -583,7 +591,11 @@ class TransportContracts(unittest.TestCase):
                         sock.sendall(frame(0x11, b'\x63', cid=struct.unpack_from('<Q', second, 4)[0]))
                         while sock.recv(4096): pass
                         return
-                    if mode == 'reject-handshake':
+                    if mode == 'codec-bin':
+                        msg = receive(sock)
+                        self.assertEqual(msg[1], 0x13)
+                        self.assertEqual(msg[24:], b'/ledger' + struct.pack('<I', 5) + b'bin:k')
+                    if mode in ('reject-handshake', 'codec-bin', 'codec-bin-refused'):
                         while sock.recv(4096): pass
                         return
                     if mode in ('disconnect', 'background-disconnect'):
@@ -676,7 +688,7 @@ class TransportContracts(unittest.TestCase):
                         self.assertLessEqual(struct.unpack('<I', prefix)[0], 1<<20)
                     if mode == 'heartbeat-backpressure': sock.sendall(frame(3,cid=77))
                     proc.stdin.write(b'g'); proc.stdin.flush()
-                    if mode in ('queued-recovery', 'heartbeat-backpressure'):
+                    if mode in ('queued-recovery', 'heartbeat-backpressure', 'cancel-queued'):
                         self.assertEqual(proc.stdout.read(1), b'r')
                         size = struct.unpack('<I', prefix)[0]
                         data = bytearray()
@@ -772,6 +784,12 @@ class TransportContracts(unittest.TestCase):
     def test_ask_deadline_includes_blocked_write(self):
         self.backpressure('ask-write-deadline')
 
+    def test_partial_frame_cancellation_retires_connection(self):
+        self.backpressure('cancel-partial')
+
+    def test_queued_cancellation_preserves_owner_write(self):
+        self.backpressure('cancel-queued')
+
     def test_close_interrupts_blocked_write(self):
         self.backpressure('close-write')
 
@@ -829,6 +847,14 @@ class TransportContracts(unittest.TestCase):
     def test_unexpected_pre_handshake_frame_is_rejected(self):
         self.peer('reject-handshake',handshake=b'',ft=0x13)
 
+    def test_explicit_bin_negotiation(self):
+        chosen = tlv(9, b'pb')
+        for caps, selection, accept in [(1, b'bin', True), (3, b'bin', True), (1, None, True),
+                                        (2, b'bin', False), (3, b'pb', False)]:
+            with self.subTest(caps=caps, selection=selection):
+                acknowledgement = ack_payload(caps).replace(chosen, tlv(9, selection) if selection else b'')
+                self.peer('codec-bin' if accept else 'codec-bin-refused', handshake=acknowledgement)
+
     def test_malformed_ask_never_dispatches(self):
         for payload in [b'', b'\x01', struct.pack('<I',1), struct.pack('<I',0xffffffff),
                         struct.pack('<I',0xfffffffd), struct.pack('<I',1)+b'\xff',
@@ -838,7 +864,7 @@ class TransportContracts(unittest.TestCase):
 
     def test_shared_error_payload_rejections_close_real_connection(self):
         rows = [line.split('\t') for line in
-                (HERE.parent.parent/'docs/vectors/error-payloads.tsv').read_text().splitlines()
+                (HERE.parent.parent/'protocol/vectors/error-payloads.tsv').read_text().splitlines()
                 if not line.startswith('#')]
         self.assertEqual(len(rows), 30)
         for name, result, payload, _, _ in rows:
@@ -848,7 +874,7 @@ class TransportContracts(unittest.TestCase):
 
     def test_shared_valid_errors_preserve_code_and_connection(self):
         rows = [line.split('\t') for line in
-                (HERE.parent.parent/'docs/vectors/error-payloads.tsv').read_text().splitlines()
+                (HERE.parent.parent/'protocol/vectors/error-payloads.tsv').read_text().splitlines()
                 if not line.startswith('#')]
         self.assertEqual(sum(row[1] == 'accept' for row in rows), 16)
         for name, result, payload, code, _ in rows:
@@ -860,6 +886,13 @@ class TransportContracts(unittest.TestCase):
         for flag in [1,4,16,32,0x8000]:
             with self.subTest(flag=flag):
                 self.peer('invalid-message',payload=frame(0x13,b'\x07\x08\x09',b'/target',b'pb:k',flag))
+
+    def test_negotiated_completion_requires_correlation_and_no_sequence(self):
+        for cid, sequence in [(0, 0), (42, 1)]:
+            with self.subTest(cid=cid, sequence=sequence):
+                self.peer('invalid-message', handshake=ack_payload(caps=2 | 256),
+                          payload=frame(0x13, b'x', b'/target', b'pb:k',
+                                        flags=16, cid=cid, sequence=sequence))
 
     def test_c_string_identities_cannot_be_truncated(self):
         for path,key in [(b'/target\0other',b'pb:k'),(b'/target',b'pb:k\0other')]:

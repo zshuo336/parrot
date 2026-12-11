@@ -1,0 +1,14 @@
+{
+  "format": "parrot-measured-metrics-v1",
+  "capability": 1024,
+  "vectors": [
+    {
+      "name": "measured-request",
+      "payload_hex": "03052a"
+    },
+    {
+      "name": "measured-known-zero-asks",
+      "payload_hex": "04062a000000000000000000000000000000000020076f776e65722d6100"
+    }
+  ]
+}

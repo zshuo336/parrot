@@ -111,6 +111,41 @@ pub struct ComponentDeploy {
 // 命令与回执
 // ─────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WiringPhase {
+    Check,
+    Hold,
+    Publish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ForwardingBarrier {
+    Seal,
+    Wait,
+    /// After every source has drained forwarding, seal each root mailbox.
+    SealRoots,
+    /// Collect worker receipts for the sealed roots without stopping them.
+    WaitRoots,
+}
+
+/// Directory acquisition epoch for one staged release. Renewals retain this epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WiringFence {
+    pub attempt: [u8; 16],
+    pub epoch: u64,
+}
+
+/// Single-use permit issued on a participant's monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WiringPermit {
+    pub fence: WiringFence,
+    pub ticket: [u8; 16],
+}
+
+pub const WIRING_PERMIT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+// Outlast a participant's two seconds even at the election's +/-1% drift bound.
+pub const WIRING_MIN_REMAINING_LEASE: std::time::Duration = std::time::Duration::from_millis(2100);
+
 /// admin-v2 四命令（DEV_09 §5.1）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AdminCommandV2 {
@@ -126,17 +161,113 @@ pub enum AdminCommandV2 {
         timeout_ms: u64,
     },
     /// 停组件（立即——路径前缀下全部实例）。
-    StopComponent { req_id: u64, path_prefix: String },
+    StopComponent {
+        req_id: u64,
+        path_prefix: String,
+    },
     /// 查组件状态（路径前缀匹配全部实例）。
-    ComponentStatus { req_id: u64, path_prefix: String },
+    ComponentStatus {
+        req_id: u64,
+        path_prefix: String,
+    },
     /// 采集运行时指标（观测五件套 P1——探针拉取全量快照）。
-    MetricsReport { req_id: u64 },
+    MetricsReport {
+        req_id: u64,
+    },
     /// Availability and counter-owner identity; appended wire discriminant 5.
-    MetricsReportV2 { req_id: u64 },
+    MetricsReportV2 {
+        req_id: u64,
+    },
     /// Negotiated mirror extension; appended wire discriminant 6.
     MirrorControl {
         req_id: u64,
         command: crate::mirror_control::MirrorControl,
+    },
+    /// Read-only comparison of the full deployment. Returns its current generation.
+    InspectComponent {
+        req_id: u64,
+        expected: ComponentDeploy,
+    },
+    /// Drain only this exact deployment generation. Never interpret name as a selector.
+    RetireComponent {
+        req_id: u64,
+        name: String,
+        generation: [u8; 16],
+        timeout_ms: u64,
+    },
+    ResolveComponentInstance {
+        req_id: u64,
+        expected: ComponentDeploy,
+        path: String,
+    },
+    BindComponentWire {
+        req_id: u64,
+        wire: Box<crate::component_instance::ComponentWire>,
+    },
+    ReconcileComponentWiring {
+        req_id: u64,
+        wiring: Box<crate::component_instance::ComponentWiring>,
+    },
+    ResolveWireTarget {
+        req_id: u64,
+        expected: ComponentDeploy,
+        path: String,
+        source_node: String,
+    },
+    /// Create a fresh candidate and return its exact retirement identity.
+    StageComponent {
+        req_id: u64,
+        component: ComponentDeploy,
+    },
+    StageAttempt {
+        req_id: u64,
+        component: ComponentDeploy,
+        attempt: [u8; 16],
+        inspect_only: bool,
+    },
+    /// Validate or publish all managed alias sets for this node together.
+    ReconcileNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        validate_only: bool,
+    },
+    ActivateNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        /// Big-endian journal sequence followed by a per-decision nonce.
+        decision: [u8; 16],
+        phase: WiringPhase,
+    },
+    /// Appended wire variant; an elected controller must never fall back to unfenced writes.
+    ActivateElectedNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        decision: [u8; 16],
+        phase: WiringPhase,
+        fence: WiringFence,
+    },
+    RequestWiringPermit {
+        req_id: u64,
+        fence: WiringFence,
+    },
+    ActivatePermittedNodeWiring {
+        req_id: u64,
+        sources: Vec<crate::component_instance::ComponentWiring>,
+        decision: [u8; 16],
+        phase: WiringPhase,
+        permit: WiringPermit,
+    },
+    PrepareComponentRetirement {
+        req_id: u64,
+        name: String,
+        generation: [u8; 16],
+        phase: ForwardingBarrier,
+        timeout_ms: u64,
+    },
+    /// Ray extension (wire discriminant 21). Retire on loss of the deploying link.
+    DeployConnectionComponent {
+        req_id: u64,
+        component: ComponentDeploy,
     },
 }
 
@@ -144,11 +275,26 @@ impl AdminCommandV2 {
     pub fn req_id(&self) -> u64 {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::DeployConnectionComponent { req_id, .. }
+            | Self::StageComponent { req_id, .. }
+            | Self::StageAttempt { req_id, .. }
             | Self::DrainComponent { req_id, .. }
             | Self::StopComponent { req_id, .. }
             | Self::ComponentStatus { req_id, .. }
             | Self::MetricsReport { req_id }
             | Self::MetricsReportV2 { req_id }
+            | Self::InspectComponent { req_id, .. }
+            | Self::RetireComponent { req_id, .. }
+            | Self::ResolveComponentInstance { req_id, .. }
+            | Self::BindComponentWire { req_id, .. }
+            | Self::ReconcileComponentWiring { req_id, .. }
+            | Self::ReconcileNodeWiring { req_id, .. }
+            | Self::ActivateNodeWiring { req_id, .. }
+            | Self::ActivateElectedNodeWiring { req_id, .. }
+            | Self::RequestWiringPermit { req_id, .. }
+            | Self::ActivatePermittedNodeWiring { req_id, .. }
+            | Self::PrepareComponentRetirement { req_id, .. }
+            | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id,
         }
     }
@@ -156,11 +302,26 @@ impl AdminCommandV2 {
     pub fn set_req_id(&mut self, id: u64) {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::DeployConnectionComponent { req_id, .. }
+            | Self::StageComponent { req_id, .. }
+            | Self::StageAttempt { req_id, .. }
             | Self::DrainComponent { req_id, .. }
             | Self::StopComponent { req_id, .. }
             | Self::ComponentStatus { req_id, .. }
             | Self::MetricsReport { req_id }
             | Self::MetricsReportV2 { req_id }
+            | Self::InspectComponent { req_id, .. }
+            | Self::RetireComponent { req_id, .. }
+            | Self::ResolveComponentInstance { req_id, .. }
+            | Self::BindComponentWire { req_id, .. }
+            | Self::ReconcileComponentWiring { req_id, .. }
+            | Self::ReconcileNodeWiring { req_id, .. }
+            | Self::ActivateNodeWiring { req_id, .. }
+            | Self::ActivateElectedNodeWiring { req_id, .. }
+            | Self::RequestWiringPermit { req_id, .. }
+            | Self::ActivatePermittedNodeWiring { req_id, .. }
+            | Self::PrepareComponentRetirement { req_id, .. }
+            | Self::ResolveWireTarget { req_id, .. }
             | Self::MirrorControl { req_id, .. } => *req_id = id,
         }
     }
@@ -216,6 +377,27 @@ pub enum AdminReplyV2 {
     MirrorControl {
         req_id: u64,
         result: crate::mirror_control::MirrorControlReply,
+    },
+    ComponentGeneration {
+        req_id: u64,
+        generation: [u8; 16],
+        remaining: u32,
+    },
+    InstanceResolved {
+        req_id: u64,
+        generation: [u8; 16],
+    },
+    WireBound {
+        req_id: u64,
+        address: crate::component_instance::ComponentAddress,
+    },
+    WiringReconciled {
+        req_id: u64,
+        addresses: std::collections::BTreeMap<String, crate::component_instance::ComponentAddress>,
+    },
+    WiringPermitIssued {
+        req_id: u64,
+        permit: WiringPermit,
     },
 }
 
@@ -285,6 +467,11 @@ impl AdminReplyV2 {
             | Self::Metrics { req_id, .. }
             | Self::MeasuredMetrics { req_id, .. }
             | Self::MirrorControl { req_id, .. }
+            | Self::ComponentGeneration { req_id, .. }
+            | Self::InstanceResolved { req_id, .. }
+            | Self::WireBound { req_id, .. }
+            | Self::WiringReconciled { req_id, .. }
+            | Self::WiringPermitIssued { req_id, .. }
             | Self::Failed { req_id, .. } => *req_id,
         }
     }
@@ -307,6 +494,7 @@ pub mod v2_err {
     /// B2：实例 spawn 失败（路径冲突 / 调度器拒绝等）。
     pub const SPAWN_FAILED: u16 = 0x0A06;
     pub const MIRROR_CONTROL: u16 = 0x0A07;
+    pub const COMPONENT_CHANGED: u16 = 0x0A08;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -374,10 +562,171 @@ pub fn from_errcode(c: ErrCode) -> u16 {
 /// 返回 `AdminReplyV2`（req_id 已由调用方回填）。
 #[async_trait::async_trait]
 pub trait ComponentExecutor: Send + Sync {
+    async fn prepare_component_retirement(
+        &self,
+        req_id: u64,
+        _name: &str,
+        _generation: [u8; 16],
+        _phase: ForwardingBarrier,
+        _timeout_ms: u64,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "component forwarding retirement barrier is unsupported",
+        )
+    }
+    async fn request_wiring_permit(&self, req_id: u64, _fence: WiringFence) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "release wiring permits are unsupported",
+        )
+    }
+    async fn activate_permitted_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _decision: [u8; 16],
+        _phase: WiringPhase,
+        _permit: WiringPermit,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "release wiring permits are unsupported",
+        )
+    }
+    async fn activate_elected_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _decision: [u8; 16],
+        _phase: WiringPhase,
+        _fence: WiringFence,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "elected wiring barriers are unsupported",
+        )
+    }
+    async fn activate_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _decision: [u8; 16],
+        _phase: WiringPhase,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "wiring activation barriers are unsupported",
+        )
+    }
+    async fn reconcile_node_wiring(
+        &self,
+        req_id: u64,
+        _sources: &[crate::component_instance::ComponentWiring],
+        _validate_only: bool,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "node wiring groups are unsupported",
+        )
+    }
+    async fn resolve_wire_target(
+        &self,
+        req_id: u64,
+        _expected: &ComponentDeploy,
+        _path: &str,
+        _source_node: &str,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "wire target authorization is unsupported",
+        )
+    }
+    async fn reconcile_wiring(
+        &self,
+        req_id: u64,
+        _wiring: &crate::component_instance::ComponentWiring,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "manifest wiring is unsupported",
+        )
+    }
+    async fn bind_wire(
+        &self,
+        req_id: u64,
+        _wire: &crate::component_instance::ComponentWire,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "component wiring is unsupported",
+        )
+    }
     async fn deploy(&self, req_id: u64, c: &ComponentDeploy) -> AdminReplyV2;
+    async fn stage(&self, req_id: u64, _component: &ComponentDeploy) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "candidate staging unsupported",
+        )
+    }
+    async fn stage_attempt(
+        &self,
+        req_id: u64,
+        _component: &ComponentDeploy,
+        _attempt: [u8; 16],
+        _inspect_only: bool,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "recoverable staging unsupported",
+        )
+    }
     async fn drain(&self, req_id: u64, prefix: &str, timeout_ms: u64) -> AdminReplyV2;
     async fn stop(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
     async fn status(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
+    async fn inspect(&self, req_id: u64, _expected: &ComponentDeploy) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "component generations are unsupported",
+        )
+    }
+    async fn resolve_instance(
+        &self,
+        req_id: u64,
+        _expected: &ComponentDeploy,
+        _path: &str,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "component instance delivery is unsupported",
+        )
+    }
+    async fn retire(
+        &self,
+        req_id: u64,
+        _name: &str,
+        _generation: [u8; 16],
+        _timeout_ms: u64,
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "generation-bound retirement is unsupported",
+        )
+    }
     /// Legacy snapshot. An unimplemented producer must not invent zero values.
     async fn metrics(&self, req_id: u64) -> AdminReplyV2 {
         failed_v2(
@@ -417,6 +766,23 @@ pub(crate) async fn execute_admin_command_v2(
     use crate::ingress::unwind;
     let req_id = cmd.req_id();
     let result = match (executor, cmd) {
+        (
+            Some(ex),
+            AdminCommandV2::StageAttempt {
+                req_id,
+                component,
+                attempt,
+                inspect_only,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.stage_attempt(req_id, &component, attempt, inspect_only)
+            })
+            .await
+        }
+        (Some(ex), AdminCommandV2::StageComponent { req_id, component }) => {
+            unwind::run(cleanup, || ex.stage(req_id, &component)).await
+        }
         (Some(ex), AdminCommandV2::DeployComponent { req_id, component }) => {
             unwind::run(cleanup, || ex.deploy(req_id, &component)).await
         }
@@ -442,6 +808,121 @@ pub(crate) async fn execute_admin_command_v2(
                 path_prefix,
             },
         ) => unwind::run(cleanup, || ex.status(req_id, &path_prefix)).await,
+        (Some(ex), AdminCommandV2::InspectComponent { req_id, expected }) => {
+            unwind::run(cleanup, || ex.inspect(req_id, &expected)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::RetireComponent {
+                req_id,
+                name,
+                generation,
+                timeout_ms,
+            },
+        ) => unwind::run(cleanup, || ex.retire(req_id, &name, generation, timeout_ms)).await,
+        (
+            Some(ex),
+            AdminCommandV2::ResolveComponentInstance {
+                req_id,
+                expected,
+                path,
+            },
+        ) => unwind::run(cleanup, || ex.resolve_instance(req_id, &expected, &path)).await,
+        (Some(ex), AdminCommandV2::BindComponentWire { req_id, wire }) => {
+            unwind::run(cleanup, || ex.bind_wire(req_id, &wire)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ActivateNodeWiring {
+                req_id,
+                sources,
+                decision,
+                phase,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.activate_node_wiring(req_id, &sources, decision, phase)
+            })
+            .await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ActivateElectedNodeWiring {
+                req_id,
+                sources,
+                decision,
+                phase,
+                fence,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.activate_elected_node_wiring(req_id, &sources, decision, phase, fence)
+            })
+            .await
+        }
+        (Some(ex), AdminCommandV2::RequestWiringPermit { req_id, fence }) => {
+            unwind::run(cleanup, || ex.request_wiring_permit(req_id, fence)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ActivatePermittedNodeWiring {
+                req_id,
+                sources,
+                decision,
+                phase,
+                permit,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.activate_permitted_node_wiring(req_id, &sources, decision, phase, permit)
+            })
+            .await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::PrepareComponentRetirement {
+                req_id,
+                name,
+                generation,
+                phase,
+                timeout_ms,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.prepare_component_retirement(req_id, &name, generation, phase, timeout_ms)
+            })
+            .await
+        }
+        (Some(ex), AdminCommandV2::ReconcileComponentWiring { req_id, wiring }) => {
+            unwind::run(cleanup, || ex.reconcile_wiring(req_id, &wiring)).await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ReconcileNodeWiring {
+                req_id,
+                sources,
+                validate_only,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.reconcile_node_wiring(req_id, &sources, validate_only)
+            })
+            .await
+        }
+        (
+            Some(ex),
+            AdminCommandV2::ResolveWireTarget {
+                req_id,
+                expected,
+                path,
+                source_node,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.resolve_wire_target(req_id, &expected, &path, &source_node)
+            })
+            .await
+        }
         (Some(ex), AdminCommandV2::MetricsReport { req_id }) => {
             unwind::run(cleanup, || ex.metrics(req_id)).await
         }
@@ -450,6 +931,11 @@ pub(crate) async fn execute_admin_command_v2(
                 .await
                 .map(|metrics| AdminReplyV2::MeasuredMetrics { req_id, metrics })
         }
+        (Some(_), AdminCommandV2::DeployConnectionComponent { .. }) => Ok(failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "connection-owned deployments require a supporting gateway",
+        )),
         (Some(_), AdminCommandV2::MirrorControl { .. }) => Ok(failed_v2(
             req_id,
             v2_err::DIALECT_MISMATCH,

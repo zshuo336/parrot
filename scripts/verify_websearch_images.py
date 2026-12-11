@@ -20,13 +20,19 @@ import platform
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
 import urllib.request
 import uuid
 
+from image_license import verify_image_license
+
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'interop/jvm'))
+from runtime_dependencies import verify as verify_runtime_dependencies
+
 ROLES = ('app', 'erl', 'ray', 'jvm')
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 spec = importlib.util.spec_from_file_location('websearch_compose_config', ROOT/'apps/websearch/deploy/compose_config.py')
@@ -121,7 +127,7 @@ class Acceptance:
         self.protocol = {str(p.relative_to(ROOT/'interop/python/parrot_protocol')): digest(p)
                          for p in (ROOT/'interop/python/parrot_protocol').rglob('*.py')}
         self.erlang = {p.name: digest(p) for p in (ROOT/'interop/erlang').glob('parrot_*.erl')
-                       if p.name in ('parrot_gw.erl', 'parrot_trace.erl', 'parrot_component_runtime.erl', 'parrot_beam_snapshot.erl',
+                       if p.name in ('parrot_gw.erl', 'parrot_trace.erl', 'parrot_component_runtime.erl', 'parrot_tls_crl.erl', 'parrot_tls_runtime.erl', 'parrot_beam_snapshot.erl',
                                      'parrot_beam_guest.erl', 'parrot_beam_host.erl')}
         self.report['packaged_python_sha256'] = self.protocol
         self.report['packaged_erlang_source_sha256'] = self.erlang
@@ -139,6 +145,7 @@ class Acceptance:
         for role in ROLES:
             metadata = json.loads(self.docker('image', 'inspect', self.prefix+'-'+role).stdout)[0]
             require((metadata['Os'], metadata['Architecture']) == ('linux', arch[0]), f'{role} platform mismatch')
+            verify_image_license(metadata['Id'], self.docker)
             self.report['images'][role] = metadata['Id']
 
     def create(self, label, port):
@@ -156,7 +163,7 @@ class Acceptance:
         self.docker('run', '-d', '--init', '--name', corpus, '--label', 'parrot.websearch.verify='+self.identity,
                     '--network', network, '--network-alias', 'corpus', '--cpus', '1', '--memory', '256m',
                     '--mount', f'type=bind,src={ROOT / "scripts/fixtures/websearch_corpus.py"},dst=/fixture.py,readonly',
-                    self.prefix+'-ray', 'python3', '-u', '/fixture.py', token)
+                    self.report['images']['ray'], 'python3', '-u', '/fixture.py', token)
         state = json.loads(self.docker('inspect', corpus).stdout)[0]
         address = state['NetworkSettings']['Networks'][network]['IPAddress']
         require(bool(address), 'missing corpus address')
@@ -198,6 +205,19 @@ class Acceptance:
         actual = self.docker('exec', containers['jvm'], 'sha256sum', '/gw/parrot-protocol-jvm-0.1.0.jar').stdout.split()[0]
         require(actual == self.report['artifact_sha256']['interop/jvm/target/parrot-protocol-jvm-0.1.0.jar'], 'JVM image gateway artifact mismatch')
 
+        self.verify_jvm_libraries(containers['jvm'])
+
+    def verify_jvm_libraries(self, container):
+        command = ('test -z "$(find . -mindepth 1 ! -type f -print -quit)" && '
+                   'find . -type f -exec sha256sum -z -- {} +')
+        result = self.docker('exec', '-w', '/gw/libs', container, 'sh', '-ec', command)
+        entries = []
+        for record in result.stdout.split('\0'):
+            if record:
+                checksum, name = record.split('  ./', 1)
+                entries.append((name, checksum))
+        verify_runtime_dependencies(ROOT/'interop/jvm/target/parrot-protocol-jvm-0.1.0.jar', entries)
+
     def stopped_states(self, project, roles):
         states = {}
         for role in roles:
@@ -222,6 +242,7 @@ class Acceptance:
             require(len(ids) == 1, f'{project["name"]}/{role}: expected one container, got {ids}')
             info = json.loads(self.docker('inspect', ids[0]).stdout)[0]
             require(info['Config']['Labels']['com.docker.compose.project'] == project['name'], 'wrong project ownership')
+            require(info['Image'] == self.report['images'][role], f'{role} is running a different image than verified')
             require(info['State']['Running'] and info['RestartCount'] == 0,
                     f'{role} exited/restarted: {info["State"]}, restarts={info["RestartCount"]}')
             result[role] = ids[0]

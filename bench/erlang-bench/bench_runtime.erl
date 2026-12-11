@@ -1,9 +1,9 @@
 %% Owned benchmark processes and measurement primitives, not a production actor API.
 -module(bench_runtime).
 -export([scope/1, actor/0, retire/1, work/1, join/2, parallel/2,
-         ask/3, begin_ask/2, await/2, gate/2, release/2, check_state/3,
+         ask/3, begin_ask/2, await/2, gate/2, gate/3, release/2, check_state/3,
          burn_cpu/2, now_us/0, deadline/1, remaining/1, expect/2,
-         lat_stats/1, window/3, row/6, start_probes/3, stop_probes/2]).
+         lat_stats/1, window/3, row/6, format_row/6, start_probes/3, stop_probes/2]).
 -define(MASK, 16#ffffffffffffffff).
 
 scope(F) ->
@@ -88,26 +88,46 @@ await({Alias, Mon, Pid, _}, Timeout) ->
         {'DOWN', Mon, process, Pid, Why} -> error({actor_down, Why})
     after Timeout -> exit(timeout) end
     after
-        erlang:unalias(Alias), erlang:demonitor(Mon, [flush]),
-        receive {Alias, _} -> ok after 0 -> ok end
+        close_request(Alias, Mon)
     end.
+close_request(Alias, Mon) ->
+    erlang:unalias(Alias), erlang:demonitor(Mon, [flush]),
+    receive {Alias, _} -> ok after 0 -> ok end.
 ask(Pid, Msg, Timeout) -> await(begin_ask(Pid, Msg), Timeout).
-gate(Pid, Job) ->
-    Token = make_ref(), Request = begin_ask(Pid, {gated, self(), Token, Job}),
-    receive {entered, Token, Pid} -> {Token, Request}
-    after 10000 -> error(gate_not_entered) end.
+gate(Pid, Job) -> gate(Pid, Job, 10000).
+gate(Pid, Job, Timeout) when is_pid(Pid), is_integer(Timeout), Timeout >= 0 ->
+    Token = erlang:alias(),
+    {Alias, Mon, Pid, _} = Request = begin_ask(Pid, {gated, Token, Job}),
+    try receive
+        {entered, Token, Pid} -> {Token, Request};
+        {'DOWN', Mon, process, Pid, Reason} ->
+            close_request(Alias, Mon),
+            error({actor_down, Reason})
+    after Timeout ->
+        Pid ! {cancel_gate, Token},
+        close_request(Alias, Mon),
+        error(gate_not_entered)
+    end
+    after
+        erlang:unalias(Token),
+        receive {entered, Token, Pid} -> ok after 0 -> ok end
+    end.
 release(Pid, Token) -> Pid ! {release, Token}, ok.
 check_state(Pid, Count, Sum) -> expect(ask(Pid, state, 3600000), {Count, Sum band ?MASK}).
 
 loop(Count, Sum) ->
     receive
         {request, Alias, state} -> Alias ! {Alias, {Count, Sum}}, loop(Count, Sum);
-        {request, Alias, {gated, Parent, Token, Job}} ->
-            Parent ! {entered, Token, self()},
-            receive {release, Token} -> ok end,
-            Start = now_us(), V = execute(Job), End = now_us(),
-            Alias ! {Alias, {completed, V, Start, End}},
-            loop(Count + 1, (Sum + V) band ?MASK);
+        {request, Alias, {gated, Token, Job}} ->
+            Token ! {entered, Token, self()},
+            receive
+                {release, Token} ->
+                    Start = now_us(), V = execute(Job), End = now_us(),
+                    Alias ! {Alias, {completed, V, Start, End}},
+                    loop(Count + 1, (Sum + V) band ?MASK);
+                {cancel_gate, Token} ->
+                    loop(Count, Sum)
+            end;
         {request, Alias, Job} ->
             V = execute(Job), Alias ! {Alias, V},
             loop(Count + 1, (Sum + V) band ?MASK);
@@ -129,7 +149,7 @@ remaining(D) -> max(0, D - erlang:monotonic_time(millisecond)).
 expect(V, V) -> ok;
 expect(Actual, Expected) -> error({unexpected_result, Actual, Expected}).
 
-lat_stats([]) -> #{n => 0, p50 => 0, p90 => 0, p99 => 0, max => 0, mean => 0.0};
+lat_stats([]) -> #{n => 0, p50 => undefined, p90 => undefined, p99 => undefined, max => undefined, mean => undefined};
 lat_stats(Samples) ->
     true = lists:all(fun(V) -> is_integer(V) andalso V >= 0 end, Samples),
     Sorted = lists:sort(Samples), N = length(Sorted),
@@ -140,13 +160,18 @@ window(Samples, Start, End) ->
     true = Start =< End,
     [E-S || {S,E} <- Samples, S < End, E > Start, E > S].
 row(Name, Messages, Seconds, Samples, Correct, Note) ->
+    io:put_chars(format_row(Name, Messages, Seconds, Samples, Correct, Note)).
+format_row(Name, Messages, Seconds, Samples, Correct, Note) ->
     case Correct of true -> ok; _ -> error({benchmark_failed, Name}) end,
     true = is_integer(Messages) andalso Messages >= 0,
     true = is_number(Seconds) andalso Seconds >= 0,
     Stats = lat_stats(Samples),
-    Tput = case Seconds > 0 of true -> Messages / Seconds; false -> 0.0 end,
-    io:format("[erlang] ~s | msgs=~b | wall=~.6fs | tput=~.1f/s | stats_us=~w | correct=true~n  note: ~s~n",
-              [Name, Messages, Seconds * 1.0, Tput, Stats, Note]), ok.
+    Tput = case Seconds > 0 of
+        true -> io_lib:format("~.6g/s", [Messages / Seconds]);
+        false -> "n/a"
+    end,
+    io_lib:format("[erlang] ~s | msgs=~b | wall=~.6fs | tput=~s | stats_us=~w | correct=true~n  note: ~s~n",
+              [Name, Messages, Seconds * 1.0, Tput, Stats, Note]).
 
 start_probes(Actor, Job, Expected) ->
     Parent = self(), Token = make_ref(),

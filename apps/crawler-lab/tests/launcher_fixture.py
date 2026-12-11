@@ -102,6 +102,7 @@ def main():
         if scenario == 'tail':
             for _ in range(15000):
                 print('output padding ' + 'x' * 200)
+        print('PARROT_CRAWLER_EXPECTED_HITS=[]', flush=True)
         print(PASS, flush=True)
         return 0
     if role == 'npm':

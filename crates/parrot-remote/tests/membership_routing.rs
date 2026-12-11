@@ -52,6 +52,70 @@ async fn membership_routes_preserve_ipv6_and_reject_nondialable_addresses() {
         assert!(!nodes.contains(id), "invalid route published for {id}");
     }
 }
+
+#[tokio::test]
+async fn mismatched_membership_key_cannot_publish_or_keep_an_endpoint() {
+    let view = tokio::sync::Mutex::new(Membership::new(0));
+    let table = NodeTable::new();
+    let peer = member("peer", "192.0.2.1", 9000);
+    view.lock()
+        .await
+        .members
+        .insert("peer".into(), peer.clone());
+    sync_to_node_table(&view, &table).await;
+    assert!(table.contains("peer"));
+    {
+        let mut view = view.lock().await;
+        view.members.remove("peer");
+        view.members.insert("alias".into(), peer);
+    }
+    sync_to_node_table(&view, &table).await;
+    assert!(!table.contains("peer"));
+    assert!(!table.contains("alias"));
+}
+
+#[tokio::test]
+async fn warm_projection_matches_a_fresh_table_across_endpoint_changes() {
+    let view = tokio::sync::Mutex::new(Membership::new(0));
+    let warm = NodeTable::new();
+    let seed = NodeAddr::tcp("peer", "127.0.0.1:7000".parse().unwrap());
+    warm.add_seed(seed.clone());
+    let (_, status) = warm.get("peer").unwrap();
+    use MemberStatus::{Alive, Dead, Suspect};
+    // Change one field at a time so another change cannot mask stale reuse.
+    for (scheme, host, port, state) in [
+        ("tcp", "first.example", 9000, Alive),
+        ("tcp", "second.example", 9000, Alive),
+        ("tcp", "second.example", 9001, Alive),
+        ("quic", "second.example", 9001, Alive),
+        ("quic", "2001:db8::1", 9001, Alive),
+        ("quic", "2001:0db8:0:0:0:0:0:1", 9001, Suspect),
+        ("quic", "2001:db8::2", 9001, Alive),
+        ("quic", "2001:db8::2", 9002, Alive),
+        ("quic", "::", 9002, Alive),
+        ("quic", "second.example", 9002, Alive),
+        ("quic", "second.example", 9002, Dead),
+        ("quic", "second.example", 9002, Alive),
+        ("quic", "second.example", 0, Alive),
+        ("mem", "", 0, Alive),
+    ] {
+        let mut peer = member("peer", host, port);
+        peer.addr.scheme = scheme.into();
+        peer.status = state;
+        view.lock().await.members.insert("peer".into(), peer);
+        let fresh = NodeTable::new();
+        fresh.add_seed(seed.clone());
+        sync_to_node_table(&view, &fresh).await;
+        sync_to_node_table(&view, &warm).await;
+        assert_eq!(
+            warm.endpoint("peer"),
+            fresh.endpoint("peer"),
+            "{state:?} {scheme} {host} {port}"
+        );
+        assert!(Arc::ptr_eq(&status, &warm.get("peer").unwrap().1));
+    }
+}
+
 #[tokio::test]
 async fn membership_routes_update_and_retire_without_deleting_configured_seeds() {
     let m = tokio::sync::Mutex::new(Membership::new(0));

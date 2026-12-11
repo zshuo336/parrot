@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FrameDecoder } from '../dist/wire.js';
 
-const cases = readFileSync(new URL('../../../docs/vectors/wire1-boundaries.tsv', import.meta.url), 'utf8')
+const cases = readFileSync(new URL('../../../protocol/vectors/wire1-boundaries.tsv', import.meta.url), 'utf8')
   .trimEnd().split('\n').filter(line => !line.startsWith('#')).map(line => line.split('\t'));
 for (const [name, expected, encoded] of cases) {
   test(`shared wire boundary: ${name}`, () => {

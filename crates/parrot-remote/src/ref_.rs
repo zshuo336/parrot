@@ -65,7 +65,7 @@ pub struct RemoteInner {
     pub uplink: Option<FrameSender>,
     /// Local per-destination TELL sequence, starting at one and skipping zero.
     /// This is not a persisted source/session identity across process restarts.
-    pub(crate) seq_counters: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    pub(crate) seq_counters: Arc<std::sync::Mutex<crate::direct_sequence::DirectSequences>>,
 }
 
 impl RemoteInner {
@@ -79,15 +79,17 @@ impl RemoteInner {
         frame
     }
 
-    /// Advance the local sequence modulo u32, skipping the unordered zero sentinel.
+    /// Return the next direct serial, or zero when no safe serial is available.
+    /// Callers that publish frames should use the fallible allocator.
     pub fn next_seq(&self, node: String) -> u32 {
-        let mut g = self.seq_counters.lock().unwrap();
-        let c = g.entry(node).or_insert(0u32);
-        *c = c.wrapping_add(1);
-        if *c == 0 {
-            *c = 1; // 回绕跳过 0 哨兵
-        }
-        *c
+        self.try_next_seq(&node).unwrap_or(0)
+    }
+
+    /// Reserve a nonzero direct serial within the node's legacy history budget.
+    pub fn try_next_seq(&self, node: &str) -> ActorResult<u32> {
+        self.seq_counters.lock().unwrap().next(node).ok_or_else(|| {
+            ErrCode::Overloaded.to_actor_error("no safe direct sequence available".into())
+        })
     }
     /// 出站链路：按 node_id 查（P1 单链路；fail-over 是 P2 重连任务职责）。
     fn sender_of(&self, node_id: &str) -> Option<FrameSender> {
@@ -100,20 +102,42 @@ impl RemoteInner {
             .map(|(_, s, _)| s.clone())
             .or_else(|| self.uplink.clone().filter(|s| !s.is_closed()))
     }
-    async fn ensure_sender(&self, node_id: &str) -> Option<FrameSender> {
+    pub(crate) async fn ensure_sender(&self, node_id: &str) -> Option<FrameSender> {
         if let Some(system) = &self.system {
             crate::system::RemoteActorSystem::sender_for(system, node_id).await
         } else {
             self.sender_of(node_id)
         }
     }
+
+    pub(crate) async fn retirement_sender(
+        &self,
+        first: &str,
+        destination: &str,
+    ) -> Option<FrameSender> {
+        if let Some(system) = &self.system {
+            crate::system::RemoteActorSystem::sender_for_retirement(system, first, destination)
+                .await
+        } else {
+            self.sender_of(first)
+        }
+    }
 }
 
+/// An actor reference addressed through a remote node.
+///
+/// If an ASK loses its connection while awaiting a reply, the receiver may
+/// already have committed the operation. Retrying a non-idempotent request
+/// requires application-level deduplication or reconciliation.
 #[derive(Clone)]
 pub struct RemoteActorRef {
     path: String,
     node_id: String,
     inner: Arc<RemoteInner>,
+    preserve_reply_errors: bool,
+    pub(crate) component: Option<Arc<crate::component_instance::ComponentAddress>>,
+    pub(crate) source_drain: Option<crate::component_instance::WireDrain>,
+    pub(crate) component_system: std::sync::Weak<crate::RemoteActorSystem>,
 }
 
 impl std::fmt::Debug for RemoteActorRef {
@@ -126,12 +150,18 @@ impl std::fmt::Debug for RemoteActorRef {
 }
 
 struct ReceiptExpectation<'a> {
+    dispatch_cid: Option<u64>,
+    path_stream: Option<&'a crate::mirror_control::path_journal::PathStream>,
     required: u32,
     key: &'a str,
     payload: &'a [u8],
     shadow: bool,
 }
 impl RemoteActorRef {
+    pub(crate) fn same_component_connection(&self, other: &Self) -> bool {
+        matches!((&self.inner.nodes[..], &other.inner.nodes[..]),
+            ([(_, a, _)], [(_, b, _)]) if a.same_connection(b))
+    }
     pub fn new(
         path: impl Into<String>,
         node_id: impl Into<String>,
@@ -141,11 +171,271 @@ impl RemoteActorRef {
             path: path.into(),
             node_id: node_id.into(),
             inner,
+            preserve_reply_errors: false,
+            component: None,
+            source_drain: None,
+            component_system: Default::default(),
         }
     }
 
     pub fn node_id(&self) -> &str {
         &self.node_id
+    }
+
+    /// Retain the wire code and detail from ASK and completion TELL replies.
+    /// Use this handle when a handler propagates a downstream receipt with `?`.
+    /// Peer rejections are carried in `ActorError::Other` as
+    /// [`crate::error::WireReplyError`], as are refusals based on the peer's
+    /// negotiated receipt capabilities. Local admission errors retain their usual types.
+    #[must_use]
+    pub fn for_forwarding(mut self) -> Self {
+        self.preserve_reply_errors = true;
+        self
+    }
+
+    fn reply_error(&self, code: ErrCode, detail: String) -> ActorError {
+        if self.preserve_reply_errors {
+            ActorError::Other(
+                crate::error::WireReplyError {
+                    code: code as u16,
+                    detail,
+                }
+                .into(),
+            )
+        } else {
+            code.to_actor_error(detail)
+        }
+    }
+
+    /// Observe the final qualified path and receiver incarnation through the configured
+    /// application aliases. This read does not create a ticket or reserve the actor.
+    pub async fn resolve_ordered_endpoint(
+        &self,
+        timeout: Duration,
+    ) -> ActorResult<crate::ordered::OrderedEndpoint> {
+        if crate::actor_path::split(&self.path).map(|(node, _)| node) != Some(self.node_id.as_str())
+        {
+            return Err(
+                ErrCode::ProtocolViolation.to_actor_error("invalid ordered endpoint path".into())
+            );
+        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .filter(|_| !timeout.is_zero())
+            .ok_or_else(|| {
+                ErrCode::ProtocolViolation
+                    .to_actor_error("invalid ordered endpoint deadline".into())
+            })?;
+        let system = self
+            .inner
+            .system
+            .as_ref()
+            .and_then(|s| s.upgrade())
+            .ok_or(ActorError::Stopped)?;
+        let hops = system.config.knobs.unwrap_or_default().default_hop_limit;
+        tokio::time::timeout_at(deadline, async {
+            let sender = self
+                .inner
+                .ensure_sender(&self.node_id)
+                .await
+                .ok_or_else(|| {
+                    ErrCode::ConnectionLost
+                        .to_actor_error("ordered endpoint connection unavailable".into())
+                })?;
+            system
+                .outbound_ordered
+                .resolve_endpoint(
+                    &self.node_id,
+                    &self.path,
+                    &sender,
+                    &self.inner.callbacks,
+                    hops,
+                    deadline,
+                )
+                .await
+        })
+        .await
+        .unwrap_or(Err(ActorError::Timeout))
+    }
+
+    /// Require an authenticated, end-to-end confirmed TELL session. Ordering
+    /// uses the final actor path when both ends and the relay hops negotiate
+    /// actor sessions. A managed actor handler requires sender-session support
+    /// on every hop. Calls outside a handler use the node's sender identity.
+    /// Relayed admission and capable direct peers confirm receiver queuing.
+    pub fn deliver_ordered<'a>(
+        &'a self,
+        msg: BoxedMessage,
+        options: MessageOptions,
+    ) -> BoxedFuture<'a, ActorResult<()>> {
+        self.deliver_mode(msg, options, true)
+    }
+
+    /// Cancel this destination's session and wait for its actual receiver worker
+    /// to retire. Pending worker deliveries can be cancelled. Actor-scoped
+    /// sessions leave siblings running; legacy sessions share one worker. Close
+    /// frees the bounded source-side destination slot. Concurrent callers join
+    /// the same retirement. While the source is running, closing an absent
+    /// session succeeds without contacting the destination. The actor sender
+    /// is captured when this method is called. A handler can close its own
+    /// session from its before-stop hook.
+    pub fn close_ordered_session(
+        &self,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = ActorResult<()>> + '_ {
+        let actor = parrot_api::sender::ActorSender::current();
+        async move {
+            let deadline = tokio::time::Instant::now()
+                .checked_add(timeout)
+                .filter(|_| !timeout.is_zero())
+                .ok_or_else(|| {
+                    ErrCode::ProtocolViolation
+                        .to_actor_error("invalid ordered close deadline".into())
+                })?;
+            let outbound = self
+                .inner
+                .system
+                .as_ref()
+                .and_then(|system| system.upgrade())
+                .map(|system| system.outbound_ordered.clone())
+                .ok_or_else(|| {
+                    ErrCode::NotRemotable
+                        .to_actor_error("ordered sessions require an owning remote system".into())
+                })?;
+            let owner = actor.as_ref().map(|actor| outbound.for_actor(actor));
+            owner
+                .as_ref()
+                .unwrap_or(&outbound)
+                .close_reference(&self.node_id, &self.path, &self.inner, deadline)
+                .await
+        }
+    }
+
+    fn deliver_mode<'a>(
+        &'a self,
+        msg: BoxedMessage,
+        options: MessageOptions,
+        required: bool,
+    ) -> BoxedFuture<'a, ActorResult<()>> {
+        let mut input = OutboundInput(Some(msg));
+        let actor = parrot_api::sender::ActorSender::current();
+        Box::pin(parrot_api::trace::capture(async move {
+            let result = async {
+                let input = &mut input;
+                options.validate_single_attempt()?;
+                if actor.as_ref().is_some_and(|sender| sender.is_retired()) {
+                    return Err(ActorError::Stopped);
+                }
+                let started = tokio::time::Instant::now();
+                let (key, payload) = self.encode_outgoing(input.value())?;
+                let timeout = remaining_budget(started, options.timeout)?;
+                let delivery = async {
+                    let sender =
+                        self.inner
+                            .ensure_sender(&self.node_id)
+                            .await
+                            .ok_or_else(|| {
+                                ActorError::InternalError(format!(
+                                    "remote link to {} unavailable",
+                                    self.node_id
+                                ))
+                            })?;
+                    let mut frame = self
+                        .inner
+                        .outgoing(Frame::tell_with_seq(&self.path, &key, payload, 0));
+                    if options.priority.value() >= 70 {
+                        frame.header.flags |= crate::frame::flags::URGENT;
+                    }
+                    let outbound = self
+                        .inner
+                        .system
+                        .as_ref()
+                        .and_then(|system| system.upgrade())
+                        .map(|system| system.outbound_ordered.clone());
+                    if let Some(outbound) = outbound {
+                        let owner = actor.as_ref().map(|actor| {
+                            outbound.for_delivery(
+                                actor,
+                                &self.node_id,
+                                &self.path,
+                                &sender,
+                                required,
+                            )
+                        });
+                        let session = owner.as_ref().unwrap_or(&outbound);
+                        match session
+                            .send_reference(&self.node_id, &sender, &self.inner, frame, required)
+                            .await?
+                        {
+                            None => return Ok(()),
+                            Some(legacy) => frame = legacy,
+                        }
+                    } else if required {
+                        return Err(ErrCode::NotRemotable.to_actor_error(
+                            "ordered sessions require an owning remote system".into(),
+                        ));
+                    }
+                    frame = sender
+                        .trace_request(frame)
+                        .map_err(|error| error.to_actor_error())?;
+                    let peer = sender.known_node_id().unwrap_or(&self.node_id);
+                    let direct = crate::ingress::target_node(&frame.path)
+                        .is_none_or(|target| target == peer);
+                    let credit = if direct {
+                        sender
+                            .reserve_tell_window(&frame)
+                            .await
+                            .map_err(|error| error.to_actor_error())?
+                    } else {
+                        None
+                    };
+                    let permit = sender
+                        .reserve(&frame)
+                        .await
+                        .map_err(|error| error.to_actor_error())?;
+                    if actor.as_ref().is_some_and(|sender| sender.is_retired()) {
+                        return Err(ActorError::Stopped);
+                    }
+                    // Relayed Wire 1 TELL bypasses the direct receiver's
+                    // reorder stream at every hop. Keep that stream contiguous.
+                    if direct {
+                        let mut sequences = self.inner.seq_counters.lock().unwrap();
+                        let serial =
+                            sequences
+                                .next_wire(peer, sender.direct_serial)
+                                .ok_or_else(|| {
+                                    ErrCode::Overloaded
+                                        .to_actor_error("no safe direct sequence available".into())
+                                })?;
+                        match u32::try_from(serial) {
+                            Ok(narrow) => frame.header.seq = narrow,
+                            Err(_) => {
+                                frame.header.flags |= crate::frame::flags::DIRECT_SERIAL;
+                                frame.header.seq = 1;
+                                frame.header.correlation_id = serial;
+                            }
+                        }
+                        if let Some(credit) = credit {
+                            frame.header.flags |= crate::frame::flags::TELL_WINDOW;
+                            credit.publish();
+                            // The managed physical writer sees concurrent publications in serial order.
+                            permit.send(frame);
+                            return Ok(());
+                        }
+                    }
+                    permit.send(frame);
+                    Ok(())
+                };
+                match timeout {
+                    Some(duration) => tokio::time::timeout(duration, delivery)
+                        .await
+                        .map_err(|_| ActorError::Timeout)?,
+                    None => delivery.await,
+                }
+            }
+            .await;
+            input.finish(result)
+        }))
     }
 
     /// Wait for the remote handler to complete successfully, without requiring a
@@ -190,6 +480,8 @@ impl RemoteActorRef {
             payload,
             deadline,
             ReceiptExpectation {
+                dispatch_cid: None,
+                path_stream: None,
                 required: crate::handshake::caps::TELL_COMPLETION,
                 key: crate::frame::TELL_COMPLETION_KEY,
                 payload: &[],
@@ -197,16 +489,24 @@ impl RemoteActorRef {
             },
         )
         .await
+        .map(drop)
     }
 
     /// One best-effort direct shadow attempt. The distinct receipt proves raw
-    /// mailbox admission. Cancellation/timeout cannot retract bytes already sent.
+    /// mailbox admission, or exact mailbox drain when requested and supported.
+    /// Returns true only for the negotiated drain receipt.
     pub(crate) async fn deliver_shadow_before(
         &self,
         key: &str,
         payload: &[u8],
         deadline: tokio::time::Instant,
-    ) -> ActorResult<()> {
+        slot: Option<crate::mirror_control::MirrorSessionId>,
+        request_path_drain: bool,
+        dispatch: Option<(
+            u64,
+            Option<&crate::mirror_control::path_journal::PathStream>,
+        )>,
+    ) -> ActorResult<(bool, Option<uuid::Uuid>)> {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
             .filter(|d| !d.is_zero())
@@ -214,20 +514,55 @@ impl RemoteActorRef {
         let millis = remaining.as_millis().clamp(1, 60_000) as u32;
         let mut encoded = bytes::BytesMut::with_capacity(4 + payload.len());
         encoded.extend_from_slice(&millis.to_le_bytes());
-        encoded.extend_from_slice(payload);
+        let key = if let Some(address) = &self.component {
+            let instance = crate::component_instance::InstanceMessage {
+                generation: address.generation,
+                component: &address.component,
+                key,
+                payload,
+            };
+            let bytes = bincode::serde::encode_to_vec(&instance, bincode::config::standard())
+                .map_err(|_| {
+                    ActorError::InternalError("component shadow encoding failed".into())
+                })?;
+            let key = if let Some(id) = slot {
+                encoded.extend_from_slice(&id.incarnation);
+                encoded.extend_from_slice(&id.sequence.to_le_bytes());
+                crate::mirror_control::target::KEY
+            } else {
+                crate::component_instance::KEY
+            };
+            encoded.extend_from_slice(&bytes);
+            key
+        } else {
+            encoded.extend_from_slice(payload);
+            key
+        };
         self.deliver_receipted_before(
             key,
             encoded.freeze(),
             deadline,
             ReceiptExpectation {
+                dispatch_cid: dispatch.map(|(cid, _)| cid),
+                path_stream: dispatch.and_then(|(_, stream)| stream),
                 required: crate::handshake::caps::TELL_COMPLETION
                     | crate::handshake::caps::MIRROR_SHADOW,
-                key: crate::frame::MIRROR_ADMISSION_KEY,
+                key: if request_path_drain {
+                    crate::frame::MIRROR_PATH_DRAINED_KEY
+                } else {
+                    crate::frame::MIRROR_ADMISSION_KEY
+                },
                 payload: &[],
                 shadow: true,
             },
         )
         .await
+        .map(|(key, bytes)| {
+            (
+                key == crate::frame::MIRROR_PATH_DRAINED_KEY,
+                uuid::Uuid::from_slice(&bytes).ok(),
+            )
+        })
     }
 
     pub(crate) async fn deliver_durable_before(
@@ -246,6 +581,8 @@ impl RemoteActorRef {
             payload,
             deadline,
             ReceiptExpectation {
+                dispatch_cid: None,
+                path_stream: None,
                 required: crate::handshake::caps::TELL_COMPLETION
                     | crate::handshake::caps::DURABLE_DELIVERY,
                 key: crate::durable::DURABLE_RECEIPT_KEY,
@@ -255,6 +592,7 @@ impl RemoteActorRef {
         )
         .instrument(span)
         .await
+        .map(drop)
     }
 
     async fn deliver_receipted_before(
@@ -263,7 +601,7 @@ impl RemoteActorRef {
         payload: bytes::Bytes,
         deadline: tokio::time::Instant,
         receipt: ReceiptExpectation<'_>,
-    ) -> ActorResult<()> {
+    ) -> ActorResult<(String, bytes::Bytes)> {
         if tokio::time::Instant::now() >= deadline {
             return Err(ActorError::Timeout);
         }
@@ -295,27 +633,52 @@ impl RemoteActorRef {
                 ErrCode::ConnectionLost.to_actor_error("completion link unavailable".into())
             })?;
             if sender.peer_capabilities() & receipt.required != receipt.required {
-                return Err(ErrCode::ProtocolViolation
-                    .to_actor_error("peer does not support completion TELL".into()));
+                return Err(self.reply_error(
+                    ErrCode::ProtocolViolation,
+                    "peer does not support completion TELL".into(),
+                ));
             }
-            let cid = self.inner.callbacks.next_cid();
+            let cid = receipt
+                .dispatch_cid
+                .unwrap_or_else(|| self.inner.callbacks.next_cid());
             span.record("cid", cid);
-            let (rx, _pending) = self
+            let (rx, pending) = self
                 .inner
                 .callbacks
-                .register_on(cid, self.node_id.clone(), &sender)
+                .register_forward_on(
+                    cid,
+                    self.node_id.clone(),
+                    &sender,
+                    self.source_drain.as_ref().map(|gate| (gate, true)),
+                )
                 .map_err(|e| e.to_actor_error())?;
             let sending = Phase::new(span.clone(), "completion.queue_admission");
+            let (key, payload) = pending
+                .track_instance(self, &sender, key, payload)
+                .map_err(|e| e.to_actor_error())?;
             let mut frame = self
                 .inner
                 .outgoing(Frame::tell_with_ack(cid, &self.path, key, payload));
             if receipt.shadow {
                 frame.header.flags |= crate::frame::flags::MIRROR_SHADOW;
             }
+            let request_drain = receipt.key == crate::frame::MIRROR_PATH_DRAINED_KEY;
+            let negotiated_drain = request_drain && sender.path_shadow_drain;
+            if negotiated_drain {
+                frame.header.flags |= crate::frame::flags::PATH_SHADOW_DRAIN;
+                if let Some(stream) = receipt.path_stream.filter(|_| sender.path_target_journal) {
+                    frame.payload =
+                        crate::mirror_control::path_target::encode(stream, &frame.payload);
+                    frame.header.flags |= crate::frame::flags::PATH_TARGET_JOURNAL;
+                }
+            }
             let frame = sender
                 .trace_request(frame)
                 .map_err(|e| e.to_actor_error())?;
             let sent = sender.send(frame).await;
+            if sent.is_ok() {
+                pending.mark_queued();
+            }
             sending.finish(sent.is_ok());
             sent.map_err(|e| e.to_actor_error())?;
             let waiting = Phase::new(span.clone(), "completion.reply_wait");
@@ -327,15 +690,26 @@ impl RemoteActorRef {
             waiting.finish(reply.is_ok());
             match reply? {
                 ReplyPayload::Ok(bytes, key)
-                    if key == receipt.key && bytes.as_ref() == receipt.payload =>
+                    if (bytes.as_ref() == receipt.payload
+                        || (negotiated_drain
+                            && sender.path_mailbox_id
+                            && key == crate::frame::MIRROR_PATH_DRAINED_KEY
+                            && bytes.len() == 16))
+                        && if request_drain {
+                            key == crate::frame::MIRROR_ADMISSION_KEY
+                                || (negotiated_drain
+                                    && key == crate::frame::MIRROR_PATH_DRAINED_KEY)
+                        } else {
+                            key == receipt.key
+                        } =>
                 {
-                    Ok(())
+                    Ok((key, bytes))
                 }
                 ReplyPayload::Ok(_, _) => {
                     Err(ErrCode::ProtocolViolation
                         .to_actor_error("invalid completion receipt".into()))
                 }
-                ReplyPayload::Err(code, detail) => Err(code.to_actor_error(detail)),
+                ReplyPayload::Err(code, detail) => Err(self.reply_error(code, detail)),
             }
         };
         let result = tokio::time::timeout_at(deadline, request)
@@ -354,6 +728,19 @@ impl RemoteActorRef {
         let (key, payload) = CodecRegistry::global()
             .encode_outgoing(msg)
             .map_err(|c| c.to_actor_error(format!("type_id={:?}", (**msg).type_id())))?;
+        if let Some(address) = &self.component {
+            let message = crate::component_instance::InstanceMessage {
+                generation: address.generation,
+                component: &address.component,
+                key: &key,
+                payload: &payload,
+            };
+            let bytes = bincode::serde::encode_to_vec(&message, bincode::config::standard())
+                .map_err(|_| {
+                    ActorError::InternalError("component message encoding failed".into())
+                })?;
+            return Ok((crate::component_instance::KEY.into(), bytes.into()));
+        }
         Ok((key, bytes::Bytes::from(payload)))
     }
 
@@ -365,7 +752,7 @@ impl RemoteActorRef {
                     .map_err(|c| c.to_actor_error(key.clone()))?;
                 Ok(msg)
             }
-            ReplyPayload::Err(code, detail) => Err(code.to_actor_error(detail)),
+            ReplyPayload::Err(code, detail) => Err(self.reply_error(code, detail)),
         }
     }
 }
@@ -419,15 +806,17 @@ impl ActorRef for RemoteActorRef {
                         ))
                     })?;
                 let cid = self.inner.callbacks.next_cid();
-                let (rx, _pending) = self.inner
+                let (rx, pending) = self.inner
                     .callbacks
-                    .register_on(cid, self.node_id.clone(), &sender)
+                    .register_forward_on(cid, self.node_id.clone(), &sender, self.source_drain.as_ref().map(|gate| (gate, false)))
                     .map_err(|e| e.to_actor_error())?;
                 let reply_to = format!("parrot://{}/_remote/reply", self.inner.self_node);
+                let (key, payload) = pending.track_instance(self, &sender, &key, payload)
+                    .map_err(|e| e.to_actor_error())?;
                 let mut frame = self.inner.outgoing(Frame::ask(
                     cid,
                     &self.path,
-                    &key,
+                    key,
                     payload,
                     Some(&reply_to),
                 ));
@@ -436,6 +825,7 @@ impl ActorRef for RemoteActorRef {
                 }
                 let frame = sender.trace_request(frame).map_err(|e| e.to_actor_error())?;
                 sender.send(frame).await.map_err(|e| e.to_actor_error())?;
+                pending.mark_queued();
                 let reply = tokio::select! {
                     biased;
                     reply = rx => reply.map_err(|_| ErrCode::ConnectionLost.to_actor_error("connection lost".into()))?,
@@ -466,54 +856,7 @@ impl ActorRef for RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
     ) -> BoxedFuture<'a, ActorResult<()>> {
-        let mut input = OutboundInput(Some(msg));
-        Box::pin(parrot_api::trace::capture(async move {
-            let result = async {
-                let input = &mut input;
-                options.validate_single_attempt()?;
-                let started = tokio::time::Instant::now();
-                let (key, payload) = self.encode_outgoing(input.value())?;
-                let timeout = remaining_budget(started, options.timeout)?;
-                let delivery = async move {
-                    let sender =
-                        self.inner
-                            .ensure_sender(&self.node_id)
-                            .await
-                            .ok_or_else(|| {
-                                ActorError::InternalError(format!(
-                                    "remote link to {} unavailable",
-                                    self.node_id
-                                ))
-                            })?;
-                    let mut frame = self
-                        .inner
-                        .outgoing(Frame::tell_with_seq(&self.path, &key, payload, 0));
-                    frame = sender
-                        .trace_request(frame)
-                        .map_err(|e| e.to_actor_error())?;
-                    // Allocate a sequence only after size validation and queue admission: cancellation
-                    // cannot create a gap, and urgent traffic still obeys wire order.
-                    let permit = sender
-                        .reserve(&frame)
-                        .await
-                        .map_err(|e| e.to_actor_error())?;
-                    frame.header.seq = self.inner.next_seq(self.node_id.clone());
-                    if options.priority.value() >= 70 {
-                        frame.header.flags |= crate::frame::flags::URGENT;
-                    }
-                    permit.send(frame);
-                    Ok(())
-                };
-                match timeout {
-                    Some(duration) => tokio::time::timeout(duration, delivery)
-                        .await
-                        .map_err(|_| ActorError::Timeout)?,
-                    None => delivery.await,
-                }
-            }
-            .await;
-            input.finish(result)
-        }))
+        self.deliver_mode(msg, options, false)
     }
 
     fn stop<'a>(&'a self) -> BoxedFuture<'a, ActorResult<()>> {
@@ -608,7 +951,10 @@ mod tests {
                 inbound,
                 on_disconnect: Arc::new(|_| {}),
                 shutdown: shutdown.subscribe(),
-                knobs: None,
+                knobs: Some(crate::transport::RuntimeKnobs {
+                    outbound_queue: 1,
+                    ..Default::default()
+                }),
             };
             let (a, b) = tokio::try_join!(
                 run_connection(left, params(ConnSide::Connect, "a", in_a)),
@@ -629,12 +975,7 @@ mod tests {
             });
             let reference = RemoteActorRef::new("/target", "b", inner.clone());
             // Occupy the actual outbound queue; invalid work must not await it.
-            let reservations = a
-                .sender
-                .tx
-                .reserve_many(a.sender.tx.max_capacity())
-                .await
-                .unwrap();
+            let reservations = a.sender.reserve(&Frame::heartbeat()).await.unwrap();
             for operation in 0..3 {
                 let message = Box::new(SizedPayload(vec![0; 256])) as BoxedMessage;
                 let result = tokio::time::timeout(Duration::from_millis(100), async {
@@ -660,7 +1001,7 @@ mod tests {
                     0,
                     "rejected request leaked its callback"
                 );
-                assert!(inner.seq_counters.lock().unwrap().is_empty());
+                assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
             }
             assert!(rx_b.try_recv().is_err());
             drop(reservations);
@@ -703,7 +1044,10 @@ mod tests {
             inbound,
             on_disconnect: Arc::new(|_| {}),
             shutdown: shutdown.subscribe(),
-            knobs: None,
+            knobs: Some(crate::transport::RuntimeKnobs {
+                outbound_queue: 1,
+                ..Default::default()
+            }),
         };
         let (a, b) = tokio::try_join!(
             run_connection(left, params(ConnSide::Connect, "a", in_a)),
@@ -725,12 +1069,7 @@ mod tests {
         });
         let reference = RemoteActorRef::new("/target", "b", inner);
         // Hold actual queue capacity without depending on socket speed or sleeps.
-        let reservations = a
-            .sender
-            .tx
-            .reserve_many(a.sender.tx.max_capacity())
-            .await
-            .unwrap();
+        let reservations = a.sender.reserve(&Frame::heartbeat()).await.unwrap();
         let message = Box::new(CompletionPayload(7)) as BoxedMessage;
         let error = reference
             .deliver_with_ack(message, Duration::from_millis(10))
@@ -763,6 +1102,82 @@ mod tests {
             }),
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn direct_sequence_default_bounds_historical_targets_without_resetting_a_returning_peer()
+    {
+        let (inner, _rx) = test_inner_with_sender();
+        for seq in 1..=5 {
+            assert_eq!(inner.next_seq("returning".into()), seq);
+        }
+        for i in 0..4096 {
+            assert_ne!(inner.next_seq(format!("peer-{i}")), 0);
+        }
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 1024);
+        assert!(inner.next_seq("returning".into()) > 5);
+    }
+
+    #[tokio::test]
+    async fn direct_sequence_refusal_releases_writer_slot_and_never_emits_zero() {
+        let (inner, mut rx) = test_inner_with_sender();
+        {
+            let mut table = inner.seq_counters.lock().unwrap();
+            *table = crate::direct_sequence::DirectSequences::new(1);
+            table.seed("previous", u32::MAX / 2);
+        }
+        assert_eq!(inner.try_next_seq("resident").unwrap(), u32::MAX / 2 + 1);
+        let reference = RemoteActorRef::new("/x", "n1", inner.clone());
+        let slots = rx.capacity();
+        let error = reference
+            .deliver(Box::new(SizedPayload(vec![1])))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("overloaded"), "{error}");
+        assert_eq!(rx.capacity(), slots);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(inner.next_seq("n1".into()), crate::frame::SEQ_NONE);
+        assert_eq!(inner.try_next_seq("resident").unwrap(), u32::MAX / 2 + 2);
+    }
+
+    #[tokio::test]
+    async fn legacy_relay_destination_churn_does_not_consume_direct_sequence_storage() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let inner = Arc::new(RemoteInner {
+            system: None,
+            nodes: Vec::new(),
+            callbacks: Arc::new(CallbackRegistry::new(1)),
+            self_node: "source".into(),
+            uplink: Some(FrameSender::new(tx, "hub")),
+            seq_counters: Default::default(),
+        });
+        let mut sequenced = 0;
+        for i in 0..4096 {
+            let node = format!("target-{i}");
+            let path = format!("parrot://{node}/actor");
+            let actor = RemoteActorRef::new(&path, node, inner.clone());
+            actor
+                .deliver(Box::new(SizedPayload(vec![1])))
+                .await
+                .unwrap();
+            let frame = rx.recv().await.unwrap();
+            assert_eq!(frame.path, path);
+            sequenced += usize::from(frame.header.seq != crate::frame::SEQ_NONE);
+        }
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
+        assert_eq!(sequenced, 0);
+        // A relative path is delivered to the physical peer itself.
+        for (number, (path, node)) in [("/local", "alias"), ("parrot://hub/local", "hub")]
+            .into_iter()
+            .enumerate()
+        {
+            RemoteActorRef::new(path, node, inner.clone())
+                .deliver(Box::new(SizedPayload(vec![1])))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap().header.seq, number as u32 + 1);
+        }
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 1);
     }
 
     struct SlowEncoding;
@@ -808,7 +1223,7 @@ mod tests {
         );
         assert!(inner.callbacks.is_empty());
         // A rejected TELL must not consume a sequence and leave a wire gap.
-        assert!(inner.seq_counters.lock().unwrap().is_empty());
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
     }
 
     // 纯本地单测：NotRemotable 不发帧（RC6 语义的 registry 侧半边）
@@ -829,6 +1244,28 @@ mod tests {
         assert!(err.to_string().contains("not remotable"), "got {err:?}");
         // 回调表零残留（未发帧）
         assert!(r.inner.callbacks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forwarded_ask_retains_every_wire_code_and_detail() {
+        let (inner, _rx) = test_inner_with_sender();
+        let reference = RemoteActorRef::new("/x", "n1", inner);
+        let forwarding = reference.clone().for_forwarding();
+        for number in 1..=13 {
+            let code = ErrCode::from_u16(number).unwrap();
+            let detail = format!("peer {number}: forbidden: Closed");
+            let error = forwarding
+                .reply_to_result(ReplyPayload::Err(code, detail.clone()))
+                .unwrap_err();
+            assert_eq!(ErrCode::from_actor_error(&error), (code, detail));
+        }
+        let error = reference
+            .reply_to_result(ReplyPayload::Err(ErrCode::Forbidden, "denied".into()))
+            .unwrap_err();
+        assert!(
+            matches!(error, ActorError::MessageHandlingError(ref text) if text == "forbidden: denied")
+        );
+        assert_eq!(ErrCode::from_actor_error(&error).0, ErrCode::CodecError);
     }
 
     // ASK 无链路 → InternalError（send/deliver/stop 三入口）

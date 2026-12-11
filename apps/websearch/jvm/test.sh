@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 bash build.sh
+python3 test_bundle.py
 TEST_CLASSES=$(mktemp -d "$PWD/target/contracts.XXXXXX")
 trap 'rm -rf "$TEST_CLASSES"' EXIT
 SCALA_HOME_JARS="$HOME/.m2/repository/org/scala-lang"

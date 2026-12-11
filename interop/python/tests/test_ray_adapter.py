@@ -66,12 +66,11 @@ def test_dispatcher_as_ray_actor(ray_ctx):
 
 
 def test_ray_1000_tasks(ray_ctx):
-    """06 §3.4.3 门禁：1000 并行 raw bin 任务派发，总耗时 vs 纯 ray 损耗 <15%。
+    """1000 次 raw bin actor 调用的 dispatcher 开销，中位数须小于 15%。
 
     公平基线：等形态 actor 调用（网关即 actor——dispatch 层才是被测增量）。
     """
     ray = ray_ctx
-    import time
     import statistics
 
     d = ParrotDispatcher()
@@ -99,10 +98,13 @@ def test_ray_1000_tasks(ray_ctx):
 
     def run(method):
         started = time.perf_counter()
-        results = ray.get([method.remote("bin:t::N", struct.pack("<Q", i)) for i in range(1000)], timeout=30)
-        elapsed = time.perf_counter() - started
+        refs = [method.remote("bin:t::N", struct.pack("<Q", i)) for i in range(1000)]
+        submitted = time.perf_counter()
+        results = ray.get(refs, timeout=30)
+        finished = time.perf_counter()
         assert results == expected, "every task must return the right value in input order"
-        return elapsed
+        # The actor can process requests while the driver is still submitting.
+        return submitted - started, finished - submitted
 
     try:
         # Both paths warm the same actor before timing; creation/scheduling and
@@ -115,7 +117,13 @@ def test_ray_1000_tasks(ray_ctx):
                 pure, dispatch = run(w.ask_pure), run(w.ask)
             else:
                 dispatch, pure = run(w.ask), run(w.ask_pure)
-            ratios.append(dispatch / pure - 1)
+            ratios.append(sum(dispatch) / sum(pure) - 1)
+            print(
+                f"pair={pair + 1} first={'pure' if pair % 2 else 'dispatch'} "
+                f"pure_s={sum(pure):.9f} dispatch_s={sum(dispatch):.9f} "
+                f"pure_submit_s={pure[0]:.9f} dispatch_submit_s={dispatch[0]:.9f} "
+                f"pure_wait_s={pure[1]:.9f} dispatch_wait_s={dispatch[1]:.9f}"
+            )
         overhead = statistics.median(ratios)
         print(f"\npaired overheads={ratios}, median={overhead:.1%}")
         assert overhead < 0.15, f"dispatch overhead {overhead:.1%} exceeds 15% gate"

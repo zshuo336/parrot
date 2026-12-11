@@ -18,10 +18,9 @@ use parrot_app::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -79,8 +78,11 @@ impl Actor for Target {
             if message.0 == b"wrong" {
                 return Ok(Box::new(13u64) as BoxedMessage);
             }
-            let mut bytes = b"business:".to_vec();
-            bytes.extend_from_slice(&message.0);
+            let bytes = match message.0.as_slice() {
+                b"full reply" => vec![0xa5; 4 * 1024 * 1024],
+                b"oversized reply" => vec![0xa5; 4 * 1024 * 1024 + 1],
+                _ => [b"business:".as_slice(), &message.0].concat(),
+            };
             self.completed.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Response(bytes)) as BoxedMessage)
         })
@@ -89,39 +91,10 @@ impl Actor for Target {
         ActorState::Running
     }
 }
-mod fixture_build {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../parrot-abi/tests/common/build.rs"
-    ));
-}
+#[path = "support/messaging.rs"]
+mod messaging_fixture;
+use messaging_fixture::fixture;
 
-fn fixture() -> &'static PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../parrot-abi/tests/fixtures");
-        let target = root.join("target");
-        let output = fixture_build::cargo()
-            .args(["build", "--release", "--locked", "--target-dir"])
-            .arg(&target)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        target
-            .join("release")
-            .join(format!(
-                "libparrot_abi_messagingcomp.{}",
-                std::env::consts::DLL_EXTENSION
-            ))
-            .canonicalize()
-            .unwrap()
-    })
-}
 struct Setup {
     engine: Arc<ThreadActorSystem>,
     spawner: ThreadPropsSpawner,
@@ -497,6 +470,44 @@ async fn cumulative_request_bytes_are_bounded_and_the_next_invocation_recovers()
         call(&*actor, "tell", b"new session").await.0,
         ABI_MESSAGE_OK
     );
+    setup.finish(actor).await;
+}
+
+#[tokio::test]
+async fn encoded_replies_spend_the_shared_budget_before_the_next_dispatch() {
+    let setup = Setup::new().await;
+    let spawner = setup
+        .spawner
+        .clone()
+        .with_dylib_messaging(vec![setup.ask()])
+        .unwrap();
+    let actor = setup.spawn(&spawner, "", "/user/native").await;
+    for (request, initial_status, effects) in [
+        (b"full reply".as_slice(), ABI_MESSAGE_OK, 4),
+        (b"oversized reply".as_slice(), ABI_MESSAGE_LIMIT, 8),
+    ] {
+        let (first, rest) = call(&*actor, "reply-budget", request).await;
+        assert_eq!(first, initial_status);
+        let expected = [
+            initial_status,
+            initial_status,
+            ABI_MESSAGE_LIMIT,
+            ABI_MESSAGE_LIMIT,
+        ];
+        assert_eq!(rest, expected.map(u32::to_le_bytes).concat());
+        // The fourth request ran before its reply exhausted the remaining budget.
+        // Only a fresh invocation can dispatch the next request.
+        assert_eq!(
+            setup.completed.load(Ordering::SeqCst),
+            effects,
+            "dispatch after reply budget exhaustion"
+        );
+    }
+    assert_eq!(
+        call(&*actor, "ask", b"next").await,
+        (ABI_MESSAGE_OK, b"business:next".to_vec())
+    );
+    assert_eq!(setup.completed.load(Ordering::SeqCst), 9);
     setup.finish(actor).await;
 }
 

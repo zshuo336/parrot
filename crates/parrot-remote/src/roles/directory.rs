@@ -11,9 +11,14 @@
 mod checkpoint;
 mod command;
 mod durable;
+mod history;
+mod nodes;
+pub use nodes::CompactNodes;
+use nodes::Nodes;
 mod request;
 pub use request::{directory_command_digest, DirectoryRequestStatus};
 pub mod client;
+pub mod membership;
 pub mod network;
 pub mod ownership;
 pub use command::DirectoryApplyError;
@@ -71,9 +76,12 @@ pub(super) fn validate_query(query: &DirQuery) -> Result<usize, DirectoryApplyEr
 }
 
 /// Directory 复制状态机。
+pub type DirectorySm = DirectoryState<HashMap<String, DirEntry>>;
+
+/// Applied directory state parameterized by the resident node representation.
 #[derive(Debug, Default, Clone, PartialEq)]
-pub struct DirectorySm {
-    pub nodes: HashMap<String, DirEntry>,
+pub struct DirectoryState<N> {
+    pub nodes: N,
     /// 前缀 → border 节点。
     pub borders: HashMap<String, String>,
     /// receptionist key → 节点集（集群间发现聚合）。
@@ -82,7 +90,7 @@ pub struct DirectorySm {
     pub version: u64,
 }
 
-impl StateMachine for DirectorySm {
+impl<N: Nodes> StateMachine for DirectoryState<N> {
     type Error = DirectoryApplyError;
     fn apply(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
         let cmd = DirCmd::decode(bytes)?;
@@ -93,22 +101,17 @@ impl StateMachine for DirectorySm {
         Ok(())
     }
 }
-impl DirectorySm {
+#[allow(private_bounds)]
+impl<N: Nodes> DirectoryState<N> {
     // Caller has validated the command and reserved revision capacity.
     fn apply_validated(&mut self, cmd: DirCmd) {
         self.version += 1;
         match cmd {
             DirCmd::Upsert { node, endpoints } => {
-                let e = self.nodes.entry(node).or_insert(DirEntry {
-                    endpoints: Vec::new(),
-                    version: 0,
-                    ttl_s: 3600,
-                });
-                e.endpoints = endpoints;
-                e.version = self.version;
+                self.nodes.upsert(node, endpoints, self.version);
             }
             DirCmd::Remove { node } => {
-                self.nodes.remove(&node);
+                self.nodes.remove_node(&node);
                 self.borders.retain(|_, b| b != &node);
                 self.key_index.retain(|_, nodes| {
                     nodes.retain(|n| n != &node);
@@ -126,9 +129,9 @@ impl DirectorySm {
 }
 
 /// 单副本封装（测试与嵌入形态——生产 3/5 副本经 RaftNode 集群）。
-pub struct DirectoryReplica {
+pub struct DirectoryReplica<N = HashMap<String, DirEntry>> {
     pub raft: RaftNode,
-    pub sm: DirectorySm,
+    pub sm: DirectoryState<N>,
 }
 
 impl DirectoryReplica {
@@ -137,9 +140,19 @@ impl DirectoryReplica {
         peers: Vec<String>,
         clock: std::sync::Arc<dyn Clock>,
     ) -> Self {
+        Self::with_nodes(id, peers, clock)
+    }
+}
+#[allow(private_bounds)]
+impl<N: Nodes> DirectoryReplica<N> {
+    fn with_nodes(
+        id: impl Into<String>,
+        peers: Vec<String>,
+        clock: std::sync::Arc<dyn Clock>,
+    ) -> Self {
         Self {
             raft: RaftNode::new(id, peers, clock),
-            sm: DirectorySm::default(),
+            sm: DirectoryState::default(),
         }
     }
 
@@ -180,18 +193,11 @@ impl DirectoryReplica {
     }
 }
 
-impl DirectorySm {
+#[allow(private_bounds)]
+impl<N: Nodes> DirectoryState<N> {
     pub fn query(&self, q: &DirQuery) -> Option<DirEntry> {
         match q {
-            DirQuery::Resolve { prefix_or_node } => {
-                // 节点直查（parrot://node 形态）
-                if let Some(e) = self.nodes.get(prefix_or_node) {
-                    return Some(e.clone());
-                }
-                // 前缀所属节点（"parrot://eu-1/user" → 节点 eu-1？——
-                // 目录按节点注册，前缀解析取 border）
-                None
-            }
+            DirQuery::Resolve { prefix_or_node } => self.nodes.lookup(prefix_or_node),
             DirQuery::BorderFor { prefix } => {
                 // 最长前缀 border
                 let hit = self
@@ -305,9 +311,9 @@ mod tests {
 ///
 /// 与 D1 的区别：D1 按 entity 路由（actor 亲和），S3 按 key 路由（目录
 /// 键空间切分）。两者共享 HashRing 数学（256 vnode——均匀性已验证）。
-pub struct DirectoryShards {
+pub struct DirectoryShards<N = HashMap<String, DirEntry>> {
     /// shard id → 本地嵌入副本；new 创建单副本组，网络复制宿主尚未接线。
-    pub shards: HashMap<String, DirectoryReplica>,
+    pub shards: HashMap<String, DirectoryReplica<N>>,
     ring: crate::sharding::HashRing,
     // Keep the configured participants even if a public test/embedded replica
     // is temporarily absent. Iterating only the live map would hide lost shards.
@@ -377,12 +383,26 @@ pub enum DirectoryReadError {
 impl DirectoryShards {
     /// N 个 shard（各自独立 Raft 组——id 形如 "dir-s0"）。
     pub fn new(shard_count: usize, clock: std::sync::Arc<dyn Clock>) -> Self {
+        Self::with_nodes(shard_count, clock)
+    }
+
+    /// Create shards with packed node registrations and the same Raft and query semantics.
+    pub fn new_compact(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+    ) -> DirectoryShards<CompactNodes> {
+        DirectoryShards::with_nodes(shard_count, clock)
+    }
+}
+#[allow(private_bounds)]
+impl<N: Nodes> DirectoryShards<N> {
+    fn with_nodes(shard_count: usize, clock: std::sync::Arc<dyn Clock>) -> Self {
         let ids: Vec<String> = (0..shard_count).map(|i| format!("dir-s{i}")).collect();
         let mut shards = HashMap::new();
         for id in &ids {
             shards.insert(
                 id.clone(),
-                DirectoryReplica::new(id.clone(), vec![], clock.clone()),
+                DirectoryReplica::with_nodes(id.clone(), vec![], clock.clone()),
             );
         }
         Self {
@@ -574,7 +594,7 @@ impl DirectoryShards {
         })
     }
 
-    fn read_owner(&self, key: &str) -> Result<&DirectoryReplica, DirectoryReadError> {
+    fn read_owner(&self, key: &str) -> Result<&DirectoryReplica<N>, DirectoryReadError> {
         let id = self.route(key).ok_or(DirectoryReadError::NoShards)?;
         self.shards
             .get(id)
@@ -586,7 +606,7 @@ impl DirectoryShards {
         let mut v: Vec<(String, usize)> = self
             .shards
             .iter()
-            .map(|(id, s)| (id.clone(), s.sm.nodes.len()))
+            .map(|(id, s)| (id.clone(), s.sm.nodes.node_count()))
             .collect();
         v.sort();
         v
@@ -594,7 +614,7 @@ impl DirectoryShards {
 
     /// 观测：全目录节点数（跨 shard 汇总）。
     pub fn total_nodes(&self) -> usize {
-        self.shards.values().map(|s| s.sm.nodes.len()).sum()
+        self.shards.values().map(|s| s.sm.nodes.node_count()).sum()
     }
 }
 

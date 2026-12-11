@@ -4,11 +4,11 @@ import org.scalatest.funsuite.AnyFunSuite
 import scala.io.Source
 import scala.util.Using
 
-/** golden vectors 逐字节断言（读 docs/vectors/wire1.json——Rust 冻结件）。 */
+/** golden vectors 逐字节断言（读 protocol/vectors/wire1.json——Rust 冻结件）。 */
 class WireFrameSpec extends AnyFunSuite {
 
   test("shared error payload corpus") {
-    val path = java.nio.file.Paths.get(sys.props.getOrElse("parrot.repo", "../.."), "docs/vectors/error-payloads.tsv")
+    val path = java.nio.file.Paths.get(sys.props.getOrElse("parrot.repo", "../.."), "protocol/vectors/error-payloads.tsv")
     val rows = Using.resource(Source.fromFile(path.toFile))(_.getLines().filterNot(_.startsWith("#")).toVector)
     assert(rows.size == 30)
     def bytes(hex: String): Array[Byte] = hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray

@@ -43,11 +43,32 @@
 #include <vector>
 #include <deque>
 
+#ifdef PL_WITH_MTLS
+extern "C" {
+struct PlTlsBridge;
+struct PlTlsCredentials;
+PlTlsCredentials *pl_tls_prepare(const char *, const char *);
+void pl_tls_free(PlTlsCredentials *);
+int pl_tls_start(int, const PlTlsCredentials *, int *, PlTlsBridge **);
+void pl_tls_stop(PlTlsBridge *);
+bool pl_tls_permits_role(const PlTlsBridge *, uint8_t);
+}
+#endif
+
+struct pl_cancel_token {
+  std::atomic<bool> cancelled{false};
+  uint64_t generation = 0, cid = 0; // Protected by g_mu.
+};
+
 namespace pl {
 namespace {
 
 std::atomic<uint64_t> g_cid_seed{0x9E3779B97F4A7C15ull};
 std::atomic<uint64_t> g_gen{1}; // 连接代际（close/connect 递增——泵循环防悬垂）
+// Preparation runs outside g_mu. Only a valid replacement or an explicit
+// close may retire a candidate that is still loading its credentials.
+std::atomic<uint64_t> g_connect_ticket{0};
+uint64_t g_last_admitted = 0; // protected by g_mu
 
 uint64_t mix64(uint64_t z) {
   z += 0x9E3779B97F4A7C15ull;
@@ -65,11 +86,17 @@ struct Pending {
   std::vector<uint8_t> reply; // REPLY 载荷
   int err_code = 0;           // REPLY_ERR 映射负数码 / 连接断 -108
   bool done = false;
+  bool expect_completion = false;
 };
+
+constexpr uint32_t TELL_COMPLETION = 1u << 8;
+constexpr char COMPLETION_KEY[] = "parrot:completion#v1";
 
 /// 延迟回调事件（解锁后触发——防死锁/防重入破坏状态）
 struct Event {
   pl_on_ask_t cb;
+  pl_on_tell_t tell_cb = nullptr;
+  bool receipt = false;
   void *userdata;
   std::string path;
   std::string type_key;
@@ -88,14 +115,27 @@ struct Conn {
   uint64_t gen = 0;
   std::string node_id;
   bool handshake_ok = false;
+  uint32_t peer_caps = 0;
   parrot::lite::FrameDecoder decoder{PL_MAX_FRAME_LEN};
   uint32_t peer_max_frame_len = PL_MAX_FRAME_LEN;
-  ~Conn() { if (fd >= 0) ::close(fd); }
+#ifdef PL_WITH_MTLS
+  PlTlsBridge *tls = nullptr;
+#endif
+  ~Conn() {
+    if (fd >= 0) ::close(fd);
+#ifdef PL_WITH_MTLS
+    pl_tls_stop(tls);
+#endif
+  }
   pl_on_ask_t on_ask = nullptr;
   void *userdata = nullptr;
+  pl_on_tell_t on_tell = nullptr;
+  void *tell_userdata = nullptr;
 
   // 在途 ask 配对表（cid → Pending）
   std::map<uint64_t, std::shared_ptr<Pending>> pending;
+  size_t active_calls = 0;
+  size_t pending_limit = PL_MAX_PENDING_CALLS;
 };
 std::shared_ptr<Conn> g_conn;
 std::mutex g_mu;       // 状态锁
@@ -114,11 +154,8 @@ struct RuntimeCleanup {
 };
 
 
-void put_u32le(std::vector<uint8_t> *o, uint32_t v) {
-  o->push_back(v & 0xFF);
-  o->push_back((v >> 8) & 0xFF);
-  o->push_back((v >> 16) & 0xFF);
-  o->push_back((v >> 24) & 0xFF);
+void put_u32le(uint8_t *out, uint32_t value) {
+  for (unsigned i = 0; i < 4; ++i) out[i] = static_cast<uint8_t>(value >> (8 * i));
 }
 
 uint32_t read_u32(const uint8_t *p) {
@@ -167,7 +204,8 @@ size_t payload_budget(const std::string &path, const std::string &key, size_t li
   return remaining - key.size();
 }
 
-bool handshake_ack(const parrot::lite::Frame &frame, uint32_t *peer_limit) {
+bool handshake_ack(const parrot::lite::Frame &frame, uint32_t codec, uint32_t *peer_limit,
+                   const std::string &expected_peer, uint8_t *role, uint32_t *peer_caps) {
   if (frame.ft != PL_FT_HANDSHAKE_ACK || frame.flags != 0 || !frame.path.empty()) return false;
   const auto &body = frame.payload;
   bool seen[10] = {}; uint32_t caps = 0, limit = 0; std::string chosen = "bin";
@@ -183,19 +221,28 @@ bool handshake_ack(const parrot::lite::Frame &frame, uint32_t *peer_limit) {
       if (seen[tag]) return false;
       seen[tag] = true;
       switch (tag) {
-        case 1: if (!length || !utf8(value, length, false)) return false; break;
+        case 1:
+          if (!length || !utf8(value, length, false)) return false;
+          if (!expected_peer.empty() && expected_peer.compare(0, std::string::npos,
+              reinterpret_cast<const char *>(value), length) != 0) return false;
+          break;
         case 2: case 3: case 8: if (!utf8(value, length, false)) return false; break;
         case 4: if (length != 4) return false; caps = read_u32(value); break;
         case 5: if (length != 4) return false; limit = read_u32(value); break;
-        case 6: if (length != 1 || value[0] > 3) return false; break;
+        case 6:
+          if (length != 1 || value[0] > 3) return false;
+          if (role) *role = value[0];
+          break;
         case 7: if (length != 1 || value[0] == 0) return false; break;
         case 9: chosen.assign(reinterpret_cast<const char *>(value), length); break;
       }
     }
     offset += length;
   }
-  if (!seen[1] || !seen[4] || !seen[5] || !seen[6] || limit < 28 || !(caps & 2) || chosen != "pb") return false;
+  if (!seen[1] || !seen[4] || !seen[5] || !seen[6] || limit < 28 ||
+      !(caps & codec) || chosen != (codec == PL_CODEC_BIN ? "bin" : "pb")) return false;
   *peer_limit = std::min(limit, uint32_t(PL_MAX_FRAME_LEN));
+  *peer_caps = caps;
   return true;
 }
 
@@ -204,11 +251,14 @@ std::vector<uint8_t> encode_frame(uint8_t ft, uint64_t cid, uint16_t flags,
                                   const std::string &key,
                                   const uint8_t *payload, size_t len,
                                   uint8_t hop_count = 0, uint8_t hop_limit = PL_DEFAULT_HOP_LIMIT,
-                                  uint32_t sequence = 0, size_t limit = PL_MAX_FRAME_LEN) {
+                                  uint32_t sequence = 0, size_t limit = PL_MAX_FRAME_LEN,
+                                  const std::string &reply_to = {}) {
   if ((!payload && len) || !known_type(ft) || !hop_limit || hop_count >= hop_limit)
     throw std::invalid_argument("invalid frame input");
-  if (len > payload_budget(path, key, limit)) throw std::length_error("frame exceeds negotiated limit");
-  const size_t body = 28 + path.size() + key.size() + len;
+  const size_t budget = payload_budget(path, key, limit);
+  const size_t prefix = reply_to.empty() ? 0 : 4 + reply_to.size();
+  if (prefix > budget || len > budget - prefix) throw std::length_error("frame exceeds negotiated limit");
+  const size_t body = 28 + path.size() + key.size() + prefix + len;
   std::vector<uint8_t> out(4 + body, 0);
   uint32_t bl = static_cast<uint32_t>(body);
   out[0] = bl & 0xFF; out[1] = (bl >> 8) & 0xFF;
@@ -230,20 +280,12 @@ std::vector<uint8_t> encode_frame(uint8_t ft, uint64_t cid, uint16_t flags,
   out[key_off] = kl & 0xFF; out[key_off + 1] = (kl >> 8) & 0xFF;
   out[key_off + 2] = (kl >> 16) & 0xFF; out[key_off + 3] = (kl >> 24) & 0xFF;
   memcpy(out.data() + key_off + 4, key.data(), kl);
-  if (len) memcpy(out.data() + key_off + 4 + kl, payload, len);
-  return out;
-}
-
-// ASK 载荷 reply_to 前缀（Rust split_reply_to / TS withReplyToPrefix 同构）
-std::vector<uint8_t> with_reply_to(const std::string &reply_to,
-                                   const uint8_t *payload, size_t len) {
-  if ((!payload && len) || reply_to.size() > PL_MAX_FRAME_LEN - 4 ||
-      len > PL_MAX_FRAME_LEN - 4 - reply_to.size()) throw std::length_error("ASK prefix exceeds limit");
-  std::vector<uint8_t> out;
-  out.reserve(4 + reply_to.size() + len);
-  put_u32le(&out, static_cast<uint32_t>(reply_to.size()));
-  out.insert(out.end(), reply_to.begin(), reply_to.end());
-  if (len) out.insert(out.end(), payload, payload + len);
+  uint8_t *data = out.data() + key_off + 4 + kl;
+  if (prefix) {
+    put_u32le(data, static_cast<uint32_t>(reply_to.size()));
+    memcpy(data + 4, reply_to.data(), reply_to.size());
+  }
+  if (len) memcpy(data + prefix, payload, len);
   return out;
 }
 
@@ -257,11 +299,11 @@ void tlv_append(std::vector<uint8_t> *out, uint8_t tag, const uint8_t *v, size_t
 
 constexpr uint32_t LOCAL_MAX_FRAME_LEN = 1u << 20;
 
-// 握手 TLV（TS handshakeBody 同构：NODE_ID/CAPS=PB/MFL=1MiB/ROLE=0/HOP=8）
-std::vector<uint8_t> handshake_body(const std::string &node_id, bool ack) {
+std::vector<uint8_t> handshake_body(const std::string &node_id, uint32_t codec) {
   std::vector<uint8_t> out;
   tlv_append(&out, 1, reinterpret_cast<const uint8_t *>(node_id.data()), node_id.size());
-  const uint8_t caps[] = {0x02, 0x00, 0x00, 0x00};
+  uint8_t caps[4];
+  put_u32le(caps, codec | TELL_COMPLETION);
   tlv_append(&out, 4, caps, sizeof(caps));
   uint8_t mfl[4];
   for (unsigned i = 0; i < 4; ++i) mfl[i] = (LOCAL_MAX_FRAME_LEN >> (8 * i)) & 0xff;
@@ -270,10 +312,6 @@ std::vector<uint8_t> handshake_body(const std::string &node_id, bool ack) {
   tlv_append(&out, 6, role, sizeof(role));
   const uint8_t hop[] = {8};
   tlv_append(&out, 7, hop, sizeof(hop));
-  if (ack) {
-    static const char cc[] = "pb";
-    tlv_append(&out, 9, reinterpret_cast<const uint8_t *>(cc), 2);
-  }
   return out;
 }
 
@@ -292,10 +330,11 @@ void close_connection(const std::shared_ptr<Conn> &c) {
 // Caller owns the connection's writer. Never blocks in send(2); poll uses the
 // original operation deadline. A partial frame may never be followed by another.
 int write_bytes(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &frame,
-                Deadline deadline, bool try_once = false) {
+                Deadline deadline, bool try_once = false, const pl_cancel_token *token = nullptr) {
   size_t offset = 0;
   int result = 0;
   while (offset < frame.size()) {
+    if (token && token->cancelled.load()) { result = PL_CANCELLED; break; }
     if (c->closed.load()) { result = -2; break; }
     if (!try_once && Clock::now() >= deadline) { result = -3; break; }
     const auto n = ::send(c->fd, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -305,9 +344,10 @@ int write_bytes(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &fram
       const int remain = remaining_ms(deadline);
       if (try_once || !remain) { result = -3; break; }
       pollfd poller{c->fd, POLLOUT, 0};
-      const int ready = ::poll(&poller, 1, remain);
+      // Recheck cancellation without allocating a wake descriptor per request.
+      const int ready = ::poll(&poller, 1, token ? std::min(remain, 10) : remain);
       if (ready < 0 && errno == EINTR) continue;
-      if (ready == 0) { result = -3; break; }
+      if (ready == 0) continue;
       if (ready < 0 || (poller.revents & (POLLERR | POLLHUP | POLLNVAL))) { result = -2; break; }
       continue;
     }
@@ -320,11 +360,14 @@ struct Writer {
   std::shared_ptr<Conn> c;
   bool owned = false;
   explicit Writer(std::shared_ptr<Conn> connection) : c(std::move(connection)) {}
-  int acquire(Deadline deadline, bool nonblocking) {
+  int acquire(Deadline deadline, bool nonblocking, const pl_cancel_token *token = nullptr) {
     std::unique_lock<std::mutex> lock(c->write_mu);
     if (nonblocking) {
       if (c->writing) return -3;
-    } else if (!c->write_changed.wait_until(lock, deadline, [&] { return !c->writing || c->closed.load(); })) return -3;
+    } else if (!c->write_changed.wait_until(lock, deadline, [&] {
+      return !c->writing || c->closed.load() || (token && token->cancelled.load());
+    })) return -3;
+    if (token && token->cancelled.load()) return PL_CANCELLED;
     if (c->closed.load()) return -2;
     c->writing = owned = true;
     return 0;
@@ -335,10 +378,11 @@ struct Writer {
     c->write_changed.notify_all();
   }
 };
-int send_frame(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &frame, Deadline deadline) {
+int send_frame(const std::shared_ptr<Conn> &c, const std::vector<uint8_t> &frame, Deadline deadline,
+               const pl_cancel_token *token = nullptr) {
   Writer writer(c);
-  const int admission = writer.acquire(deadline, false);
-  return admission ? admission : write_bytes(c, frame, deadline);
+  const int admission = writer.acquire(deadline, false, token);
+  return admission ? admission : write_bytes(c, frame, deadline, false, token);
 }
 // Heartbeats cannot wait behind a blocked application writer while holding the
 // pump. Keep a bounded queue and retry on subsequent pump turns.
@@ -396,7 +440,8 @@ bool dispatch_frames(Conn *c, std::vector<Event> *out) {
     }
     if (f.ft == PL_FT_HANDSHAKE || f.ft == PL_FT_HANDSHAKE_ACK) return false;
     if (f.ft == PL_FT_REPLY || f.ft == PL_FT_REPLY_ERR || f.ft == PL_FT_ASK || f.ft == PL_FT_TELL) {
-      if (f.flags & ~(PL_FLAG_TRACING | PL_FLAG_URGENT)) return false;
+      const int allowed = PL_FLAG_TRACING | PL_FLAG_URGENT | (f.ft == PL_FT_TELL ? PL_FLAG_TELL_ACK : 0);
+      if (f.flags & ~allowed) return false;
     }
     if (f.ft == PL_FT_REPLY || f.ft == PL_FT_REPLY_ERR) {
       if (f.ft == PL_FT_REPLY_ERR &&
@@ -411,6 +456,9 @@ bool dispatch_frames(Conn *c, std::vector<Event> *out) {
         std::lock_guard<std::mutex> lk(p->mu);
         // Completion is decided at pairing, independently of delayed callback return.
         if (Clock::now() >= p->deadline) p->err_code = -3;
+        else if (f.ft == PL_FT_REPLY && p->expect_completion &&
+                 (f.type_key != COMPLETION_KEY || !f.payload.empty()))
+          p->err_code = -(100 + PL_ERR_PROTOCOL_VIOLATION);
         else if (f.ft == PL_FT_REPLY) p->reply = std::move(f.payload);
         else p->err_code = err_payload_to_code(f.payload);
         p->done = true;
@@ -429,10 +477,15 @@ bool dispatch_frames(Conn *c, std::vector<Event> *out) {
         real_len -= 4 + reply_len;
       }
       if (f.type_key == "parrot:durable#v1") return false;
-      if (!c->on_ask) continue;
+      const bool receipt = f.ft == PL_FT_TELL && (f.flags & PL_FLAG_TELL_ACK);
+      if (receipt && (!(c->peer_caps & TELL_COMPLETION) || f.cid == 0 || f.sequence != 0))
+        return false;
+      if (!receipt && !c->on_ask) continue;
       Event e;
       e.cb = c->on_ask;
-      e.userdata = c->userdata;
+      e.receipt = receipt;
+      e.tell_cb = c->on_tell;
+      e.userdata = receipt ? c->tell_userdata : c->userdata;
       e.path = std::move(f.path);
       e.type_key = std::move(f.type_key);
       e.cid = f.cid;
@@ -487,11 +540,30 @@ bool pump_once(uint64_t gen, int timeout_ms, std::vector<Event> *events) {
 /// 触发收集的回调事件（无锁上下文——回调可安全重入 pl_ask/pl_tell）。
 void fire_events(std::vector<Event> *events) {
   for (auto &e : *events) {
+    std::shared_ptr<Conn> owner;
     {
       std::lock_guard<std::mutex> lock(g_mu);
       if (!g_conn || g_conn->gen != e.generation) break;
+      owner = g_conn;
     }
     try {
+      if (e.receipt) {
+        int code = PL_ERR_NOT_REMOTABLE;
+        if (e.path.compare(0, 9, "parrot://") == 0 &&
+            e.path.compare(0, 10 + owner->node_id.size(), "parrot://" + owner->node_id + "/") != 0)
+          code = PL_ERR_ROUTE_UNREACHABLE;
+        else if (e.tell_cb) {
+          try { code = e.tell_cb(e.path.c_str(), e.type_key.c_str(), e.payload.data(), e.payload.size(), e.userdata); }
+          catch (...) { code = PL_ERR_PROTOCOL_VIOLATION; }
+        }
+        if (code < 0 || code > PL_ERR_FORBIDDEN) code = PL_ERR_PROTOCOL_VIOLATION;
+        const uint8_t error[] = {static_cast<uint8_t>(code), 0, 0, 0};
+        const auto frame = encode_frame(code ? PL_FT_REPLY_ERR : PL_FT_REPLY, e.cid, 0, "",
+            code ? "" : COMPLETION_KEY, code ? error : nullptr, code ? sizeof(error) : 0,
+            0, PL_DEFAULT_HOP_LIMIT, 0, owner->peer_max_frame_len);
+        send_frame(owner, frame, Clock::now() + std::chrono::seconds(3));
+        continue;
+      }
       e.cb(e.path.c_str(), e.type_key.c_str(),
            e.payload.empty() ? nullptr : e.payload.data(), e.payload.size(), e.cid);
     } catch (...) {
@@ -529,10 +601,13 @@ void close_locked(int error) {
 
 // Every return/exception retires registration; no map entry borrows an ASK stack.
 struct PendingRegistration {
-  uint64_t cid = 0, generation = 0;
+  std::shared_ptr<Conn> owner;
+  uint64_t cid = 0;
   ~PendingRegistration() {
+    if (!owner) return;
     std::lock_guard<std::mutex> lk(g_mu);
-    if (g_conn && g_conn->gen == generation) g_conn->pending.erase(cid);
+    owner->pending.erase(cid);
+    --owner->active_calls;
   }
 };
 
@@ -693,18 +768,32 @@ const char *pl_backend_name(void) {
 #endif
 }
 
-int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
-  // The dependency-free client does not implement TLS. Never downgrade a
-  // caller's explicit TLS request into a plaintext connection.
-  if (!url || !node_id || tls_dir || !*node_id || !pl::identity(node_id) || std::strlen(node_id) > 65535) return -1;
+int pl_connect_with_codec(const char *url, const char *node_id, const char *peer,
+                          const char *tls_dir, uint32_t codec) try {
+  if ((codec != PL_CODEC_BIN && codec != PL_CODEC_PB) || (peer && (!*peer || !tls_dir))) return -1;
+  if (!url || !node_id || !*node_id || !pl::identity(node_id) || std::strlen(node_id) > 65535) return -1;
+  if (tls_dir && !*tls_dir) return -1;
+#ifndef PL_WITH_MTLS
+  if (tls_dir) return -1;
+#endif
   const auto deadline = pl::Clock::now() + std::chrono::seconds(5);
   std::string host;
   unsigned port = 0;
   if (!pl::parse_address(url, &host, &port)) return -1;
+  const uint64_t ticket = ++pl::g_connect_ticket;
+  const std::string expected_peer = tls_dir ? (peer ? peer : host) : "";
+#ifdef PL_WITH_MTLS
+  std::unique_ptr<PlTlsCredentials, decltype(&pl_tls_free)> credentials(
+      tls_dir ? pl_tls_prepare(tls_dir, expected_peer.c_str()) : nullptr, pl_tls_free);
+  if (tls_dir && !credentials) return -1;
+#endif
 
   uint64_t gen;
   {
     std::lock_guard<std::mutex> lock(pl::g_mu);
+    if (ticket <= pl::g_last_admitted) return -2;
+    if (pl::Clock::now() >= deadline) return -3;
+    pl::g_last_admitted = ticket;
     pl::close_locked();
     gen = pl::g_gen.load();
   }
@@ -715,8 +804,15 @@ int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
     if (!pl::current_generation(gen)) return -2;
     if (pl::Clock::now() >= deadline) return -3;
     auto c = std::make_shared<pl::Conn>();
-    c->fd = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+    int socket_type = address->ai_socktype;
+#ifdef SOCK_CLOEXEC
+    socket_type |= SOCK_CLOEXEC;
+#endif
+    c->fd = ::socket(address->ai_family, socket_type, address->ai_protocol);
     if (c->fd < 0) continue;
+#ifndef SOCK_CLOEXEC
+    if (::fcntl(c->fd, F_SETFD, FD_CLOEXEC) < 0) continue;
+#endif
     if (::fcntl(c->fd, F_SETFL, O_NONBLOCK) < 0) continue;
     c->gen = gen; c->node_id = node_id;
     {
@@ -749,7 +845,17 @@ int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
     }
     int one = 1;
     ::setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    const auto body = pl::handshake_body(node_id, false);
+#ifdef PL_WITH_MTLS
+    if (tls_dir) {
+      int local = -1;
+      if (pl_tls_start(c->fd, credentials.get(), &local, &c->tls) != 0) return -1;
+      std::lock_guard<std::mutex> lock(pl::g_mu);
+      if (pl::g_conn != c || c->closed.load()) { ::close(local); return -2; }
+      ::close(c->fd);
+      c->fd = local;
+    }
+#endif
+    const auto body = pl::handshake_body(node_id, codec);
     const auto hello = pl::encode_frame(PL_FT_HANDSHAKE, pl::mix64(++pl::g_cid_seed), 0,
                                         "", "", body.data(), body.size());
     const int sent = pl::send_frame(c, hello, deadline);
@@ -764,7 +870,11 @@ int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
       c->decoder.feed(bytes, static_cast<size_t>(n));
       parrot::lite::Frame frame; int error = 0;
       if (c->decoder.next(&frame, &error)) {
-        if (!pl::handshake_ack(frame, &c->peer_max_frame_len)) return -4;
+        uint8_t role = 0;
+        if (!pl::handshake_ack(frame, codec, &c->peer_max_frame_len, expected_peer, &role, &c->peer_caps)) return -4;
+#ifdef PL_WITH_MTLS
+        if (c->tls && !pl_tls_permits_role(c->tls, role)) return -4;
+#endif
         c->peer_max_frame_len = std::min(c->peer_max_frame_len, pl::LOCAL_MAX_FRAME_LEN);
         if (!c->decoder.set_max_frame_len(c->peer_max_frame_len)) return -4;
         std::lock_guard<std::mutex> lock(pl::g_mu);
@@ -779,6 +889,15 @@ int pl_connect(const char *url, const char *node_id, const char *tls_dir) try {
   return -2;
 } catch (const std::bad_alloc &) { return -5; }
 catch (const std::exception &) { return -1; }
+
+int pl_connect(const char *url, const char *node_id, const char *tls_dir) {
+  return pl_connect_with_codec(url, node_id, nullptr, tls_dir, PL_CODEC_PB);
+}
+
+int pl_connect_mtls(const char *url, const char *node_id, const char *peer, const char *tls_dir) {
+  if (!peer || !*peer || !tls_dir) return -1;
+  return pl_connect_with_codec(url, node_id, peer, tls_dir, PL_CODEC_PB);
+}
 
 int pl_register(const char *key, const char *path, const char *caps_json) try {
   (void)caps_json;
@@ -795,36 +914,46 @@ int pl_register(const char *key, const char *path, const char *caps_json) try {
 } catch (const std::bad_alloc &) { return -5; }
 catch (const std::exception &) { return -1; }
 
-int pl_ask(const char *target_path, const char *type_key,
-           const uint8_t *payload, size_t len,
-           uint8_t **out, size_t *out_len, int timeout_ms) try {
+static int paired_request(bool completion, const char *target_path, const char *type_key,
+                          const uint8_t *payload, size_t len, uint8_t **out,
+                          size_t *out_len, int timeout_ms, pl_cancel_token *token = nullptr) try {
   if (out) *out = nullptr;
   if (out_len) *out_len = 0;
-  if (!target_path || !type_key || !out || !out_len) return -1;
+  if (!target_path || !type_key || (!completion && (!out || !out_len))) return -1;
   if ((!payload && len) || len > PL_MAX_FRAME_LEN) return -1;
   const auto deadline = pl::Clock::now() + std::chrono::milliseconds(timeout_ms <= 0 ? 3000 : timeout_ms);
-  auto p = std::make_shared<pl::Pending>(deadline);
   pl::PendingRegistration registration;
   std::shared_ptr<pl::Conn> c;
   { std::lock_guard<std::mutex> lock(pl::g_mu);
+    if (token && token->cancelled.load()) return PL_CANCELLED;
+    if (token && token->generation) return -1;
     if (!pl::g_conn || !pl::g_conn->handshake_ok) return -2;
-    c = pl::g_conn; }
-  const auto cid = pl::mix64(++pl::g_cid_seed);
-  const auto reply_to = c->node_id + "/lite";
-  const size_t budget = pl::payload_budget(target_path, type_key, c->peer_max_frame_len);
-  if (reply_to.size() > budget || budget - reply_to.size() < 4 || len > budget - reply_to.size() - 4) return -1;
-  const auto body = pl::with_reply_to(reply_to, payload, len);
-  const auto frame = pl::encode_frame(PL_FT_ASK, cid, 0, target_path, type_key,
-      body.data(), body.size(), 0, PL_DEFAULT_HOP_LIMIT, 0, c->peer_max_frame_len);
-  {
-    std::lock_guard<std::mutex> lock(pl::g_mu);
-    if (pl::g_conn != c) return -2;
-    // Register before publishing bytes: another pump may receive an immediate reply.
-    c->pending[cid] = p;
-    registration.cid = cid; registration.generation = c->gen;
+    c = pl::g_conn;
+    if (completion && !(c->peer_caps & pl::TELL_COMPLETION)) return -(100 + PL_ERR_NOT_REMOTABLE);
+    if (c->active_calls >= c->pending_limit) return -(100 + PL_ERR_OVERLOADED);
+    registration.owner = c;
+    registration.cid = pl::mix64(++pl::g_cid_seed);
+    ++c->active_calls;
+    if (token) { token->cid = registration.cid; token->generation = c->gen; }
   }
-  const int sent = pl::send_frame(c, frame, deadline);
-  if (sent) return sent;
+  const auto cid = registration.cid;
+  auto p = std::make_shared<pl::Pending>(deadline);
+  p->expect_completion = completion;
+  // A fully written request only needs its correlation entry while waiting.
+  {
+    const auto frame = pl::encode_frame(completion ? PL_FT_TELL : PL_FT_ASK, cid,
+        completion ? PL_FLAG_TELL_ACK : 0, target_path, type_key, payload, len,
+        0, PL_DEFAULT_HOP_LIMIT, 0, c->peer_max_frame_len, completion ? "" : c->node_id + "/lite");
+    {
+      std::lock_guard<std::mutex> lock(pl::g_mu);
+      if (token && token->cancelled.load()) return PL_CANCELLED;
+      if (pl::g_conn != c) return -2;
+      // Register before publishing bytes: another pump may receive an immediate reply.
+      c->pending[cid] = p;
+    }
+    const int sent = pl::send_frame(c, frame, deadline, token);
+    if (sent) return sent;
+  }
 
   std::vector<pl::Event> events;
   for (;;) {
@@ -843,12 +972,12 @@ int pl_ask(const char *target_path, const char *type_key,
       uint64_t my_gen;
       {
         std::lock_guard<std::mutex> g2(pl::g_mu);
-        if (!pl::g_conn || pl::g_conn->gen != registration.generation) {
+        if (pl::g_conn != c) {
           std::lock_guard<std::mutex> result(p->mu);
           if (p->done) break;
           return -2;
         }
-        my_gen = registration.generation;
+        my_gen = c->gen;
       }
       if (!pl::pump_once(my_gen, std::min(remain, 10), &events)) {
         // A later frame failure cannot revoke an earlier completed request.
@@ -867,6 +996,7 @@ int pl_ask(const char *target_path, const char *type_key,
   }
 
   if (p->err_code != 0) return p->err_code;
+  if (completion) return 0;
   *out = static_cast<uint8_t *>(malloc(p->reply.size() ? p->reply.size() : 1));
   if (!*out) return -5;
   if (!p->reply.empty()) memcpy(*out, p->reply.data(), p->reply.size());
@@ -874,6 +1004,72 @@ int pl_ask(const char *target_path, const char *type_key,
   return 0;
 } catch (const std::bad_alloc &) { return -5; }
 catch (const std::exception &) { return -1; }
+
+int pl_ask(const char *path, const char *key, const uint8_t *data, size_t len,
+           uint8_t **out, size_t *out_len, int timeout_ms) {
+  return paired_request(false, path, key, data, len, out, out_len, timeout_ms);
+}
+
+int pl_tell_with_ack(const char *path, const char *key, const uint8_t *data, size_t len, int timeout_ms) {
+  return paired_request(true, path, key, data, len, nullptr, nullptr, timeout_ms);
+}
+
+pl_cancel_token *pl_cancel_new(void) { return new (std::nothrow) pl_cancel_token; }
+void pl_cancel_free(pl_cancel_token *token) { delete token; }
+
+int pl_set_pending_limit(size_t limit) {
+  if (!limit || limit > PL_MAX_PENDING_CALLS) return -1;
+  std::lock_guard<std::mutex> lock(pl::g_mu);
+  if (!pl::g_conn) return -2;
+  pl::g_conn->pending_limit = limit;
+  return 0;
+}
+
+int pl_pending_status(size_t *active, size_t *limit) {
+  if (!active || !limit || active == limit) return -1;
+  std::lock_guard<std::mutex> lock(pl::g_mu);
+  if (!pl::g_conn) { *active = *limit = 0; return -2; }
+  *active = pl::g_conn->active_calls;
+  *limit = pl::g_conn->pending_limit;
+  return 0;
+}
+
+void pl_cancel_request(pl_cancel_token *token) {
+  if (!token) return;
+  std::lock_guard<std::mutex> lock(pl::g_mu);
+  if (token->cancelled.exchange(true)) return;
+  auto c = pl::g_conn;
+  if (!c || c->gen != token->generation) return;
+  auto it = c->pending.find(token->cid);
+  if (it == c->pending.end()) return;
+  auto p = it->second;
+  c->pending.erase(it);
+  {
+    std::lock_guard<std::mutex> result(p->mu);
+    p->err_code = pl::Clock::now() >= p->deadline ? -3 : PL_CANCELLED;
+    p->done = true;
+  }
+  p->cv.notify_one();
+  // Synchronize with the writer's predicate check before its wait begins.
+  std::lock_guard<std::mutex> writer(c->write_mu);
+  c->write_changed.notify_all();
+}
+
+int pl_ask_cancelable(const char *path, const char *key, const uint8_t *data, size_t len,
+                      uint8_t **out, size_t *out_len, int timeout_ms, pl_cancel_token *token) {
+  if (!token) {
+    if (out) *out = nullptr;
+    if (out_len) *out_len = 0;
+    return -1;
+  }
+  return paired_request(false, path, key, data, len, out, out_len, timeout_ms, token);
+}
+
+int pl_tell_with_ack_cancelable(const char *path, const char *key, const uint8_t *data, size_t len,
+                                int timeout_ms, pl_cancel_token *token) {
+  if (!token) return -1;
+  return paired_request(true, path, key, data, len, nullptr, nullptr, timeout_ms, token);
+}
 
 int pl_tell(const char *target_path, const char *type_key,
             const uint8_t *payload, size_t len) try {
@@ -957,10 +1153,19 @@ void pl_set_on_ask(pl_on_ask_t cb, void *userdata) {
   }
 }
 
+void pl_set_on_tell(pl_on_tell_t cb, void *userdata) {
+  std::lock_guard<std::mutex> lk(pl::g_mu);
+  if (pl::g_conn) {
+    pl::g_conn->on_tell = cb;
+    pl::g_conn->tell_userdata = userdata;
+  }
+}
+
 void pl_free(void *p) { ::free(p); }
 
 void pl_close(void) {
   std::lock_guard<std::mutex> lk(pl::g_mu);
+  pl::g_last_admitted = pl::g_connect_ticket.load();
   pl::close_locked();
 }
 

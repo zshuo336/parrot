@@ -5,6 +5,10 @@ use std::{
 };
 
 pub trait Signal: Send + Sync + 'static {
+    /// Whether a queued sender can still admit its value under the channel lock.
+    fn accepts_send(&self) -> bool {
+        true
+    }
     /// Record notification responsibility while the channel is still locked.
     /// Cancellation can then transfer it before callback delivery.
     fn prepare(&self) {}

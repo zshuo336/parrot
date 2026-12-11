@@ -280,7 +280,7 @@ impl Handler<TinyTask> for RawChunkActor {
 struct ArbiterPool {
     handles: Vec<ArbiterHandle>,
     arbiters: Vec<Arbiter>,
-    live: Arc<AtomicU64>,
+    actors: Arc<ActorCounts>,
     next: AtomicU64,
 }
 
@@ -292,7 +292,7 @@ impl ArbiterPool {
         Self {
             handles,
             arbiters,
-            live: Arc::new(AtomicU64::new(0)),
+            actors: Arc::new(ActorCounts::default()),
             next: AtomicU64::new(0),
         }
     }
@@ -303,21 +303,47 @@ impl ArbiterPool {
     }
 }
 
-struct ActorLifetime(Arc<AtomicU64>);
+#[derive(Default)]
+struct ActorCounts {
+    outstanding: AtomicU64,
+    constructed: AtomicU64,
+    destroyed: AtomicU64,
+}
+
+struct ActorLifetime {
+    counts: Arc<ActorCounts>,
+    constructed: bool,
+}
+
+impl ActorLifetime {
+    // Called by the arbiter inside the actor factory. The factory can also
+    // be dropped without running if the arbiter has already stopped.
+    fn constructed(mut self) -> Self {
+        self.constructed = true;
+        self.counts.constructed.fetch_add(1, Ordering::SeqCst);
+        self
+    }
+}
 impl Drop for ActorLifetime {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if self.constructed {
+            self.counts.destroyed.fetch_add(1, Ordering::SeqCst);
+        }
+        self.counts.outstanding.fetch_sub(1, Ordering::SeqCst);
     }
 }
 impl ArbiterPool {
     fn lifetime(&self) -> ActorLifetime {
-        self.live.fetch_add(1, Ordering::SeqCst);
-        ActorLifetime(self.live.clone())
+        self.actors.outstanding.fetch_add(1, Ordering::SeqCst);
+        ActorLifetime {
+            counts: self.actors.clone(),
+            constructed: false,
+        }
     }
     async fn drain(&self) {
         assert!(
             wait_until(
-                || self.live.load(Ordering::SeqCst) == 0,
+                || self.actors.outstanding.load(Ordering::SeqCst) == 0,
                 Duration::from_secs(10),
                 Duration::from_millis(1)
             )
@@ -333,7 +359,10 @@ impl ArbiterPool {
         for arbiter in self.arbiters.drain(..) {
             ok &= arbiter.join().is_ok();
         }
-        ok && self.live.load(Ordering::SeqCst) == 0
+        let requested = self.next.load(Ordering::SeqCst);
+        ok && self.actors.outstanding.load(Ordering::SeqCst) == 0
+            && self.actors.constructed.load(Ordering::SeqCst) == requested
+            && self.actors.destroyed.load(Ordering::SeqCst) == requested
     }
 }
 impl Drop for ArbiterPool {
@@ -353,7 +382,7 @@ fn spawn_in_pool(
     actix::Actor::start_in_arbiter(&pool.next_arbiter(), move |_| RawBenchActor {
         ops,
         cpu_sink,
-        _life: life,
+        _life: life.constructed(),
         echo_sum: 0,
     })
 }
@@ -821,7 +850,7 @@ fn main() {
             for _ in 0..64 {
                 let done = io_done.clone();
                 let life = pool.lifetime();
-                addrs.push(actix::Actor::start_in_arbiter(&pool.next_arbiter(), move |_| RawIoActor { done, _life: life }));
+                addrs.push(actix::Actor::start_in_arbiter(&pool.next_arbiter(), move |_| RawIoActor { done, _life: life.constructed() }));
             }
             let start = Instant::now();
             let mut handles = Vec::new();
@@ -1174,7 +1203,15 @@ fn main() {
         report.verify().expect("benchmark correctness");
         println!("==================== ACTIX RAW REPORT ====================");
         println!("{}", report.dump_markdown());
-        let metadata = format!("# Native Actix fixed-work measurement\n\nRun start (Unix seconds): {run_unix_seconds}. Schema: 231. OS: {}. Architecture: {}. Workers: {}. Build: {}.\n\nAll requests and joins checked; all actor owners retired. CPU references computed before measurement; validation lookups are included in scenario wall time. CPU utilization is not measured.\n\n", std::env::consts::OS, std::env::consts::ARCH, num_cpus(), if cfg!(debug_assertions) { "debug (not a performance result)" } else { "release" });
+        let lifecycle = format!(
+            "Actor lifecycle: requested={} constructed={} destroyed={} outstanding={}",
+            pool.next.load(Ordering::SeqCst),
+            pool.actors.constructed.load(Ordering::SeqCst),
+            pool.actors.destroyed.load(Ordering::SeqCst),
+            pool.actors.outstanding.load(Ordering::SeqCst),
+        );
+        println!("{lifecycle}");
+        let metadata = format!("# Native Actix fixed-work measurement\n\nRun start (Unix seconds): {run_unix_seconds}. Schema: 231. OS: {}. Architecture: {}. Workers: {}. Build: {}.\n\n{lifecycle}\n\nAll requests and joins checked; all actor owners retired. CPU references computed before measurement; validation lookups are included in scenario wall time. CPU utilization is not measured.\n\n", std::env::consts::OS, std::env::consts::ARCH, num_cpus(), if cfg!(debug_assertions) { "debug (not a performance result)" } else { "release" });
         std::fs::write(output, metadata + &report.dump_markdown()).expect("write benchmark report");
 
         System::current().stop();

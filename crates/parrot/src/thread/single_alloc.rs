@@ -31,6 +31,7 @@
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::any::{Any, TypeId};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 
 use parrot_api::types::BoxedMessage;
@@ -75,6 +76,29 @@ impl Drop for EnvelopeAllocation {
     }
 }
 
+// During normal destruction the first callback failure belongs to the caller.
+// While another failure unwinds, each remaining callback gets its own boundary.
+fn retire(action: impl FnOnce()) {
+    if !std::thread::panicking() {
+        action();
+    } else if let Err(payload) = catch_unwind(AssertUnwindSafe(action))
+        && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+    {
+        // A panic payload can itself panic on drop. Stop recursive disposal.
+        std::mem::forget(nested);
+    }
+}
+
+struct RetireOnDrop<T>(Option<T>);
+
+impl<T> Drop for RetireOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            retire(|| drop(value));
+        }
+    }
+}
+
 impl SingleAllocEnvelope {
     /// 单块构造（tell 语义，无回复通道）。
     pub fn new<M: Any + Send>(msg: M) -> Self {
@@ -108,21 +132,16 @@ impl SingleAllocEnvelope {
             let raw = alloc(layout);
             let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
 
-            // 写 header（drop_fn 特化到 M）
-            unsafe fn make_drop<M2>() -> unsafe fn(*mut u8) {
-                unsafe fn dropper<M3>(p: *mut u8) {
-                    unsafe {
-                        let m = std::ptr::read(p as *const M3);
-                        drop(m);
-                    }
-                }
-                dropper::<M2>
+            unsafe fn drop_payload<M>(p: *mut u8) {
+                // The header pairs this function with one initialized, aligned M.
+                // Discard it in place so teardown needs no payload-sized stack slot.
+                unsafe { std::ptr::drop_in_place(p.cast::<M>()) };
             }
             std::ptr::write(
                 ptr.as_ptr() as *mut Header,
                 Header {
                     type_id,
-                    drop_fn: make_drop::<M>(),
+                    drop_fn: drop_payload::<M>,
                     payload_off,
                     layout,
                     reply,
@@ -162,15 +181,12 @@ impl SingleAllocEnvelope {
                 ptr: envelope.ptr,
                 layout: (*header).layout,
             };
-            // Move both owned fields out before retiring the reply sender.
-            // If waking a receiver panics, the moved payload and storage still
-            // have stack owners and retire while unwinding.
-            let reply = (*header).reply.take();
-            let payload =
-                std::ptr::read(envelope.ptr.as_ptr().add((*header).payload_off) as *const M);
+            let reply = RetireOnDrop((*header).reply.take());
+            let payload_ptr = envelope.ptr.as_ptr().add((*header).payload_off) as *const M;
+            let mut payload = RetireOnDrop(Some(std::ptr::read(payload_ptr)));
             drop(reply);
             drop(storage);
-            payload
+            payload.0.take().expect("downcast owns the moved payload")
         }
     }
 
@@ -200,9 +216,9 @@ impl Drop for SingleAllocEnvelope {
                 ptr: self.ptr,
                 layout: (*header).layout,
             };
-            let reply = (*header).reply.take();
+            let reply = RetireOnDrop((*header).reply.take());
             let payload_ptr = self.ptr.as_ptr().add((*header).payload_off);
-            ((*header).drop_fn)(payload_ptr);
+            retire(|| ((*header).drop_fn)(payload_ptr));
             drop(reply);
             drop(storage);
         }

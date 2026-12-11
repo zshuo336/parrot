@@ -406,20 +406,34 @@ async fn recorded_transport(scheme: &str, direct: bool) {
                 .with_insecure_development(),
             "quic" => RemoteConfig::quic(id, Some("127.0.0.1:0".parse().unwrap()))
                 .with_insecure_development(),
-            "mem" => RemoteConfig::mem(id),
+            "mem" | "relay" => RemoteConfig::mem(id),
             _ => unreachable!(),
         };
     let server_name = format!("{name}-server");
     let client_name = format!("{name}-client");
+    let hub_name = format!("{name}-hub");
     let server = RemoteActorSystem::new(
-        config(server_name.clone()).with_capture(recording.capture()),
+        config(server_name.clone())
+            .with_ordered_relays([hub_name.clone()])
+            .with_capture(recording.capture()),
         lookup.clone(),
     )
     .unwrap();
     let client = RemoteActorSystem::new(config(client_name.clone()), lookup.clone()).unwrap();
     server.start().await.unwrap();
     client.start().await.unwrap();
-    if direct {
+    let mut hub = None;
+    if scheme == "relay" {
+        let relay = RemoteActorSystem::new(
+            config(hub_name.clone()).with_role(parrot_remote::handshake::TopologyRole::Hub),
+            lookup.clone(),
+        )
+        .unwrap();
+        relay.start().await.unwrap();
+        relay.connect_mem_pair(&server).await.unwrap();
+        client.connect_mem_pair(&relay).await.unwrap();
+        hub = Some(relay);
+    } else if direct {
         client.connect_mem_pair(&server).await.unwrap();
     } else {
         let address = match scheme {
@@ -433,7 +447,11 @@ async fn recorded_transport(scheme: &str, direct: bool) {
     let remote = client
         .remote_ref(&format!("parrot://{server_name}/counter"))
         .unwrap();
-    remote.deliver(Box::new(Delta(2))).await.unwrap();
+    let parent = parrot_api::trace::TraceContext::root();
+    parent
+        .scope(async { remote.deliver(Box::new(Delta(2))).await })
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while value(&lookup).await != 2 {
             tokio::task::yield_now().await;
@@ -452,6 +470,9 @@ async fn recorded_transport(scheme: &str, direct: bool) {
     assert_eq!(original, [5, 9]);
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+    if let Some(hub) = hub {
+        hub.shutdown().await.unwrap();
+    }
     system.shutdown_internal().await.unwrap();
     let receipt = tokio::task::spawn_blocking(move || recording.finish())
         .await
@@ -471,14 +492,70 @@ async fn recorded_transport(scheme: &str, direct: bool) {
     let requests: Vec<_> = log
         .records
         .iter()
-        .filter(|r| r.dir == "rx" && matches!(r.frame_type, frame_type::ASK | frame_type::TELL))
+        .filter(|r| {
+            r.dir == "rx"
+                && matches!(r.frame_type, frame_type::ASK | frame_type::TELL)
+                && r.type_key != parrot_remote::ordered::CONTROL_KEY
+        })
         .collect();
     assert_eq!(requests.len(), 3);
+    assert_eq!(
+        log.records
+            .iter()
+            .filter(|r| r.dir == "rx" && r.type_key == parrot_remote::ordered::CONTROL_KEY)
+            .count(),
+        2
+    );
+    let ordered = requests
+        .iter()
+        .copied()
+        .find(|r| {
+            r.type_key
+                == if scheme == "relay" {
+                    parrot_remote::ordered::ADMIT_KEY
+                } else {
+                    parrot_remote::ordered::DATA_KEY
+                }
+        })
+        .unwrap();
+    let mut captured = parrot_remote::frame::Frame::tell(
+        &ordered.path,
+        &ordered.type_key,
+        ordered.payload_bytes().unwrap().into(),
+    );
+    captured.header.flags = ordered.wire.as_ref().unwrap().flags;
+    captured.header.correlation_id = ordered.cid;
+    let business = parrot_remote::ordered::business_frame(captured)
+        .unwrap()
+        .unwrap();
+    assert_eq!(business.type_key, "bin:replay.Delta");
+    let incoming_parent = business.split_trace_parent().unwrap().0.unwrap();
+    assert_eq!(incoming_parent.trace_id(), parent.trace_id());
+    if scheme != "relay" {
+        assert_eq!(incoming_parent, parent.as_parent());
+    }
+    assert_eq!(
+        CodecRegistry::global()
+            .decode_incoming(
+                &business.type_key,
+                &business.split_trace_parent().unwrap().1
+            )
+            .unwrap()
+            .downcast::<Delta>()
+            .unwrap()
+            .0,
+        2
+    );
     for record in requests {
         let wire = record.wire.as_ref().unwrap();
         assert_eq!(wire.local_node, server_name);
-        assert_eq!(wire.peer_node.as_deref(), Some(client_name.as_str()));
-        assert_eq!(wire.scheme, scheme);
+        let (peer, transport) = if scheme == "relay" {
+            (&hub_name, "mem")
+        } else {
+            (&client_name, scheme)
+        };
+        assert_eq!(wire.peer_node.as_deref(), Some(peer.as_str()));
+        assert_eq!(wire.scheme, transport);
         assert_ne!(wire.connection, 0);
     }
     let (fresh, lookup) = engine().await;
@@ -486,7 +563,7 @@ async fn recorded_transport(scheme: &str, direct: bool) {
         .replay_local(
             &lookup,
             ReplayOptions {
-                target_node: Some(server_name),
+                target_node: Some(server_name.clone()),
                 ..Default::default()
             },
         )
@@ -510,7 +587,12 @@ async fn recorded_transport(scheme: &str, direct: bool) {
     let observed: Vec<_> = log
         .records
         .iter()
-        .filter(|r| r.dir == "tx" && r.frame_type == frame_type::REPLY)
+        .filter(|r| {
+            r.dir == "tx"
+                && r.frame_type == frame_type::REPLY
+                && r.type_key != parrot_remote::ordered::RECEIPT_KEY
+                && r.type_key != parrot_remote::ordered::ADMISSION_RECEIPT_KEY
+        })
         .collect();
     assert_eq!(observed.len(), replay.replies.len());
     for (wire, result) in observed.iter().zip(&replay.replies) {
@@ -518,6 +600,34 @@ async fn recorded_transport(scheme: &str, direct: bool) {
         assert_eq!(wire.payload_bytes().unwrap(), result.payload);
     }
     fresh.shutdown_internal().await.unwrap();
+    for missing_wire in [false, true] {
+        let (fresh, lookup) = engine().await;
+        let mut invalid = (*ordered).clone();
+        invalid.seq = 1;
+        if missing_wire {
+            invalid.wire = None;
+        } else {
+            invalid.wire.as_mut().unwrap().flags = 0;
+            invalid.payload_hex = "00".into();
+        }
+        let invalid = ReplayLog {
+            records: vec![record(0, "rx", frame_type::ASK, 3), invalid],
+        };
+        assert!(matches!(
+            invalid
+                .replay_local(
+                    &lookup,
+                    ReplayOptions {
+                        target_node: Some(server_name.clone()),
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(ReplayError::Delivery { completed: 0, .. })
+        ));
+        assert_eq!(value(&lookup).await, 0);
+        fresh.shutdown_internal().await.unwrap();
+    }
     std::fs::remove_file(path).unwrap();
 }
 #[tokio::test]
@@ -535,6 +645,11 @@ async fn automatic_memory_capture_replays_into_fresh_actor() {
 #[tokio::test]
 async fn automatic_direct_memory_capture_replays_into_fresh_actor() {
     recorded_transport("mem", true).await;
+}
+
+#[tokio::test]
+async fn routed_ordered_admission_capture_replays_as_one_business_tell() {
+    recorded_transport("relay", false).await;
 }
 
 #[tokio::test]
@@ -837,6 +952,7 @@ async fn truncated_batch_and_expanded_count_budget_have_no_business_effects() {
 }
 #[tokio::test]
 async fn real_batch_capture_replays_each_business_message_once() {
+    use parrot_api::address::ActorRef;
     use parrot_app::debug::Recording;
     use parrot_remote::{frame::Frame, RemoteActorSystem, RemoteConfig};
     let path =
@@ -867,8 +983,12 @@ async fn real_batch_capture_replays_each_business_message_once() {
         .send(Frame::batch(&frames).unwrap())
         .await
         .unwrap();
+    let reference = a.remote_ref("parrot://batch-target/counter").unwrap();
+    for delta in [1, 2, 3] {
+        reference.deliver(Box::new(Delta(delta))).await.unwrap();
+    }
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while value(&lookup).await != 9 {
+        while value(&lookup).await != 15 {
             tokio::task::yield_now().await;
         }
     })
@@ -882,15 +1002,24 @@ async fn real_batch_capture_replays_each_business_message_once() {
         .unwrap()
         .unwrap();
     let log = ReplayLog::load_capture(&path).unwrap();
+    assert!(log.records.iter().any(|r| r.dir == "rx"
+        && r.type_key == parrot_remote::ordered::DATA_KEY
+        && r.wire.as_ref().unwrap().flags & parrot_remote::frame::flags::BATCH != 0));
     let (fresh, lookup) = engine().await;
     assert_eq!(
-        log.replay_local(&lookup, Default::default())
-            .await
-            .unwrap()
-            .delivered,
-        3
+        log.replay_local(
+            &lookup,
+            ReplayOptions {
+                target_node: Some("batch-target".into()),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()
+        .delivered,
+        6
     );
-    assert_eq!(value(&lookup).await, 9);
+    assert_eq!(value(&lookup).await, 15);
     fresh.shutdown_internal().await.unwrap();
     std::fs::remove_file(path).unwrap();
 }

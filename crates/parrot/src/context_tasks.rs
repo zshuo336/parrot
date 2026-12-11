@@ -362,7 +362,7 @@ impl ContextTasks {
         &self,
         future: impl Future<Output = ActorResult<()>> + Send + 'static,
     ) -> ActorResult<OwnedTask> {
-        self.register_owned(future, false, "context.task")
+        self.register_owned(future, TaskKind::User, "context.task")
     }
     /// One reserved clock per generation, independent of the user timer quota.
     /// The same cancellation and disposal receipt covers both kinds of task.
@@ -370,14 +370,15 @@ impl ContextTasks {
         &self,
         future: impl Future<Output = ActorResult<()>> + Send + 'static,
     ) -> ActorResult<OwnedTask> {
-        self.register_owned(future, true, "context.idle")
+        self.register_owned(future, TaskKind::Idle, "context.idle")
     }
     fn register_owned(
         &self,
         future: impl Future<Output = ActorResult<()>> + Send + 'static,
-        idle_worker: bool,
+        kind: TaskKind,
         label: &'static str,
     ) -> ActorResult<OwnedTask> {
+        let idle_worker = matches!(kind, TaskKind::Idle);
         // Maintenance clocks must not inherit the business call that configured them.
         let context = if idle_worker {
             None
@@ -400,11 +401,21 @@ impl ContextTasks {
                 } else {
                     state.active += 1;
                     state.idle_worker |= idle_worker;
-                    Ok(Ticket(self.state.clone(), idle_worker))
+                    let schedule = match kind {
+                        TaskKind::Schedule(id, token) => {
+                            state.scheduled.insert(id, token);
+                            Some(ScheduleRegistration {
+                                state: self.state.clone(),
+                                id,
+                            })
+                        }
+                        _ => None,
+                    };
+                    Ok((Ticket(self.state.clone(), idle_worker), schedule))
                 }
             };
-            let ticket = match admission {
-                Ok(ticket) => ticket,
+            let (ticket, schedule) = match admission {
+                Ok(admitted) => admitted,
                 Err(error) => {
                     // Rejection never acquired a generation ticket. Retire its
                     // future independently and report actual disposal failure.
@@ -426,6 +437,7 @@ impl ContextTasks {
                 future: Some(Box::pin(future)),
                 cancelled: Some(Box::pin(async move { state.cancelled().await })),
                 ticket: Some(ticket),
+                schedule,
                 input_failures: None,
             })
         })
@@ -454,9 +466,8 @@ impl ContextTasks {
             let deadline = checked_deadline(delay)?;
             let id = Uuid::new_v4();
             let cancellation = Arc::new(ScheduleCancellation::default());
-            self.insert_schedule(id, cancellation.clone())?;
-            let state = self.state.clone();
-            let delivery_state = state.clone();
+            let kind = TaskKind::Schedule(id, cancellation.clone());
+            let delivery_state = self.state.clone();
             let future = async move {
                 tokio::select! {
                     biased;
@@ -470,15 +481,8 @@ impl ContextTasks {
                     },
                 }
             };
-            self.register_owned(
-                ScheduledFuture { future, state, id },
-                false,
-                "context.schedule.once",
-            )
-            .map(|task| (id, task))
-            .inspect_err(|_| {
-                self.remove_schedule(id);
-            })
+            self.register_owned(future, kind, "context.schedule.once")
+                .map(|task| (id, task))
         })();
         match result {
             Ok((id, mut task)) => {
@@ -523,9 +527,8 @@ impl ContextTasks {
             checked_deadline(interval)?;
             let id = Uuid::new_v4();
             let cancellation = Arc::new(ScheduleCancellation::default());
-            self.insert_schedule(id, cancellation.clone())?;
-            let state = self.state.clone();
-            let delivery_state = state.clone();
+            let kind = TaskKind::Schedule(id, cancellation.clone());
+            let delivery_state = self.state.clone();
             let future = async move {
                 tokio::select! {
                     biased;
@@ -549,15 +552,8 @@ impl ContextTasks {
                     }
                 }
             };
-            self.register_owned(
-                ScheduledFuture { future, state, id },
-                false,
-                "context.schedule.periodic",
-            )
-            .map(|task| (id, task))
-            .inspect_err(|_| {
-                self.remove_schedule(id);
-            })
+            self.register_owned(future, kind, "context.schedule.periodic")
+                .map(|task| (id, task))
         })();
         match result {
             Ok((id, mut task)) => {
@@ -571,21 +567,13 @@ impl ContextTasks {
         }
     }
 
-    fn insert_schedule(
-        &self,
-        id: Uuid,
-        cancellation: Arc<ScheduleCancellation>,
-    ) -> ActorResult<()> {
-        let mut status = self.state.status.lock().unwrap();
-        if status.closed {
-            return Err(ActorError::Stopped);
-        }
-        status.scheduled.insert(id, cancellation);
-        Ok(())
-    }
-
-    fn remove_schedule(&self, id: Uuid) {
-        self.state.status.lock().unwrap().scheduled.remove(&id);
+    pub(crate) fn schedule_canceller(self: &Arc<Self>, id: Uuid) -> Arc<dyn Fn() + Send + Sync> {
+        let owner = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(owner) = owner.upgrade() {
+                owner.cancel_schedule(id);
+            }
+        })
     }
 
     pub(crate) fn cancel_schedule(&self, id: Uuid) {
@@ -731,29 +719,20 @@ impl Drop for Ticket {
     }
 }
 
-struct ScheduledFuture<F> {
-    future: F,
+enum TaskKind {
+    User,
+    Idle,
+    Schedule(Uuid, Arc<ScheduleCancellation>),
+}
+
+struct ScheduleRegistration {
     state: Arc<State>,
     id: Uuid,
 }
-impl<F> Drop for ScheduledFuture<F> {
+impl Drop for ScheduleRegistration {
     fn drop(&mut self) {
-        // Registration belongs to the future, including executor abandonment
-        // and unwinding polls. No user destructor runs under the status lock.
-        self.state.status.lock().unwrap().scheduled.remove(&self.id);
-    }
-}
-impl<F: Future<Output = ActorResult<()>>> Future for ScheduledFuture<F> {
-    type Output = ActorResult<()>;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `future` is pinned together with this wrapper and is never
-        // moved after the wrapper is pinned.
-        let this = unsafe { self.get_unchecked_mut() };
-        let result = unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx);
-        if result.is_ready() {
-            this.state.status.lock().unwrap().scheduled.remove(&this.id);
-        }
-        result
+        let token = self.state.status.lock().unwrap().scheduled.remove(&self.id);
+        drop(token);
     }
 }
 
@@ -830,6 +809,7 @@ pub(crate) struct OwnedTask {
     future: Option<Pin<Box<dyn Future<Output = ActorResult<()>> + Send>>>,
     cancelled: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     ticket: Option<Ticket>,
+    schedule: Option<ScheduleRegistration>,
     input_failures: Option<InputFailures>,
 }
 impl OwnedTask {
@@ -854,6 +834,7 @@ impl OwnedTask {
         }
     }
     fn dispose(&mut self) {
+        drop(self.schedule.take());
         if let Err(payload) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.future.take())))
         {
@@ -906,9 +887,15 @@ impl OwnedTask {
                 .poll(cx)
                 .map(|result| (false, result))
         }));
-        match result {
+        let outcome = match result {
             Ok(Poll::Pending) => return Poll::Pending,
-            Ok(Poll::Ready((_, Err(error)))) => {
+            Ok(Poll::Ready(outcome)) => Ok(outcome),
+            Err(payload) => Err(payload),
+        };
+        // Remove the completed schedule before reporting errors to user subscribers.
+        drop(self.schedule.take());
+        match outcome {
+            Ok((_, Err(error))) => {
                 self.outcome = if matches!(&error, ActorError::Panic(_)) {
                     SpanStatus::Panicked
                 } else {
@@ -928,7 +915,7 @@ impl OwnedTask {
                     self.record_panic(payload);
                 }
             }
-            Ok(Poll::Ready((cancelled, Ok(())))) => {
+            Ok((cancelled, Ok(()))) => {
                 self.outcome = if cancelled {
                     SpanStatus::Cancelled
                 } else {
@@ -2162,3 +2149,6 @@ mod recording_contracts;
 
 #[cfg(test)]
 mod notification_contracts;
+
+#[cfg(test)]
+mod timer_retirement_contracts;

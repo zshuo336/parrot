@@ -357,6 +357,61 @@ async fn suspended_native_reply_allows_unrelated_actor_progress() {
 }
 
 #[tokio::test]
+async fn drain_fences_numbered_requests_and_cancelled_enqueue_reopens_admission() {
+    use futures::FutureExt;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let harness = Harness::new(
+            vec![ask_grant(), grant(WasmMessageOperation::Tell)],
+            config(&[("drain-value", "5"), ("timeout-ms", "10000")]),
+        )
+        .await;
+        let producer = harness.engine.resolve_actor("/user/guest").unwrap();
+        let deliver = |id| {
+            producer.deliver(Box::new(WasmAsk {
+                type_key: "ask".into(),
+                payload: serde_remote_serialize(&Request(id)).unwrap(),
+            }))
+        };
+        let drain = || {
+            harness
+                .guest
+                .send(Box::new(ParrotAppHook(parrot_app::hook_phase::DRAIN)))
+        };
+        let mut busy = Box::pin(harness.value(42));
+        tokio::select! {
+            value = &mut busy => panic!("expected a suspended guest call, got {value:?}"),
+            () = harness.observed.entered.notified() => {}
+        }
+        deliver(10).await.unwrap();
+        let mut cancelled = drain();
+        assert!(cancelled.as_mut().now_or_never().is_none());
+        let rejected_before_cancel = deliver(20).await.is_err();
+        drop(cancelled);
+        deliver(11).await.unwrap();
+        let mut receipt = drain();
+        assert!(receipt.as_mut().now_or_never().is_none());
+        let rejected_while_draining = deliver(21).await.is_err();
+        harness.observed.release.notify_one();
+        assert_eq!(busy.await, response(49));
+        let ack = receipt.await.unwrap().downcast::<ParrotAppHook>().unwrap();
+        assert_eq!(ack.0, parrot_app::hook_phase::DRAIN);
+        assert!(deliver(22).await.is_err());
+        harness.guest.stop().await.unwrap();
+        let witness = harness.engine.resolve_actor("/user/native").unwrap();
+        witness.send(Box::new(Request(9))).await.unwrap();
+        assert!(
+            rejected_before_cancel && rejected_while_draining,
+            "a producer crossed the pending drain"
+        );
+        assert_eq!(*harness.observed.values.lock().unwrap(), [42, 10, 11, 5, 9]);
+        assert!(harness.engine.resolve_actor("/user/guest").is_none());
+        harness.stop().await;
+    })
+    .await
+    .expect("Wasm producer drain deadline");
+}
+
+#[tokio::test]
 async fn default_deny_and_source_and_digest_binding_do_not_reach_native_actor() {
     for grants in [
         vec![],

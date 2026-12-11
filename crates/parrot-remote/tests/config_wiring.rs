@@ -65,6 +65,85 @@ fn resolved(scheme: &str, id: &str) -> parrot_config::Resolved {
     builder.build().unwrap()
 }
 #[test]
+fn file_gossip_modes_reach_runtime_and_respect_explicit_precedence() {
+    use parrot_remote::swim::{GossipMode, DIGEST_THRESHOLD};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("parrot.toml");
+    for (text, expected) in [
+        ("", GossipMode::Auto),
+        ("[swim]\nmode='auto'", GossipMode::Auto),
+        ("[swim]\nmode='full'", GossipMode::Full),
+        ("[swim]\nmode='digest'", GossipMode::Digest),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let source = ParrotConfig::builder()
+            .remote_node_id("swim-file")
+            .load_file(&file)
+            .unwrap();
+        let cfg = RemoteConfig::from_resolved(&source.build().unwrap()).unwrap();
+        assert_eq!(cfg.swim.gossip_mode, expected);
+        assert_eq!(
+            cfg.swim.probe_interval,
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            cfg.swim.effective_mode(DIGEST_THRESHOLD),
+            if expected == GossipMode::Auto {
+                GossipMode::Full
+            } else {
+                expected
+            }
+        );
+        assert_eq!(
+            cfg.swim.effective_mode(DIGEST_THRESHOLD + 1),
+            if expected == GossipMode::Auto {
+                GossipMode::Digest
+            } else {
+                expected
+            }
+        );
+    }
+    let mut explicit = ParrotConfig::builder();
+    explicit.swim.mode = Some(GossipMode::Full);
+    assert_eq!(
+        explicit
+            .load_file(&file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .swim_mode,
+        GossipMode::Full
+    );
+    std::fs::write(&file, "[swim]\nmode='digset'").unwrap();
+    assert!(ParrotConfig::builder().load_file(&file).is_err());
+}
+
+#[test]
+fn proactive_probe_period_is_validated_and_reaches_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("parrot.toml");
+    std::fs::write(&file, "[swim]\nprobe_interval_ms=20000").unwrap();
+    for explicit in [None, Some(750)] {
+        let mut config = ParrotConfig::builder().remote_node_id("probe-period");
+        config.swim.probe_interval_ms = explicit;
+        let resolved = config.load_file(&file).unwrap().build().unwrap();
+        let runtime = RemoteConfig::from_resolved(&resolved).unwrap();
+        assert_eq!(
+            runtime.swim.probe_interval,
+            std::time::Duration::from_millis(explicit.unwrap_or(20000))
+        );
+    }
+    std::fs::write(&file, "[swim]\nprobe_interval_ms=0").unwrap();
+    assert!(ParrotConfig::builder()
+        .load_file(&file)
+        .unwrap()
+        .build()
+        .unwrap_err()
+        .to_string()
+        .contains("swim.probe_interval_ms"));
+}
+
+#[test]
 fn configured_transport_is_preserved() {
     for scheme in ["tcp", "mem", "quic"] {
         assert_eq!(
@@ -74,6 +153,41 @@ fn configured_transport_is_preserved() {
             scheme
         );
     }
+}
+
+#[tokio::test]
+async fn configured_ordered_receiver_state_is_bound_and_released_by_real_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut configuration = resolved("tcp", "configured-receiver");
+    configuration.remote.reorder.receiver_state = Some(parrot_config::OrderedReceiverState {
+        directory: directory.path().into(),
+        realm: "configured-realm".into(),
+    });
+    let runtime = RemoteConfig::from_resolved(&configuration).unwrap();
+    assert_eq!(
+        runtime.ordered_receiver_state,
+        configuration.remote.reorder.receiver_state
+    );
+    let first = RemoteActorSystem::new(runtime.clone(), Arc::new(Lookup)).unwrap();
+    first.start().await.unwrap();
+    assert!(RemoteActorSystem::new(runtime.clone(), Arc::new(Lookup)).is_err());
+    first.shutdown().await.unwrap();
+    let second = RemoteActorSystem::new(runtime, Arc::new(Lookup)).unwrap();
+    second.start().await.unwrap();
+    second.shutdown().await.unwrap();
+    let mut foreign = configuration.clone();
+    foreign
+        .remote
+        .reorder
+        .receiver_state
+        .as_mut()
+        .unwrap()
+        .realm = "other-realm".into();
+    assert!(RemoteActorSystem::new(
+        RemoteConfig::from_resolved(&foreign).unwrap(),
+        Arc::new(Lookup)
+    )
+    .is_err());
 }
 
 #[test]
@@ -395,7 +509,71 @@ fn direct_configs_reject_invalid_values_before_transport_side_effects() {
             ..Default::default()
         },
         parrot_remote::transport::RuntimeKnobs {
+            inbound_ask_per_source: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            relay_capacity: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            relay_per_source: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            inbound_ask_bytes_per_source: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
             outbound_queue: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            outbound_frames: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            outbound_bytes: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            decode_bytes: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            resolve_cache_bytes: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            direct_sequence_capacity: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            resolve_cache_capacity: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            reorder_stream_capacity: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            reorder_stream_capacity: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            reorder_frame_capacity: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            reorder_frame_capacity: usize::MAX,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            reorder_byte_capacity: 0,
+            ..Default::default()
+        },
+        parrot_remote::transport::RuntimeKnobs {
+            reorder_byte_capacity: usize::MAX,
             ..Default::default()
         },
         parrot_remote::transport::RuntimeKnobs {

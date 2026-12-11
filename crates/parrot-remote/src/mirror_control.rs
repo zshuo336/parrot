@@ -10,11 +10,27 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub mod path_journal;
+pub mod path_target;
+mod receipt_archive;
+mod receipt_packing;
+mod receipts;
+pub(crate) mod target;
+pub mod target_journal;
+pub use target::MirrorTarget;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MirrorSessionId {
     pub incarnation: [u8; 16],
     pub sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorPlaybackScope {
+    pub session: MirrorSessionId,
+    pub revision: u64,
+    pub source_prefix: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorPolicySpec {
@@ -72,12 +88,96 @@ pub enum MirrorControl {
         owner: String,
         session: MirrorSessionId,
     },
+    TargetCandidate,
+    BindTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
+    RetireTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
+    InspectTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
+    /// Fence new copies and verify the admissions of an unleased revision.
+    ConfirmLegacyAdmissions {
+        session: MirrorSessionId,
+        owner: String,
+        policies: Vec<MirrorPolicySpec>,
+    },
+    /// Read only the state projection captured by an active target binding.
+    ReadTargetState {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+        view_id: Option<uuid::Uuid>,
+    },
+    SourcePlayback {
+        scope: MirrorPlaybackScope,
+        command: crate::mirror::MirrorPlaybackCommand,
+        expected_released: Option<u64>,
+    },
 }
 impl MirrorControl {
     /// Reject a reply for another operation or generation. Transport callback
     /// correlation alone cannot prove that a policy revision was applied.
     pub(crate) fn accepts(&self, reply: &MirrorControlReply) -> bool {
         match (self, reply) {
+            (
+                Self::SourcePlayback {
+                    scope,
+                    command,
+                    expected_released,
+                },
+                MirrorControlReply::Playback {
+                    scope: actual,
+                    playback,
+                },
+            ) => scope == actual && playback.confirms(*command, *expected_released),
+            (
+                Self::ReadTargetState {
+                    session,
+                    target,
+                    view_id,
+                },
+                MirrorControlReply::TargetState {
+                    session: actual,
+                    target: bound,
+                    business_state,
+                },
+            ) => {
+                session == actual
+                    && target == bound
+                    && business_state.as_ref().is_none_or(|v| {
+                        v.value.len() <= parrot_api::published_state::StatePublisher::MAX_BYTES
+                    })
+                    && view_id
+                        .is_none_or(|id| business_state.as_ref().is_some_and(|v| v.view_id == id))
+            }
+            (
+                Self::ConfirmLegacyAdmissions { session, .. },
+                MirrorControlReply::LegacyAdmissions {
+                    session: actual, ..
+                },
+            ) => session == actual,
+            (
+                Self::BindTarget { session, .. } | Self::InspectTarget { session, .. },
+                MirrorControlReply::Retired { session: id },
+            ) => session == id,
+            (Self::TargetCandidate, MirrorControlReply::Candidate { session }) => {
+                session.sequence != 0
+            }
+            (
+                Self::BindTarget { session, target } | Self::InspectTarget { session, target },
+                MirrorControlReply::BoundTarget {
+                    session: id,
+                    target: actual,
+                },
+            ) => session == id && target == actual,
+            (Self::RetireTarget { session, .. }, MirrorControlReply::Retired { session: id }) => {
+                session == id
+            }
             (Self::Candidate, MirrorControlReply::Candidate { session }) => session.sequence != 0,
             (
                 Self::Allocate { owner, session },
@@ -121,7 +221,7 @@ impl MirrorControl {
     }
     pub(crate) fn required_capabilities(&self) -> u32 {
         crate::handshake::caps::MIRROR_CONTROL
-            | if matches!(self, Self::Apply {policies,..} if policies.iter().any(|p| crate::mirror::remote_shadow(&p.shadow_path).is_some()))
+            | if matches!(self, Self::Apply {policies,..} if policies.iter().any(|p| crate::mirror::is_remote_shadow(&p.shadow_path)))
             {
                 crate::handshake::caps::MIRROR_SHADOW | crate::handshake::caps::TELL_COMPLETION
             } else {
@@ -135,6 +235,60 @@ impl MirrorControl {
     }
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::SourcePlayback {
+                scope,
+                command,
+                expected_released,
+            } => {
+                use crate::mirror::MirrorPlaybackCommand;
+                if scope.session.sequence == 0
+                    || scope.revision == 0
+                    || scope.source_prefix.len() > 4096
+                    || !parrot_config::actor_acl::canonical_actor_path(&scope.source_prefix)
+                {
+                    return Err("invalid mirror playback scope".into());
+                }
+                if matches!(command, MirrorPlaybackCommand::Step) != expected_released.is_some() {
+                    return Err("only step requires the observed release count".into());
+                }
+                if matches!(command, MirrorPlaybackCommand::Slow(0 | 60001..)) {
+                    return Err("delay must be 1..=60000 milliseconds".into());
+                }
+                Ok(())
+            }
+            Self::ConfirmLegacyAdmissions {
+                session,
+                owner,
+                policies,
+            } => {
+                if session.sequence == 0
+                    || owner.is_empty()
+                    || owner.len() > 128
+                    || owner.chars().any(char::is_control)
+                    || policies.is_empty()
+                    || policies.len() > 64
+                {
+                    return Err("invalid legacy mirror confirmation".into());
+                }
+                for policy in policies {
+                    policy.expand()?;
+                    if policy.shadow_path.starts_with("parrot-session://") {
+                        return Err("legacy mirror confirmation requires unleased policies".into());
+                    }
+                }
+                Ok(())
+            }
+            Self::BindTarget { session, target }
+            | Self::RetireTarget { session, target }
+            | Self::ReadTargetState {
+                session, target, ..
+            }
+            | Self::InspectTarget { session, target } => {
+                if session.sequence == 0 {
+                    return Err("invalid mirror target slot".into());
+                }
+                target.validate()
+            }
             Self::Open { owner } | Self::Allocate { owner, .. }
                 if owner.is_empty() || owner.len() > 128 || owner.chars().any(char::is_control) =>
             {
@@ -183,13 +337,40 @@ pub enum MirrorControlReply {
     Candidate {
         session: MirrorSessionId,
     },
+    BoundTarget {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+    },
+    LegacyAdmissions {
+        session: MirrorSessionId,
+        applied: bool,
+    },
+    TargetState {
+        session: MirrorSessionId,
+        target: MirrorTarget,
+        business_state: Option<PublishedValue>,
+    },
+    Playback {
+        scope: MirrorPlaybackScope,
+        playback: crate::mirror::MirrorPlaybackSnapshot,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedValue {
+    pub view_id: uuid::Uuid,
+    pub value: String,
 }
 impl MirrorControlReply {
     pub fn session(&self) -> MirrorSessionId {
         match self {
+            Self::Playback { scope, .. } => scope.session,
             Self::Session { session, .. }
             | Self::Retired { session }
-            | Self::Candidate { session } => *session,
+            | Self::Candidate { session }
+            | Self::BoundTarget { session, .. }
+            | Self::TargetState { session, .. }
+            | Self::LegacyAdmissions { session, .. } => *session,
         }
     }
 }
@@ -201,27 +382,42 @@ struct Session {
     // Retain every replaced group until it has really retired; Close must also
     // join old workers/encoders, not merely the latest registry generation.
     retiring: Vec<Arc<WireMirrorGroup>>,
+    retired_publication: bool,
     closing: bool,
 }
 struct State {
     open: bool,
     issued: u64,
     sessions: BTreeMap<u64, Session>,
+    // External Close may win before a controller asks for mailbox proof.
+    // Only remember owners whose complete session history never published.
+    retired_empty: BTreeMap<u64, String>,
 }
 pub(crate) struct MirrorControlStore {
     incarnation: [u8; 16],
     state: Mutex<State>,
+    receipts: Option<Arc<receipts::ReceiptLog>>,
 }
 impl MirrorControlStore {
     pub(crate) fn new() -> Self {
         Self {
+            receipts: None,
             incarnation: *uuid::Uuid::new_v4().as_bytes(),
             state: Mutex::new(State {
                 open: true,
                 issued: 0,
                 sessions: BTreeMap::new(),
+                retired_empty: BTreeMap::new(),
             }),
         }
+    }
+    pub(crate) fn open_receipts(
+        &mut self,
+        node: &str,
+        directory: &std::path::Path,
+    ) -> Result<(), String> {
+        self.receipts = Some(Arc::new(receipts::ReceiptLog::open(node, directory)?));
+        Ok(())
     }
     fn snapshot(&self, sequence: u64, value: &Session) -> MirrorControlReply {
         let phase = if value.closing {
@@ -279,7 +475,44 @@ impl MirrorControlStore {
         registry: &WireMirrorRegistry,
         command: MirrorControl,
     ) -> Result<MirrorControlReply, String> {
-        crate::transport::notify_safely(self.execute_inner(registry, command)).await
+        crate::transport::notify_safely(async {
+            let Some(log) = &self.receipts else {
+                return self.execute_inner(registry, command).await;
+            };
+            command.validate()?;
+            let Some(key) = receipts::Key::for_command(&command)? else {
+                return self.execute_inner(registry, command).await;
+            };
+            if let Some(reply) = log.lookup(&key) {
+                return Ok(reply);
+            }
+            let reply = self.execute_inner(registry, command).await?;
+            if let MirrorControlReply::LegacyAdmissions { session, .. } = &reply {
+                // Confirm sealed this session. Join its exact source groups
+                // before publishing evidence that can also survive a missing
+                // Close request. Keep the live slot until explicit Close.
+                let groups: Vec<_> = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get(&session.sequence)
+                    .map(|s| s.group.iter().chain(&s.retiring).cloned().collect())
+                    .unwrap_or_default();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    for group in groups {
+                        group.close().await;
+                    }
+                })
+                .await
+                .map_err(|_| "mirror source workers still retiring")?;
+            }
+            if !matches!(reply, MirrorControlReply::Session { .. }) {
+                log.record(key, &reply).await?;
+            }
+            Ok(reply)
+        })
+        .await
     }
     async fn execute_inner(
         &self,
@@ -287,6 +520,71 @@ impl MirrorControlStore {
         command: MirrorControl,
     ) -> Result<MirrorControlReply, String> {
         command.validate()?;
+        if let MirrorControl::ConfirmLegacyAdmissions {
+            session,
+            owner,
+            policies,
+        } = &command
+        {
+            let group = {
+                let mut state = self.state.lock().unwrap();
+                self.check(&state, *session)?;
+                if !state.open {
+                    return Err("mirror control is shut down".into());
+                }
+                let Some(value) = state.sessions.get_mut(&session.sequence) else {
+                    if state.retired_empty.get(&session.sequence) == Some(owner) {
+                        return Ok(MirrorControlReply::LegacyAdmissions {
+                            session: *session,
+                            applied: false,
+                        });
+                    }
+                    return Err("legacy source admissions are unknown for a retired session".into());
+                };
+                if value.owner != *owner {
+                    return Err("legacy mirror ownership or revision changed".into());
+                }
+                if !value.retiring.is_empty()
+                    || !(value.revision == 0 && value.group.is_none()
+                        || value.revision == 1
+                            && value.group.is_some()
+                            && value.policies == *policies)
+                {
+                    // An out-of-band revision can be retired without target
+                    // evidence only if no revision ever published a copy.
+                    if value.revision <= 1 || value.retired_publication {
+                        return Err("legacy mirror ownership or revision changed".into());
+                    }
+                    value.closing = true;
+                    for group in value.group.iter().chain(&value.retiring) {
+                        group.seal();
+                    }
+                    if value
+                        .group
+                        .iter()
+                        .chain(&value.retiring)
+                        .any(|g| g.published())
+                    {
+                        return Err("legacy mirror ownership or revision changed".into());
+                    }
+                    return Ok(MirrorControlReply::LegacyAdmissions {
+                        session: *session,
+                        applied: false,
+                    });
+                }
+                value.closing = true;
+                value.group.clone()
+            };
+            if let Some(group) = &group {
+                tokio::time::timeout(Duration::from_secs(10), group.confirm_legacy_admissions())
+                    .await
+                    .map_err(|_| "legacy mirror admissions still pending")??;
+            }
+            return Ok(MirrorControlReply::LegacyAdmissions {
+                session: *session,
+                applied: group.is_some(),
+            });
+        }
         let mut retiring = RetireMirrors::default();
         let mut finished_groups = Vec::new();
         let (id, groups) = {
@@ -295,6 +593,33 @@ impl MirrorControlStore {
                 return Err("mirror control is shut down".into());
             }
             match command {
+                MirrorControl::ConfirmLegacyAdmissions { .. } => unreachable!(),
+                MirrorControl::SourcePlayback {
+                    scope,
+                    command,
+                    expected_released,
+                } => {
+                    self.check(&state, scope.session)?;
+                    let session = state
+                        .sessions
+                        .get(&scope.session.sequence)
+                        .filter(|s| !s.closing && s.revision == scope.revision)
+                        .ok_or("mirror playback revision is no longer active")?;
+                    let group = session
+                        .group
+                        .as_ref()
+                        .ok_or("mirror policy is unavailable")?;
+                    let playback =
+                        group.control_source(&scope.source_prefix, command, expected_released)?;
+                    return Ok(MirrorControlReply::Playback { scope, playback });
+                }
+                MirrorControl::TargetCandidate
+                | MirrorControl::BindTarget { .. }
+                | MirrorControl::InspectTarget { .. }
+                | MirrorControl::ReadTargetState { .. }
+                | MirrorControl::RetireTarget { .. } => {
+                    return Err("target operation requires target ingress".into())
+                }
                 MirrorControl::Candidate => {
                     return Ok(MirrorControlReply::Candidate {
                         session: MirrorSessionId {
@@ -328,6 +653,7 @@ impl MirrorControlStore {
                         policies: vec![],
                         group: None,
                         retiring: vec![],
+                        retired_publication: false,
                         closing: false,
                     };
                     let reply = self.snapshot(session.sequence, &value);
@@ -356,6 +682,7 @@ impl MirrorControlStore {
                         policies: vec![],
                         group: None,
                         retiring: vec![],
+                        retired_publication: false,
                         closing: false,
                     };
                     let reply = self.snapshot(sequence, &value);
@@ -397,6 +724,7 @@ impl MirrorControlStore {
                     }
                     for group in std::mem::take(&mut value.retiring) {
                         if group.is_finished() {
+                            value.retired_publication |= group.published();
                             finished_groups.push(group);
                         } else {
                             value.retiring.push(group);
@@ -407,7 +735,13 @@ impl MirrorControlStore {
                         .map(MirrorPolicySpec::expand)
                         .collect::<Result<Vec<_>, _>>()?;
                     let group = registry
-                        .replace_group_deferred(value.group.as_deref(), expanded, &mut retiring)
+                        .replace_group_deferred(
+                            value.group.as_deref(),
+                            expanded,
+                            &mut retiring,
+                            Some(session),
+                            None,
+                        )
                         .map_err(|e| e.to_string())?;
                     if let Some(old) = value.group.replace(Arc::new(group)) {
                         value.retiring.push(old);
@@ -442,7 +776,19 @@ impl MirrorControlStore {
         })
         .await
         .map_err(|_| "mirror retirement timed out; retry close".to_string())?;
-        let removed = self.state.lock().unwrap().sessions.remove(&id.sequence);
+        let mut state = self.state.lock().unwrap();
+        let removed = state.sessions.remove(&id.sequence);
+        if let Some(session) = &removed {
+            if !session.retired_publication && !groups.iter().any(|g| g.published()) {
+                state
+                    .retired_empty
+                    .insert(id.sequence, session.owner.clone());
+                if state.retired_empty.len() > 64 {
+                    state.retired_empty.pop_first();
+                }
+            }
+        }
+        drop(state);
         drop(removed);
         Ok(MirrorControlReply::Retired { session: id })
     }
@@ -461,6 +807,50 @@ mod tests {
     use super::*;
     use crate::ingress::LocalLookup;
     use parrot_api::types::BoxedMessage;
+    #[test]
+    fn playback_receipt_confirms_the_requested_action() {
+        use crate::mirror::{MirrorPlaybackCommand as Action, MirrorPlaybackSnapshot};
+        let scope = MirrorPlaybackScope {
+            session: MirrorSessionId {
+                incarnation: [1; 16],
+                sequence: 1,
+            },
+            revision: 1,
+            source_prefix: "/user/reader".into(),
+        };
+        let accepts = |command, expected_released, playback: &MirrorPlaybackSnapshot| {
+            MirrorControl::SourcePlayback {
+                scope: scope.clone(),
+                command,
+                expected_released,
+            }
+            .accepts(&MirrorControlReply::Playback {
+                scope: scope.clone(),
+                playback: playback.clone(),
+            })
+        };
+        let paused = MirrorPlaybackSnapshot {
+            paused: true,
+            delay_ms: 0,
+            waiting_type: Some("count".into()),
+            waiting_type_truncated: false,
+            waiting_bytes: Some(4),
+            released: 3,
+        };
+        assert!(accepts(Action::Pause, None, &paused));
+        assert!(!accepts(Action::Resume, None, &paused));
+        assert!(accepts(Action::Step, Some(3), &paused));
+        assert!(!accepts(Action::Step, Some(2), &paused));
+        let slow = MirrorPlaybackSnapshot {
+            paused: false,
+            delay_ms: 100,
+            ..paused.clone()
+        };
+        assert!(!accepts(Action::Pause, None, &slow));
+        assert!(accepts(Action::Slow(100), None, &slow));
+        assert!(!accepts(Action::Slow(200), None, &slow));
+    }
+
     #[test]
     fn allocation_requires_its_own_negotiated_capability_and_exact_receipt() {
         let session = MirrorSessionId {

@@ -3,7 +3,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Notify;
 
+use crate::owned_payload::notification;
 use crate::thread::mailbox::Mailbox;
+use parrot_api::runtime::LoadBalancingStrategy;
 
 #[cfg(test)]
 #[path = "queue/work_stealing_contracts.rs"]
@@ -19,6 +21,13 @@ pub enum Lane {
     Normal,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum WakeAdmission {
+    Detached,
+    Coalesced,
+    Queued,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Admission {
     lane: Lane,
@@ -30,18 +39,21 @@ struct Entry {
     admission: Admission,
 }
 struct Registration {
+    awaiting_first_turn: bool,
     mailbox: Weak<dyn Mailbox>,
     // Fixed per-actor readiness state, never one allocation per wake/message.
     // ScheduleState retains ownership until a worker actually takes this work.
     deferred: Option<Admission>,
 }
+const LOCAL_PREFERENCE_TURNS: u8 = 4;
+
 #[derive(Default)]
 struct State {
     normal: VecDeque<Entry>,
     high: VecDeque<Entry>,
     local: Vec<VecDeque<Entry>>,
     local_capacity: usize,
-    local_runs: Vec<u8>,
+    normal_turns: Vec<u8>,
     resident: usize,
     local_pops: u64,
     steals: u64,
@@ -81,7 +93,7 @@ impl State {
         }
         if let Some(id) = worker
             && let Some(entry) = self.local.get(id).and_then(|queue| queue.front())
-            && self.local_runs[id] < 4
+            && self.normal_turns[id] < LOCAL_PREFERENCE_TURNS
         {
             let local = (Source::Local(id), entry.admission);
             return Some(
@@ -105,13 +117,6 @@ impl State {
     }
     fn take_resident(&mut self, source: Source, worker: Option<usize>) -> Entry {
         self.resident -= 1;
-        if let Some(worker) = worker.filter(|&worker| worker < self.local_runs.len()) {
-            self.local_runs[worker] = if matches!(source, Source::Local(owner) if owner == worker) {
-                self.local_runs[worker].saturating_add(1)
-            } else {
-                0
-            };
-        }
         match source {
             Source::High => self.high.pop_front().unwrap(),
             Source::Global => self.normal.pop_front().unwrap(),
@@ -188,6 +193,7 @@ pub struct SchedulingQueue {
     state: Mutex<State>,
     notify: Arc<Notify>,
     max_capacity: usize,
+    worker_strategy: LoadBalancingStrategy,
 }
 impl fmt::Debug for SchedulingQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -212,6 +218,17 @@ impl SchedulingQueue {
         Self::with_workers(max_capacity, 0)
     }
     pub(crate) fn with_workers(max_capacity: usize, workers: usize) -> Self {
+        Self::with_workers_and_strategy(max_capacity, workers, LoadBalancingStrategy::RoundRobin)
+    }
+
+    /// Construct a queue with an explicit worker admission strategy. Local
+    /// queues are used by the caller when it wants non-default placement;
+    /// `RoundRobin` preserves the historical central FIFO when `workers == 0`.
+    pub(crate) fn with_workers_and_strategy(
+        max_capacity: usize,
+        workers: usize,
+        worker_strategy: LoadBalancingStrategy,
+    ) -> Self {
         assert!(
             max_capacity > 0,
             "scheduling queue capacity must be positive"
@@ -219,7 +236,7 @@ impl SchedulingQueue {
         Self {
             state: Mutex::new(State {
                 local: (0..workers).map(|_| VecDeque::new()).collect(),
-                local_runs: vec![0; workers],
+                normal_turns: vec![0; workers],
                 // Bound retained local backing storage by capacity + workers,
                 // rather than allowing every local queue to retain the full cap.
                 local_capacity: if workers == 0 {
@@ -231,7 +248,31 @@ impl SchedulingQueue {
             }),
             notify: Arc::new(Notify::new()),
             max_capacity,
+            worker_strategy,
         }
+    }
+
+    fn choose_worker(&self, state: &mut State) -> Option<usize> {
+        if state.local.is_empty() {
+            return None;
+        }
+        let workers = state.local.len();
+        let worker = match self.worker_strategy {
+            // RoundRobin is the historical central FIFO mode. Worker-local
+            // placement is supplied explicitly by work-stealing workers;
+            // generic admissions remain global so requeues cannot overtake
+            // older injected work.
+            LoadBalancingStrategy::RoundRobin => return None,
+            LoadBalancingStrategy::Random => fastrand::usize(..workers),
+            LoadBalancingStrategy::LeastLoaded => state
+                .local
+                .iter()
+                .enumerate()
+                .min_by_key(|(worker, queue)| (queue.len(), *worker))
+                .map(|(worker, _)| worker)
+                .unwrap_or(0),
+        };
+        Some(worker)
     }
     /// Nonblocking normal-lane admission. Err returns ownership when full/closed.
     pub fn push(&self, mailbox: ReadyMailbox) -> Result<(), ReadyMailbox> {
@@ -245,10 +286,15 @@ impl SchedulingQueue {
         if state.closed || state.len() >= self.max_capacity {
             return Err(mailbox);
         }
-        let admission = state.admission(lane, None);
+        let worker = if matches!(lane, Lane::Normal) {
+            self.choose_worker(&mut state)
+        } else {
+            None
+        };
+        let admission = state.admission(lane, worker);
         state.append(Entry { mailbox, admission });
         drop(state);
-        self.notify.notify_one();
+        notification::one(&self.notify);
         Ok(())
     }
     pub(crate) fn register(&self, mailbox: &ReadyMailbox) -> bool {
@@ -259,14 +305,38 @@ impl SchedulingQueue {
         state.registered.insert(
             identity(mailbox),
             Registration {
+                awaiting_first_turn: true,
                 mailbox: Arc::downgrade(mailbox),
                 deferred: None,
             },
         );
         true
     }
+
+    /// Retire a cancelled or failed worker. Return true when a pending wake
+    /// must be handed to the mailbox's current hook in another queue.
+    pub(crate) fn release_worker_turn(&self, mailbox: &ReadyMailbox) -> bool {
+        let schedule = mailbox.schedule_state();
+        if !schedule.release_pending_wake() {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(registration) = state.registered.get(&identity(mailbox)) else {
+            return true;
+        };
+        // A replacement's initial wake can coalesce against its predecessor,
+        // even when both registrations use this pool. Its first turn is due.
+        if registration.awaiting_first_turn && schedule.try_enqueue() {
+            self.admit(&mut state, mailbox, Lane::Normal, None);
+            drop(state);
+            notification::one(&self.notify);
+        }
+        false
+    }
+
     /// Called only by a holder of the mailbox's scheduling ownership. Full
     /// queues retain that ownership in one fixed readiness marker per actor.
+    #[cfg(test)]
     pub(crate) fn enqueue_registered(&self, mailbox: ReadyMailbox, lane: Lane) -> bool {
         self.enqueue_on_worker(mailbox, lane, None)
     }
@@ -285,10 +355,44 @@ impl SchedulingQueue {
             schedule.force_release();
             return false;
         }
-        if let Some(deferred) = &mut state.registered.get_mut(&id).unwrap().deferred {
+        self.admit(&mut state, &mailbox, lane, worker);
+        drop(state);
+        notification::one(&self.notify);
+        true
+    }
+
+    /// Acquire the mailbox slot only while this queue still owns a registration.
+    /// A producer can be holding an old hook snapshot across a move to another pool.
+    pub(crate) fn wake_registered(&self, mailbox: &ReadyMailbox, lane: Lane) -> WakeAdmission {
+        let schedule = mailbox.schedule_state();
+        let mut state = self.state.lock().unwrap();
+        if state.closed || !state.registered.contains_key(&identity(mailbox)) {
+            return WakeAdmission::Detached;
+        }
+        if !schedule.try_enqueue() {
+            return WakeAdmission::Coalesced;
+        }
+        self.admit(&mut state, mailbox, lane, None);
+        drop(state);
+        notification::one(&self.notify);
+        WakeAdmission::Queued
+    }
+
+    fn admit(&self, state: &mut State, mailbox: &ReadyMailbox, lane: Lane, worker: Option<usize>) {
+        let id = identity(mailbox);
+        let registration = state.registered.get_mut(&id).unwrap();
+        registration.awaiting_first_turn = false;
+        if let Some(deferred) = &mut registration.deferred {
             deferred.lane = deferred.lane.min(lane);
         } else {
             state.refill(self.max_capacity);
+            let worker = worker.or_else(|| {
+                if matches!(lane, Lane::Normal) {
+                    self.choose_worker(state)
+                } else {
+                    None
+                }
+            });
             let admission = state.admission(lane, worker);
             if state.len() < self.max_capacity {
                 state.append(Entry {
@@ -300,9 +404,6 @@ impl SchedulingQueue {
                 state.deferred_count += 1;
             }
         }
-        drop(state);
-        self.notify.notify_one();
-        true
     }
     pub(crate) fn unregister(&self, mailbox: &ReadyMailbox) {
         let id = identity(mailbox);
@@ -342,7 +443,7 @@ impl SchedulingQueue {
         state.refill(self.max_capacity);
         drop(state);
         drop(removed);
-        self.notify.notify_one();
+        notification::one(&self.notify);
     }
     /// Atomically close admission and transfer ready ownership without invoking
     /// user mailbox methods or destructors under the queue lock.
@@ -369,7 +470,7 @@ impl SchedulingQueue {
                 mailboxes.push(mailbox);
             }
         }
-        self.notify.notify_waiters();
+        notification::all(&self.notify);
         mailboxes
     }
     #[cfg(test)]
@@ -402,6 +503,14 @@ impl SchedulingQueue {
             } else {
                 state.take_resident(resident?.0, worker)
             };
+            // Every normal turn advances the deadline to compare all queues.
+            // Intervening global injections and high-priority work must not
+            // let a busy worker indefinitely skip an older peer entry.
+            if entry.admission.lane == Lane::Normal
+                && let Some(turns) = worker.and_then(|id| state.normal_turns.get_mut(id))
+            {
+                *turns = (*turns + 1) % (LOCAL_PREFERENCE_TURNS + 1);
+            }
             state.refill(self.max_capacity);
             return Some(entry.mailbox);
         }
@@ -416,7 +525,7 @@ impl SchedulingQueue {
             if let Some(mailbox) = self.try_pop() {
                 return mailbox;
             }
-            notified.await;
+            notification::observe(notified).await;
         }
     }
     pub fn len(&self) -> usize {
@@ -437,6 +546,17 @@ impl SchedulingQueue {
             .iter()
             .map(VecDeque::len)
             .sum()
+    }
+
+    #[cfg(test)]
+    fn local_lengths(&self) -> Vec<usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .local
+            .iter()
+            .map(VecDeque::len)
+            .collect()
     }
     pub(crate) fn local_pops(&self) -> u64 {
         self.state.lock().unwrap().local_pops
@@ -471,6 +591,60 @@ mod tests {
 
     fn make_mailbox(name: &str) -> Arc<dyn Mailbox> {
         Arc::new(MpscMailbox::new(4, ActorPath::placeholder(name)))
+    }
+
+    #[test]
+    fn detached_queue_cannot_claim_or_release_the_new_owners_slot() {
+        let old = SchedulingQueue::new(1);
+        let new = SchedulingQueue::new(1);
+        let mailbox = make_mailbox("/handoff");
+        assert!(old.register(&mailbox));
+        old.unregister(&mailbox);
+        assert!(new.register(&mailbox));
+        assert!(old.wake_registered(&mailbox, Lane::Normal) == WakeAdmission::Detached);
+        assert!(new.wake_registered(&mailbox, Lane::Normal) == WakeAdmission::Queued);
+        assert!(old.wake_registered(&mailbox, Lane::Normal) == WakeAdmission::Detached);
+        assert!(new.wake_registered(&mailbox, Lane::Normal) == WakeAdmission::Coalesced);
+        assert!(old.is_empty());
+        assert_eq!(new.len(), 1);
+        new.unregister(&mailbox);
+        assert!(mailbox.schedule_state().try_enqueue());
+        mailbox.schedule_state().force_release();
+    }
+
+    #[test]
+    fn explicit_worker_strategies_assign_ready_entries_to_local_workers() {
+        for strategy in [
+            LoadBalancingStrategy::RoundRobin,
+            LoadBalancingStrategy::Random,
+            LoadBalancingStrategy::LeastLoaded,
+        ] {
+            let queue = SchedulingQueue::with_workers_and_strategy(8, 3, strategy.clone());
+            let mailboxes: Vec<_> = (0..6)
+                .map(|index| make_mailbox(&format!("strategy/{index}")))
+                .collect();
+            for mailbox in &mailboxes {
+                assert!(queue.register(mailbox));
+                assert!(queue.enqueue_registered(mailbox.clone(), Lane::Normal));
+            }
+            let lengths = queue.local_lengths();
+            assert_eq!(queue.len(), 6);
+            match strategy {
+                LoadBalancingStrategy::RoundRobin => {
+                    assert_eq!(lengths, vec![0, 0, 0]);
+                    assert_eq!(queue.normal_len(), 6);
+                }
+                LoadBalancingStrategy::LeastLoaded => {
+                    assert_eq!(lengths.iter().sum::<usize>(), 6);
+                    assert_eq!(lengths, vec![2, 2, 2]);
+                }
+                LoadBalancingStrategy::Random => {
+                    assert!(lengths.iter().sum::<usize>() <= 6);
+                    assert!(lengths.iter().any(|length| *length > 0));
+                }
+            }
+            queue.close();
+        }
     }
 
     #[test]

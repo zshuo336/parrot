@@ -18,10 +18,11 @@
 //!
 //! ## Bound policy
 //!
-//! Per-type bucket cap (default 128) + total bucket cap (default 256 types)
-//! prevent unbounded entry counts. There is no automatic byte-size gate:
-//! callers must choose whether a type is suitable for pooling. Large payloads
-//! can pin pages when retained, so they should usually bypass this API.
+//! Each thread caches up to 128 boxes per type and up to 256 types. A return
+//! whose `size_of::<T>()` exceeds [`MAX_CACHED_VALUE_BYTES`] goes directly to
+//! disposal. A `Vec`, `String`, or nested `Box` can own additional heap
+//! storage. Callers holding large buffers should use ordinary owned messages
+//! or release the buffers before returning the wrapper.
 //!
 //! ## Expected benefit profile
 //!
@@ -40,6 +41,9 @@ use std::collections::HashMap;
 pub const DEFAULT_BUCKET_CAP: usize = 128;
 /// Default maximum number of distinct pooled types.
 pub const DEFAULT_TYPE_CAP: usize = 256;
+/// Largest inline value retained on return. At 4 KiB per box, a full
+/// 128-entry bucket holds at most 512 KiB of inline message data.
+pub const MAX_CACHED_VALUE_BYTES: usize = 4 * 1024;
 
 struct TypeBucket {
     free: Vec<Box<dyn Any + Send>>,
@@ -118,9 +122,7 @@ pub fn acquire<T: Default + Send + 'static>() -> Pooled<T> {
             boxed
         }
     };
-    Pooled {
-        inner: std::mem::ManuallyDrop::new(boxed),
-    }
+    Pooled { inner: Some(boxed) }
 }
 
 fn report_disposal_failure(payload: Box<dyn Any + Send>) {
@@ -156,6 +158,10 @@ fn release<T: Send + 'static>(boxed: Box<T>) {
     let mut boxed = Some(boxed);
     let _ = POOL.try_with(|p| {
         let mut p = p.borrow_mut();
+        if std::mem::size_of::<T>() > MAX_CACHED_VALUE_BYTES {
+            p.counters.dropped_overflow = p.counters.dropped_overflow.saturating_add(1);
+            return;
+        }
         let tid = TypeId::of::<T>();
         let cap = p.bucket_cap;
         let type_cap = p.type_cap;
@@ -179,7 +185,7 @@ fn release<T: Send + 'static>(boxed: Box<T>) {
             .push(boxed.take().expect("unreturned box") as Box<dyn Any + Send>);
         p.counters.released = p.counters.released.saturating_add(1);
     });
-    // An unavailable TLS slot or a full cache leaves ownership here. Dispose
+    // An unavailable TLS slot or a rejected return leaves ownership here. Dispose
     // only after the borrow ends, including nested Pooled fields at thread exit.
     if let Some(boxed) = boxed
         && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(boxed)))
@@ -188,38 +194,28 @@ fn release<T: Send + 'static>(boxed: Box<T>) {
     }
 }
 
-/// A pooled message box. Behaves like `Box<T>`; on drop the box returns to
-/// the pool instead of the global allocator.
-///
-/// Implementation note: moving a value out of a type with `Drop` is not
-/// allowed directly, so the inner box is wrapped in [`std::mem::ManuallyDrop`]. On
-/// drop we `take` it out (leaving a logically-empty slot that is never
-/// re-observed) and hand it to the pool.
+/// An owned message box. On drop, the current thread caches it if space is
+/// available. Cached messages retain their contents until reused or evicted.
 pub struct Pooled<T: Send + 'static> {
-    inner: std::mem::ManuallyDrop<Box<T>>,
+    inner: Option<Box<T>>,
 }
 
 impl<T: Send + 'static> std::ops::Deref for Pooled<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.inner
+        self.inner.as_deref().expect("live pooled message")
     }
 }
 
 impl<T: Send + 'static> std::ops::DerefMut for Pooled<T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.inner
+        self.inner.as_deref_mut().expect("live pooled message")
     }
 }
 
 impl<T: Send + 'static> Drop for Pooled<T> {
     fn drop(&mut self) {
-        // SAFETY: take() moves the Box out; `self` is being dropped and the
-        // ManuallyDrop slot is never read again. The inner `T` itself is NOT
-        // dropped here — recycled contents are stale by contract (callers
-        // must overwrite what they read), matching Disruptor slot reuse.
-        let boxed = unsafe { std::mem::ManuallyDrop::take(&mut self.inner) };
-        release::<T>(boxed);
+        release(self.inner.take().expect("live pooled message"));
     }
 }
 

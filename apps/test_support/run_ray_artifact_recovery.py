@@ -37,7 +37,7 @@ def parrot_entry(ctx):
 CHILD = r'''import json, os, sys, time
 from pathlib import Path
 import ray
-from parrot_protocol.ray_gw import ParrotDispatcher
+from parrot_protocol.ray_gw import ParrotDispatcher, _actor_death_type
 from parrot_protocol.ray_hosts import IsolatedRuntime
 from parrot_protocol.ray_startup import initialize
 directory=Path(sys.argv[1]);mode=sys.argv[2]
@@ -68,7 +68,7 @@ if mode=='coordinator':
         remaining=deadline-time.monotonic()
         if remaining<=0:raise RuntimeError('coordinator death was not confirmed')
         try:ray.get(worker.ready.remote(),timeout=remaining)
-        except ray.exceptions.ActorDiedError:break
+        except _actor_death_type(ray):break
         time.sleep(.01)
     (directory/'coordinator-dead').touch()
     deadline=time.monotonic()+30

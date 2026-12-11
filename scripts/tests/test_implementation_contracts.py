@@ -10,6 +10,10 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'check_implementation_contracts.py'
+
+
+def checker_dir():
+    return Path(contracts.CONTRACT_DIR).as_posix()
 spec = importlib.util.spec_from_file_location('implementation_contracts', SCRIPT)
 contracts = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(contracts)
@@ -20,7 +24,7 @@ class ImplementationAccountingContracts(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / 'docs').mkdir()
+        (self.root / checker_dir()).mkdir(parents=True)
         (self.root / 'source.rs').write_text('pub fn entry() {}\n', encoding='utf-8')
         (self.root / 'test.rs').write_text('#[test] fn regression() {}\n', encoding='utf-8')
         self.catalog = {'schema': contracts.SCHEMA, 'documents': {}, 'contracts': {}}
@@ -30,7 +34,7 @@ class ImplementationAccountingContracts(unittest.TestCase):
                           ['D1', 'A1'])
 
     def add_document(self, namespace, text, tasks):
-        path = 'docs/' + namespace + '_contract.md'
+        path = checker_dir() + '/' + namespace + '_contract.md'
         (self.root / path).write_text(text, encoding='utf-8')
         self.catalog['documents'][namespace] = {
             'path': path, 'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
@@ -72,7 +76,7 @@ class ImplementationAccountingContracts(unittest.TestCase):
             self.evaluate()
 
     def test_new_document_is_not_silently_outside_the_denominator(self):
-        (self.root / 'docs/DEV_07_new.md').write_text('New promises\n', encoding='utf-8')
+        (self.root / checker_dir() / 'DEV_07_new.md').write_text('New promises\n', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'document selection mismatch'):
             self.evaluate()
 
@@ -147,7 +151,7 @@ class ImplementationAccountingContracts(unittest.TestCase):
                     self.evaluate()
 
     def test_source_path_cannot_be_bound_to_another_document_namespace(self):
-        self.catalog['documents']['DEV_04']['path'] = 'docs/DEV_09_contract.md'
+        self.catalog['documents']['DEV_04']['path'] = checker_dir() + '/DEV_09_contract.md'
         with self.assertRaisesRegex(ValueError, 'namespace mismatch'):
             self.evaluate()
 
@@ -173,7 +177,7 @@ class ImplementationAccountingContracts(unittest.TestCase):
     def test_symlink_file_and_parent_do_not_count_as_project_references(self):
         task = self.catalog['contracts']['DEV_04/D1']
         (self.root / 'link.rs').symlink_to(self.root / 'source.rs')
-        (self.root / 'linked-dir').symlink_to(self.root / 'docs', target_is_directory=True)
+        (self.root / 'linked-dir').symlink_to(self.root / checker_dir(), target_is_directory=True)
         for name in ['link.rs', 'linked-dir/DEV_04_contract.md']:
             with self.subTest(name=name):
                 task['tests'] = [name]

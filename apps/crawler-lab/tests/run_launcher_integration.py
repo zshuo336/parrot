@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -17,11 +18,12 @@ import tempfile
 import time
 import traceback
 
-from ray._private.services import psutil
-from process_observer import command_line
+from ray._private.services import RAYLET_EXECUTABLE, psutil
+from process_observer import command_line, record_raylet
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / 'apps/crawler-lab/deploy/run-lab.sh'
+RAYLET = Path(RAYLET_EXECUTABLE).resolve(strict=True)
 
 
 def require(condition, message):
@@ -80,9 +82,13 @@ class Run:
                         # macOS can deny command-line access during process
                         # teardown. Keep the identity for retirement checking.
                         command = ['<command unavailable during sampling>']
-                    self.identities[(child.pid, created)] = dict(
-                        pid=child.pid, created=created, command=command,
-                        group=os.getpgid(child.pid))
+                    group = os.getpgid(child.pid)
+                    row = self.identities.setdefault((child.pid, created), dict(pid=child.pid, created=created))
+                    row.update(command=command, group=group)
+                    try:
+                        record_raylet(row, child.exe(), RAYLET)
+                    except psutil.AccessDenied:
+                        pass
                     if sample_listeners:
                         for connection in child.net_connections(kind='tcp'):
                             if connection.status == psutil.CONN_LISTEN:
@@ -159,7 +165,7 @@ class Run:
         require((marker in text) == (code == 0), text[-3000:])
         if self.interrupt:
             require(self.sent, 'did not actually inject signal')
-        require(any('raylet' in ' '.join(row['command']) for row in self.identities.values()), 'no actual Ray runtime observed')
+        require(any('raylet_executable' in row for row in self.identities.values()), 'no actual Ray runtime observed')
         return record
 
 
@@ -171,11 +177,32 @@ def main():
     if args.output:
         root.mkdir(parents=True, exist_ok=False)
     print('CRAWLER_LAUNCHER_ARTIFACTS=' + str(root), flush=True)
+    node = shutil.which('node')
+    require(node is not None, 'Node is required for the direct client')
+    shim = root / 'wrong-score-bin'
+    shim.mkdir()
+    wrapper = shim / 'node'
+    wrapper.write_text(
+        f'#!{sys.executable}\nimport json, os, sys\n'
+        'if sys.argv[1:2] == ["--test"]:\n'
+        '    rows = json.loads(os.environ["LAB_EXPECTED_HITS"])\n'
+        '    rows[0]["score"] += 1\n'
+        '    os.environ["LAB_EXPECTED_HITS"] = json.dumps(rows)\n'
+        f'os.execv({node!r}, [{node!r}, *sys.argv[1:]])\n')
+    wrapper.chmod(0o700)
     cases = [
         [('direct', dict(pages=60))],
+        [('empty-direct', dict(pages=0, extra_environment={
+            'LAB_EMPTY': '0', 'LAB_EXPECTED_HITS': '[{"doc":123,"score":1}]',
+            'LAB_SEARCH_PATH': '/unused/ambient',
+        }))],
         [('registry', dict(mode='registry', pages=60))],
+        [('wrong-score-direct', dict(pages=60, expected_code=1, extra_environment={
+            'PATH': str(shim.resolve()) + os.pathsep + os.environ['PATH'],
+        }))],
         [('concurrent-direct', {}), ('concurrent-registry', dict(mode='registry'))],
         [('app-failure', dict(bad_app=True))],
+        [('interrupt', dict(interrupt=signal.SIGINT))],
         [('term', dict(interrupt=signal.SIGTERM))],
         [('kill', dict(interrupt=signal.SIGKILL))],
     ]
@@ -191,7 +218,16 @@ def main():
                     break
                 time.sleep(.025)
             for name, run in runs:
-                results[name] = run.finish()
+                record = run.finish()
+                if name == 'empty-direct':
+                    output = run.stdout.read_text()
+                    require('PARROT_CRAWLER_EXPECTED_HITS=[]' in output.splitlines()
+                            and '[ts-user] search parrot+actor → []' in output.splitlines(),
+                            'zero-page direct crawl must produce and return an empty ranking')
+                if name == 'wrong-score-direct':
+                    require('results match the host' in (run.directory / 'typescript-query.log').read_text(),
+                            'TypeScript must reject the altered score')
+                results[name] = record
                 print('CRAWLER_LAUNCHER_REAL_PASS ' + name, flush=True)
         except Exception as error:
             failures.append(str(error))
@@ -204,7 +240,7 @@ def main():
                 run.process.wait(timeout=15)
                 run.stream.close()
     (root / 'result.json').write_text(json.dumps(dict(passed=list(results), failed=failures), indent=2) + '\n')
-    require(not failures and len(results) == 7, 'actual launcher matrix failed')
+    require(not failures and len(results) == sum(map(len, cases)), 'actual launcher matrix failed')
 
 
 if __name__ == '__main__':

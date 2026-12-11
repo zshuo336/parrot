@@ -154,7 +154,13 @@ fn twin_app_default_manifest_matches_the_repository_entrypoint() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("App model passed [crawler-lab]"));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("App model passed [crawler-lab]"));
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == "rollout model: completed=32 rolled_back=28"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -194,4 +200,165 @@ fn output_paths_preserve_platform_native_names() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty());
     check_small_plan(&std::fs::read(path).unwrap());
+}
+
+#[test]
+fn folded_deployment_assigns_every_logical_identity_once() {
+    let output = invoke(&[
+        "composegen",
+        "--clusters",
+        "2",
+        "--nodes-per-cluster",
+        "5",
+        "--fold",
+        "4",
+        "--node-configs",
+        "./node $configs",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(doc.get("networks").is_none());
+    let services = doc["services"].as_object().unwrap();
+    assert_eq!(services.len(), 4);
+    for cluster in 0..2 {
+        for (container, first, count) in [(0, 0, 4), (1, 4, 1)] {
+            let svc = &services[&format!("fed-c{cluster}-n{container}")];
+            assert_eq!(
+                svc["environment"]["PARROT_NODE_WORKER_THREADS"],
+                "${PARROT_NODE_WORKER_THREADS:-4}"
+            );
+            assert_eq!(
+                svc["entrypoint"],
+                serde_json::json!(["/usr/local/bin/parrot-fold"])
+            );
+            assert_eq!(
+                svc["command"],
+                serde_json::json!([
+                    "fed",
+                    cluster.to_string(),
+                    first.to_string(),
+                    count.to_string(),
+                    "5"
+                ])
+            );
+            let health = svc["healthcheck"]["test"].as_array().unwrap();
+            assert_eq!(&health[3..], svc["command"].as_array().unwrap());
+            let volumes = svc["volumes"].as_array().unwrap();
+            assert_eq!(volumes.len(), count);
+            for (slot, v) in volumes.iter().enumerate() {
+                let id = format!("fed-c{cluster}-n{}", first + slot);
+                assert_eq!(v["source"], format!("./node $$configs/{id}"));
+                assert_eq!(v["target"], format!("/etc/parrot/nodes/{id}"));
+                assert_eq!(v["read_only"], true);
+                assert_eq!(v["bind"]["create_host_path"], false);
+            }
+        }
+    }
+}
+
+#[test]
+fn deployment_refuses_an_unpublishable_hub_before_writing() {
+    let directory = Directory::new();
+    let path = directory.0.join("existing.json");
+    std::fs::write(&path, b"existing").unwrap();
+    let result = invoke(&[
+        "composegen",
+        "--node-configs",
+        "./profiles",
+        "--clusters",
+        "2",
+        "--nodes-per-cluster",
+        "258",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("257 worker prefixes"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+}
+
+#[test]
+fn full_federation_deployment_assigns_all_worker_profiles() {
+    let directory = Directory::new();
+    let path = directory.0.join("full.json");
+    let result = invoke(&[
+        "composegen",
+        "--realm",
+        "fed",
+        "--node-configs",
+        "./profiles",
+        "--clusters",
+        "50",
+        "--nodes-per-cluster",
+        "200",
+        "--fold",
+        "4",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let services = doc["services"].as_object().unwrap();
+    assert_eq!(services.len(), 2500);
+    let networks = doc["networks"].as_object().unwrap();
+    assert_eq!(networks.len(), 11);
+    assert!(networks.values().all(|v| v["driver"] == "bridge"));
+    for c in 0..50 {
+        let segment = format!("segment-{}", c / 5);
+        assert!(networks.contains_key(&segment) && networks.contains_key("hubs"));
+        for i in 0..50 {
+            let expected = if i == 0 {
+                serde_json::json!([segment, "hubs"])
+            } else {
+                serde_json::json!([segment])
+            };
+            assert_eq!(services[&format!("fed-c{c}-n{i}")]["networks"], expected);
+        }
+        for n in 0..200 {
+            let service = &services[&format!("fed-c{c}-n{}", n / 4)];
+            assert_eq!(
+                service["volumes"][n % 4]["target"],
+                format!("/etc/parrot/nodes/fed-c{c}-n{n}")
+            );
+        }
+    }
+}
+
+#[test]
+fn compose_bundle_preserves_the_full_deployment_and_refuses_existing_output() {
+    let temp = Directory::new();
+    let dir = temp.0.join("deployment");
+    let args = ["composegen", "--node-configs", "../profiles"];
+    let out_dir = dir.to_str().unwrap();
+    let write = || invoke(&[&args[..], &["--out-dir", out_dir]].concat());
+    assert!(write().status.success());
+    let entry = dir.join("compose.yaml");
+    let bytes = std::fs::read(&entry).unwrap();
+    assert_eq!(write().status.code(), Some(2));
+    assert_eq!(std::fs::read(entry).unwrap(), bytes);
+
+    let entry: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let paths = entry["include"][0]["path"].as_array().unwrap();
+    assert!(paths.len() > 1);
+    let mut services = serde_json::Map::new();
+    let mut networks = None;
+    for path in paths {
+        let bytes = std::fs::read(dir.join(path.as_str().unwrap())).unwrap();
+        let part: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for (name, spec) in part["services"].as_object().unwrap() {
+            assert!(services.insert(name.clone(), spec.clone()).is_none());
+        }
+        if let Some(declared) = part.get("networks") {
+            assert!(networks.replace(declared.clone()).is_none());
+        }
+    }
+    let single = invoke(&args);
+    assert!(single.status.success());
+    let original: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(services, *original["services"].as_object().unwrap());
+    assert_eq!(networks.as_ref(), original.get("networks"));
 }

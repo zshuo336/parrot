@@ -76,9 +76,12 @@ def test_concurrent_admissions_count_active_and_completed_without_eviction():
         for task in tasks:
             task.result(timeout=5)
     with recorder.handler('/user/a', 'full', 'ask'):
-        assert current_parent() is None
+        unrecorded_root = current_parent()
+        assert isinstance(unrecorded_root, TraceParent)
+    assert current_parent() is None
     result = recorder.snapshot()
     assert len(result['records']) == 2 and result['active'] == 0 and result['dropped'] == 2
+    assert all(record['trace_id'] != unrecorded_root.trace_id.hex() for record in result['records'])
 
 
 def test_close_preserves_inflight_completion_and_reports_rejected_admission():

@@ -213,6 +213,22 @@ class DeploymentContractsSpec extends AnyFunSuite {
       assert(echo(system, "slow-drain-1") == "value")
     }
   }
+  test("whole pool drain withdraws every selected route before awaiting the first worker") {
+    entered = new CountDownLatch(1); release = new CountDownLatch(1)
+    session { (system, port) =>
+      assert(ask(port, deploy("ledger", classOf[GateDrain], Some(2))).isInstanceOf[Deployed])
+      assert(ask(port, deploy("ledger2", classOf[Echo])).isInstanceOf[Deployed])
+      val replies = pending(port, Drain(2, "/user/ledger", 5000))
+      assert(entered.await(5, TimeUnit.SECONDS))
+      try {
+        assert(ComponentRoutes(system).get("ledger-0").isEmpty)
+        assert(ComponentRoutes(system).get("ledger-1").isEmpty, "pool sibling still admitted business")
+        assert(echo(system, "ledger2") == "value")
+        assert(replies.peek() == null)
+      } finally release.countDown()
+      assert(replies.poll(5, TimeUnit.SECONDS) == Drained(2, 2, 0))
+    }
+  }
   test("internal command count budget rejects overflow while deployment is pending") {
     entered = new CountDownLatch(1); release = new CountDownLatch(1)
     withLimits(AdminPort.Limits(pendingCommands = 2)) { (_, port) =>

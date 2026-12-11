@@ -48,6 +48,7 @@ class TraceConfig:
     service_name: str = "parrot-python"
     capacity: int = 256
     export: TraceExportConfig = None
+    sample_per_million: int = 1_000_000
 
     def __post_init__(self):
         if type(self.service_name) is not str or not self.service_name or len(self.service_name.encode('utf-8')) > 256:
@@ -56,6 +57,8 @@ class TraceConfig:
             raise ValueError('trace capacity must be an integer in 1..4096')
         if self.export is not None and not isinstance(self.export, TraceExportConfig):
             raise TypeError('expected TraceExportConfig')
+        if type(self.sample_per_million) is not int or not 0 <= self.sample_per_million <= 1_000_000:
+            raise ValueError('trace sample_per_million must be an integer in 0..1000000')
 
 
 def _identity(size):
@@ -74,11 +77,14 @@ class TraceRecorder:
         if not isinstance(config, TraceConfig):
             raise TypeError('expected TraceConfig')
         self.config = config
+        space = 1 << 56
+        self._sample_threshold = space - space * config.sample_per_million // 1_000_000
         self._lock = threading.Lock()
         self._records = []
         self._active = 0
         self._recording = 0
         self._dropped = 0
+        self._sampled_out = 0
         self._acknowledged = 0
         self._closed = False
         self._exporter = None
@@ -118,22 +124,34 @@ class TraceRecorder:
     @contextmanager
     def handler(self, path, key, operation):
         parent = current_parent()
+        trace_id = parent.trace_id if parent else None
+        selected = True
+        if self._sample_threshold:
+            trace_id = trace_id or _identity(16)
+            selected = int.from_bytes(trace_id[-7:], 'big') >= self._sample_threshold
         with self._lock:
             if self._closed and self.config.export is not None:
                 raise RuntimeError('trace owner is retiring')
-            admitted = not self._closed and len(self._records) + self._recording < self.config.capacity
+            eligible = not self._closed and selected
+            admitted = eligible and len(self._records) + self._recording < self.config.capacity
             # Capacity controls retained spans, not responsibility for running
             # business. Overflow handlers still belong to this owner until
             # their scopes exit, even though they do not allocate a record.
             self._active += 1
             if admitted:
                 self._recording += 1
+            elif not self._closed and not selected:
+                self._sampled_out += 1
             else:
                 self._dropped += 1
         if not admitted:
-            # Do not manufacture an unrecorded child identity on overflow.
             try:
-                yield parent
+                # Sampling and capacity can both skip a root record. Its
+                # downstream requests still need a single causal identity.
+                if parent is None and (eligible or trace_id is not None):
+                    parent = TraceParent(trace_id or _identity(16), _identity(8))
+                with parent_scope(parent):
+                    yield parent
             finally:
                 with self._lock:
                     self._active -= 1
@@ -142,7 +160,7 @@ class TraceRecorder:
             return
         record = None
         try:
-            identity = TraceParent(parent.trace_id if parent else _identity(16), _identity(8))
+            identity = TraceParent(trace_id or _identity(16), _identity(8))
             start = time.time_ns()
             clock = time.monotonic_ns()
             outcome, error_type = 'ok', None
@@ -174,7 +192,8 @@ class TraceRecorder:
         with self._lock:
             records = [dict(record) for record in self._records if path is None or record['path'] == path]
             return dict(enabled=True, records=records, active=self._active,
-                        dropped=self._dropped, closed=self._closed, capacity=self.config.capacity,
+                        dropped=self._dropped, sampled_out=self._sampled_out,
+                        closed=self._closed, capacity=self.config.capacity,
                         acknowledged=self._acknowledged, counter_scope='recorder', path_filter=path,
                         service_name=self.config.service_name)
 

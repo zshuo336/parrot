@@ -12,9 +12,12 @@ use std::{
     sync::Mutex,
 };
 const MAGIC: &[u8; 8] = b"PDES01\0\0";
+// An older controller must fail closed throughout a planned mirror upgrade.
+const MIRROR_HOLD: &[u8; 8] = b"PMHLD1\0\0";
 const MAX_RECORD: usize = 32 * 1024 * 1024;
 struct Inner {
     latest: Option<DesiredStateRecord>,
+    mirror_hold: bool,
     failed: bool,
 }
 
@@ -42,7 +45,20 @@ pub struct FileStateStore {
 }
 impl FileStateStore {
     pub fn open(directory: impl AsRef<Path>, limits: ApplicationLimits) -> Result<Self, String> {
-        let directory = directory.as_ref().to_path_buf();
+        Self::open_mode(directory.as_ref(), limits, false)
+    }
+    pub(super) fn open_for_mirror_upgrade(
+        directory: &Path,
+        limits: ApplicationLimits,
+    ) -> Result<Self, String> {
+        Self::open_mode(directory, limits, true)
+    }
+    fn open_mode(
+        directory: &Path,
+        limits: ApplicationLimits,
+        maintenance: bool,
+    ) -> Result<Self, String> {
+        let directory = directory.to_path_buf();
         if !std::fs::symlink_metadata(&directory)
             .map_err(error)?
             .is_dir()
@@ -60,18 +76,23 @@ impl FileStateStore {
         };
         let main = directory.join("desired.state");
         let next = directory.join("desired.next");
+        let mut mirror_hold = false;
         let latest = if exists(&main)? {
             let mut bytes = Vec::new();
             regular(&main, Access::Read)?
                 .take((MAX_RECORD + 41) as u64)
                 .read_to_end(&mut bytes)
                 .map_err(error)?;
+            mirror_hold = bytes.starts_with(MIRROR_HOLD);
             if bytes.len() < 40
                 || bytes.len() > MAX_RECORD + 40
-                || &bytes[..8] != MAGIC
-                || Sha256::digest(&bytes[40..])[..] != bytes[8..40]
+                || (!mirror_hold && &bytes[..8] != MAGIC)
+                || checksum(&bytes[40..], mirror_hold)[..] != bytes[8..40]
             {
                 return Err("corrupt or oversized desired state snapshot".into());
+            }
+            if mirror_hold && !maintenance {
+                return Err("mirror upgrade in progress; use prepare-mirror-upgrade or resume-mirror-upgrade".into());
             }
             let mut decoder = serde_json::Deserializer::from_slice(&bytes[40..]);
             let state = DesiredStateRecord::deserialize_with_limits(&mut decoder, &limits)
@@ -111,6 +132,7 @@ impl FileStateStore {
             limits,
             inner: Mutex::new(Inner {
                 latest,
+                mirror_hold,
                 failed: false,
             }),
             _owner: owner,
@@ -140,11 +162,53 @@ impl FileStateStore {
             Ok(())
         }
     }
-    fn publish(&self, bytes: &[u8]) -> Result<(), String> {
+    pub(super) fn mirror_hold(&self) -> Result<bool, String> {
+        self.ensure_pid()?;
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| "desired state lock poisoned")?;
+        self.check_owner(&inner)?;
+        Ok(inner.mirror_hold)
+    }
+    pub(super) fn set_mirror_hold(&self, hold: bool) -> Result<(), String> {
+        self.ensure_pid()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "desired state lock poisoned")?;
+        self.check_owner(&inner)?;
+        let state = inner
+            .latest
+            .as_ref()
+            .ok_or("mirror upgrade requires existing desired state")?;
+        if inner.mirror_hold == hold {
+            return if hold {
+                Ok(())
+            } else {
+                Err("no prepared mirror upgrade".into())
+            };
+        }
+        let mut next = state.clone();
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or("desired revision exhausted")?;
+        let bytes = encode(&next, &self.limits)?;
+        if let Err(error) = self.publish(&bytes, hold) {
+            inner.failed = true;
+            return Err(error);
+        }
+        inner.latest = Some(next);
+        inner.mirror_hold = hold;
+        Ok(())
+    }
+    fn publish(&self, bytes: &[u8], hold: bool) -> Result<(), String> {
         let next = self.directory.join("desired.next");
         let mut file = regular(&next, Access::New)?;
-        file.write_all(MAGIC).map_err(error)?;
-        file.write_all(&Sha256::digest(bytes)).map_err(error)?;
+        file.write_all(if hold { MIRROR_HOLD } else { MAGIC })
+            .map_err(error)?;
+        file.write_all(&checksum(bytes, hold)).map_err(error)?;
         file.write_all(bytes).map_err(error)?;
         #[cfg(test)]
         self.checkpoint(1)?;
@@ -171,7 +235,7 @@ impl DesiredStateStore for FileStateStore {
         self.check_owner(&inner)?;
         check_transition(inner.latest.as_ref(), expected, state)?;
         let bytes = encode(state, &self.limits)?;
-        if let Err(error) = self.publish(&bytes) {
+        if let Err(error) = self.publish(&bytes, inner.mirror_hold) {
             inner.failed = true;
             return Err(error);
         }
@@ -196,6 +260,14 @@ impl DesiredStateStore for FileStateStore {
         self.check_owner(&inner)?;
         Ok(inner.latest.clone())
     }
+}
+fn checksum(bytes: &[u8], hold: bool) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    if hold {
+        hash.update(MIRROR_HOLD);
+    }
+    hash.update(bytes);
+    hash.finalize().into()
 }
 fn encode(state: &DesiredStateRecord, limits: &ApplicationLimits) -> Result<Vec<u8>, String> {
     struct Bounded(Vec<u8>);
@@ -224,12 +296,12 @@ fn exists(path: &Path) -> Result<bool, String> {
         Err(e) => Err(error(e)),
     }
 }
-enum Access {
+pub(crate) enum Access {
     Read,
     Lock,
     New,
 }
-fn regular(path: &Path, access: Access) -> Result<File, String> {
+pub(crate) fn regular(path: &Path, access: Access) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.read(true);
     match access {
@@ -364,5 +436,56 @@ mod tests {
         assert!(store.latest().is_err());
         assert!(store.current_revision().is_err());
         assert!(store.commit(None, &record(1)).is_err());
+    }
+    #[test]
+    fn interrupted_mirror_hold_switch_recovers_only_the_published_revision() {
+        for entering in [true, false] {
+            for stage in 1..=3 {
+                let dir = tempfile::tempdir().unwrap();
+                let store = FileStateStore::open_for_mirror_upgrade(dir.path(), Default::default())
+                    .unwrap();
+                store.commit(None, &record(1)).unwrap();
+                if !entering {
+                    store.set_mirror_hold(true).unwrap();
+                }
+                let revision = store.current_revision().unwrap().unwrap();
+                store
+                    .fail_stage
+                    .store(stage, std::sync::atomic::Ordering::Relaxed);
+                assert!(store.set_mirror_hold(entering).is_err());
+                assert!(store.current_revision().is_err());
+                drop(store);
+                let recovered =
+                    FileStateStore::open_for_mirror_upgrade(dir.path(), Default::default())
+                        .unwrap();
+                let published = stage == 3;
+                let held = if published { entering } else { !entering };
+                assert_eq!(recovered.mirror_hold().unwrap(), held);
+                assert_eq!(
+                    recovered.current_revision().unwrap(),
+                    Some(revision + u64::from(published))
+                );
+                drop(recovered);
+                assert_eq!(
+                    FileStateStore::open(dir.path(), Default::default()).is_err(),
+                    held
+                );
+            }
+        }
+    }
+    #[test]
+    fn changing_only_the_hold_header_cannot_restore_controller_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileStateStore::open_for_mirror_upgrade(dir.path(), Default::default()).unwrap();
+        store.commit(None, &record(1)).unwrap();
+        store.set_mirror_hold(true).unwrap();
+        drop(store);
+        let file = dir.path().join("desired.state");
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[..8].copy_from_slice(MAGIC);
+        std::fs::write(file, bytes).unwrap();
+        assert!(FileStateStore::open(dir.path(), Default::default()).is_err());
+        assert!(FileStateStore::open_for_mirror_upgrade(dir.path(), Default::default()).is_err());
     }
 }

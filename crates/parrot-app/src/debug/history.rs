@@ -2,11 +2,12 @@
 use parrot_api::trace::{RecordingSnapshot, SpanRecord, TraceRecorder};
 use std::{
     collections::VecDeque,
+    num::NonZeroU64,
     sync::{Arc, Mutex},
 };
 
 struct Buffer {
-    records: VecDeque<SpanRecord>,
+    records: VecDeque<(SpanRecord, Option<NonZeroU64>)>,
     evicted: u64,
     overflowed: bool,
 }
@@ -44,19 +45,25 @@ impl TraceHistory {
     /// Snapshot includes both drained export batches and newly completed records.
     /// The shared lock closes the gap between draining and publishing history.
     pub fn snapshot(&self) -> TraceHistorySnapshot {
+        self.snapshot_matching(None)
+    }
+
+    pub(crate) fn snapshot_matching(&self, cid: Option<NonZeroU64>) -> TraceHistorySnapshot {
         let history = self
             .buffer
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut snapshot = self.recorder.snapshot();
+        let (mut snapshot, cids) = self.recorder.snapshot_with_wire_cids();
         let omitted =
             (history.records.len() + snapshot.records.len()).saturating_sub(self.capacity);
         let records = history
             .records
             .iter()
-            .chain(&snapshot.records)
+            .map(|(record, cid)| (record, *cid))
+            .chain(snapshot.records.iter().zip(cids))
             .skip(omitted)
-            .cloned()
+            .filter(|(_, id)| cid.is_none() || *id == cid)
+            .map(|(record, _)| record.clone())
             .collect();
         let evicted = history.evicted.checked_add(omitted as u64);
         snapshot.records = records;
@@ -74,8 +81,8 @@ impl TraceHistory {
             .buffer
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let snapshot = self.recorder.drain();
-        for record in &snapshot.records {
+        let (snapshot, cids) = self.recorder.drain_with_wire_cids();
+        for (record, cid) in snapshot.records.iter().zip(cids) {
             if history.records.len() == self.capacity {
                 history.records.pop_front();
                 match history.evicted.checked_add(1) {
@@ -83,7 +90,7 @@ impl TraceHistory {
                     None => history.overflowed = true,
                 }
             }
-            history.records.push_back(record.clone());
+            history.records.push_back((record.clone(), cid));
         }
         snapshot
     }
@@ -128,6 +135,34 @@ mod tests {
             combined.snapshot.records
         );
         assert_eq!(history.snapshot().evicted, 0);
+    }
+
+    #[test]
+    fn wire_filter_applies_after_global_eviction_and_survives_export_drain() {
+        let recorder = TraceRecorder::new(2).unwrap();
+        let history = TraceHistory::new(recorder.clone(), 2);
+        let cid = NonZeroU64::new(7).unwrap();
+        let parent = recorder.root().with_wire_cid(cid);
+        let finish = |name| {
+            parent.child().in_scope(|| {
+                SpanGuard::current(SpanKind::DynamicHandler, name).finish(SpanStatus::Ok)
+            })
+        };
+        finish("old");
+        record(&recorder, "unrelated");
+        history.drain();
+        finish("new");
+        for drained in [false, true] {
+            if drained {
+                history.drain();
+            }
+            let view = history.snapshot_matching(Some(cid));
+            assert_eq!(view.snapshot.records.len(), 1);
+            assert_eq!(view.snapshot.records[0].target, "new");
+            assert_eq!(view.evicted, 1);
+            assert_eq!(view.snapshot.counts.completed, 3);
+            assert_eq!(view.snapshot.counts.overwritten, 0);
+        }
     }
 
     #[test]

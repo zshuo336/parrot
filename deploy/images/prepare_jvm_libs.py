@@ -11,6 +11,10 @@ import tempfile
 import zipfile
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "interop/jvm"))
+from runtime_dependencies import verify
+
+
 def digest(path):
     result = hashlib.sha256()
     with path.open("rb") as source:
@@ -20,7 +24,7 @@ def digest(path):
 
 
 def prepare(root):
-    cp = root / "interop/jvm/target/cp.txt"
+    cp = root / "interop/jvm/target/runtime-cp.txt"
     original = cp.read_bytes()
     text = original.decode("utf-8").rstrip("\r\n")
     if not text or "\n" in text or "\r" in text:
@@ -62,6 +66,8 @@ def prepare(root):
             os.fsync(raw.fileno())
         if cp.read_bytes() != original or any(digest(path) != value for path, value in fingerprints.items()):
             raise ValueError("classpath or dependency changed while preparing archive; retry after the build finishes")
+        gateway = cp.parent / "parrot-protocol-jvm-0.1.0.jar"
+        verify(gateway, [(name, fingerprints[path]) for name, path in dependencies.items()])
         os.replace(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)

@@ -24,7 +24,9 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod business_drain;
 mod retirement;
+pub use business_drain::{BusinessDrain, BusinessReceipt};
 pub use retirement::{stop_for_cleanup, stop_for_owned_cleanup, RetirementStatus};
 
 /// # Actor Path
@@ -121,6 +123,9 @@ impl Display for ActorPath {
         write!(f, "{}", self.path)
     }
 }
+
+/// Identifies one concrete mailbox lifetime across aliases and reconnects.
+pub type MailboxId = uuid::Uuid;
 
 /// # Actor Reference
 ///
@@ -266,6 +271,14 @@ pub trait ActorRef: Send + Sync + Debug {
         RetirementStatus::Unsupported
     }
 
+    /// Optional deployment-owner capability for custom actors. Return a clone
+    /// of the same lifetime's gate on every call. It must cover every business
+    /// entry point and any owned descendants. Read-only connection views should
+    /// not expose this management capability.
+    fn business_drain(&self) -> Option<BusinessDrain> {
+        None
+    }
+
     /// Returns actor's path
     ///
     /// ## Returns
@@ -290,10 +303,24 @@ pub trait ActorRef: Send + Sync + Debug {
     /// Returns a reference to the actor as a `dyn Any`
     fn as_any(&self) -> &dyn Any;
 
+    /// Optional projection explicitly published by the application for this actor instance.
+    fn published_state(&self) -> Option<crate::published_state::StateView> {
+        None
+    }
+
     /// Generation-specific lifecycle capability. Raw or unsupported references
     /// return None; engines must expose the same handle through every clone.
     fn death_watch(&self) -> Option<crate::death_watch::DeathWatch> {
         None
+    }
+
+    /// Stable identity of the destination reached by this reference. A host
+    /// without death watch can allocate a fresh UUID at mailbox creation and
+    /// share it with every clone. Independent mailboxes, including a new
+    /// occupant of the same path, must never reuse the ID. A reference that
+    /// follows a mutable route cannot claim the identity of its current target.
+    fn mailbox_id(&self) -> Option<MailboxId> {
+        self.death_watch().map(|watch| watch.id())
     }
 
     /// Register a managed watcher. Closed generations return Stopped; repeated

@@ -105,6 +105,13 @@ impl HashRing {
     pub fn nodes(&self) -> Vec<String> {
         self.nodes.clone()
     }
+
+    /// Returns whether this identity participates in the current placement.
+    pub fn contains(&self, node: &str) -> bool {
+        self.nodes
+            .binary_search_by(|name| name.as_str().cmp(node))
+            .is_ok()
+    }
 }
 
 /// 实体状态（Active/Migrating/Passivated——DEV_04 §2.1）。

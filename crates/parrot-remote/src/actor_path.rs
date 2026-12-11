@@ -12,10 +12,7 @@ pub(crate) fn split(path: &str) -> Option<(&str, &str)> {
     if path.len() > 4096 {
         return None;
     }
-    let rest = path.strip_prefix("parrot://")?;
-    let (node, _) = rest.split_once('/')?;
-    parrot_config::endpoint::validate_node_id(node).ok()?;
-    let tail = &rest[node.len()..];
+    let (node, tail) = crate::node::split_node_address(path)?;
     if let Some(native) = tail.strip_prefix('/') {
         if native_actix(native) {
             return Some((node, native));

@@ -80,6 +80,12 @@ fn spawn(
 }
 parrot_api::message::inventory::submit! { ThreadPropsFactory { name: "app.mirror-test", spawn } }
 struct NoGateway;
+#[path = "application_mirror/admitted.rs"]
+mod admitted;
+#[path = "application_mirror/retirement.rs"]
+mod retirement;
+#[path = "application_mirror/shared_native.rs"]
+mod shared_native;
 #[async_trait::async_trait]
 impl GatewayFactory for NoGateway {
     async fn configure(&self, _: &parrot_config::Resolved) -> Result<(), DeployError> {
@@ -666,7 +672,43 @@ async fn tcp_ingress_uses_manifest_policy_exactly_once() {
     actor.deliver(Box::new(Work(42))).await.unwrap();
     host.expect_count("/user/shadow", 3).await;
     host.expect_count("/user/primary", 3).await;
+    host.context
+        .component_ref("primary")
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
+    let replacement = spawn(host.engine.clone(), "/user/primary".into(), None)
+        .await
+        .unwrap();
+    let reply = actor.send(Box::new(Work(47))).await.unwrap();
+    assert_eq!(reply.downcast::<Work>().unwrap().0, 48);
+    actor
+        .deliver_with_ack(Box::new(Work(51)), Duration::from_secs(3))
+        .await
+        .unwrap();
+    actor.deliver(Box::new(Work(53))).await.unwrap();
+    let mut received: Vec<_> = host
+        .expect_count("/user/primary", 3)
+        .await
+        .into_iter()
+        .map(|s| s.value)
+        .collect();
+    received.sort_unstable();
+    assert_eq!(received, [47, 51, 53]);
+    let copies = host.context.mirror_stats("/user/primary").unwrap().enqueued;
+    assert_eq!(
+        copies, 3,
+        "an independent replacement activated the previous source's policy"
+    );
+    let shadow = host.seen("/user/shadow").await;
+    assert_eq!(
+        shadow.iter().map(|s| s.value).collect::<Vec<_>>(),
+        [40, 41, 42]
+    );
     peer.close().await;
+    host.teardown().await;
+    replacement.stop().await.unwrap();
     host.close().await;
 }
 #[test]

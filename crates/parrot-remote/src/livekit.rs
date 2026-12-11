@@ -3,9 +3,8 @@
 //! This module creates no engine actors, receptionist registrations, Wire or
 //! LiveKit network connections. Hosts supply a trusted LiveKitSignal adapter;
 //! InMemSignal is only a local fixture. The actor supervision tree, real server
-//! adapter and media-plane integration described in DEV_05 / 07 remain separate
-//! implementation work. Track keys and downsample FPS are metadata, not evidence
-//! of actual registration or video processing.
+//! adapter and media worker live in the LiveKit application. Track keys and
+//! downsample FPS here describe configuration for the room model.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -49,9 +48,24 @@ pub enum TrackKind {
 }
 
 impl Track {
-    pub fn receptionist_key(room: &str, sid: &str) -> String {
-        format!("media/track/{room}/{sid}")
+    /// Encode each identity as one ACL segment, preserving ordinary identifiers.
+    pub fn room_key(room: &str) -> String {
+        format!("media/track/{}", service_segment(room))
     }
+
+    pub fn receptionist_key(room: &str, sid: &str) -> String {
+        format!("{}/{}", Self::room_key(room), service_segment(sid))
+    }
+}
+
+fn service_segment(value: &str) -> String {
+    if !value.starts_with('~')
+        && !value.contains('/')
+        && parrot_api::receptionist::ReceptionistKey::new(value).is_ok()
+    {
+        return value.to_owned();
+    }
+    format!("~{}", hex::encode(value))
 }
 
 // ── 房间监督树 ───────────────────────────────────────────
@@ -172,9 +186,10 @@ impl RoomSupervisor {
             .tracks
             .get_mut(track_sid)
             .ok_or_else(|| BridgeError::NotFound(track_sid.into()))?;
-        if fps > 10 {
+        if !(1..=10).contains(&fps) || t.kind != TrackKind::Video {
             return Err(BridgeError::Policy(format!(
-                "downsample fps {fps} > 10 hard gate"
+                "video downsample requires 1..=10 fps, got {:?} at {fps} fps",
+                t.kind
             )));
         }
         t.downstream_fps = Some(fps);
@@ -364,6 +379,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn track_keys_preserve_acl_segment_boundaries_and_literal_escape_prefix() {
+        use parrot_api::receptionist::ReceptionistKey;
+        let identifiers = [
+            "", "normal", "会场", "/", ".", "..", "~", "~2f", "a/b", "a b", "#",
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for room in identifiers {
+            for sid in identifiers {
+                let key = Track::receptionist_key(room, sid);
+                assert!(ReceptionistKey::new(&key).is_ok());
+                assert_eq!(key.split('/').count(), 4);
+                assert!(key.starts_with(&format!("{}/", Track::room_key(room))));
+                assert!(keys.insert(key));
+            }
+        }
+        assert_eq!(Track::receptionist_key("r1", "t1"), "media/track/r1/t1");
+    }
+
+    #[test]
     fn livekit_room_model_open_close_and_join_acknowledgement() {
         let bridge = ParrotLiveKitBridge::new(std::sync::Arc::new(InMemSignal::default()));
         bridge.open_room("r1");
@@ -483,6 +517,11 @@ mod tests {
         let mut sup = RoomSupervisor::new("r1");
         sup.join("w", true, true).unwrap();
         sup.publish_track("w", "cam", TrackKind::Video).unwrap();
+        sup.publish_track("w", "mic", TrackKind::Audio).unwrap();
+        assert!(sup.ai_downsample("mic", 5).is_err());
+        assert!(sup.ai_downsample("cam", 0).is_err());
+        assert_eq!(sup.tracks["cam"].downstream_fps, None);
+        assert!(sup.ai_downsample("cam", 1).is_ok());
         assert!(sup.ai_downsample("cam", 25).is_err(), "25fps 拒");
         assert!(sup.ai_downsample("cam", 10).is_ok());
         assert_eq!(sup.tracks["cam"].downstream_fps, Some(10));

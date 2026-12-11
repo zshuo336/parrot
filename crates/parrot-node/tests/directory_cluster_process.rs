@@ -20,78 +20,35 @@ use parrot_remote::{
     tls::TlsConfig,
     LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig,
 };
-use std::{
-    net::TcpListener,
-    ops::RangeInclusive,
-    path::Path,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{net::TcpListener, path::Path, sync::Arc, time::Duration};
+#[path = "directory_cluster_process/automatic.rs"]
+mod automatic;
+#[cfg(feature = "wasm")]
+#[path = "support/blocked_output.rs"]
+mod blocked_output;
+#[path = "directory_cluster_process/inbox_controller.rs"]
+mod inbox_controller;
+#[path = "directory_cluster_process/membership.rs"]
+mod membership;
+#[path = "directory_cluster_process/million.rs"]
+mod million;
+#[path = "support/partition.rs"]
+mod network_partition;
+#[cfg(feature = "wasm")]
+#[path = "directory_cluster_process/release_controller.rs"]
+mod release_controller;
+#[path = "directory_cluster_process/route_partition.rs"]
+mod route_partition;
+#[path = "directory_cluster_process/singleton.rs"]
+mod singleton;
+#[path = "directory_cluster_process/singleton_host.rs"]
+mod singleton_host;
 
-fn automatic_port_ranges() -> Vec<RangeInclusive<u16>> {
-    #[cfg(target_os = "linux")]
-    let values = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .expect("read the kernel automatic TCP port range");
-    #[cfg(not(target_os = "linux"))]
-    let values = {
-        let output = std::process::Command::new("sysctl")
-            .args([
-                "-n",
-                "net.inet.ip.portrange.first",
-                "net.inet.ip.portrange.last",
-                "net.inet.ip.portrange.hifirst",
-                "net.inet.ip.portrange.hilast",
-                "net.inet.ip.portrange.lowfirst",
-                "net.inet.ip.portrange.lowlast",
-            ])
-            .output()
-            .expect("query automatic TCP port ranges");
-        assert!(
-            output.status.success(),
-            "query automatic TCP port ranges: {output:?}"
-        );
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let values: Vec<u16> = values
-        .split_whitespace()
-        .map(|value| value.parse().unwrap())
-        .collect();
-    let (pairs, remainder) = values.as_chunks::<2>();
-    assert!(!pairs.is_empty() && remainder.is_empty());
-    pairs
-        .iter()
-        .map(|pair| pair[0].min(pair[1])..=pair[0].max(pair[1]))
-        .collect()
-}
-
+#[path = "support/cluster.rs"]
+mod cluster;
+use cluster::{automatic_port_ranges, launch_command};
 fn cluster_ports() -> Vec<Option<TcpListener>> {
-    static NEXT: AtomicU32 = AtomicU32::new(1024);
-    let automatic = automatic_port_ranges();
-    (0..3)
-        .map(|_| {
-            loop {
-                let port = u16::try_from(NEXT.fetch_add(1, Ordering::Relaxed))
-                    .expect("no available cluster ports outside the kernel automatic ranges");
-                if automatic.iter().any(|range| range.contains(&port)) {
-                    continue;
-                }
-                // A released :0 reservation can immediately become another connection's
-                // source port. Use distinct explicit ports outside the actual OS ranges.
-                match TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], port))) {
-                    Ok(listener) => break Some(listener),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
-                        ) => {}
-                    Err(error) => panic!("reserve cluster TCP port: {error}"),
-                }
-            }
-        })
-        .collect()
+    cluster::reserve_ports(3)
 }
 
 #[test]
@@ -123,19 +80,28 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
 };
-fn certificates(root: &Path, names: &[&str]) {
+fn certificates(root: &Path, voters: &[&str], writer: &str) {
+    certificates_for_clients(root, voters, &[writer]);
+}
+fn certificates_for_clients(root: &Path, voters: &[&str], clients: &[&str]) {
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let key = rcgen::KeyPair::generate().unwrap();
     let ca = params.self_signed(&key).unwrap().pem();
     std::fs::write(root.join("ca.pem"), ca).unwrap();
     let issuer = rcgen::Issuer::new(params, key);
-    for name in names {
+    for name in voters.iter().chain(clients).copied() {
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, *name);
+            .push(rcgen::DnType::CommonName, name);
+        if voters.contains(&name) {
+            params.distinguished_name.push(
+                rcgen::DnType::OrganizationalUnitName,
+                "parrot-role:directory",
+            );
+        }
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = params.signed_by(&key, &issuer).unwrap();
         std::fs::write(root.join(format!("{name}.pem")), certificate.pem()).unwrap();
@@ -143,18 +109,7 @@ fn certificates(root: &Path, names: &[&str]) {
     }
 }
 fn start(config: &Path) -> Child {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parrot-node"));
-    for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_"))
-    {
-        cmd.env_remove(key);
-    }
-    cmd.env("PARROT_CONFIG", config)
-        .env("PARROT_ACTORS", "echo")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
+    launch_command(config).spawn().unwrap()
 }
 async fn ready(child: &mut Child) {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
@@ -216,7 +171,7 @@ async fn three_standard_assemblies_replicate_through_real_actors_and_recover_a_k
     std::fs::create_dir(&root).unwrap();
     let names = ["standard-a.test", "standard-b.test", "standard-c.test"];
     let writer = "standard-writer.test";
-    certificates(&root, &[names[0], names[1], names[2], writer]);
+    certificates(&root, &names, writer);
     let mut reserved = cluster_ports();
     let addresses: Vec<_> = reserved
         .iter()
@@ -377,10 +332,31 @@ async fn three_standard_assemblies_replicate_through_real_actors_and_recover_a_k
                 "the killed standard node must install its missing prefix as a persisted application snapshot"
             );
         }
-        let read = client
+        let started = std::time::Instant::now();
+        let read_result = client
             .query_linearizable(&leader_route, &query, Duration::from_secs(5))
-            .await
-            .unwrap();
+            .await;
+        let read = match read_result {
+            Ok(read) => read,
+            Err(error) => {
+                let elapsed = started.elapsed();
+                // The client deadline can fire just before the owner's next tick.
+                let sample = tokio::time::timeout(Duration::from_millis(500), async {
+                    loop {
+                        if let Some(read) = handle
+                            .last_interrupted_read()
+                            .filter(|r| r.observed_at >= started)
+                        {
+                            break read;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .ok();
+                panic!("linear read failed: {error:?}, revision={revision}, receipt={receipt:?}, observation={:?}, worker_sample={sample:?}, deadline=5s, elapsed={elapsed:?}", handle.observation());
+            }
+        };
         assert_eq!(read.entry, Some(expected.clone()));
         assert!(read.applied_index >= read.barrier_index);
         assert!(
@@ -590,11 +566,32 @@ async fn three_standard_assemblies_replicate_through_real_actors_and_recover_a_k
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_state() {
+    exercise_failover(LeaderFailure::Kill).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LeaderFailure {
+    Kill,
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    ))]
+    Sync,
+    #[cfg(target_os = "linux")]
+    Full,
+}
+
+#[cfg(target_os = "linux")]
+#[path = "directory_cluster_process/disk.rs"]
+mod disk;
+
+async fn exercise_failover(failure: LeaderFailure) {
     use std::os::unix::process::ExitStatusExt;
     let root = tempfile::tempdir().unwrap();
     let names = ["failover-a.test", "failover-b.test", "failover-c.test"];
     let writer = "failover-writer.test";
-    certificates(root.path(), &[names[0], names[1], names[2], writer]);
+    certificates(root.path(), &names, writer);
     let reserved = cluster_ports();
     let addresses: Vec<_> = reserved
         .iter()
@@ -604,9 +601,15 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
         .map(|i| NodeAddr::tcp(names[i], addresses[i]))
         .collect();
     let mut configs = Vec::new();
+    let mut disks = Vec::new();
     for i in 0..3 {
-        let data = root.path().join(names[i]);
-        std::fs::create_dir(&data).unwrap();
+        let base = match failure {
+            #[cfg(target_os = "linux")]
+            LeaderFailure::Full => disk::small_mount(i),
+            _ => root.path().to_owned(),
+        };
+        let disk = tempfile::tempdir_in(base).unwrap();
+        let data = disk.path();
         let peers: Vec<_> = (0..3)
             .filter(|j| *j != i)
             .map(|j| format!("tcp://{}@{}", names[j], addresses[j]))
@@ -614,9 +617,38 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
         let path = root.path().join(format!("{i}.toml"));
         std::fs::write(&path, format!("[remote.node]\nnode_id={:?}\nbind={:?}\ntopology_role='directory'\n[remote.security]\nmode='mtls'\nadmin_nodes=[{writer:?}]\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n[remote.directory]\nstorage_dir={:?}\ngroup='failover-cluster'\npeers={peers:?}\nelection_ms={}\nheartbeat_ms=40\nrpc_timeout_ms=300\n", names[i], addresses[i].to_string(), root.path().join(format!("{}.pem", names[i])), root.path().join(format!("{}.key", names[i])), root.path().join("ca.pem"), data, if i == 0 { 200 } else { 800 })).unwrap();
         configs.push(path);
+        disks.push(disk);
     }
     drop(reserved);
-    let mut children: Vec<_> = configs.iter().map(|path| start(path)).collect();
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    ))]
+    let preload =
+        matches!(failure, LeaderFailure::Sync).then(|| disk::build_sync_fault(root.path()));
+    let mut children: Vec<_> = configs
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let mut command = launch_command(path);
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                not(target_feature = "crt-static")
+            ))]
+            if let Some(library) = &preload {
+                command.env("LD_PRELOAD", library).env(
+                    "PARROT_TEST_FSYNC_MARKER",
+                    root.path().join(format!("arm-{i}")),
+                );
+            }
+            command
+                .stderr(std::fs::File::create(root.path().join(format!("node-{i}.log"))).unwrap())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
     for child in &mut children {
         ready(child).await;
     }
@@ -700,13 +732,117 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
     .await
     .unwrap();
     assert!(leader_term >= old_term);
-    children[leader].start_kill().unwrap();
-    let killed = children[leader].wait().await.unwrap();
-    assert_eq!(killed.signal(), Some(9), "must kill the observed leader");
+    #[cfg(target_os = "linux")]
+    let lost_reply = if matches!(failure, LeaderFailure::Kill) {
+        None
+    } else {
+        let command = OwnershipCommand::Claim {
+            resource: "unobserved-commit".into(),
+            expected: None,
+        };
+        // The submitting client stops at Pending. Independently confirm on a
+        // follower that the operation actually committed before the disk fault.
+        let pending = direct
+            .submit(&routes[leader], "unobserved", &command, timeout)
+            .await
+            .unwrap();
+        let OwnershipStatus::Pending { term, index } = pending else {
+            panic!("{pending:?}")
+        };
+        let follower = &routes[(leader + 1) % routes.len()];
+        let digest = command.digest().unwrap();
+        let proof = tokio::time::timeout(timeout, async {
+            loop {
+                let status = direct
+                    .status(follower, "unobserved", digest, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                if let OwnershipStatus::Applied {
+                    term: t,
+                    index: i,
+                    outcome: OwnershipOutcome::Changed(_),
+                } = &status
+                {
+                    assert_eq!((*t, *i), (term, index));
+                    break status;
+                }
+                assert!(
+                    matches!(
+                        status,
+                        OwnershipStatus::Unknown | OwnershipStatus::Pending { .. }
+                    ),
+                    "{status:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("follower must witness the unobserved commit");
+        Some((command, proof))
+    };
+    #[cfg(target_os = "linux")]
+    let uncertain = DirCmd::Upsert {
+        node: "disk-retry".into(),
+        endpoints: vec!["x".repeat(2048); 8],
+    };
+    match failure {
+        LeaderFailure::Kill => {
+            children[leader].start_kill().unwrap();
+            let killed = children[leader].wait().await.unwrap();
+            assert_eq!(killed.signal(), Some(9), "must kill the observed leader");
+        }
+        #[cfg(target_os = "linux")]
+        fault => {
+            let expected_errno = match fault {
+                LeaderFailure::Full => {
+                    disk::fill(disks[leader].path());
+                    libc::ENOSPC
+                }
+                #[cfg(all(target_env = "gnu", not(target_feature = "crt-static")))]
+                LeaderFailure::Sync => {
+                    std::fs::File::create_new(root.path().join(format!("arm-{leader}"))).unwrap();
+                    libc::EIO
+                }
+                LeaderFailure::Kill => unreachable!(),
+            };
+            let failed = directory
+                .submit(&routes[leader], "uncertain", &uncertain, timeout)
+                .await;
+            assert!(
+                failed.is_err(),
+                "failed disk acknowledged submission: {failed:?}"
+            );
+            let exit = tokio::time::timeout(timeout, children[leader].wait())
+                .await
+                .expect("failed owner still serving")
+                .unwrap();
+            let log =
+                std::fs::read_to_string(root.path().join(format!("node-{leader}.log"))).unwrap();
+            assert_eq!(exit.code(), Some(1), "{log}");
+            assert!(
+                log.contains("Directory owner terminated")
+                    && log.contains(&format!("os error {expected_errno})")),
+                "{log}"
+            );
+            eprintln!(
+                "disk={failure:?} leader={leader} term={leader_term} reply={failed:?} exit={log}"
+            );
+        }
+    }
     let recovered = client.read_value("entity", timeout).await.unwrap();
     assert!(
         matches!(recovered, OwnershipStatus::Applied { term, outcome: OwnershipOutcome::ValueObserved { ownership: Some(record), value: Some(current) }, .. } if term > leader_term && record == old_owner && current == value)
     );
+    #[cfg(target_os = "linux")]
+    if let Some((command, proof)) = lost_reply {
+        assert_eq!(
+            client
+                .submit_and_wait("unobserved", &command, timeout)
+                .await
+                .unwrap(),
+            proof
+        );
+    }
     assert_eq!(
         client
             .submit_and_wait("state", &first, timeout)
@@ -794,6 +930,10 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
     assert!(
         matches!(client.read_value("entity", timeout).await.unwrap(), OwnershipStatus::Applied { outcome: OwnershipOutcome::ValueObserved { ownership: Some(record), value: Some(current) }, .. } if record == next_owner && current == final_value)
     );
+    #[cfg(target_os = "linux")]
+    if matches!(failure, LeaderFailure::Full) {
+        std::fs::remove_file(disks[leader].path().join("filler")).unwrap();
+    }
     children[leader] = start(&configs[leader]);
     ready(&mut children[leader]).await;
     let update_command = OwnershipCommand::WriteValue {
@@ -818,6 +958,12 @@ async fn ownership_client_recovers_after_real_leader_sigkill_without_reapplying_
     })
     .await
     .expect("restarted former leader must apply the exact new committed result");
+    #[cfg(target_os = "linux")]
+    if !matches!(failure, LeaderFailure::Kill) {
+        // Resolve the interrupted submission under its original identity. Check
+        // the exact proof on every original disk, then perform another mutation.
+        disk::retry(&directory, &routes, &uncertain, timeout).await;
+    }
     transport.shutdown().await.unwrap();
     assert_eq!(transport.callbacks.len(), 0);
     for child in &mut children {

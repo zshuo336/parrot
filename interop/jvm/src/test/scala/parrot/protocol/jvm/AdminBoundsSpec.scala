@@ -58,7 +58,7 @@ class AdminBoundsSpec extends AnyFunSuite {
   }
 
   test("all independent frozen vectors reject every truncation and trailing byte") {
-    val source = scala.util.Using.resource(scala.io.Source.fromFile("../../docs/vectors/admin_v2.json"))(_.mkString)
+    val source = scala.util.Using.resource(scala.io.Source.fromFile("../../protocol/vectors/admin_v2.json"))(_.mkString)
     val pattern = "\"payload_hex\"\\s*:\\s*\"([0-9a-f]+)\"".r
     val vectors = pattern.findAllMatchIn(source).map(m => hex(m.group(1))).toVector
     assert(vectors.length == 6)

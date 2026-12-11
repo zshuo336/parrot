@@ -45,7 +45,7 @@ use parrot_api::local_typed::{
     LocalProtocol, LocalStreamContext, LocalStreamEvent, LocalStreamEventKind, LocalStreamRegistry,
     LocalTypedActorRef, LocalTypedDispatch,
 };
-use parrot_api::typed_channel::{TypedActorRef, TypedEnvelope};
+use parrot_api::typed_channel::{ManagedEnvelope, TypedActorRef};
 use parrot_api::{errors::ActorError, typed::ParrotMsgVariant, types::ActorResult};
 use std::sync::Arc;
 
@@ -55,7 +55,7 @@ use std::sync::Arc;
 struct TypedInputs<A: LocalTypedDispatch> {
     actor: Option<A>,
     creation_context: Option<parrot_api::trace::TraceContext>,
-    receiver: Option<flume::Receiver<TypedEnvelope<LocalProtocol<A>>>>,
+    receiver: Option<flume::Receiver<ManagedEnvelope<LocalProtocol<A>>>>,
     local_streams: LocalStreamRegistry,
     cleanup_error: Option<crate::error_receipt::ActorReceipt>,
     dispatch_cancel_failed: bool,
@@ -217,9 +217,10 @@ async fn run_actor<A: LocalTypedDispatch>(
         drop(initialization_context);
         let mut reductions = 0;
         let mut prefer_stream = true;
+        let mut interrupts = std::pin::pin!(control.typed_interrupts());
         loop {
             let work = match control
-                .wait_typed_stage(
+                .wait_typed_stage_with(
                     async {
                         if inputs.local_streams.is_empty() {
                             LocalWork::Message(receiver.recv_async().await)
@@ -253,6 +254,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                         }
                     },
                     &runtime,
+                    interrupts.as_mut(),
                 )
                 .await
             {
@@ -270,7 +272,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                 Step::Ready(work) => work,
             };
             if let LocalWork::Stream(Some(event)) = work {
-                match control.wait_typed_stage(
+                match control.wait_typed_stage_with(
                     dispatch_local_event(
                         actor,
                         &mut inputs.local_streams,
@@ -281,6 +283,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                         control.message_timeout,
                     ),
                     &runtime,
+                    interrupts.as_mut(),
                 ).await {
                     Step::Stopped => break,
                     Step::Escalated(error) => {
@@ -306,7 +309,7 @@ async fn run_actor<A: LocalTypedDispatch>(
             };
             control.channel.notify_capacity();
             match control
-                .wait_typed_stage(
+                .wait_typed_stage_with(
                     dispatch(
                         actor,
                         envelope,
@@ -320,6 +323,7 @@ async fn run_actor<A: LocalTypedDispatch>(
                         ).with_timeout(control.message_timeout),
                     ),
                     &runtime,
+                    interrupts.as_mut(),
                 )
                 .await
             {
@@ -406,7 +410,7 @@ async fn run_actor<A: LocalTypedDispatch>(
 }
 
 enum LocalWork<A: LocalTypedDispatch> {
-    Message(Result<TypedEnvelope<LocalProtocol<A>>, flume::RecvError>),
+    Message(Result<ManagedEnvelope<LocalProtocol<A>>, flume::RecvError>),
     Stream(Option<LocalStreamEvent>),
 }
 
@@ -596,14 +600,14 @@ fn dispatch_local_event<A: LocalTypedDispatch>(
 
 async fn dispatch<A: LocalTypedDispatch>(
     actor: &mut A,
-    envelope: TypedEnvelope<LocalProtocol<A>>,
+    envelope: ManagedEnvelope<LocalProtocol<A>>,
     lifetime: &Arc<crate::children::ChildLifetime>,
     runtime: &tokio::runtime::Handle,
     timeout: std::time::Duration,
     context: &parrot_api::typed_context::TypedContext,
     cleanup: crate::typed_supervision::DispatchCleanup<'_>,
 ) -> Result<(), crate::error_receipt::ActorReceipt> {
-    let TypedEnvelope {
+    let ManagedEnvelope {
         msg,
         reply,
         trace_context,
@@ -626,7 +630,7 @@ async fn dispatch<A: LocalTypedDispatch>(
 // This owner crosses to the arbiter before an A exists. Only Send protocol
 // values are captured; no actor or local future is smuggled across a thread.
 struct Queued<A: LocalTypedDispatch> {
-    receiver: Option<flume::Receiver<TypedEnvelope<LocalProtocol<A>>>>,
+    receiver: Option<flume::Receiver<ManagedEnvelope<LocalProtocol<A>>>>,
     creation_context: Option<parrot_api::trace::TraceContext>,
     control: Arc<ActorControl>,
     constructor_slots: Arc<tokio::sync::Semaphore>,
@@ -934,12 +938,7 @@ impl ActixActorSystem {
             factory.and(policy)?;
             return Err(error);
         }
-        let guardian = cohort.or_else(|| {
-            parent
-                .is_none()
-                .then(|| self.root_cohorts.guardian())
-                .flatten()
-        });
+        let guardian = self.root_cohorts.admission(cohort, parent.is_none());
         let policy = if guardian.is_some() {
             policy.retire().await?;
             crate::owned_payload::OwnedPayload::new(None, &self.runtime, &self.cleanup_slots)
@@ -962,9 +961,6 @@ impl ActixActorSystem {
             parrot_api::engine::SpawnOptions::at(path)
                 .validate()
                 .map_err(|error| ActorError::InternalError(error.to_string()))?;
-            let (sender, receiver) = parrot_api::typed_channel::typed_channel::<LocalProtocol<A>>(
-                self.settings.mailbox_capacity,
-            );
             let (mut control, finished) = ActorControl::with_lifetime(
                 self.settings.shutdown_timeout,
                 self.settings.max_context_tasks,
@@ -1036,8 +1032,12 @@ impl ActixActorSystem {
                     }
                 }));
             }
-            let actor_ref = TypedActorRef::new(sender, path.to_owned())
-                .with_lifecycle(control.clone(), self.settings.ask_timeout);
+            let (actor_ref, receiver) = TypedActorRef::managed_channel(
+                self.settings.mailbox_capacity,
+                path.to_owned(),
+                control.clone(),
+                self.settings.ask_timeout,
+            );
             actor_ref.install_termination_recipient()?;
             let erased: Arc<dyn parrot_api::address::ActorRef> =
                 Arc::from(erase(actor_ref.clone()));

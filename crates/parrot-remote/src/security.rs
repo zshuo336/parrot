@@ -120,13 +120,26 @@ pub(crate) enum PeerTrust {
     Unauthenticated,
     InProcess,
     Expected(Box<PeerTrust>, String),
-    Certificates(Vec<rustls::pki_types::CertificateDer<'static>>),
+    Certificates(
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        tokio_util::sync::CancellationToken,
+    ),
 }
 impl PeerTrust {
+    pub(crate) fn expected_node(&self) -> Option<&str> {
+        match self {
+            Self::Expected(_, name) => Some(name),
+            _ => None,
+        }
+    }
     pub(crate) fn expecting(self, node: &str) -> Self {
         Self::Expected(Box::new(self), node.to_owned())
     }
-    pub(crate) fn verify(&self, claim: &str) -> Result<(), RemoteError> {
+    pub(crate) fn verify(
+        &self,
+        claim: &str,
+        role: crate::handshake::TopologyRole,
+    ) -> Result<(), RemoteError> {
         parrot_config::endpoint::validate_node_id(claim).map_err(|error| {
             RemoteError::Handshake(format!("invalid peer node identity: {error}"))
         })?;
@@ -137,9 +150,9 @@ impl PeerTrust {
                         "node identity mismatch: expected node {expected:?}, received {claim:?}"
                     )));
                 }
-                trust.verify(claim)
+                trust.verify(claim, role)
             }
-            Self::Certificates(certs) => crate::tls::verify_node_identity(certs, claim),
+            Self::Certificates(certs, _) => crate::tls::verify_node_role(certs, claim, role),
             _ => Ok(()),
         }
     }
@@ -147,8 +160,16 @@ impl PeerTrust {
         match self {
             Self::Unauthenticated => PeerAuthentication::Unauthenticated,
             Self::InProcess => PeerAuthentication::InProcess,
-            Self::Certificates(_) => PeerAuthentication::MutualTls,
+            Self::Certificates(..) => PeerAuthentication::MutualTls,
             Self::Expected(trust, _) => trust.authentication(),
+        }
+    }
+
+    pub(crate) fn connection_token(&self) -> tokio_util::sync::CancellationToken {
+        match self {
+            Self::Certificates(_, retired) => retired.child_token(),
+            Self::Expected(trust, _) => trust.connection_token(),
+            _ => Default::default(),
         }
     }
 }

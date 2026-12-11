@@ -24,6 +24,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[cfg(test)]
 pub(crate) mod notification_contracts;
+mod path_mailboxes;
+mod playback;
+pub use playback::{MirrorPlaybackCommand, MirrorPlaybackSnapshot};
 
 /// Local source prefix matching; the longest policy wins. A shadow may be a
 /// canonical local path or a negotiated direct parrot://node/path destination.
@@ -69,14 +72,98 @@ pub enum WireMirrorError {
     #[error("mirror group contains a duplicate or already registered source prefix")]
     Conflict,
 }
-pub(crate) fn canonical(path: &str) -> bool {
-    path.len() <= 4096
-        && path.starts_with('/')
-        && !path.chars().any(|c| c.is_control() || c == '?' || c == '#')
-        && (path == "/"
-            || path[1..]
-                .split('/')
-                .all(|s| !s.is_empty() && s != "." && s != ".."))
+use crate::component_instance::ComponentAddress;
+pub(crate) use parrot_config::actor_acl::canonical_actor_path as canonical;
+
+/// A management-only selector. The actual frame retains its normal qualified
+/// actor path for ACL checks. Legacy policy registries reject this scheme.
+pub fn instance_shadow(address: &ComponentAddress) -> Result<String, WireMirrorError> {
+    let selector = format!(
+        "parrot-instance://{}/{}/{}{}",
+        address.node,
+        uuid::Uuid::from_bytes(address.generation).simple(),
+        address.component,
+        address.path
+    );
+    if parse_instance_shadow(&selector).as_ref() != Some(address) {
+        return Err(WireMirrorError::InvalidPolicy);
+    }
+    Ok(selector)
+}
+
+pub fn parse_instance_shadow(selector: &str) -> Option<ComponentAddress> {
+    let rest = selector.strip_prefix("parrot-instance://")?;
+    if selector.len() > 4096 {
+        return None;
+    }
+    let (node, rest) = rest.split_once('/')?;
+    parrot_config::endpoint::validate_node_id(node).ok()?;
+    let (generation, rest) = rest.split_once('/')?;
+    if generation.len() != 32
+        || !generation
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let (component, _) = rest.split_once('/')?;
+    let path = &rest[component.len()..];
+    if component.is_empty()
+        || component.len() > 1024
+        || !canonical(&format!("/{component}"))
+        || !path.starts_with("/user/")
+        || !canonical(path)
+    {
+        return None;
+    }
+    Some(ComponentAddress {
+        node: node.into(),
+        generation: *uuid::Uuid::parse_str(generation).ok()?.as_bytes(),
+        component: component.into(),
+        path: path.into(),
+    })
+}
+
+pub fn session_shadow(
+    instance: &str,
+    slot: crate::mirror_control::MirrorSessionId,
+) -> Result<String, WireMirrorError> {
+    if slot.sequence == 0 || parse_instance_shadow(instance).is_none() {
+        return Err(WireMirrorError::InvalidPolicy);
+    }
+    Ok(format!(
+        "parrot-session://{}/{}/{}",
+        uuid::Uuid::from_bytes(slot.incarnation).simple(),
+        slot.sequence,
+        instance
+    ))
+}
+
+fn split_session(selector: &str) -> Option<(crate::mirror_control::MirrorSessionId, &str)> {
+    let rest = selector.strip_prefix("parrot-session://")?;
+    let (inc, rest) = rest.split_once('/')?;
+    let (seq, instance) = rest.split_once('/')?;
+    let sequence = seq.parse::<u64>().ok()?;
+    if inc.len() != 32
+        || seq.len() > 20
+        || sequence == 0
+        || !instance.starts_with("parrot-instance://")
+    {
+        return None;
+    }
+    Some((
+        crate::mirror_control::MirrorSessionId {
+            incarnation: *uuid::Uuid::parse_str(inc).ok()?.as_bytes(),
+            sequence,
+        },
+        instance,
+    ))
+}
+fn bound_instance(path: &str) -> Option<ComponentAddress> {
+    parse_instance_shadow(split_session(path).map_or(path, |(_, instance)| instance))
+}
+pub(crate) fn is_remote_shadow(path: &str) -> bool {
+    remote_shadow(path).is_some() || bound_instance(path).is_some()
 }
 /// Canonical qualified shadow destination. Never accepts network endpoints,
 /// aliases or arbitrary URL schemes; the authenticated node table owns routing.
@@ -109,7 +196,7 @@ impl WireMirrorPolicy {
     }
     pub fn validate(&self) -> Result<(), WireMirrorError> {
         if !canonical(&self.source_prefix)
-            || (!canonical(&self.shadow_path) && remote_shadow(&self.shadow_path).is_none())
+            || (!canonical(&self.shadow_path) && !is_remote_shadow(&self.shadow_path))
             || self.shadow_path == "/"
             || self.source_prefix == self.shadow_path
         {
@@ -182,12 +269,19 @@ struct Job {
     payload: Vec<u8>,
     context: Option<TraceContext>,
     deadline: tokio::time::Instant,
+    held_at_offer: Duration,
     _slot: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
 }
 struct Entry {
     policy: WireMirrorPolicy,
+    owners: LocalOwners,
+    source_session: Option<crate::mirror_control::MirrorSessionId>,
+    instance: Option<ComponentAddress>,
     admission: Mutex<Admission>,
+    path_mailboxes: path_mailboxes::PathMailboxes,
+    path_stream: Option<crate::mirror_control::path_journal::PathStream>,
+    track_remote_mailbox: bool,
     options: WireMirrorOptions,
     sender: mpsc::Sender<Job>,
     slots: Arc<Semaphore>,
@@ -196,17 +290,46 @@ struct Entry {
     closed: watch::Receiver<bool>,
     done: watch::Sender<bool>,
     counters: Arc<Counters>,
+    playback: std::sync::OnceLock<playback::Gate>,
+}
+
+type LocalActor = Arc<dyn parrot_api::address::ActorRef>;
+#[derive(Default)]
+struct LocalOwners {
+    source: Option<LocalActor>,
+    target: Option<LocalActor>,
+}
+pub(crate) struct AssemblyOwners<'a> {
+    pub actors: &'a BTreeMap<String, LocalActor>,
+    pub bind_sources: bool,
 }
 // A worker may be destroyed while a synchronous encoder runs on another thread.
 // The shared receipt and worker slot retire only after both owners have finished.
 #[derive(Default)]
 struct Admission {
     closed: bool,
+    sealed: bool,
+    published: bool,
+    unconfirmed_remote_path: bool,
     encoders: usize,
     worker_done: bool,
     permit: Option<OwnedSemaphorePermit>,
 }
 impl Entry {
+    fn held_time(&self) -> Duration {
+        self.playback
+            .get()
+            .map_or(Duration::ZERO, playback::Gate::held_time)
+    }
+    fn interruption(&self, deadline: tokio::time::Instant) -> Option<Outcome> {
+        if self.admission.lock().unwrap().closed {
+            Some(Outcome::Cancelled)
+        } else if tokio::time::Instant::now() >= deadline {
+            Some(Outcome::TimedOut)
+        } else {
+            None
+        }
+    }
     fn finish(&self) {
         let permit = {
             let mut admission = self.admission.lock().unwrap();
@@ -239,6 +362,29 @@ impl Drop for Encoding<'_> {
 #[derive(Clone)]
 pub struct WireMirrorHandle(Arc<Entry>);
 impl WireMirrorHandle {
+    /// Read capability supplied by this assembly's exact local shadow reference.
+    pub fn shadow_state_view(&self) -> Option<parrot_api::published_state::StateView> {
+        self.0.owners.target.as_ref()?.published_state()
+    }
+
+    /// Enable operator-paced dispatch for this exact shadow generation. Its bounded
+    /// queue retains copies at a breakpoint. Only intentional worker holds are
+    /// excluded from the deadline of each pending copy.
+    pub fn enable_playback(&self) {
+        self.0.playback.get_or_init(Default::default);
+    }
+
+    pub fn playback(
+        &self,
+        command: MirrorPlaybackCommand,
+    ) -> Result<MirrorPlaybackSnapshot, &'static str> {
+        if self.0.cancel.is_cancelled() {
+            return Err("mirror generation is retiring");
+        }
+        let gate = self.0.playback.get().ok_or("mirror playback is disabled")?;
+        gate.control(command, None)
+    }
+
     pub fn close(&self) {
         let mut retiring = RetireMirrors::default();
         retiring.fence(self);
@@ -258,7 +404,7 @@ impl WireMirrorHandle {
         }
         let (_encoding, slot, mut bytes) = {
             let mut gate = entry.admission.lock().unwrap();
-            if gate.closed {
+            if gate.closed || gate.sealed {
                 return;
             }
             let permits = entry
@@ -282,6 +428,7 @@ impl WireMirrorHandle {
             (Encoding(entry), slot, bytes)
         };
         let deadline = tokio::time::Instant::now() + entry.options.delivery_timeout;
+        let held_at_offer = entry.held_time();
         let cleanup = Cleanup::default();
         let _panic_receipt = PanicReceipt {
             cleanup: &cleanup,
@@ -304,8 +451,8 @@ impl WireMirrorHandle {
             return;
         };
         drop(bytes.split(entry.options.max_message_bytes - size));
-        let gate = entry.admission.lock().unwrap();
-        if gate.closed {
+        let mut gate = entry.admission.lock().unwrap();
+        if gate.closed || gate.sealed {
             return;
         }
         let job = Job {
@@ -313,11 +460,13 @@ impl WireMirrorHandle {
             payload,
             context: TraceContext::current(),
             deadline,
+            held_at_offer,
             _slot: slot,
             _bytes: bytes,
         };
         let (result, wakes) = entry.sender.try_send_deferred(job);
         if result.is_ok() {
+            gate.published = true;
             entry.counters.enqueued.fetch_add(1, Ordering::Relaxed);
         } else {
             entry.counters.full.fetch_add(1, Ordering::Relaxed);
@@ -375,6 +524,77 @@ pub struct WireMirrorGroup {
     handles: Vec<WireMirrorHandle>,
 }
 impl WireMirrorGroup {
+    pub(crate) fn seal(&self) {
+        for handle in &self.handles {
+            handle.0.admission.lock().unwrap().sealed = true;
+            // Legacy retirement must drain admitted copies even at a breakpoint.
+            if let Some(gate) = handle.0.playback.get() {
+                let _ = gate.control(MirrorPlaybackCommand::Resume, None);
+            }
+        }
+    }
+
+    pub(crate) fn control_source(
+        &self,
+        prefix: &str,
+        command: MirrorPlaybackCommand,
+        expected: Option<u64>,
+    ) -> Result<MirrorPlaybackSnapshot, &'static str> {
+        let handle = self
+            .handles
+            .iter()
+            .find(|handle| handle.0.policy.source_prefix == prefix)
+            .ok_or("no mirror policy with this exact source prefix")?;
+        if !self.is_current() {
+            return Err("mirror policy has been superseded");
+        }
+        handle
+            .0
+            .playback
+            .get_or_init(Default::default)
+            .control(command, expected)
+    }
+    // Read after sealing or closing when using this as a retirement proof.
+    pub(crate) fn published(&self) -> bool {
+        self.handles
+            .iter()
+            .any(|h| h.0.admission.lock().unwrap().published)
+    }
+    pub(crate) async fn confirm_legacy_admissions(&self) -> Result<(), String> {
+        self.seal();
+        for handle in &self.handles {
+            let entry = &handle.0;
+            // Once sealed, a never-published path has no mailbox to retire.
+            if entry.instance.is_none() && !entry.admission.lock().unwrap().published {
+                continue;
+            }
+            // Each encoder, queued copy and active delivery owns a slot until
+            // its outcome is recorded. Let pending receipts arrive before close.
+            let _idle = entry
+                .slots
+                .clone()
+                .acquire_many_owned(entry.options.capacity as u32)
+                .await
+                .map_err(|_| "mirror admissions abandoned")?;
+            let stats = handle.stats();
+            if stats.enqueued != stats.delivered {
+                return Err("legacy mirror delivery lacks a target admission receipt".into());
+            }
+            if entry.instance.is_none() {
+                if remote_shadow(&entry.policy.shadow_path).is_none() {
+                    entry.path_mailboxes.wait().await?;
+                } else if !entry.track_remote_mailbox
+                    || entry.admission.lock().unwrap().unconfirmed_remote_path
+                {
+                    return Err("legacy mirror lacks an exact remote path mailbox receipt".into());
+                }
+                if let Some(stream) = &entry.path_stream {
+                    stream.drained().await?;
+                }
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn is_finished(&self) -> bool {
         self.handles.iter().all(|handle| *handle.0.closed.borrow())
     }
@@ -442,6 +662,7 @@ struct RegistryState {
     entries: BTreeMap<String, Arc<Entry>>,
 }
 pub(crate) struct WireMirrorRegistry {
+    pub(crate) path_journal: Option<Arc<crate::mirror_control::path_journal::PathJournal>>,
     state: Arc<Mutex<RegistryState>>,
     enabled: Arc<AtomicBool>,
     workers: Arc<Semaphore>,
@@ -461,13 +682,23 @@ impl WireMirrorRegistry {
             tasks: TaskTracker::new(),
             local: Arc::downgrade(local),
             remote: Mutex::new(Weak::new()),
+            path_journal: None,
         }
     }
     pub(crate) fn attach_remote(&self, system: Weak<crate::RemoteActorSystem>) {
         *self.remote.lock().unwrap() = system;
     }
-    fn check_target(&self, policy: &WireMirrorPolicy) -> Result<(), WireMirrorError> {
-        if let Some((node, _)) = remote_shadow(&policy.shadow_path) {
+    fn check_target(
+        &self,
+        policy: &WireMirrorPolicy,
+        source_session: Option<crate::mirror_control::MirrorSessionId>,
+    ) -> Result<(), WireMirrorError> {
+        let instance = bound_instance(&policy.shadow_path);
+        if let Some(node) = instance
+            .as_ref()
+            .map(|a| a.node.as_str())
+            .or_else(|| remote_shadow(&policy.shadow_path).map(|(node, _)| node))
+        {
             let system = self
                 .remote
                 .lock()
@@ -475,7 +706,26 @@ impl WireMirrorRegistry {
                 .upgrade()
                 .ok_or(WireMirrorError::RemoteUnavailable)?;
             if node == system.config.node_id {
-                return Err(WireMirrorError::RemoteUnavailable);
+                let address = instance
+                    .as_ref()
+                    .ok_or(WireMirrorError::RemoteUnavailable)?;
+                if matches(&policy.source_prefix, &address.path) {
+                    return Err(WireMirrorError::InvalidPolicy);
+                }
+                let (slot, _) =
+                    split_session(&policy.shadow_path).ok_or(WireMirrorError::InvalidPolicy)?;
+                return system
+                    .ingress
+                    .mirror_targets
+                    .has_local_binding(slot, address, source_session)
+                    .then_some(())
+                    .ok_or(WireMirrorError::RemoteUnavailable);
+            }
+            if let Some(address) = &instance {
+                system
+                    .component_peer(node)
+                    .and_then(|peer| peer.connect_shadow(address))
+                    .map_err(|_| WireMirrorError::RemoteUnavailable)?;
             }
         }
         Ok(())
@@ -486,7 +736,7 @@ impl WireMirrorRegistry {
         options: WireMirrorOptions,
     ) -> Result<WireMirrorHandle, WireMirrorError> {
         policy.validate()?;
-        self.check_target(&policy)?;
+        self.check_target(&policy, None)?;
         options.validate()?;
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| WireMirrorError::NoRuntime)?;
@@ -505,7 +755,14 @@ impl WireMirrorRegistry {
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireMirrorError::RegistryFull)?;
-        let entry = self.spawn(policy, options, permit, &runtime);
+        let entry = self.spawn(
+            policy,
+            options,
+            permit,
+            &runtime,
+            None,
+            LocalOwners::default(),
+        );
         if let Some(old) = state
             .entries
             .insert(entry.policy.source_prefix.clone(), entry.clone())
@@ -521,10 +778,32 @@ impl WireMirrorRegistry {
         options: WireMirrorOptions,
         permit: OwnedSemaphorePermit,
         runtime: &tokio::runtime::Handle,
+        source_session: Option<crate::mirror_control::MirrorSessionId>,
+        owners: LocalOwners,
     ) -> Arc<Entry> {
         let (sender, receiver) = mpsc::channel(options.capacity);
         let (done, closed) = watch::channel(false);
+        let instance = bound_instance(&policy.shadow_path);
+        let track_remote_mailbox = source_session.is_some()
+            && instance.is_none()
+            && remote_shadow(&policy.shadow_path).is_some();
         let entry = Arc::new(Entry {
+            path_stream: source_session
+                .filter(|_| instance.is_none())
+                .zip(self.path_journal.as_ref())
+                .map(|(session, journal)| {
+                    crate::mirror_control::path_journal::PathStream::new(
+                        journal.clone(),
+                        session,
+                        &policy.source_prefix,
+                        &policy.shadow_path,
+                    )
+                }),
+            instance,
+            owners,
+            source_session,
+            track_remote_mailbox,
+            path_mailboxes: Default::default(),
             policy,
             admission: Mutex::new(Admission {
                 permit: Some(permit),
@@ -538,6 +817,7 @@ impl WireMirrorRegistry {
             closed,
             done,
             counters: Arc::new(Counters::default()),
+            playback: Default::default(),
         });
         // Construct the owner outside the async body: an unpolled task still
         // drains its receiver and publishes its retirement receipt on drop.
@@ -567,13 +847,15 @@ impl WireMirrorRegistry {
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         let mut retiring = RetireMirrors::default();
-        self.replace_group_deferred(previous, policies, &mut retiring)
+        self.replace_group_deferred(previous, policies, &mut retiring, None, None)
     }
     pub(crate) fn replace_group_deferred(
         &self,
         previous: Option<&WireMirrorGroup>,
         policies: Vec<(WireMirrorPolicy, WireMirrorOptions)>,
         retiring: &mut RetireMirrors,
+        source_session: Option<crate::mirror_control::MirrorSessionId>,
+        local_owners: Option<AssemblyOwners<'_>>,
     ) -> Result<WireMirrorGroup, WireMirrorError> {
         if policies.len() > 64 {
             return Err(WireMirrorError::RegistryFull);
@@ -583,7 +865,14 @@ impl WireMirrorRegistry {
         let mut sources = std::collections::BTreeSet::new();
         for (policy, options) in &policies {
             policy.validate()?;
-            self.check_target(policy)?;
+            if local_owners.as_ref().is_some_and(|owners| {
+                !canonical(&policy.shadow_path)
+                    || !owners.actors.contains_key(&policy.shadow_path)
+                    || (owners.bind_sources && !owners.actors.contains_key(&policy.source_prefix))
+            }) {
+                return Err(WireMirrorError::InvalidPolicy);
+            }
+            self.check_target(policy, source_session)?;
             options.validate()?;
             if !sources.insert(policy.source_prefix.as_str()) {
                 return Err(WireMirrorError::Conflict);
@@ -638,11 +927,21 @@ impl WireMirrorRegistry {
             }
         }
         for (policy, options) in policies {
+            let owners = local_owners
+                .as_ref()
+                .map_or_else(LocalOwners::default, |owners| LocalOwners {
+                    source: owners
+                        .bind_sources
+                        .then(|| owners.actors[&policy.source_prefix].clone()),
+                    target: Some(owners.actors[&policy.shadow_path].clone()),
+                });
             let entry = self.spawn(
                 policy,
                 options,
                 permits.split(1).expect("reserved worker"),
                 &runtime,
+                source_session,
+                owners,
             );
             state
                 .entries
@@ -670,25 +969,42 @@ impl WireMirrorRegistry {
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
     }
-    pub(crate) fn offer(&self, source: &str, type_key: &str, payload: &[u8]) {
+    pub(crate) fn select(&self, source: &str) -> Option<WireMirrorHandle> {
         if !self.enabled.load(Ordering::Acquire) || !canonical(source) {
-            return;
+            return None;
         }
-        // Fence selection, bounded copy and queue admission with replacement/close.
         let state = self.state.lock().unwrap();
         if !state.open {
-            return;
+            return None;
         }
-        let Some(entry) = state
+        state
             .entries
             .values()
             .filter(|e| matches(&e.policy.source_prefix, source))
             .max_by_key(|e| e.policy.source_prefix.len())
-        else {
-            return;
-        };
-        let gate = entry.admission.lock().unwrap();
-        if source == entry.policy.shadow_path || gate.closed {
+            .cloned()
+            .map(WireMirrorHandle)
+    }
+    #[cfg(test)]
+    pub(crate) fn offer(&self, source: &str, type_key: &str, payload: &[u8]) {
+        if let Some(handle) = self.select(source) {
+            handle.offer_bytes(source, type_key, payload);
+        }
+    }
+}
+impl WireMirrorHandle {
+    pub(crate) fn source_owner(&self) -> Option<(&str, &dyn parrot_api::address::ActorRef)> {
+        self.0
+            .owners
+            .source
+            .as_deref()
+            .map(|owner| (self.0.policy.source_prefix.as_str(), owner))
+    }
+    pub(crate) fn offer_bytes(&self, source: &str, type_key: &str, payload: &[u8]) {
+        let entry = &self.0;
+        // Replacement fences this exact entry before releasing the registry lock.
+        let mut gate = entry.admission.lock().unwrap();
+        if source == entry.policy.shadow_path || gate.closed || gate.sealed {
             return;
         }
         let size = payload
@@ -717,6 +1033,7 @@ impl WireMirrorRegistry {
             return;
         };
         let deadline = tokio::time::Instant::now() + entry.options.delivery_timeout;
+        let held_at_offer = entry.held_time();
         // Own only the bounded slice, not a clone retaining a whole batch or
         // a user-defined Bytes owner with a destructor on the primary path.
         let job = Job {
@@ -724,21 +1041,24 @@ impl WireMirrorRegistry {
             payload: payload.to_vec(),
             context: TraceContext::current(),
             deadline,
+            held_at_offer,
             _slot: slot,
             _bytes: bytes,
         };
         let (result, wakes) = entry.sender.try_send_deferred(job);
         if result.is_ok() {
+            gate.published = true;
             entry.counters.enqueued.fetch_add(1, Ordering::Relaxed);
         } else {
             entry.counters.full.fetch_add(1, Ordering::Relaxed);
         }
         drop(gate);
-        drop(state);
         let cleanup = Cleanup::default();
         cleanup.dispose(wakes);
         cleanup.dispose(result);
     }
+}
+impl WireMirrorRegistry {
     pub(crate) fn close_admission(&self) {
         let mut state = self.state.lock().unwrap();
         state.open = false;
@@ -787,9 +1107,17 @@ impl Worker {
                 _ = self.entry.cancel.cancelled() => break,
                 job = self.receiver.recv() => job,
             };
-            let Some(job) = self.active.as_ref() else {
+            let Some(job) = self.active.as_mut() else {
                 break;
             };
+            if let Some(gate) = self.entry.playback.get() {
+                let held = tokio::select! {
+                    biased;
+                    _ = self.entry.cancel.cancelled() => break,
+                    held = gate.before_dispatch(&job.type_key, job.payload.len()) => held,
+                };
+                job.deadline += held.saturating_sub(job.held_at_offer);
+            }
             let cleanup = Cleanup::default();
             let _panic_receipt = PanicReceipt {
                 cleanup: &cleanup,
@@ -798,13 +1126,12 @@ impl Worker {
             let outcome = parrot_api::trace::scope(job.context.clone(), async {
                 // A ready target can otherwise win before Tokio's timer driver
                 // observes a deadline expired by synchronous encoding/blocking.
-                if self.entry.cancel.is_cancelled() { return Outcome::Cancelled; }
-                if tokio::time::Instant::now() >= job.deadline { return Outcome::TimedOut; }
+                if let Some(outcome) = self.entry.interruption(job.deadline) { return outcome; }
                 tokio::select! {
                     biased;
                     _ = self.entry.cancel.cancelled() => Outcome::Cancelled,
                     _ = tokio::time::sleep_until(job.deadline) => Outcome::TimedOut,
-                    delivered = deliver(&self.local, &self.remote, &self.entry.policy.shadow_path, job, &cleanup) => if delivered { Outcome::Delivered } else { Outcome::Failed },
+                    outcome = deliver(&self.local, &self.remote, &self.entry, job, &cleanup) => outcome,
                 }
             }).await;
             let counter = match outcome {
@@ -864,33 +1191,158 @@ impl Drop for Worker {
 async fn deliver(
     local: &Weak<dyn LocalLookup>,
     remote: &Weak<crate::RemoteActorSystem>,
-    path: &str,
+    entry: &Entry,
     job: &Job,
     cleanup: &Cleanup,
-) -> bool {
-    if remote_shadow(path).is_some() {
+) -> Outcome {
+    let path = &entry.policy.shadow_path;
+    let path_attempt = if let Some(stream) = &entry.path_stream {
         let Some(system) = remote.upgrade() else {
-            return false;
+            return Outcome::Failed;
         };
-        let Ok(target) = system.shadow_ref(path) else {
-            return false;
+        let cid = system.callbacks.next_cid();
+        drop(system);
+        if let Err(error) = stream.dispatch(cid, &job.type_key, &job.payload).await {
+            tracing::warn!(%error, cid, "mirror path dispatch could not be persisted");
+            return Outcome::Failed;
+        }
+        Some((stream, cid))
+    } else {
+        None
+    };
+    if entry.instance.is_some() || remote_shadow(path).is_some() {
+        let Some(system) = remote.upgrade() else {
+            return Outcome::Failed;
+        };
+        let slot = split_session(path).map(|(slot, _)| slot);
+        let dispatch = if let (Some(journal), Some(source_session), Some(slot), Some(address)) = (
+            &system.ingress.mirror_dispatch,
+            entry.source_session,
+            slot,
+            &entry.instance,
+        ) {
+            let scope = crate::mirror_control::target_journal::Scope {
+                slot,
+                target: crate::mirror_control::MirrorTarget {
+                    source: system.config.node_id.clone(),
+                    source_session,
+                    address: address.clone(),
+                },
+            };
+            let cid = system.callbacks.next_cid();
+            if let Err(error) = journal
+                .begin(&scope, cid, &job.type_key, &job.payload)
+                .await
+            {
+                tracing::warn!(%error, cid, "mirror dispatch intent could not be persisted");
+                return Outcome::Failed;
+            }
+            Some((scope, cid))
+        } else {
+            None
+        };
+        if let Some(address) = entry
+            .instance
+            .as_ref()
+            .filter(|a| a.node == system.config.node_id)
+        {
+            let Some(_permit) = slot.and_then(|slot| {
+                system
+                    .ingress
+                    .mirror_targets
+                    .admit_local(slot, address, entry.source_session)
+            }) else {
+                return Outcome::Failed;
+            };
+            let journal = system.ingress.mirror_targets.journal.clone();
+            drop(system);
+            let receipt = dispatch.as_ref().zip(journal.as_ref());
+            if let Some(((scope, cid), journal)) = receipt {
+                if let Err(error) = journal
+                    .begin(scope, *cid, &job.type_key, &job.payload)
+                    .await
+                {
+                    tracing::warn!(%error, cid, "local mirror intent could not be persisted");
+                    return Outcome::Failed;
+                }
+            }
+            let result = deliver_local(local, entry, job, cleanup, Some(address), None).await;
+            if let (Outcome::Delivered, Some(((scope, cid), journal))) = (&result, receipt) {
+                if let Err(error) = journal.admit(scope, *cid).await {
+                    tracing::warn!(%error, cid, "local mirror admission could not be persisted");
+                    return Outcome::Failed;
+                }
+            }
+            return result;
+        }
+        let target = match &entry.instance {
+            Some(address) => system
+                .component_peer(&address.node)
+                .and_then(|peer| peer.connect_shadow(address)),
+            None => system.shadow_ref(path),
+        };
+        let Ok(target) = target else {
+            return Outcome::Failed;
         };
         // The reference retains only a weak system. A policy cannot keep its
         // owning node alive, and encoded payloads require no source-side codec.
         drop(system);
         let result = target
-            .deliver_shadow_before(&job.type_key, &job.payload, job.deadline)
+            .deliver_shadow_before(
+                &job.type_key,
+                &job.payload,
+                job.deadline,
+                slot,
+                entry.track_remote_mailbox,
+                dispatch
+                    .map(|(_, cid)| (cid, None))
+                    .or_else(|| path_attempt.map(|(stream, cid)| (cid, Some(stream)))),
+            )
             .await;
         return match result {
-            Ok(()) => true,
+            Ok((drained, mailbox)) => {
+                if entry.track_remote_mailbox && !drained {
+                    entry.admission.lock().unwrap().unconfirmed_remote_path = true;
+                }
+                if let Some((stream, cid)) = path_attempt {
+                    if let Err(error) = stream.admission(cid, drained, mailbox).await {
+                        tracing::warn!(%error, cid, "mirror path reply could not be persisted");
+                        return Outcome::Failed;
+                    }
+                }
+                Outcome::Delivered
+            }
             Err(error) => {
                 cleanup.dispose(error);
-                false
+                Outcome::Failed
             }
         };
     }
+    let result = deliver_local(local, entry, job, cleanup, None, path_attempt).await;
+    if let (Outcome::Delivered, Some((stream, cid))) = (&result, path_attempt) {
+        if let Err(error) = stream.local_admit(cid).await {
+            tracing::warn!(%error,cid,"local target admission could not be persisted");
+            return Outcome::Failed;
+        }
+        if let Err(error) = stream.admission(cid, false, None).await {
+            tracing::warn!(%error, cid, "local path admission could not be persisted");
+            return Outcome::Failed;
+        }
+    }
+    result
+}
+
+async fn deliver_local(
+    local: &Weak<dyn LocalLookup>,
+    entry: &Entry,
+    job: &Job,
+    cleanup: &Cleanup,
+    instance: Option<&ComponentAddress>,
+    path_attempt: Option<(&crate::mirror_control::path_journal::PathStream, u64)>,
+) -> Outcome {
+    let path = instance.map_or(entry.policy.shadow_path.as_str(), |a| a.path.as_str());
     let Some(local) = local.upgrade() else {
-        return false;
+        return Outcome::Failed;
     };
     let local = cleanup.owned(local);
     // Local shadows and remote shadow ingress both reject forwarding aliases.
@@ -898,29 +1350,89 @@ async fn deliver(
         cleanup.call(|| local.value().forwarding_target(path)),
         Ok(None)
     ) {
-        return false;
+        return Outcome::Failed;
     }
-    let target = match unwind::run(cleanup, || local.value().lookup(path)).await {
+    let target = match unwind::run(cleanup, || match instance {
+        Some(address) => {
+            local
+                .value()
+                .lookup_component(&address.component, address.generation, path)
+        }
+        None => local.value().lookup(path),
+    })
+    .await
+    {
         Ok(Some(target)) => cleanup.owned(target),
-        _ => return false,
+        _ => return Outcome::Failed,
     };
     if cleanup.failed() {
-        return false;
+        return Outcome::Failed;
+    }
+    // Keep the inbound gate on the resolved reference. Actors without an ID
+    // receive through the assembly's captured, admission-checked reference.
+    let target = if let Some(owner) = &entry.owners.target {
+        match cleanup.call(|| owner.mailbox_id()) {
+            Ok(Some(id)) => {
+                if cleanup.call(|| target.value().mailbox_id()) != Ok(Some(id)) {
+                    return Outcome::Failed;
+                }
+                target
+            }
+            Ok(None) => match cleanup.call(|| owner.clone_boxed()) {
+                Ok(bound) => cleanup.owned(bound),
+                Err(()) => return Outcome::Failed,
+            },
+            Err(()) => return Outcome::Failed,
+        }
+    } else {
+        target
+    };
+    if let Some(outcome) = entry.interruption(job.deadline) {
+        return outcome;
     }
     let decoded = match cleanup
         .call(|| CodecRegistry::global().decode_incoming(&job.type_key, &job.payload))
     {
         Ok(Ok(message)) => message,
-        _ => return false,
+        _ => return Outcome::Failed,
     };
     let mut decoded = cleanup.owned(decoded);
+    // A synchronous lookup or decoder can return after retirement or expiry
+    // without yielding to the worker's select. Check before admitting the TELL.
+    if let Some(outcome) = entry.interruption(job.deadline) {
+        return outcome;
+    }
+    if instance.is_none() {
+        let mailbox =
+            entry
+                .path_mailboxes
+                .capture(local.value().as_ref(), path, target.value().as_ref());
+        if let (Some((stream, cid)), Some(mailbox)) = (path_attempt, mailbox) {
+            if let Err(error) = stream.resolved(cid, mailbox).await {
+                tracing::warn!(%error, cid, "local path mailbox identity could not be persisted");
+                return Outcome::Failed;
+            }
+        }
+        if let Some((stream, cid)) = path_attempt {
+            if let Err(error) = stream
+                .local_begin(cid, &job.type_key, &job.payload, mailbox)
+                .await
+            {
+                tracing::warn!(%error,cid,"local target path intent could not be persisted");
+                return Outcome::Failed;
+            }
+        }
+        if let Some(outcome) = entry.interruption(job.deadline) {
+            return outcome;
+        }
+    }
     let outcome = unwind::run(cleanup, || target.value().deliver(decoded.take())).await;
     match outcome {
-        Ok(Ok(())) => true,
+        Ok(Ok(())) => Outcome::Delivered,
         Ok(Err(error)) => {
             cleanup.dispose(error);
-            false
+            Outcome::Failed
         }
-        Err(()) => false,
+        Err(()) => Outcome::Failed,
     }
 }

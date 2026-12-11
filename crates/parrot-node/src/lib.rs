@@ -22,8 +22,9 @@
 //!   the complete unsafe ABI/dependency contract, not artifact authentication.
 //!   NodeSettings and safe default startup cannot grant native authority.
 //!
-//! Invalid configuration fails before startup. Seed DNS has a shared five-second
-//! deadline; initial connection failures retry in the remote bootstrap task.
+//! Invalid configuration fails before startup. Ordinary discovery seeds retry DNS
+//! and connections in the background. Directory voting routes resolve at startup
+//! under one five-second deadline.
 //! Readiness prints `PARROT_NODE_READY=<actual endpoint>` only after local startup
 //! and a successful requested readiness-file write. It does not imply all seeds
 //! are connected. For mem, the endpoint is mem://node rather than a TCP address.
@@ -54,11 +55,13 @@ use parrot_remote::LocalLookup;
 pub mod configuration;
 pub mod directory;
 mod host_options;
+pub mod inboxes;
 pub use host_options::HostOptions;
 #[cfg(feature = "dylib")]
 pub mod native;
 pub mod runtime;
 pub mod sharding;
+pub mod singleton;
 #[cfg(feature = "dylib")]
 pub use native::NativeTrust;
 #[cfg(feature = "dylib")]
@@ -158,8 +161,11 @@ impl Actor for CounterActor {
 /// KV：NPut/NGet/NGetTotal(→size)。
 #[derive(Default)]
 pub struct KvActor {
-    map: std::collections::BTreeMap<String, String>,
+    map: std::collections::BTreeMap<Box<str>, Box<str>>,
 }
+
+#[cfg(test)]
+mod kv_tests;
 
 impl Actor for KvActor {
     type Config = EmptyConfig;
@@ -170,12 +176,19 @@ impl Actor for KvActor {
         _ctx: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
-            if let Some(p) = msg.downcast_ref::<NPut>() {
-                self.map.insert(p.0.clone(), p.1.clone());
-                return Ok(Box::new(NGot(Some(p.1.clone()))) as BoxedMessage);
-            }
+            let msg = match msg.downcast::<NPut>() {
+                Ok(put) => {
+                    let NPut(key, value) = *put;
+                    let reply = NGot(Some(value.clone()));
+                    self.map
+                        .insert(key.into_boxed_str(), value.into_boxed_str());
+                    return Ok(Box::new(reply) as BoxedMessage);
+                }
+                Err(msg) => msg,
+            };
             if let Some(g) = msg.downcast_ref::<NGet>() {
-                return Ok(Box::new(NGot(self.map.get(&g.0).cloned())) as BoxedMessage);
+                let value = self.map.get(g.0.as_str()).map(|v| v.to_string());
+                return Ok(Box::new(NGot(value)) as BoxedMessage);
             }
             if msg.downcast_ref::<NGetTotal>().is_some() {
                 return Ok(Box::new(NTotal(self.map.len() as u64)) as BoxedMessage);
@@ -356,7 +369,7 @@ impl LocalLookup for FacadeLookup {
     async fn lookup(&self, path: &str) -> Option<Box<dyn ActorRef>> {
         // Remote work must enter the shard admission/ownership boundary; real
         // parent/child engine paths are private implementation identities.
-        if path.starts_with("/_shard_hosts/") {
+        if path.starts_with("/_shard_hosts/") || path.starts_with("/_singleton_hosts/") {
             return None;
         }
         node()

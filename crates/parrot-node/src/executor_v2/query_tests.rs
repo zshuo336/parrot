@@ -83,6 +83,9 @@ fn executor(engine: Arc<ThreadActorSystem>, probe: Arc<Probe>) -> NodeComponentE
     executor.owner.records.lock().unwrap().insert(
         "query".into(),
         Deployment {
+            attempt: None,
+            wires: Default::default(),
+            wiring_barrier: Default::default(),
             command: ComponentDeploy {
                 name: "query".into(),
                 version: "1.2.3".into(),
@@ -92,7 +95,7 @@ fn executor(engine: Arc<ThreadActorSystem>, probe: Arc<Probe>) -> NodeComponentE
                 instances: AdminInstancePolicy::Singleton,
                 config: None,
             },
-            generation: Arc::new(()),
+            generation: uuid::Uuid::new_v4(),
             committed: true,
             instances: vec![Instance {
                 path: "/user/query".into(),

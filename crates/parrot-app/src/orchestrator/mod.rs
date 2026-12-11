@@ -6,6 +6,9 @@
 //!   独立观察/回滚完成回执；具体升级策略与动作由宿主执行）
 //! - [`health`]（E3）：HealthWatch——链接差分 + 状态轮询 → observed 更新
 
+mod component_deployment;
+#[cfg(all(feature = "host", unix))]
+pub(crate) use component_deployment::{ActivationJournal, ReleaseRoutes};
 #[cfg(unix)]
 pub mod file_state;
 pub mod health;

@@ -49,13 +49,13 @@ mod tests {
             leader: "a".into(),
             index: 10,
             snapshot_term: 2,
-            digest: digest(10, 2, state),
+            digest: digest(10, 2, &[], state),
             offset: 0,
             total: state.len() as u64,
             data: state.to_vec(),
         };
         assert_eq!(
-            node.step_snapshot("a".into(), rpc, |_| Err(SnapshotError::Invalid)),
+            node.step_snapshot("a".into(), rpc, |_, _| Err(SnapshotError::Invalid)),
             Err(SnapshotError::Invalid)
         );
         assert_eq!(node.snapshot_index(), 0);
@@ -78,6 +78,8 @@ mod tests {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SnapshotError {
+    #[error("reconfigurable groups require a snapshot carrying voter metadata")]
+    Membership,
     #[error("snapshot capacity exceeded")]
     Capacity,
     #[error("snapshot must cover a retained committed index after application")]
@@ -89,6 +91,8 @@ pub enum SnapshotError {
 #[derive(Default)]
 pub(super) struct Snapshots {
     current: Option<Arc<RaftSnapshot>>,
+    // Empty for the original fixed-group wire format.
+    pub(super) header: Vec<u8>,
     digest: [u8; 32],
     pub(super) pending_apply: bool,
     incoming: Option<Incoming>,
@@ -115,18 +119,24 @@ impl Snapshots {
     }
 }
 
-fn digest(index: LogIndex, term: Term, data: &[u8]) -> [u8; 32] {
+fn digest(index: LogIndex, term: Term, header: &[u8], data: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"parrot:raft:snapshot#v1");
     hash.update(index.to_le_bytes());
     hash.update(term.to_le_bytes());
+    hash.update(header);
     hash.update(data);
     hash.finalize().into()
 }
 
 impl RaftNode {
     pub(super) fn restore_snapshot(&mut self, snapshot: Arc<RaftSnapshot>) {
-        self.snapshots.digest = digest(snapshot.index, snapshot.term, &snapshot.data);
+        self.snapshots.digest = digest(
+            snapshot.index,
+            snapshot.term,
+            &self.snapshots.header,
+            &snapshot.data,
+        );
         self.snapshots.current = Some(snapshot);
         self.snapshots.pending_apply = true;
     }
@@ -176,9 +186,17 @@ impl RaftNode {
         let term = self.term_at(index).ok_or(SnapshotError::Invalid)?;
         let keep_from =
             usize::try_from(index - self.snapshot_index()).map_err(|_| SnapshotError::Invalid)?;
+        if let Some(m) = &mut self.membership {
+            let header = m.snapshot_header(index);
+            if header.len() + data.len() > MAX_BYTES {
+                return Err(SnapshotError::Capacity);
+            }
+            self.snapshots.header = header;
+            m.compact(index);
+        }
         let suffix = self.log.split_off(keep_from);
         self.log = suffix;
-        self.snapshots.digest = digest(index, term, &data);
+        self.snapshots.digest = digest(index, term, &self.snapshots.header, &data);
         self.snapshots.current = Some(Arc::new(RaftSnapshot { index, term, data }));
         self.snapshots.reset_transfer();
         Ok(())
@@ -225,7 +243,18 @@ impl RaftNode {
                 sent_end: None,
             };
         }
-        let end = (sending.offset + CHUNK_BYTES).min(snapshot.data.len());
+        let header = &self.snapshots.header;
+        let total = header.len() + snapshot.data.len();
+        let end = (sending.offset + CHUNK_BYTES).min(total);
+        let mut data = Vec::with_capacity(end - sending.offset);
+        if sending.offset < header.len() {
+            data.extend_from_slice(&header[sending.offset..end.min(header.len())]);
+        }
+        if end > header.len() {
+            data.extend_from_slice(
+                &snapshot.data[sending.offset.saturating_sub(header.len())..end - header.len()],
+            );
+        }
         sending.sent_end = Some(end);
         self.outbox.push((
             peer,
@@ -236,8 +265,8 @@ impl RaftNode {
                 snapshot_term: snapshot.term,
                 digest: identity,
                 offset: sending.offset as u64,
-                total: snapshot.data.len() as u64,
-                data: snapshot.data[sending.offset..end].to_vec(),
+                total: total as u64,
+                data,
             },
         ));
     }
@@ -246,7 +275,7 @@ impl RaftNode {
         &mut self,
         from: NodeId,
         rpc: RaftRpc,
-        validate: impl FnOnce(&RaftSnapshot) -> Result<(), SnapshotError>,
+        validate: impl FnOnce(&RaftSnapshot, &[u8]) -> Result<(), SnapshotError>,
     ) -> Result<(), SnapshotError> {
         let RaftRpc::InstallSnapshot {
             term,
@@ -345,26 +374,43 @@ impl RaftNode {
             .incoming
             .take()
             .expect("completed incoming snapshot");
-        if digest(index, snapshot_term, &incoming.data) != identity {
+        if digest(index, snapshot_term, &[], &incoming.data) != identity {
             self.snapshot_response(from, index, identity, 0, false);
             return Err(SnapshotError::Invalid);
+        }
+        let retain = self.term_at(index) == Some(snapshot_term);
+        let mut payload = incoming.data;
+        let mut header = Vec::new();
+        let mut configuration = None;
+        if let Some(m) = &self.membership {
+            let Some((size, base)) = m.decode_header(&payload, retain.then_some(index)) else {
+                self.snapshot_response(from, index, identity, 0, false);
+                return Err(SnapshotError::Membership);
+            };
+            header = payload.drain(..size).collect();
+            configuration = Some(base);
         }
         let snapshot = RaftSnapshot {
             index,
             term: snapshot_term,
-            data: incoming.data,
+            data: payload,
         };
-        if let Err(error) = validate(&snapshot) {
+        if let Err(error) = validate(&snapshot, &header) {
             self.snapshot_response(from, index, identity, 0, false);
             return Err(error);
         }
-        self.log = if self.term_at(index) == Some(snapshot_term) {
+        self.log = if retain {
             let count = usize::try_from(index - self.snapshot_index())
                 .map_err(|_| SnapshotError::Invalid)?;
             self.log.split_off(count)
         } else {
             Vec::new()
         };
+        if let (Some(m), Some(config)) = (&mut self.membership, configuration) {
+            m.install_base(index, config, retain);
+            self.invalidate_membership_reads();
+        }
+        self.snapshots.header = header;
         self.snapshots.current = Some(Arc::new(snapshot));
         self.snapshots.digest = identity;
         self.snapshots.pending_apply = true;
@@ -430,7 +476,8 @@ impl RaftNode {
             .as_ref()
             .expect("current snapshot identity")
             .data
-            .len();
+            .len()
+            + self.snapshots.header.len();
         if next_offset == 0 && !installed && total != 0 {
             sending.offset = 0;
             sending.sent_end = None;

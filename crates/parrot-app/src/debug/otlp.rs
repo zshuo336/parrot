@@ -158,6 +158,9 @@ pub fn export_otlp_json(
     ] {
         attributes.push(unsigned(key, value));
     }
+    if c.sampled_out != 0 {
+        attributes.push(unsigned("parrot.recording.sampled_out", c.sampled_out));
+    }
     let document = Document {
         resource_spans: [ResourceSpans {
             resource: Resource { attributes },

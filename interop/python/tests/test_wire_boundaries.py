@@ -5,7 +5,7 @@ import pytest
 
 from parrot_protocol.wire import FrameDecoder
 
-CORPUS = pathlib.Path(__file__).resolve().parents[3] / "docs/vectors/wire1-boundaries.tsv"
+CORPUS = pathlib.Path(__file__).resolve().parents[3] / "protocol/vectors/wire1-boundaries.tsv"
 CASES = [line.split("\t") for line in CORPUS.read_text().splitlines() if not line.startswith("#")]
 
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(feature = "host")]
 
 use parrot::thread::system::ThreadActorSystem;
@@ -121,7 +122,19 @@ async fn manifest_wasm_pool_is_really_assembled_and_retired() {
     }
     context.drain(&deployer).await.unwrap();
     context.drain(&deployer).await.unwrap();
-    for actor in context.component_refs("guest").unwrap() {
+    for (index, public) in context.component_refs("guest").unwrap().iter().enumerate() {
+        assert!(matches!(
+            public
+                .ask(WasmAsk {
+                    type_key: "echo".into(),
+                    payload: vec![]
+                })
+                .await,
+            Err(parrot_api::errors::ActorError::Stopped)
+        ));
+        let actor = engine
+            .get_actor_ref(&format!("/user/guest-{index}"))
+            .unwrap();
         let error = actor
             .ask(WasmAsk {
                 type_key: "echo".into(),
@@ -218,6 +231,56 @@ mod enabled {
     use parrot_wasm::{runtime::CompilationLimits, WasmConfig};
     use sha2::{Digest, Sha256};
     use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    #[ignore = "external Linux supervisor contract; requires a fresh host with counter and GC actors"]
+    async fn probe_supervised_host_after_start() {
+        use parrot_api::address::ActorRefExt;
+        use parrot_app::host::{wasm::WasmTell, HostLookup};
+        let endpoint: std::net::SocketAddr = std::env::var("PARROT_TEST_WASM_HOST")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(endpoint.ip().is_loopback());
+        let engine = ThreadActorSystem::shared(Default::default());
+        let client = parrot_remote::RemoteActorSystem::new(
+            parrot_remote::RemoteConfig::tcp("wasm-probe", None),
+            Arc::new(HostLookup { ts: engine.clone() }),
+        )
+        .unwrap();
+        client.start().await.unwrap();
+        let observation = tokio::time::timeout(Duration::from_secs(10), async {
+            client
+                .connect(&parrot_remote::NodeAddr::tcp("app-host", endpoint))
+                .await
+                .unwrap();
+            let counter: BoxedActorRef =
+                Box::new(client.remote_ref("parrot://app-host/user/counter").unwrap());
+            let before =
+                u64::from_le_bytes(ask(&counter, "counter", &[]).await.try_into().unwrap());
+            assert_eq!(before, 0);
+            counter
+                .ask(WasmTell {
+                    type_key: "bump".into(),
+                    payload: vec![7],
+                })
+                .await
+                .unwrap();
+            let after = u64::from_le_bytes(ask(&counter, "counter", &[]).await.try_into().unwrap());
+            assert_eq!(after, 7);
+            let gc: BoxedActorRef =
+                Box::new(client.remote_ref("parrot://app-host/user/sum").unwrap());
+            let input: Vec<u8> = (0..=255).collect();
+            let sum = u32::from_le_bytes(ask(&gc, "sum", &input).await.try_into().unwrap());
+            assert_eq!(sum, 32640);
+            serde_json::json!({"counter": [before, after], "sum": sum})
+        })
+        .await
+        .expect("supervised host did not serve both guests");
+        client.shutdown().await.unwrap();
+        engine.shutdown_internal().await.unwrap();
+        println!("WASM_PROBE {observation}");
+    }
 
     fn traced_artifact() -> ArtifactRef {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -572,6 +635,53 @@ mod enabled {
             );
             assert!(engine.get_actor_ref(&paths[0]).is_none());
         }
+        engine.shutdown_internal().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_copies_share_guest_memory_until_actor_retirement() {
+        use parrot_wasm::runtime::LinearMemoryBudget;
+        let engine = ThreadActorSystem::shared(Default::default());
+        let budget = LinearMemoryBudget::new(2 * 1024 * 1024).unwrap();
+        let original = test_spawner(engine.clone()).with_wasm_memory_budget(budget.clone());
+        let other = original
+            .clone()
+            .with_wasm_limits(
+                parrot_wasm::WasmConfig {
+                    epoch_deadline: 1000,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .with_wasm_messaging(vec![])
+            .unwrap()
+            .with_wasm_services(vec![])
+            .unwrap();
+        let artifact = manifest().components.remove(0).artifact;
+        let path = ["/user/shared-budget".to_string()];
+        let later = ["/user/reused-budget".to_string()];
+        let first = original
+            .spawn_artifact(&artifact, &path, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(ask(&first, "echo", b"first").await, b"first");
+        let used = budget.used_bytes();
+        assert!(used > budget.limit_bytes() / 2);
+        assert!(other.spawn_artifact(&artifact, &later, None).await.is_err());
+        assert!(engine.get_actor_ref(&later[0]).is_none());
+        assert_eq!(budget.used_bytes(), used);
+        assert_eq!(ask(&first, "echo", b"still live").await, b"still live");
+        first.stop().await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
+        let replacement = other
+            .spawn_artifact(&artifact, &later, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(ask(&replacement, "echo", b"second").await, b"second");
+        replacement.stop().await.unwrap();
+        assert_eq!(budget.used_bytes(), 0);
         engine.shutdown_internal().await.unwrap();
     }
 

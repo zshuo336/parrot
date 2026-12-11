@@ -5,12 +5,11 @@
 //! 1. **图门禁**：组件依赖图 DAG（planner 同源校验）+ 规模 ≤100；
 //! 2. **映射门禁**：组件→引擎节点确定性映射（manifest → twin 端点
 //!    空间投影——wiring 连接可解析）；
-//! 3. **全分支声明**：升级策略 × 组件 全组合枚举（RolloutTracker
-//!    状态机入口位——CI 混沌调度的静态计划面）。
+//! 3. **升级状态机**：在依赖序上执行各组件的正常升级、验证失败与节点丢失回滚。
 
 use parrot_app::manifest::{AppManifest, UpgradePolicy};
-use parrot_app::orchestrator::rollout::RolloutTracker;
 use parrot_app::planner;
+mod rollout;
 
 /// App 孪生门禁报告。
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +25,9 @@ pub struct TwinAppReport {
     pub node_map: Vec<(String, String)>,
     /// 升级策略 × 组件组合（全分支混沌计划——静态枚举）。
     pub upgrade_matrix: Vec<(String, &'static str)>,
+    /// Verified terminal model paths, including rollbacks.
+    pub completed_rollouts: usize,
+    pub completed_rollbacks: usize,
     /// 全部门禁通过。
     pub passed: bool,
     /// 失败原因（passed=false 时非空）。
@@ -35,7 +37,7 @@ pub struct TwinAppReport {
 /// 门禁上限（09 §11.2.4：App 图 ≤100 组件 CI 档）。
 pub const MAX_COMPONENTS: usize = 100;
 
-/// App 级孪生门禁（纯静态——不启进程不物化）。
+/// App 级孪生门禁（进程内运行状态机）。
 pub fn twin_app(m: &AppManifest) -> TwinAppReport {
     let mut failures = Vec::new();
 
@@ -85,11 +87,24 @@ pub fn twin_app(m: &AppManifest) -> TwinAppReport {
         })
         .collect::<Vec<_>>();
 
-    // 5. RolloutTracker 每组件状态机可启动（Pending 入口存在性）
-    for (name, _) in &upgrade_matrix {
-        let t = RolloutTracker::new(name.clone());
-        if !t.in_phase(parrot_app::orchestrator::rollout::RolloutPhase::Pending) {
-            failures.push(format!("rollout entry broken for {name}"));
+    let mut completed_rollouts = 0;
+    let mut completed_rollbacks = 0;
+    if failures.is_empty() {
+        for name in &topo {
+            let (_, node) = node_map
+                .iter()
+                .find(|(component, _)| component == name)
+                .expect("planned components have a model node");
+            match rollout::exercise(name, node) {
+                Ok((completed, rolled_back)) => {
+                    completed_rollouts += completed;
+                    completed_rollbacks += rolled_back;
+                }
+                Err(error) => {
+                    failures.push(error);
+                    break;
+                }
+            }
         }
     }
 
@@ -100,6 +115,8 @@ pub fn twin_app(m: &AppManifest) -> TwinAppReport {
         topo_order: topo,
         node_map,
         upgrade_matrix,
+        completed_rollouts,
+        completed_rollbacks,
         passed: failures.is_empty(),
         failures,
     }
@@ -193,7 +210,21 @@ mod tests {
         let m = manifest(comps, vec![]);
         let r = twin_app(&m);
         assert!(!r.passed);
+        assert_eq!((r.completed_rollouts, r.completed_rollbacks), (0, 0));
         assert!(r.failures[0].contains("> MAX 100"));
+    }
+
+    #[test]
+    fn full_size_app_finishes_every_component_rollout_model() {
+        let comps = (0..MAX_COMPONENTS)
+            .map(|i| spec(&format!("c{i}"), EngineKind::Parrot))
+            .collect();
+        let report = twin_app(&manifest(comps, vec![]));
+        assert!(report.passed, "{:?}", report.failures);
+        assert_eq!(
+            (report.completed_rollouts, report.completed_rollbacks),
+            (800, 700)
+        );
     }
 
     #[test]

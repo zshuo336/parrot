@@ -1,3 +1,6 @@
+// Checking that acknowledged delivery is Send traverses the transport and receipt futures.
+#![recursion_limit = "256"]
+
 //! # parrot-remote
 //!
 //! Parrot 远程层：Wire 1.0 帧 + 传输 + 编解码注册表 + 远程 ref（DEV_01）。
@@ -16,10 +19,13 @@ pub mod cache;
 pub mod capture;
 pub mod codec;
 pub mod codec_registry;
+pub mod component_instance;
+mod direct_sequence;
 pub mod durable;
 pub mod envelope;
 pub mod error;
 pub mod frame;
+mod frame_compression;
 pub mod handshake;
 pub mod ingress;
 pub mod livekit;
@@ -28,6 +34,7 @@ pub mod mirror;
 pub mod mirror_control;
 pub mod mqtt;
 pub mod node;
+pub mod ordered;
 pub mod pb;
 pub mod raft;
 pub mod receptionist;
@@ -35,12 +42,14 @@ pub mod ref_;
 pub mod registry;
 pub mod resolve;
 pub mod roles;
+pub mod routed_wire;
 pub mod security;
 pub mod sharding;
 pub mod singleton;
 pub mod swim;
 pub mod system;
 pub mod tls;
+pub mod wire_protection;
 pub use security::{ControlPolicy, PeerAuthentication, RemoteSecurity};
 pub mod topology;
 mod trace_attachment;
@@ -60,6 +69,7 @@ pub use ingress::{LocalLookup, RelayMetrics, DEAD_TELL_DROPPED};
 pub use node::{NodeAddr, NodeEndpoint, NodeId, NodeState, NodeStatus, NodeTable};
 pub use ref_::{RemoteActorRef, RemoteInner};
 pub use registry::{CallbackRegistry, ReplyPayload};
+pub use system::prefix_routes::MAX_ROUTE_PREFIXES;
 pub use system::{RemoteActorSystem, RemoteConfig, RemoteGatewayImpl};
 pub use transport::{
     FrameSender, Transport, HEARTBEAT_INTERVAL, HEARTBEAT_MAX_LOSS, LATE_REPLY_DROPPED,

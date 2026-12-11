@@ -15,7 +15,7 @@ typedef struct { uint32_t abi_version; uint32_t parrot_min; const uint8_t *name;
 _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t), "host atomic layout");
 static _Atomic uint64_t *host;
 // Slots: construct-enter, construct-gate, construct, drain, destroy,
-// unload-enter, unload-gate, unload-exit, expired. Host owns their storage.
+// unload-enter, unload-gate, unload-exit, expired, held-call progress.
 static int gate(size_t slot) {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -33,6 +33,11 @@ static int gate(size_t slot) {
 static uint32_t handle(void *self, AbiMsg msg, AbiReplyBuf *out) {
     (void)self;
     if (msg.key_len == 5 && memcmp(msg.key, "error", 5) == 0) return 2;
+    if (msg.key_len == 4 && memcmp(msg.key, "hold", 4) == 0) {
+        atomic_fetch_add(&host[9], 1);
+        if (!gate(1)) return 2;
+        atomic_fetch_add(&host[9], 1);
+    }
     if (msg.payload_len > out->cap) return 5;
     if (msg.payload_len) memcpy(out->buf, msg.payload, msg.payload_len);
     out->written = msg.payload_len;

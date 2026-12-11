@@ -56,6 +56,9 @@ struct RetryStopRef {
     reject: Arc<AtomicBool>,
 }
 impl ActorRef for RetryStopRef {
+    fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
+        self.actor.death_watch()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.actor.retirement_status()
     }
@@ -1243,6 +1246,203 @@ async fn stop_failure_is_reported_and_remains_inspectable() {
         );
     }
     setup.shutdown().await;
+}
+
+#[tokio::test]
+async fn generation_retirement_recovers_actual_cleanup_after_the_public_timeout() {
+    for fail_drop in [false, true] {
+        let setup = Setup::with_timeout(
+            Probe {
+                block_drop: true,
+                fail_drop,
+                ..Default::default()
+            },
+            1,
+            Some(Duration::from_millis(100)),
+        );
+        setup.deploy().await;
+        let original = setup.engine.get_actor_ref(&setup.path).unwrap();
+        let R::ComponentGeneration { generation, .. } =
+            setup.executor.inspect(1, &setup.command).await
+        else {
+            panic!("missing deployment generation");
+        };
+        let first = setup
+            .executor
+            .retire(2, &setup.command.name, generation, 2000)
+            .await;
+        setup.release_drop();
+        assert!(
+            matches!(
+                first,
+                R::Drained {
+                    drained: 0,
+                    aborted: 1,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                original.retirement_status(),
+                parrot_api::address::RetirementStatus::Retired(_)
+            ) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let retry = setup
+            .executor
+            .retire(3, &setup.command.name, generation, 2000)
+            .await;
+        let status = setup.executor.status(4, &setup.path).await;
+        if fail_drop {
+            assert!(
+                matches!(
+                    retry,
+                    R::Drained {
+                        drained: 0,
+                        aborted: 1,
+                        ..
+                    }
+                ),
+                "{retry:?}"
+            );
+            assert!(matches!(status,R::Status{states,..} if states[0].state == "cleanup_failed"));
+        } else {
+            assert!(
+                matches!(
+                    retry,
+                    R::Drained {
+                        drained: 1,
+                        aborted: 0,
+                        ..
+                    }
+                ),
+                "late retirement lost: {retry:?}"
+            );
+            assert!(matches!(
+                status,
+                R::Failed {
+                    code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+                    ..
+                }
+            ));
+        }
+        setup.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn generation_retirement_retries_only_the_pool_member_with_inflight_work() {
+    let setup = Setup::new(Probe::default(), 2);
+    let paths = setup.deploy().await;
+    let R::ComponentGeneration {
+        generation,
+        remaining: 2,
+        ..
+    } = setup.executor.inspect(1, &setup.command).await
+    else {
+        panic!("missing pool generation");
+    };
+    let actor = setup.engine.get_actor_ref(&paths[0]).unwrap();
+    let running = tokio::spawn(async move { actor.send(Box::new(Block)).await });
+    wait(&setup.probe.handler_started).await;
+    let partial = setup
+        .executor
+        .retire(2, &setup.command.name, generation, 300)
+        .await;
+    let pending = setup.executor.inspect(3, &setup.command).await;
+    setup.probe.handler_release.notify_one();
+    running.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            partial,
+            R::Drained {
+                drained: 1,
+                aborted: 1,
+                ..
+            }
+        ),
+        "{partial:?}"
+    );
+    assert!(
+        matches!(pending, R::ComponentGeneration{generation:current,remaining:1,..} if current == generation),
+        "{pending:?}"
+    );
+    assert!(setup.engine.get_actor_ref(&paths[1]).is_none());
+    assert!(matches!(
+        setup
+            .executor
+            .retire(4, &setup.command.name, generation, 5000)
+            .await,
+        R::Drained {
+            drained: 1,
+            aborted: 0,
+            ..
+        }
+    ));
+    assert!(setup.engine.get_actor_ref(&paths[0]).is_none());
+    setup.shutdown().await;
+}
+
+#[tokio::test]
+async fn draining_root_rejects_business_from_an_already_resolved_reference() {
+    // Use the factory's real Thread reference. Release its optional Drop fixture up front.
+    let setup = Setup::new(
+        Probe {
+            block_drop: true,
+            ..Default::default()
+        },
+        1,
+    );
+    setup.release_drop();
+    setup.deploy().await;
+    let retained = setup.engine.get_actor_ref(&setup.path).unwrap();
+    let handler = retained.clone();
+    let pending = tokio::spawn(async move { handler.send(Box::new(Block)).await });
+    wait(&setup.probe.handler_started).await;
+    let drain = setup.executor.drain(2, &setup.path, 100).await;
+    let state = setup.executor.status(3, &setup.path).await;
+    let late =
+        tokio::time::timeout(Duration::from_secs(2), retained.deliver(Box::new(13u64))).await;
+    setup.probe.handler_release.notify_one();
+    let original = pending.await.unwrap().unwrap().downcast::<u64>().unwrap();
+    let final_drain = setup.executor.drain(4, &setup.path, 5000).await;
+    setup.shutdown().await;
+    assert_eq!(*original, 0);
+    assert!(
+        matches!(
+            drain,
+            R::Drained {
+                drained: 0,
+                aborted: 1,
+                ..
+            }
+        ),
+        "{drain:?}"
+    );
+    assert!(
+        matches!(state, R::Status { ref states, .. } if states.len() == 1 && states[0].state == "draining"),
+        "{state:?}"
+    );
+    assert!(
+        matches!(
+            final_drain,
+            R::Drained {
+                drained: 1,
+                aborted: 0,
+                ..
+            }
+        ),
+        "{final_drain:?}"
+    );
+    assert!(
+        matches!(late, Ok(Err(ActorError::Stopped))),
+        "retained reference during draining: {late:?}"
+    );
 }
 
 #[tokio::test]

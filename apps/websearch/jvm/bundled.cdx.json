@@ -1,0 +1,102 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "library",
+      "name": "websearch-jvm",
+      "version": "1.0.0",
+      "description": "Third-party libraries embedded in the Parrot Websearch JVM component",
+      "licenses": [
+        {
+          "license": {
+            "id": "AGPL-3.0-only"
+          }
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "group": "com.huaban",
+      "name": "jieba-analysis",
+      "version": "1.0.2",
+      "purl": "pkg:maven/com.huaban/jieba-analysis@1.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3f784d6c6af0135a8035d607845e7165bcbcd5ccec69e98239fd779a59ec87ea"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "org.tomlj",
+      "name": "tomlj",
+      "version": "1.1.1",
+      "purl": "pkg:maven/org.tomlj/tomlj@1.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "383b7c66966c42ee4913ec977a7b6573631866bddc5318ec4a6215b688dd0d6c"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "org.antlr",
+      "name": "antlr4-runtime",
+      "version": "4.11.1",
+      "purl": "pkg:maven/org.antlr/antlr4-runtime@4.11.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e06c6553c1ccc14d36052ec4b0fc6f13b808cf957b5b1dc3f61bf401996ada59"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "org.checkerframework",
+      "name": "checker-qual",
+      "version": "3.21.2",
+      "purl": "pkg:maven/org.checkerframework/checker-qual@3.21.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7e8554c902b9b839e61396cfe3a64c84ecabfb8eb652c410bfd8e4f5c1a8ece8"
+        }
+      ]
+    }
+  ]
+}

@@ -148,3 +148,96 @@ fn each_lifecycle_hook_receives_the_configured_fuel_budget() {
     }
     assert_eq!(guest.take_metrics().out_of_fuel_count, 4);
 }
+
+#[test]
+fn stores_on_two_engines_compete_for_the_same_linear_memory() {
+    use parrot_wasm::runtime::LinearMemoryBudget;
+    use std::sync::Barrier;
+    const PAGE: usize = 65_536;
+    let budget = LinearMemoryBudget::new(4 * 1024 * 1024).unwrap();
+    let make = || {
+        let rt = WasmRuntime::new_with_memory_budget(
+            WasmConfig {
+                memory_limit_mb: 4,
+                epoch_deadline: 10_000,
+                ..Default::default()
+            },
+            Default::default(),
+            budget.clone(),
+        )
+        .unwrap();
+        rt.instantiate(&fixture(), HostCtx::default()).unwrap()
+    };
+    let mut a = make();
+    let mut b = make();
+    let a_pages = pages(&mut a);
+    let b_pages = pages(&mut b);
+    assert_eq!(budget.used_bytes(), (a_pages + b_pages) as usize * PAGE);
+    let remaining = ((budget.limit_bytes() - budget.used_bytes()) / PAGE) as u32;
+    assert!(remaining > 0);
+    let gate = Barrier::new(2);
+    let run = |guest: &mut WasmComponent| {
+        gate.wait();
+        grow(guest, remaining)
+    };
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(&mut a));
+        [run(&mut b), first.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|&&r| r == u32::MAX as u64).count(), 1);
+    assert_eq!(budget.used_bytes(), budget.limit_bytes());
+    assert_eq!(a.handle("echo", b"a").unwrap(), b"a");
+    assert_eq!(b.handle("echo", b"b").unwrap(), b"b");
+    drop((a, b));
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[tokio::test]
+async fn prepared_components_retain_the_budget_through_rebuild_and_runtime_drop() {
+    use parrot_wasm::runtime::LinearMemoryBudget;
+    assert!(LinearMemoryBudget::new(0).is_err());
+    let budget = LinearMemoryBudget::new(2 * 1024 * 1024).unwrap();
+    let rt = WasmRuntime::new_with_memory_budget(
+        WasmConfig {
+            epoch_deadline: 10_000,
+            ..Default::default()
+        },
+        Default::default(),
+        budget.clone(),
+    )
+    .unwrap();
+    let bytes = std::fs::read(fixture()).unwrap();
+    let ready = [(); 3].map(|()| rt.prepare_bytes(&bytes).unwrap());
+    let [first, concurrent, later] = ready;
+    drop(rt);
+    assert_eq!(budget.used_bytes(), 0);
+    let mut guest = first
+        .instantiate_async(HostCtx::default(), None)
+        .await
+        .unwrap();
+    let used = budget.used_bytes();
+    assert!(used > budget.limit_bytes() / 2);
+    assert!(concurrent
+        .instantiate_async(HostCtx::default(), None)
+        .await
+        .is_err());
+    assert_eq!(budget.used_bytes(), used);
+    assert_eq!(
+        guest.handle_async("spin", &[], None).await.unwrap_err(),
+        ComponentError::OutOfFuel
+    );
+    assert_eq!(
+        guest.handle_async("echo", b"rebuilt", None).await.unwrap(),
+        b"rebuilt"
+    );
+    assert!(budget.used_bytes() >= used);
+    drop(guest);
+    assert_eq!(budget.used_bytes(), 0);
+    let replacement = later
+        .instantiate_async(HostCtx::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(budget.used_bytes(), used);
+    drop(replacement);
+    assert_eq!(budget.used_bytes(), 0);
+}

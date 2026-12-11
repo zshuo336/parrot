@@ -260,7 +260,7 @@ impl<A: Actor + Send + Sync + 'static> ThreadContext<A> {
         self.tasks.clone()
     }
 
-    fn own_schedule_input<T: Send + 'static>(
+    pub(super) fn own_schedule_input<T: Send + 'static>(
         &self,
         value: T,
     ) -> crate::owned_payload::OwnedPayload<T> {
@@ -438,6 +438,10 @@ impl<A: Actor + Send + Sync + 'static> ThreadContext<A> {
 }
 
 impl<A: Actor + Send + Sync + 'static> ActorContext for ThreadContext<A> {
+    fn io_runtime(&self) -> Option<&dyn parrot_api::engine::AsyncIoRuntime> {
+        self.system.upgrade()?.io.as_ref()?;
+        Some(self)
+    }
     fn resolve_actor(&self, path: &str) -> Option<BoxedActorRef> {
         self.system()?.resolve_actor(path)
     }
@@ -698,6 +702,18 @@ impl<A: Actor + Send + Sync + 'static> ActorContext for ThreadContext<A> {
     }
 }
 
+impl<A: Actor + Send + Sync + 'static> parrot_api::engine::AsyncIoRuntime for ThreadContext<A> {
+    fn run_io(
+        &self,
+        future: BoxedFuture<'static, ActorResult<BoxedMessage>>,
+    ) -> BoxedFuture<'static, ActorResult<BoxedMessage>> {
+        match self.system.upgrade().and_then(|system| system.io.clone()) {
+            Some(io) => io.run(future, Some(self.tasks.clone())),
+            None => crate::io_runtime::reject(future),
+        }
+    }
+}
+
 impl<A: Actor + Send + Sync + 'static> ActorContextScheduler for ThreadContext<A> {
     fn schedule<'life0, 'async_trait, M>(
         &'life0 self,
@@ -767,8 +783,7 @@ impl<A: Actor + Send + Sync + 'static> ActorContextScheduler for ThreadContext<A
             };
             let target: Arc<dyn parrot_api::address::ActorRef> = Arc::from(target.take());
             self.spawn_context_task(task);
-            let tasks = self.tasks.clone();
-            let cancel = Arc::new(move || tasks.cancel_schedule(id)) as Arc<dyn Fn() + Send + Sync>;
+            let cancel = self.tasks.schedule_canceller(id);
             Ok(ScheduledTask::with_cancel(
                 id,
                 target,

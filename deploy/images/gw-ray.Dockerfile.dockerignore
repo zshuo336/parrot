@@ -1,4 +1,5 @@
 **
+!LICENSE
 !deploy
 deploy/*
 !deploy/images

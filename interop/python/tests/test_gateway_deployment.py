@@ -62,6 +62,29 @@ def comp(name='pool', count=2):
                 instances=dict(kind='pool', count=count))
 
 
+def test_deployment_host_keeps_request_error_and_accepts_retry(tmp_path, monkeypatch):
+    from parrot_protocol import wire
+    from parrot_protocol.ray_hosts import _DeploymentHost
+
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    monkeypatch.setattr(sys, 'dont_write_bytecode', True)
+    host = _DeploymentHost(str(tmp_path))
+    dispatcher = ParrotDispatcher()
+
+    @dispatcher.handler('bin:document')
+    def document(key, payload):
+        if not payload:
+            raise ValueError('expected a nonempty document')
+        return key, payload
+
+    path = '/user/documents'
+    host._entries[path] = dict(owner='documents', state='running', handle=dispatcher)
+    assert host.ask(path, 'bin:document', b'') == dict(
+        ok=False, code=wire.ERR_PROTOCOL_VIOLATION, detail='expected a nonempty document')
+    assert host.ask(path, 'bin:missing', b'')['code'] == wire.ERR_UNKNOWN_TYPE_KEY
+    assert host.ask(path, 'bin:document', b'ok') == dict(ok=True, key='bin:document', payload=b'ok')
+
+
 @pytest.fixture
 def setup(monkeypatch):
     module = types.ModuleType('deployment_contract')

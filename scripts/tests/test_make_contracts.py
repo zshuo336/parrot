@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise actual Make recipes and failure propagation on the selected GNU Make.
 
 PARROT_MAKE selects another make executable; PARROT_MAKEFILE selects a frozen
@@ -46,7 +47,7 @@ class MakeContracts(unittest.TestCase):
                 '#!/bin/sh\n'
                 'printf "%s\\n" "${0##*/}:$*" >> "$PARROT_MAKE_TEST_EVENTS"\n'
                 'if [ "${0##*/}" = "$PARROT_MAKE_FAIL_TOOL" ] && '
-                '[ "$1" = "$PARROT_MAKE_FAIL_ARG" ]; then exit 23; fi\n'
+                '{ [ "$1" = "$PARROT_MAKE_FAIL_ARG" ] || [ "$*" = "$PARROT_MAKE_FAIL_ARG" ]; }; then exit 23; fi\n'
                 'exit 0\n'
             )
             path.chmod(0o755)
@@ -330,6 +331,19 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(any('check_mailbox_thread_exhaustion.py' in event for event in events))
 
+    def test_linux_full_and_stress_propagate_native_join_gate_failure(self):
+        (self.bin / 'uname').write_text('#!/bin/sh\nprintf "Linux\\n"\n')
+        (self.bin / 'uname').chmod(0o755)
+        self.performance_failure('no-performance-failure')
+        for target in ['test-full', 'test-stress']:
+            with self.subTest(target=target):
+                self.events.unlink(missing_ok=True)
+                result, events = self.run_make(target, 'CRATE=parrot', fail_tool='python3',
+                                               fail_arg='scripts/check_mailbox_thread_exhaustion.py --native-join --release')
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(events.count(
+                    'python3:scripts/check_mailbox_thread_exhaustion.py --native-join --release'), 1, events)
+
     def test_ci_release_acceptance_excludes_only_a5_stretch(self):
         workflow = Path(os.environ.get('PARROT_CI_WORKFLOW', ROOT / '.github/workflows/ci.yml'))
         lines = workflow.read_text().splitlines()
@@ -384,6 +398,234 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.failed(result)
         self.assertTrue(any('--release' in e for e in events), events)
 
+    def test_m4_gate_requires_both_results_from_the_same_run(self):
+        semantic = 'm4_echo_semantics_in_every_profile'
+        threshold = 'm4_static_track_matches_pure_actix'
+        self.prepare_cargo_fixture()
+        # Keep the real result parser. Inject only the Cargo process output.
+        cargo = self.bin / 'cargo'
+        cargo.unlink()
+        for progress, names, count, status, accepted in [
+            ([semantic, threshold], [semantic, threshold], 2, 0, True),
+            ([semantic], [semantic], 1, 0, False),
+            ([threshold], [threshold], 1, 0, False),
+            ([], [], 0, 0, False),
+            ([semantic, threshold], [semantic, threshold, threshold], 3, 0, False),
+            ([semantic, threshold], [semantic], 1, 0, False),
+            ([semantic, threshold], [semantic, threshold], 0, 0, False),
+            ([semantic, threshold], [semantic, threshold], 2, 23, False),
+        ]:
+            with self.subTest(progress=progress, names=names, count=count, status=status):
+                rows = [f'test {name} ... ok' for name in progress]
+                summary = f'test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+                output = '\n'.join([*rows, 'successes:', *('    ' + name for name in names), '', summary])
+                cargo.write_text('#!/bin/sh\n' + 'printf "%s\\n" ' + shlex.quote(output) + f'\nexit {status}\n')
+                cargo.chmod(0o755)
+                result, _ = self.run_make('check-m4-perf')
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
+    def test_m4_gate_accepts_real_ignored_and_ordinary_cases(self):
+        tests = self.prepare_cargo_fixture()
+        source = tests / 'bench_m4_actix_parity.rs'
+        semantic = '#[test] fn m4_echo_semantics_in_every_profile() {}'
+        threshold = '#[test] #[ignore] fn m4_static_track_matches_pure_actix() {}'
+        source.write_text(semantic + '\n' + threshold)
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        result, _ = self.run_make('check-m4-perf')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('2 passed; 0 failed; 0 ignored;', result.stdout)
+        source.write_text(semantic)
+        result, _ = self.run_make('check-m4-perf')
+        self.failed(result)
+        self.assertIn('m4_static_track_matches_pure_actix', result.stderr)
+
+    def prepare_cargo_fixture(self, *additional_scripts):
+        scripts = self.directory / 'scripts'
+        scripts.mkdir()
+        for source in ('require_libtest_cases.py', *additional_scripts):
+            shutil.copyfile(ROOT / 'scripts' / source, scripts / source)
+        for name, program in [('python3', sys.executable), ('cargo', shutil.which('cargo'))]:
+            self.assertIsNotNone(program)
+            (self.bin / name).unlink()
+            (self.bin / name).symlink_to(program)
+
+        (self.directory / 'Cargo.toml').write_text(
+            '[package]\nname="parrot"\nversion="0.1.0"\nedition="2021"\n'
+        )
+        tests = self.directory / 'tests'
+        tests.mkdir()
+        return tests
+
+    def test_cpp_gates_require_named_cases_and_a_working_network(self):
+        source = self.prepare_cargo_fixture() / 'test_cpp_interop.rs'
+        self.environment['PARROT_ALLOW_NETWORK_TEST_SKIP'] = '1'
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        for target, case, settings in [
+            ('check-cpp-large-frames', 'cpp_large_ask', {'PL_CPP_LARGE_SOAK': '1'}),
+            ('check-cpp-perf', 'cpp_interop_ask', {'PL_CPP_MIN_QPS': '20000', 'PL_CPP_MAX_DECODE_MS': '300'}),
+        ]:
+            with self.subTest(target=target):
+                source.write_text('#[test] fn unrelated() {}')
+                subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                               cwd=self.directory, env=self.environment, check=True)
+                result, _ = self.run_make(target)
+                self.failed(result)
+                self.assertIn('running 0 tests', result.stdout)
+
+                settings['PARROT_ALLOW_NETWORK_TEST_SKIP'] = '0'
+                checks = [f'assert_eq!(std::env::var("{k}").unwrap(), "{v}");' for k, v in settings.items()]
+                source.write_text(f'#[test] fn {case}() {{' + '\n'.join(checks) + '}')
+                result, _ = self.run_make(target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('    ' + case + '\n', result.stdout)
+
+                source.write_text(f'#[test] fn {case}() {{ panic!("C++ workload failed"); }}')
+                result, _ = self.run_make(target)
+                self.failed(result)
+                self.assertIn('C++ workload failed', result.stdout)
+
+    def test_ray_mtls_requires_both_parent_results(self):
+        source = self.prepare_cargo_fixture() / 'ray_gateway_mtls.rs'
+        (self.directory / 'Cargo.toml').write_text(
+            '[package]\nname="parrot-remote"\nversion="0.1.0"\nedition="2021"\n'
+        )
+        cases = ('listener_enforces_identity_actor_and_admin_permissions',
+                 'registration_and_hints_bind_each_dial_to_its_peer')
+        extra = '#[test] #[ignore] fn extra() { println!("successes:\\n    ' + '\\n    '.join(cases) + '"); }'
+        source.write_text(extra)
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        for missing in cases:
+            with self.subTest(missing=missing):
+                source.write_text(extra + ''.join(f'#[test] #[ignore] fn {case}() {{}}'
+                                                   for case in cases if case != missing))
+                result, _ = self.run_make('test-ray-mtls')
+                self.failed(result)
+                self.assertIn('Missing required libtest cases: ' + missing, result.stderr)
+        source.write_text(extra + ''.join(f'#[test] #[ignore] fn {case}() {{}}' for case in cases))
+        result, _ = self.run_make('test-ray-mtls')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('3 passed; 0 failed', result.stdout)
+
+    def test_erlang_cpp_delivery_requires_the_callback_case(self):
+        tests = self.prepare_cargo_fixture()
+        callback = tests / 'test_lite_interop.rs'
+        callback.write_text('#[test] fn unrelated() {}')
+        with (self.directory / 'Cargo.toml').open('a') as manifest:
+            manifest.write('[workspace]\nmembers=["cpp-tls"]\n')
+        tls = self.directory / 'cpp-tls'
+        (tls / 'src').mkdir(parents=True)
+        (tls / 'src/lib.rs').touch()
+        (tls / 'Cargo.toml').write_text('[package]\nname="parrot-cpp-tls"\nversion="0.1.0"\nedition="2021"\n')
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        # The recipe still runs Cargo and libtest. Language fixture compilation
+        # is covered by the Linux integration run.
+        args = ('CXX=true', 'test-erl-cpp-delivery')
+        result, _ = self.run_make(*args)
+        self.failed(result)
+        self.assertIn('running 0 tests', result.stdout)
+
+        callback.write_text('mod erlang_cpp_delivery { #[test] #[ignore] fn sender_to_callback() {} }')
+        result, _ = self.run_make(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('    erlang_cpp_delivery::sender_to_callback', result.stdout)
+
+    def test_gateway_targets_require_the_missing_parent_case(self):
+        self.prepare_cargo_fixture()
+        # The unrelated case prints the missing name. Only the parent libtest
+        # success list can establish which cases actually ran.
+        suites = [
+            ('parrot-node', 'jvm_gateway_admin', 'test-jvm-gateway',
+             'jvm_gateway_admin_v2_full_chain', 'mtls::full_frames::full_frames_reach_deployed_component'),
+            ('parrot-remote', 'jvm_causal_context', 'test-jvm-causal',
+             'rust_sender_observes_actual_jvm_handler_children_and_retirement',
+             'receiver_exit::independent_receiver_exit_reconciles_commits_replies_and_export'),
+            ('parrot-remote', 'erlang_gateway_mtls', 'test-erl-mtls',
+             'credential_purpose_matches_the_enabled_directions', 'completion::rust_waits_for_deployed_erlang_handler'),
+        ]
+        (self.directory / 'Cargo.toml').write_text('[workspace]\nmembers=["parrot-node","parrot-remote"]\nresolver="2"\n')
+        for package in ('parrot-node', 'parrot-remote'):
+            root = self.directory / package
+            (root / 'tests').mkdir(parents=True)
+            (root / 'Cargo.toml').write_text(f'[package]\nname="{package}"\nversion="0.1.0"\nedition="2021"\n')
+        for package, suite, _, regular, missing in suites:
+            (self.directory / package / 'tests' / (suite + '.rs')).write_text(
+                f'#[test] fn {regular}() {{}}\n'
+                f'#[test] #[ignore] fn unrelated() {{ println!("successes:\\n    {missing}"); }}\n'
+            )
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        classpath = self.directory / 'interop/jvm/target/cp.txt'
+        classpath.parent.mkdir()
+        classpath.touch()
+        for _, _, target, regular, missing in suites:
+            with self.subTest(target=target):
+                result, _ = self.run_make(target)
+                self.failed(result)
+                self.assertIn('test result: ok. 2 passed', result.stdout)
+                error = next(line for line in result.stderr.splitlines() if 'Missing required libtest cases:' in line)
+                self.assertIn(missing, error)
+                self.assertNotIn(regular, error)
+
+    def test_interop_delivery_requires_actual_parent_results(self):
+        tests = self.prepare_cargo_fixture('run_durable_interop.sh')
+        sender = tests / 'test_lite_interop.rs'
+        sender.write_text('#[test] fn unrelated() {}')
+        outbox = tests / 'test_cpp_outbox.rs'
+        first = 'python_inbox_keeps_business_state_and_sequence_after_lost_receipt'
+        second = 'python_inbox_replays_admitted_transaction_before_open_returns'
+        partial = ('#[test] fn python_outbox_replays_after_both_processes_exit() {}\n'
+                   f'mod cpp_inbox {{ #[test] fn {first}() {{ println!("    cpp_inbox::{second}"); }}')
+        outbox.write_text(partial + '}')
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        result, _ = self.run_make('test-python-delivery')
+        self.failed(result)
+        self.assertIn('running 0 tests', result.stdout)
+
+        sender.write_text('mod python_delivery { #[test] #[ignore] '
+                          'fn python_sender_waits_for_rust_handler() {} }')
+        result, _ = self.run_make('test-python-delivery')
+        self.failed(result)
+        self.assertIn('Missing required libtest cases: cpp_inbox::' + second, result.stderr)
+
+        outbox.write_text(partial + f' #[test] fn {second}() {{}} }}')
+        result, _ = self.run_make('test-python-delivery')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sender.write_text(sender.read_text().replace('() {}', '() { panic!("delivery failed"); }'))
+        result, _ = self.run_make('test-python-delivery')
+        self.failed(result)
+        self.assertIn('delivery failed', result.stdout)
+
+    def test_named_gate_requires_each_summary_to_have_its_own_case_list(self):
+        def report(*cases):
+            return ('successes:\n' + ''.join(f'    {name}\n' for name in cases)
+                    + f'\ntest result: ok. {len(cases)} passed; 0 failed; 0 ignored; '
+                    + '0 measured; 3 filtered out; finished in 0.01s\n')
+
+        child = report('child')
+        parent = report('parent')
+        for log, names, accepted in [
+            (child + parent, ['--exact', 'parent'], True),
+            (child + parent, ['child'], False),
+            (child + parent.splitlines(keepends=True)[-1], ['child'], False),
+            (child + '\nrunning 1 test\n', ['child'], False),
+            (report('parent', 'other'), ['--exact', 'parent'], False),
+            (report('parent', 'other'), ['parent'], True),
+            (report('parent', 'parent'), ['--exact', 'parent'], False),
+            (report('other'), ['--exact', 'parent'], False),
+        ]:
+            with self.subTest(log=log, names=names):
+                result = subprocess.run([sys.executable, ROOT / 'scripts/require_libtest_cases.py', *names],
+                                        input=log, text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                self.assertEqual(result.stdout, log)
+
     def test_full_stress_preserves_requested_crate_and_feature_scope(self):
         self.performance_failure('no-performance-failure')
         result, events = self.run_make('test-full', 'CRATE=parrot', 'FEATURE=parrot_envelope_legacy')
@@ -395,6 +637,48 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.assertEqual(args[args.index('-p') + 1], 'parrot')
         self.assertIn('--features', args)
         self.assertEqual(args[args.index('--features') + 1], 'parrot_envelope_legacy')
+
+    def test_full_for_another_crate_runs_its_own_release_tests(self):
+        self.performance_failure('no-performance-failure')
+        result, events = self.run_make('test-full', 'CRATE=parrot-api')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        release = [shlex.split(line[len('cargo:'):]) for line in events
+                   if line.startswith('cargo:test ') and '--release' in line]
+        self.assertTrue(release, events)
+        self.assertTrue(any('--tests' in args for args in release), events)
+        for args in release:
+            self.assertEqual(args[args.index('-p') + 1], 'parrot-api')
+
+    def test_thread_gates_require_execution_after_successful_discovery(self):
+        tests = self.prepare_cargo_fixture()
+        a1 = 'a1_dedicated_thread_isolation'
+        a5 = 'a5_herd_spawn_throughput_thread'
+        stretch = a5 + '_stretch'
+        (tests / 'test_thread_advantages.rs').write_text(
+            '#[test] fn ordinary_case() {}\n' +
+            ''.join(f'#[test] #[ignore] fn {case}() {{}}\n' for case in (a1, a5, stretch))
+        )
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        # A real libtest lists all names. The target runner can filter execution
+        # independently, producing a genuine success summary with missing cases.
+        runner = self.bin / 'filter-runner'
+        runner.write_text('#!/bin/sh\nfor arg in "$@"; do\n'
+                          '    if [ "$arg" = --list ]; then exec "$@"; fi\ndone\n'
+                          'exec "$@" --skip "$PARROT_TEST_SKIP"\n')
+        runner.chmod(0o755)
+        version = subprocess.check_output(['rustc', '-vV'], text=True, cwd=self.directory)
+        host = next(line.split()[1] for line in version.splitlines() if line.startswith('host:'))
+        self.environment['CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER'] = str(runner)
+        for target, cases in [('check-thread-perf', (a1, a5)), ('check-a5-perf', (a5,)),
+                              ('check-a5-stretch', (stretch,))]:
+            for skipped in ('absent_case', *cases):
+                with self.subTest(target=target, skipped=skipped):
+                    self.environment['PARROT_TEST_SKIP'] = skipped
+                    result, _ = self.run_make(target)
+                    self.assertIn('test result: ok.', result.stdout)
+                    self.assertEqual(result.returncode == 0, skipped == 'absent_case',
+                                     result.stdout + result.stderr)
 
     def test_named_a5_gates_reject_an_empty_test_selection(self):
         for target in ['check-a5-perf', 'check-a5-stretch', 'check-thread-perf']:

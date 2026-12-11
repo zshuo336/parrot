@@ -1268,32 +1268,44 @@ impl<T> Drop for Receiver<T> {
     }
 }
 
+impl<T> Receiver<T> {
+    /// Receive one value and keep channel cleanup owned by the returned future
+    /// until that future is dropped. This lets a caller retain the business
+    /// result before retiring registered wakers that can panic in their Drop.
+    #[cfg(feature = "parrot-oneshot-retirement")]
+    pub fn into_retained_receive(self) -> impl Future<Output = Result<T, RecvError>> + Unpin {
+        std::future::poll_fn(move |cx| self.poll_value(cx))
+    }
+
+    fn poll_value(&self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        #[cfg(all(tokio_unstable, feature = "tracing"))]
+        let _res_span = self.resource_span.enter();
+        #[cfg(all(tokio_unstable, feature = "tracing"))]
+        let _ao_span = self.async_op_span.enter();
+        #[cfg(all(tokio_unstable, feature = "tracing"))]
+        let _ao_poll_span = self.async_op_poll_span.enter();
+
+        // If `inner` is `None`, then `poll()` has already completed.
+        if let Some(inner) = self.inner.as_ref() {
+            #[cfg(all(tokio_unstable, feature = "tracing"))]
+            let res = trace_poll_op!("poll_recv", inner.poll_recv(cx));
+
+            #[cfg(any(not(tokio_unstable), not(feature = "tracing")))]
+            let res = inner.poll_recv(cx);
+
+            res
+        } else {
+            panic!("called after complete");
+        }
+    }
+}
+
 impl<T> Future for Receiver<T> {
     type Output = Result<T, RecvError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-
-        #[cfg(all(tokio_unstable, feature = "tracing"))]
-        let _res_span = this.resource_span.enter();
-        #[cfg(all(tokio_unstable, feature = "tracing"))]
-        let _ao_span = this.async_op_span.enter();
-        #[cfg(all(tokio_unstable, feature = "tracing"))]
-        let _ao_poll_span = this.async_op_poll_span.enter();
-
-        // If `inner` is `None`, then `poll()` has already completed.
-        let ret = if let Some(inner) = this.inner.as_ref() {
-            #[cfg(all(tokio_unstable, feature = "tracing"))]
-            let res = ready!(trace_poll_op!("poll_recv", inner.poll_recv(cx)));
-
-            #[cfg(any(not(tokio_unstable), not(feature = "tracing")))]
-            let res = ready!(inner.poll_recv(cx));
-
-            res
-        } else {
-            panic!("called after complete");
-        };
-
+        let ret = ready!(this.poll_value(cx));
         let ret = ReturnValue(Some(ret));
         this.inner = None;
         Ready(ret.into_inner())

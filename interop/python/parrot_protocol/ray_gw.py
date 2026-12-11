@@ -2,30 +2,35 @@
 
 Admin deployment creates path-owned dispatchers or native Ray actor handles.
 ASK selects /user/{name}[-{i}] (also /ray/user/... and full Parrot URIs).
-TELL selects the same path without a Wire completion receipt.
+Ordinary TELL is one-way. Negotiated TELL_ACK waits for the selected handler.
 
 CLI: python3 -m parrot_protocol.ray_gw [port] [parrot=host:port] [--trace-export-endpoint URL]
 """
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections import deque
+from contextlib import ExitStack, nullcontext
 import os
-import queue
 import socket
 import struct
 import sys
 import threading
 import time
 import uuid
+from typing import Optional
 
 from .wire import (
     BODY_FIXED_OVERHEAD,
     ERR_PROTOCOL_VIOLATION,
+    ERR_FORBIDDEN,
     ERR_OVERLOADED,
     MAX_FRAME_LEN,
     DEFAULT_HANDSHAKE_FRAME_LEN,
     CAPS_BIN_PB,
+    CAPS_TELL_COMPLETION,
+    TELL_COMPLETION_KEY,
+    FLAG_TELL_ACK,
     CAPS_MEASURED_METRICS,
     CAPS_TRACE_CONTEXT,
     FLAG_TRACE_CONTEXT,
@@ -66,7 +71,7 @@ if not 1 <= RAY_GW_ASK_WORKERS <= 128:
 
 # ---------------- 观测五件套：网关级指标注册表 ----------------
 # 全部链路（listen + 反拨）共用的线程安全计数器；进程启动时刻固定。
-_GATEWAY_CAPABILITIES = CAPS_BIN_PB | CAPS_MEASURED_METRICS | CAPS_TRACE_CONTEXT
+_GATEWAY_CAPABILITIES = CAPS_BIN_PB | CAPS_MEASURED_METRICS | CAPS_TRACE_CONTEXT | CAPS_TELL_COMPLETION
 
 
 class _GatewayMetrics:
@@ -141,7 +146,7 @@ class _GatewayMetrics:
                 "process_kind": "python_threads"}
 
 
-def _resident_bytes() -> int | None:
+def _resident_bytes() -> Optional[int]:
     # Bounded, local RSS only; no Ray cluster RPC and no synthetic zero mask.
     try:
         with open("/proc/self/status", "rb") as source:
@@ -209,18 +214,29 @@ class _AskPermit:
                 self._owner.changed.notify_all()
 
 
+def _frame_count_limit(name, default=256, maximum=4096):
+    try:
+        limit = int(os.environ.get(name, str(default)))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer between 1 and {maximum}") from None
+    if not 1 <= limit <= maximum:
+        raise ValueError(f"{name} must be between 1 and {maximum}")
+    return limit
+
+
 class _AskAdmission:
     """One gateway-wide ledger, including running work on retired connections."""
     def __init__(self):
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
         self._closed = False
+        self.max_pending = _frame_count_limit("PARROT_RAY_GW_MAX_PENDING_ASKS")
         self.pending = 0
         self.bytes = 0
 
     def acquire(self, size):
         with self.lock:
-            if self._closed or self.pending >= 256 or size > 16 * 1024 * 1024 - self.bytes:
+            if self._closed or self.pending >= self.max_pending or size > 16 * 1024 * 1024 - self.bytes:
                 return None
             self.pending += 1
             self.bytes += size
@@ -247,13 +263,33 @@ class _ManagementQueue:
     a blocked factory cannot hold this lock or stall connection heartbeats.
     """
     def __init__(self):
-        from collections import deque
         self._queue = deque()
         self._lock = threading.Lock()
         self._count = 0
         self._bytes = 0
         self._thread = None
         self._closed = False
+        self._sweep = None
+
+    def _start_locked(self):
+        if self._thread is None:
+            thread = threading.Thread(target=self._run, name=f'parrot-management-{id(self):x}', daemon=True)
+            thread.start()
+            self._thread = thread
+
+    def request_sweep(self, sweep):
+        # One reserved cleanup slot for all disconnected owners. A full
+        # command queue cannot discard a physical connection's retirement.
+        with self._lock:
+            if self._closed:
+                return  # Gateway shutdown retires the entire runtime.
+            self._sweep = sweep
+            try:
+                self._start_locked()
+                return
+            except RuntimeError:
+                self._sweep = None
+        sweep()
 
     def submit(self, action, args, size):
         with self._lock:
@@ -262,22 +298,19 @@ class _ManagementQueue:
             self._queue.append((action, args, size))
             self._count += 1
             self._bytes += size
-            if self._thread is None:
-                thread = threading.Thread(target=self._run, name=f'parrot-management-{id(self):x}', daemon=True)
-                self._thread = thread
-                try:
-                    thread.start()
-                except Exception:
-                    self._thread = None
-                    self._queue.pop()
-                    self._count -= 1
-                    self._bytes -= size
-                    return False
+            try:
+                self._start_locked()
+            except Exception:
+                self._queue.pop()
+                self._count -= 1
+                self._bytes -= size
+                return False
             return True
 
     def close(self, deadline):
         with self._lock:
             self._closed = True
+            self._sweep = None
             discarded = list(self._queue)
             self._queue.clear()
             self._count -= len(discarded)
@@ -292,10 +325,14 @@ class _ManagementQueue:
     def _run(self):
         while True:
             with self._lock:
-                if not self._queue:
+                if self._sweep is not None:
+                    action, args, size = self._sweep, (), None
+                    self._sweep = None
+                elif self._queue:
+                    action, args, size = self._queue.popleft()
+                else:
                     self._thread = None
                     return
-                action, args, size = self._queue.popleft()
             try:
                 action(*args)
             except BaseException as error:
@@ -306,9 +343,10 @@ class _ManagementQueue:
                 except BaseException:
                     pass  # Diagnostic output cannot break ownership of the queue.
             finally:
-                with self._lock:
-                    self._count -= 1
-                    self._bytes -= size
+                if size is not None:
+                    with self._lock:
+                        self._count -= 1
+                        self._bytes -= size
                 del action, args
 
 
@@ -320,10 +358,15 @@ class RayAdminState:
     into the Ray worker; this lock never crosses the Ray process boundary.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, security=None, wire_protection=None) -> None:
+        from .wire_protection import GatewayWireKeys
+        self.security = security
+        self.wire_keys = GatewayWireKeys(wire_protection) if wire_protection is not None else None
         self.components: dict[str, dict] = {}
         self.lock = threading.RLock()
         self.ask_admission = _AskAdmission()
+        self.max_reply_frames = _frame_count_limit("PARROT_RAY_GW_MAX_REPLY_FRAMES")
+        self.ask_batch_size = _frame_count_limit("PARROT_RAY_GW_ASK_BATCH_SIZE", default=1, maximum=64)
         self.management = _ManagementQueue()
         self.local_runtime = None
         # Immutable snapshots let connection admission reject uncertain/retiring
@@ -375,11 +418,13 @@ class RayAdminExecutor:
     """
 
     def __init__(self, out_queue, ray_module=None, gateway_dispatcher=None,
-                 worker_ref=None, state: RayAdminState | None = None,
+                 worker_ref=None, state: Optional[RayAdminState] = None,
                  on_reply_failure=None) -> None:
         if on_reply_failure is not None and not callable(on_reply_failure):
             raise TypeError('on_reply_failure must be callable')
         self._on_reply_failure = on_reply_failure
+        self._owner_closed = threading.Event()
+        self._received_scoped_deploy = False
         self._out = out_queue          # 回帧队列（writer 线程消费）
         self._ray = ray_module         # 可注入（测试桩）；None → import ray
         self._state = state if state is not None else RayAdminState()
@@ -409,7 +454,8 @@ class RayAdminExecutor:
         )
 
     # ---- SYSTEM_EVENT 入口（serve 帧循环调用）----
-    def on_frame(self, cid: int, reply_to: str, payload: bytes, *, encoded_size=None) -> bool:
+    def on_frame(self, cid: int, reply_to: str, payload: bytes, *, encoded_size=None,
+                 authorized=True) -> bool:
         """SYSTEM_EVENT 帧 → admin v2 命令处理。返回 True = 已消费。"""
         from .admin_v2 import (
             TAG_ADMIN_CMD_V2,
@@ -423,6 +469,10 @@ class RayAdminExecutor:
             return False  # 非 admin-v2（gossip 等）——原路透传给调用方忽略
         if tag != TAG_ADMIN_CMD_V2:
             return False  # 回执帧不落在网关侧（发起方 pending 表消费）
+        if not authorized:
+            self._send_reply(cid, dict(kind='failed', req_id=cid, code=ERR_FORBIDDEN,
+                                       detail='administrator access denied'), reply_to)
+            return True
         try:
             cmd = decode_admin_cmd_v2(payload)
             if cmd['req_id'] != cid:
@@ -434,6 +484,8 @@ class RayAdminExecutor:
             return True
         minimum_size = 4 + BODY_FIXED_OVERHEAD + len(reply_to.encode('utf-8')) + len(payload)
         size = minimum_size if encoded_size is None else max(minimum_size, encoded_size)
+        if cmd['kind'] == 'deploy_connection':
+            self._received_scoped_deploy = True
         if not self._state.management.submit(self._dispatch, (cmd, reply_to), size):
             self._send_reply(cmd['req_id'], dict(kind='failed', req_id=cmd['req_id'],
                 code=ERR_OVERLOADED, detail='gateway management capacity or scheduler unavailable'), reply_to)
@@ -452,6 +504,8 @@ class RayAdminExecutor:
         try:
             if kind == "deploy":
                 reply = self.deploy(cmd["component"])
+            elif kind == "deploy_connection":
+                reply = self.deploy(cmd["component"], owner=self._owner_closed)
             elif kind == "drain":
                 d, a = self.drain(cmd["path_prefix"], cmd["timeout_ms"])
                 reply = {"kind": "drained", "drained": d, "aborted": a}
@@ -535,9 +589,11 @@ class RayAdminExecutor:
                                    for info in self._components.values() for p in info['paths']}
 
     @_registry_operation
-    def deploy(self, comp):
+    def deploy(self, comp, *, owner=None):
         from .admin_v2 import ERR_DIALECT_MISMATCH, ERR_ARTIFACT_FETCH, ERR_SPAWN_FAILED
         name = comp['name']
+        if owner is not None and owner.is_set():
+            return dict(kind='failed', code=ERR_SPAWN_FAILED, detail='deploying connection closed')
         if name in self._components:
             return dict(kind='failed', code=ERR_ARTIFACT_FETCH, detail=f'component {name} already deployed; stop it first')
         art = comp['artifact']
@@ -559,6 +615,8 @@ class RayAdminExecutor:
         except Exception as error:
             return dict(kind='failed', code=ERR_SPAWN_FAILED, detail=_detail(error))
         info = dict(version=comp['version'], paths=paths, handles=[], states={p:'starting' for p in paths})
+        if owner is not None:
+            info['owner_closed'] = owner
         self._components[name] = info
         self._publish_path_states()
         try:
@@ -581,6 +639,24 @@ class RayAdminExecutor:
             self._set_paths(name, info, paths, {p:'deploy_failed' for p in paths})
             return dict(kind='failed', code=ERR_SPAWN_FAILED, detail=_detail(error))
         return dict(kind='deployed', instances=paths)
+
+    def close_connection(self):
+        self._owner_closed.set()
+        if self._received_scoped_deploy:
+            self._state.management.request_sweep(self._retire_disconnected)
+
+    @_registry_operation
+    def _retire_disconnected(self):
+        for name, info in list(self._components.items()):
+            owner = info.get('owner_closed')
+            if owner is not None and owner.is_set():
+                # Match the current deployment object, never a name prefix.
+                try:
+                    _, remaining = self._retire_selected(name, info, list(info['paths']))
+                    if remaining:
+                        raise RuntimeError('component retirement incomplete')
+                except Exception as error:
+                    print(f'[ray-gw] retirement of {name} failed: {_detail(error)}', file=sys.stderr, flush=True)
 
     def _retire_selected(self, name, info, selected, deadline=None):
         info['states'].update({p: 'retiring' if deadline is None else 'draining' for p in selected})
@@ -773,6 +849,12 @@ def _detail(error):
     return message.encode('utf-8', errors='replace').decode('utf-8')[:1024]
 
 
+def _actor_death_type(ray):
+    """Ray 2.9 used RayActorError for death; newer versions distinguish outages."""
+    death = getattr(ray.exceptions, 'ActorDiedError', None)
+    return death if death is not None else getattr(ray.exceptions, 'RayActorError', None)
+
+
 def _kill_and_confirm(ray, handle, probe, deadline=None):
     """Wait for Ray's death report; kill may return before a probe stops running."""
     end = time.monotonic() + 5 if deadline is None else deadline
@@ -785,13 +867,12 @@ def _kill_and_confirm(ray, handle, probe, deadline=None):
             raise TimeoutError('actor death was not confirmed')
         try:
             ray.get(probe.remote(), timeout=remaining)
-        except ray.exceptions.ActorDiedError:
-            return
         except Exception as error:
-            setup_error = getattr(ray.exceptions, 'RuntimeEnvSetupError', ())
             # RayTaskError also inherits its user cause. A wrapped user error
-            # cannot prove that actor construction/execution never started.
-            if type(error) is setup_error:
+            # cannot prove either process death or failure to start.
+            if type(error) is _actor_death_type(ray) or type(error) is getattr(
+                ray.exceptions, 'RuntimeEnvSetupError', None
+            ):
                 return
             raise
         # Ray 2.59 can execute a queued method after kill submission. An alive
@@ -856,28 +937,35 @@ class _ComponentRuntime:
             return self._trace_recorder.acknowledge(span_ids, None if path is None else _logical_path(path))
 
     def trace_export_status(self, path=None):
+        if path is None:
+            recorder = self._trace_recorder
+            return dict(enabled=False) if recorder is None else recorder.export_status()
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
-            if path is not None and entry is None:
+            entry = self._entries.get(_logical_path(path))
+            if entry is None:
                 raise KeyError('trace owner not found: ' + path)
-            if entry is not None and not _is_dispatcher(entry['handle']):
+            if not _is_dispatcher(entry['handle']):
                 return self.ray.get(entry['handle'].parrot_trace_export_status.remote(), timeout=5)
             return dict(enabled=False) if self._trace_recorder is None else self._trace_recorder.export_status()
 
     def trace_finish(self, timeout=5.0):
-        with self._lock:
-            return (dict(ok=True, enabled=False) if self._trace_recorder is None else
-                    self._trace_recorder.finish_export(timeout))
+        # The process recorder is published once and owns its own admission
+        # lock. A dispatcher can hold the registry lock throughout user code.
+        recorder = self._trace_recorder
+        return dict(ok=True, enabled=False) if recorder is None else recorder.finish_export(timeout)
 
     def trace_flush(self, path=None, timeout=5.0):
+        if path is None:
+            recorder = self._trace_recorder
+            return dict(ok=True, enabled=False) if recorder is None else recorder.flush_export(timeout)
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
-            if path is not None and entry is None:
+            entry = self._entries.get(_logical_path(path))
+            if entry is None:
                 raise KeyError('trace owner not found: ' + path)
-            if entry is not None and not _is_dispatcher(entry['handle']):
+            if not _is_dispatcher(entry['handle']):
                 return self.ray.get(entry['handle'].parrot_trace_flush.remote(timeout), timeout=timeout)
             return (dict(ok=True, enabled=False) if self._trace_recorder is None else
-                    self._trace_recorder.flush_export(timeout, None if path is None else _logical_path(path)))
+                    self._trace_recorder.flush_export(timeout, _logical_path(path)))
 
     @property
     def ray(self):
@@ -1058,8 +1146,25 @@ class _ComponentRuntime:
             return dict(ok=True, key=reply_key, payload=reply)
 
     def deliver(self, path, key, payload):
-        # A native actor may distinguish delivery from request/reply. Completion
-        # remains internal: normal TELL emits no Wire success/failure receipt.
+        self._deliver_result(path, key, payload)
+
+    def deliver_with_ack(self, path, key, payload, parent=None):
+        try:
+            with transferred_scope(parent):
+                return self._deliver_result(path, key, payload)
+        except BaseException as error:
+            return self._handler_error(error)
+
+    def _handler_error(self, error):
+        # Keep the handler's reason before an outer Ray RPC wraps it again.
+        # A native actor's exception has already crossed one RPC.
+        ray_task_error = getattr(getattr(self._ray, 'exceptions', None), 'RayTaskError', ())
+        if isinstance(error, ray_task_error) and isinstance(error.cause, BaseException):
+            error = error.cause
+        code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
+        return dict(ok=False, code=code, detail=_detail(error))
+
+    def _deliver_result(self, path, key, payload):
         with self._lock:
             entry = self._entries.get(_logical_path(path))
             if entry is not None and entry['state'] == 'running' and not _is_dispatcher(entry['handle']):
@@ -1069,12 +1174,13 @@ class _ComponentRuntime:
                     if not callable(getattr(method, 'remote', None)):
                         raise TypeError('native actor requires TraceActor or AsyncTraceActor')
                     self.ray.get(method.remote(key, payload, parent))
-                    return
+                    return dict(ok=True)
                 method = getattr(entry['handle'], 'deliver', None)
                 if callable(getattr(method, 'remote', None)):
                     self.ray.get(method.remote(key, payload))
-                    return
-            self.ask(path, key, payload, _trace_operation='tell')
+                    return dict(ok=True)
+            result = self.ask(path, key, payload, _trace_operation='tell')
+            return dict(ok=True) if result['ok'] else result
 
 
 class GatewayCleanupError(RuntimeError):
@@ -1149,9 +1255,9 @@ class _GatewayResources:
             self._lock.release()
 
 
-def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
-          parrot_addr: str | None = None, *, shutdown_timeout=10.0, trace_config=None,
-          owned_workers=False) -> None:
+def serve(port: int, dispatcher=None, ray_kwargs: Optional[dict] = None,
+          parrot_addr: Optional[str] = None, *, shutdown_timeout=10.0, trace_config=None,
+          owned_workers=False, reload_credentials_on_hup=False, wire_protection=None) -> None:
     """启动网关（阻塞）。
 
     - ray.init 参数可注入（测试用 num_cpus=2 / include_dashboard=False）
@@ -1172,6 +1278,14 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
         if not isinstance(trace_config, TraceConfig):
             raise TypeError('expected TraceConfig')
 
+    from .ray_security import GatewaySecurity, reload_on_hup
+    from .wire_protection import WireProtection
+    if wire_protection is None:
+        wire_protection = WireProtection.from_environment()
+    elif not isinstance(wire_protection, WireProtection):
+        raise TypeError('expected WireProtection')
+    security = GatewaySecurity.from_environment(outbound=bool(parrot_addr))
+    admin_state = RayAdminState(security, wire_protection)
     from .ray_startup import initialize
     if ray.is_initialized():
         if ray_kwargs:
@@ -1186,13 +1300,13 @@ def serve(port: int, dispatcher=None, ray_kwargs: dict | None = None,
     dispatch = dispatcher or ParrotDispatcher()
 
     from .ray_hosts import IsolatedRuntime
-    admin_state = RayAdminState()
     owner = _GatewayResources(ray, admin_state)
     try:
         factory = ray.remote(IsolatedRuntime).options(num_cpus=0)
         worker = factory.remote(dispatch) if trace_config is None else factory.remote(dispatch, trace_config=trace_config)
         owner.worker = worker
-        _serve_network(port, dispatch, worker, ray, admin_state, parrot_addr)
+        with reload_on_hup(security, admin_state.wire_keys) if reload_credentials_on_hup else nullcontext():
+            _serve_network(port, dispatch, worker, ray, admin_state, parrot_addr)
     finally:
         owner.close(shutdown_timeout)
 
@@ -1231,6 +1345,8 @@ def _serve_network(port, dispatch, worker, ray, admin_state, parrot_addr):
                 connection.callback(links.close)
                 _serve_connection_guarded(sock, dispatch, worker, ray, admin_state,
                                           initiator=True, ready=ready, route_hint=links.hint,
+                                          expected_node=(admin_state.security.upstream or host
+                                                         if admin_state.security else None),
                                           idle_timeout=10.0)
             attempt = 1 if established else attempt + 1
         return
@@ -1314,16 +1430,20 @@ class _ConnectionDrivers:
 class _ConnectionOutbox:
     """Bound queued plus in-flight wire bytes; overload retires the connection."""
 
-    MAX_PENDING_FRAMES = 256
     MAX_PENDING_BYTES = 16 * 1024 * 1024
+    MAX_WRITE_BYTES = 64 * 1024
+    MAX_WRITE_FRAMES = 16
 
-    def __init__(self, sock):
+    def __init__(self, sock, max_pending_frames=256):
+        self._max_pending_frames = max_pending_frames
         self._sock = sock
+        self.channel = None
         self.max_frame_len = MAX_FRAME_LEN
         self._pending_frames = 0
         self._pending_bytes = 0
-        self._queue = queue.Queue()
-        self._lock = threading.Lock()
+        self._queue = deque()
+        self._ready = threading.Condition(threading.Lock())
+        self._sendmsg = getattr(sock, 'sendmsg', None)
         self._closed = False
         self._thread = threading.Thread(target=self._write, name="parrot-gateway-writer", daemon=True)
         self._thread.start()
@@ -1332,16 +1452,26 @@ class _ConnectionOutbox:
         if len(frame) >= 4 and int.from_bytes(frame[:4], "little") == len(frame) - 4 and len(frame) - 4 > self.max_frame_len:
             self._finish()
             return False
-        with self._lock:
+        with self._ready:
             if self._closed:
                 return False
-            if (self._pending_frames >= self.MAX_PENDING_FRAMES or
+            if self.channel is not None:
+                from .wire import _parse_body
+                try:
+                    frame = self.channel.seal(_parse_body(frame[4:]), self.max_frame_len)
+                except ValueError:
+                    self._retire_locked()
+                    self._shutdown_socket()
+                    return False
+            if (self._pending_frames >= self._max_pending_frames or
                     len(frame) > self.MAX_PENDING_BYTES - self._pending_bytes):
                 self._retire_locked()
             else:
                 self._pending_frames += 1
                 self._pending_bytes += len(frame)
-                self._queue.put(frame)
+                self._queue.append(frame)
+                if len(self._queue) == 1:
+                    self._ready.notify()
                 return True
         # Closing on overload must also unblock the in-flight socket write and
         # reader; never enqueue an error response into the full outbox.
@@ -1350,15 +1480,10 @@ class _ConnectionOutbox:
 
     def _retire_locked(self):
         self._closed = True
-        while True:
-            try:
-                frame = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if frame is not None:
-                self._pending_frames -= 1
-                self._pending_bytes -= len(frame)
-        self._queue.put(None)
+        self._pending_frames -= len(self._queue)
+        self._pending_bytes -= sum(map(len, self._queue))
+        self._queue.clear()
+        self._ready.notify()
 
     def _shutdown_socket(self):
         try:
@@ -1367,27 +1492,54 @@ class _ConnectionOutbox:
             pass
 
     def _finish(self):
-        with self._lock:
+        with self._ready:
             if self._closed:
                 return
             self._retire_locked()
         self._shutdown_socket()
 
+    def _take_frames(self):
+        with self._ready:
+            while not self._queue and not self._closed:
+                self._ready.wait()
+            if self._closed:
+                return []
+            frames = [self._queue.popleft()]
+            size = len(frames[0])
+            while (self._sendmsg and self._queue and len(frames) < self.MAX_WRITE_FRAMES
+                   and size + len(self._queue[0]) <= self.MAX_WRITE_BYTES):
+                frames.append(self._queue.popleft())
+                size += len(frames[-1])
+            return frames
+
     def _write(self):
         try:
-            while True:
-                frame = self._queue.get()
-                if frame is None:
-                    return
+            while frames := self._take_frames():
+                completed = 0
                 try:
-                    self._sock.sendall(frame)
-                    METRICS.transmitted(frame)
+                    # Gather only frames already available. TLS streams and
+                    # platforms without scatter/gather keep the sendall path.
+                    sent = 0
+                    if len(frames) > 1:
+                        try:
+                            sent = self._sendmsg(frames)
+                        except NotImplementedError:
+                            # SSLSocket exposes sendmsg but explicitly disallows it.
+                            self._sendmsg = None
+                    for frame in frames:
+                        if sent < len(frame):
+                            self._sock.sendall(memoryview(frame)[sent:] if sent else frame)
+                        sent = max(0, sent - len(frame))
+                        METRICS.transmitted(frame)
+                        with self._ready:
+                            self._pending_frames -= 1
+                            self._pending_bytes -= len(frame)
+                        completed += 1
                 finally:
-                    # The writer owns this frame after dequeue, including when
-                    # shutdown concurrently discards the remaining queue.
-                    with self._lock:
-                        self._pending_frames -= 1
-                        self._pending_bytes -= len(frame)
+                    if completed < len(frames):
+                        with self._ready:
+                            self._pending_frames -= len(frames) - completed
+                            self._pending_bytes -= sum(map(len, frames[completed:]))
         except OSError:
             # Also wake the reader so a failed writer cannot leave a live session.
             pass
@@ -1411,7 +1563,7 @@ class _DirectLinks:
         self._max_links = max_links
         self._pool = ThreadPoolExecutor(max_workers=max_links, thread_name_prefix="parrot-direct")
 
-    def hint(self, payload):
+    def hint(self, payload, generation=None):
         from urllib.parse import urlsplit
         if not 4 <= len(payload) <= 4096:
             return
@@ -1434,11 +1586,13 @@ class _DirectLinks:
             if self._closed or node in self._links or len(self._links) >= self._max_links:
                 return
             self._links[node] = None
-            self._pool.submit(self._dial, node, host, port)
+            self._pool.submit(self._dial, node, host, port, generation)
 
-    def _dial(self, node, host, port):
+    def _dial(self, node, host, port, generation):
         sock = None
         try:
+            if generation is not None and generation.is_set():
+                return
             sock = socket.create_connection((host, port), timeout=10)
             with self._lock:
                 if self._closed:
@@ -1446,7 +1600,7 @@ class _DirectLinks:
                 self._links[node] = sock
             _serve_connection_guarded(sock, self._dispatch, self._worker, self._ray,
                                       self._admin_state, initiator=True, expected_node=node,
-                                      idle_timeout=10.0)
+                                      idle_timeout=10.0, parent_generation=generation)
         except (OSError, ValueError) as error:
             print(f"[ray-gw] direct dial {node!r} failed: {error!r}", file=sys.stderr, flush=True)
         finally:
@@ -1469,10 +1623,22 @@ class _DirectLinks:
         self._pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, **options) -> None:
+def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, *, parent_generation=None, **options) -> None:
     lease = _ConnectionMetricLease(METRICS)
     try:
-        _serve_connection(sock, dispatch, worker, ray, admin_state, lease=lease, **options)
+        security = admin_state.security if admin_state is not None else None
+        if security is None:
+            _serve_connection(sock, dispatch, worker, ray, admin_state, lease=lease, **options)
+        else:
+            timeout = options.pop('handshake_timeout', 10.0)
+            deadline = time.monotonic() + timeout
+            expected = options.get('expected_node') if options.get('initiator') else None
+            if options.get('initiator') and not expected:
+                raise ValueError('TLS dial requires an expected peer')
+            with security.connect(sock, expected, timeout, parent_generation) as (stream, peer, grants):
+                _serve_connection(stream, dispatch, worker, ray, admin_state, lease=lease,
+                                  peer_identity=peer, role_grants=grants,
+                                  handshake_timeout=deadline - time.monotonic(), **options)
     except (OSError, ValueError) as error:
         print(f"[ray-gw] connection retired: {error!r}", file=sys.stderr, flush=True)
     finally:
@@ -1485,60 +1651,89 @@ def _serve_connection_guarded(sock, dispatch, worker, ray, admin_state=None, **o
 
 def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                       initiator=False, ready=None, expected_node=None,
-                      route_hint=None, handshake_timeout=10.0, idle_timeout=None) -> None:
+                      route_hint=None, handshake_timeout=10.0, idle_timeout=None,
+                      peer_identity=None, role_grants=()) -> None:
     """One Wire driver for listen, registration and owned direct connections."""
     from concurrent.futures import ThreadPoolExecutor
 
     with ExitStack() as connection:
         if admin_state is None:
             admin_state = RayAdminState()
-        out = _ConnectionOutbox(sock)
+        security = admin_state.security
+        protection, retired = (connection.enter_context(admin_state.wire_keys.connection(sock))
+                               if admin_state.wire_keys is not None else (None, None))
+        channel = None
+        node = security.node if security else os.environ.get("PARROT_NODE_ID", "ray-gw-1")
+        out = _ConnectionOutbox(sock, admin_state.max_reply_frames)
         connection.callback(out.close)
         pool = ThreadPoolExecutor(max_workers=RAY_GW_ASK_WORKERS)
         connection.callback(pool.shutdown, wait=False, cancel_futures=True)
 
-        def run_ask(cid, reply_to, path, type_key, payload, parent):
+        def reply(cid, reply_to, result, receipt=False):
+            if result['ok'] and receipt:
+                out.put(build_frame(FT_REPLY, cid, "", TELL_COMPLETION_KEY, b""))
+            elif result['ok']:
+                out.put(build_frame(FT_REPLY, cid, reply_to, result['key'], result['payload']))
+            else:
+                out.put(build_frame(FT_REPLY_ERR, cid, reply_to, '',
+                                    encode_err_payload(result['code'], result['detail'])))
+
+        def fail(cid, reply_to, error):
+            # This is an owned background task, not the driver's main thread.
+            # User SystemExit/KeyboardInterrupt must not disappear in a Future.
+            try:
+                code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
+                out.put(build_frame(FT_REPLY_ERR, cid, reply_to, "",
+                                    encode_err_payload(code, _detail(error))))
+            except BaseException:
+                # Even diagnostic construction can fail. Retire only this
+                # connection so callers observe failure instead of waiting.
+                out._finish()
+
+        def run_request(cid, reply_to, path, type_key, payload, parent, receipt):
             try:
                 result = admin_state.route_error(path)
                 if result is None:
                     with transferred_scope(parent):
-                        if worker is None:
+                        if receipt and worker is None:
+                            result = admin._runtime().deliver_with_ack(path, type_key, payload, parent)
+                        elif receipt:
+                            result = ray.get(worker.deliver_with_ack.remote(path, type_key, payload, parent))
+                        elif worker is None:
                             result = admin._runtime().ask(path, type_key, payload)
                         elif parent is None:
                             result = ray.get(worker.ask.remote(path, type_key, payload))
                         else:
                             result = ray.get(worker.ask_traced.remote(path, type_key, payload, parent))
-                if result['ok']:
-                    out.put(build_frame(FT_REPLY, cid, reply_to, result['key'], result['payload']))
-                else:
-                    out.put(build_frame(FT_REPLY_ERR, cid, reply_to, '',
-                                        encode_err_payload(result['code'], result['detail'])))
+                reply(cid, reply_to, result, receipt)
             except BaseException as error:
-                # This is an owned background task, not the driver's main thread.
-                # User SystemExit/KeyboardInterrupt must not disappear in a Future.
-                try:
-                    code = ERR_UNKNOWN_TYPE_KEY if isinstance(error, UnknownTypeKeyError) else ERR_PROTOCOL_VIOLATION
-                    out.put(build_frame(FT_REPLY_ERR, cid, reply_to, "",
-                                        encode_err_payload(code, _detail(error))))
-                except BaseException:
-                    # Even diagnostic construction can fail. Retire only this
-                    # connection so callers observe failure instead of waiting.
-                    out._finish()
+                fail(cid, reply_to, error)
+
+        batches = None
+        if worker is not None and admin_state.ask_batch_size > 1:
+            from .ray_ask_batch import RayAskBatch
+            batches = RayAskBatch(admin_state.ask_batch_size, pool, worker, ray,
+                                  admin_state.route_error, reply, fail)
 
         admin = RayAdminExecutor(out, ray_module=ray, gateway_dispatcher=dispatch,
                                 worker_ref=worker, state=admin_state,
                                 on_reply_failure=out._finish)
+        connection.callback(admin.close_connection)
+        if batches is not None:
+            connection.callback(batches.close)
         # Both handshake frames use the global bound, before negotiation.
         decoder = FrameDecoder()
         deadline = time.monotonic() + handshake_timeout
         last_inbound = time.monotonic()
         handshake_done = False
         trace_capable = False
+        completion_capable = False
         if initiator:
             sock.settimeout(max(0.001, deadline - time.monotonic()))
-            encoded = build_frame(FT_HANDSHAKE, 1, "", "__handshake__",
-                                  handshake_body(os.environ.get("PARROT_NODE_ID", "ray-gw-1"),
-                                                 _GATEWAY_CAPABILITIES))
+            hello = handshake_body(node, _GATEWAY_CAPABILITIES)
+            if protection is not None:
+                hello = protection.sign(hello)
+            encoded = build_frame(FT_HANDSHAKE, 1, "", "__handshake__", hello)
             # Before handshake admission no business/admin task can enqueue a
             # frame; the outbox is idle, so there is exactly one socket writer.
             sock.sendall(encoded)
@@ -1560,17 +1755,26 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
             last_inbound = time.monotonic()
             decoder.feed(chunk)
             while (frame := decoder.next_frame()) is not None:
+                if retired is not None and retired.is_set():
+                    raise ValueError("Wire key retired")
+                if security is not None and sock.generation.is_set():
+                    raise ValueError("TLS credentials retired")
                 METRICS.received(frame)
+                wire_payload_size = len(frame.payload)
+                if channel is not None:
+                    frame = channel.open(frame)
                 if frame.ft == FT_ERROR:
                     # Retire outside the recoverable application-dispatch boundary.
                     raise ValueError("remote terminal ERROR")
-                # Decoding is structurally lossless; execution admits only
-                # metadata flags. Batch/compression/encryption/completion and
-                # durable envelopes require semantics not implemented here.
-                if frame.flags & ~(2 | 8 | FLAG_TRACE_CONTEXT) or frame.type_key == "parrot:durable#v1":
+                if batches is not None and (frame.ft != FT_ASK or frame.flags & FLAG_TRACE_CONTEXT):
+                    batches.flush()
+                receipt = bool(frame.flags & FLAG_TELL_ACK)
+                if receipt and (not completion_capable or frame.ft != FT_TELL or not frame.cid or frame.sequence):
+                    raise ValueError("invalid or unnegotiated TELL completion")
+                if frame.flags & ~(2 | 8 | FLAG_TRACE_CONTEXT | FLAG_TELL_ACK) or frame.type_key == "parrot:durable#v1":
                     raise ValueError("unsupported execution envelope")
                 encoded_size = (4 + BODY_FIXED_OVERHEAD + len(frame.path.encode('utf-8')) +
-                                len(frame.type_key.encode('utf-8')) + len(frame.payload))
+                                len(frame.type_key.encode('utf-8')) + wire_payload_size)
                 if frame.flags & FLAG_TRACE_CONTEXT and not trace_capable:
                     raise ValueError("unnegotiated causal context")
                 trace_parent = frame.take_trace_parent()
@@ -1580,14 +1784,26 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                     if frame.ft != expected:
                         raise ValueError("unexpected frame before Wire handshake")
                     peer = decode_handshake(frame.payload, acknowledgement=initiator)
+                    if security is not None:
+                        role = peer["role"]
+                        grants = (None, 'parrot-role:hub', 'parrot-role:border', 'parrot-role:directory')
+                        if peer["node_id"] != peer_identity or (role and grants[role] not in role_grants):
+                            raise ValueError("Wire identity or role disagrees with peer certificate")
                     if expected_node is not None and peer["node_id"] != expected_node:
                         raise ValueError("direct link peer identity mismatch")
+                    if protection is not None:
+                        protection.verify(frame.payload, peer["node_id"], hello if initiator else b'')
                     if not initiator:
-                        encoded = build_frame(FT_HANDSHAKE_ACK, frame.cid, "", "__handshake__",
-                            handshake_ack_body(os.environ.get("PARROT_NODE_ID", "ray-gw-1"),
-                                               _GATEWAY_CAPABILITIES, peer["chosen_codec"]))
+                        hello = frame.payload
+                        ack = handshake_ack_body(node, _GATEWAY_CAPABILITIES, peer["chosen_codec"])
+                        if protection is not None:
+                            ack = protection.sign(ack, hello)
+                        encoded = build_frame(FT_HANDSHAKE_ACK, frame.cid, "", "__handshake__", ack)
                         sock.sendall(encoded)
                         METRICS.transmitted(encoded)
+                    if protection is not None:
+                        channel = protection.channel(hello, frame.payload if initiator else ack, dialer=initiator)
+                        out.channel = channel
                     # Activate only after ACK has been fully written/validated,
                     # before decoding any pipelined established frame.
                     negotiated = min(peer["max_frame_len"], DEFAULT_HANDSHAKE_FRAME_LEN, MAX_FRAME_LEN)
@@ -1596,6 +1812,7 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                     lease.complete()
                     handshake_done = True
                     trace_capable = bool(peer['capabilities'] & CAPS_TRACE_CONTEXT)
+                    completion_capable = bool(peer['capabilities'] & CAPS_TELL_COMPLETION)
                     sock.settimeout(None if idle_timeout is None else min(5.0, idle_timeout))
                     if ready is not None:
                         ready()
@@ -1603,23 +1820,33 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                 if frame.ft in (FT_HANDSHAKE, FT_HANDSHAKE_ACK):
                     raise ValueError("duplicate Wire handshake")
                 try:
-                    if frame.ft == FT_ASK:
-                        try:
-                            request = split_reply_to(frame.payload)
-                        except UnicodeError:
-                            request = None
-                        if request is None:
-                            out.put(build_frame(FT_REPLY_ERR, frame.cid, "", "",
-                                encode_err_payload(ERR_PROTOCOL_VIOLATION, "invalid ASK reply_to prefix")))
+                    if frame.ft == FT_ASK or receipt:
+                        reply_to, payload = "", frame.payload
+                        if frame.ft == FT_ASK:
+                            try:
+                                request = split_reply_to(payload)
+                            except UnicodeError:
+                                request = None
+                            if request is None:
+                                out.put(build_frame(FT_REPLY_ERR, frame.cid, "", "",
+                                    encode_err_payload(ERR_PROTOCOL_VIOLATION, "invalid ASK reply_to prefix")))
+                                continue
+                            reply_to, payload = request
+                        if security and not security.allows_actor(peer_identity, frame, _logical_path(frame.path)):
+                            out.put(build_frame(FT_REPLY_ERR, frame.cid, reply_to, "",
+                                                encode_err_payload(ERR_FORBIDDEN, "actor access denied")))
                             continue
-                        reply_to, payload = request
                         permit = admin_state.ask_admission.acquire(encoded_size)
                         if permit is None:
                             out.put(build_frame(FT_REPLY_ERR, frame.cid, reply_to, "",
                                 encode_err_payload(ERR_OVERLOADED, "gateway ASK capacity exhausted")))
                             continue
+                        if batches is not None and frame.ft == FT_ASK and parent is None:
+                            batches.add(frame.cid, reply_to, frame.path, frame.type_key, payload, permit)
+                            continue
                         try:
-                            pending = pool.submit(run_ask, frame.cid, reply_to, frame.path, frame.type_key, payload, parent)
+                            pending = pool.submit(run_request, frame.cid, reply_to, frame.path, frame.type_key,
+                                                  payload, parent, receipt)
                         except BaseException as error:
                             permit.release()
                             if not isinstance(error, Exception):
@@ -1631,6 +1858,8 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                         # closure that could release another request's charge.
                         pending.add_done_callback(permit.release)
                     elif frame.ft == FT_TELL:
+                        if security and not security.allows_actor(peer_identity, frame, _logical_path(frame.path)):
+                            continue
                         if admin_state.route_error(frame.path) is not None:
                             continue
                         with transferred_scope(parent):
@@ -1643,16 +1872,22 @@ def _serve_connection(sock, dispatch, worker, ray, admin_state=None, *, lease,
                     elif frame.ft == FT_HEARTBEAT:
                         out.put(build_frame(FT_HEARTBEAT_ACK, frame.cid, "", "", b""))
                     elif frame.ft == FT_ROUTE_HINT and route_hint is not None:
-                        route_hint(frame.payload)
+                        if security is None:
+                            route_hint(frame.payload)
+                        elif frame.hop_count == 0 and peer["role"] == 1:
+                            route_hint(frame.payload, sock.generation)
                     elif frame.ft == FT_SYSTEM_EVENT:
                         admin.on_frame(frame.cid, frame.path, frame.payload,
+                            authorized=security is None or (frame.hop_count == 0 and peer_identity in security.admins),
                             encoded_size=4 + BODY_FIXED_OVERHEAD + len(frame.path.encode('utf-8')) +
                                          len(frame.type_key.encode('utf-8')) + len(frame.payload))
                 except Exception as error:  # noqa: BLE001
                     print(f"[ray-gw] frame dispatch error: {error!r}", file=sys.stderr, flush=True)
+            if batches is not None:
+                batches.flush()
 
 
-def main(argv: list[str], *, ray_kwargs: dict | None = None, owned_workers=False) -> None:
+def main(argv: list[str], *, ray_kwargs: Optional[dict] = None, owned_workers=False) -> None:
     from .gateway_cli import parse_gateway_arguments
     port, parrot_addr, trace_config = parse_gateway_arguments(argv)
     d = ParrotDispatcher()
@@ -1677,7 +1912,7 @@ def main(argv: list[str], *, ray_kwargs: dict | None = None, owned_workers=False
     with graceful_sigterm():
         try:
             serve(port, d, ray_kwargs=ray_kwargs, parrot_addr=parrot_addr, trace_config=trace_config,
-                  owned_workers=owned_workers)
+                  owned_workers=owned_workers, reload_credentials_on_hup=True)
         except KeyboardInterrupt:
             pass
         finally:

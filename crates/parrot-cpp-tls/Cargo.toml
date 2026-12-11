@@ -1,0 +1,19 @@
+[package]
+name = "parrot-cpp-tls"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+license-file = "../../LICENSE"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(unix)'.dependencies]
+async-trait.workspace = true
+libc = "0.2"
+parrot-api = { path = "../parrot-api" }
+parrot-config = { path = "../parrot-config" }
+parrot-remote = { path = "../parrot-remote" }
+tokio.workspace = true
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

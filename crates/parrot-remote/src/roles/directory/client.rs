@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
+fn transport_error(error: crate::RemoteError) -> NetworkDirectoryError {
+    match error {
+        crate::RemoteError::CallbacksFull(_) | crate::RemoteError::OutboundFull => {
+            NetworkDirectoryError::Capacity
+        }
+        other => NetworkDirectoryError::Operation(other.to_string()),
+    }
+}
+
 fn request_deadline(timeout: Duration) -> Result<Instant> {
     Instant::now()
         .checked_add(timeout)
@@ -69,6 +78,7 @@ pub(super) struct WireRequest {
 pub(super) enum Operation {
     Submit { id: String, command: DirCmd },
     Status { id: String, digest: [u8; 32] },
+    RetireThrough { through: String },
 }
 pub(super) fn decode(bytes: &[u8]) -> Result<WireRequest> {
     parrot_api::message::serde_remote_deserialize_with_limits(
@@ -100,6 +110,9 @@ pub struct DirectoryClient {
     group: String,
 }
 impl DirectoryClient {
+    pub(super) fn group(&self) -> &str {
+        &self.group
+    }
     /// Quorum-confirmed read, including absence. Each call obtains a fresh
     /// ReadIndex quorum; a log barrier is needed only to initialize a term
     /// without a current-term commit. QueryLocal and request status remain local.
@@ -146,6 +159,27 @@ impl DirectoryClient {
     ) -> Result<DirectoryRequestStatus> {
         let deadline = request_deadline(timeout)?;
         self.submit_before(peer, id, command, deadline).await
+    }
+    /// Acknowledge all ordinary request IDs up to this inclusive UTF-8 byte
+    /// boundary. Retry the same boundary on Pending or an uncertain reply.
+    /// Retired proves it was committed. Later submissions must sort above it.
+    pub async fn retire_through(
+        &self,
+        peer: &NodeAddr,
+        through: &str,
+        timeout: Duration,
+    ) -> Result<DirectoryRequestStatus> {
+        let deadline = request_deadline(timeout)?;
+        request::identity(&self.remote.config.node_id, through)
+            .map_err(|e| NetworkDirectoryError::Invalid(e.to_string()))?;
+        self.call(
+            peer,
+            Operation::RetireThrough {
+                through: through.into(),
+            },
+            deadline,
+        )
+        .await
     }
     async fn submit_before(
         &self,
@@ -216,7 +250,9 @@ impl DirectoryClient {
                 check_deadline(deadline)?;
                 if matches!(
                     status,
-                    DirectoryRequestStatus::Applied { .. } | DirectoryRequestStatus::Conflict
+                    DirectoryRequestStatus::Applied { .. }
+                        | DirectoryRequestStatus::Conflict
+                        | DirectoryRequestStatus::Retired
                 ) {
                     return Ok(status);
                 }
@@ -276,7 +312,7 @@ impl DirectoryClient {
                 self.remote
                     .connect(peer)
                     .await
-                    .map_err(|e| NetworkDirectoryError::Operation(e.to_string()))?;
+                    .map_err(transport_error)?;
             }
             check_deadline(deadline)?;
             let sender = self
@@ -296,7 +332,7 @@ impl DirectoryClient {
             let (rx, _pending) = self.remote
                 .callbacks
                 .register_on(cid, peer.node_id.clone(), &sender)
-                .map_err(|e| NetworkDirectoryError::Operation(e.to_string()))?;
+                .map_err(transport_error)?;
             let frame = Frame::ask(
                 cid,
                 &format!("parrot://{}{path}", peer.node_id),
@@ -308,7 +344,7 @@ impl DirectoryClient {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => return Err(NetworkDirectoryError::Timeout),
-                result = sender.send(frame) => result.map_err(|e| NetworkDirectoryError::Operation(e.to_string()))?,
+                result = sender.send(frame) => result.map_err(transport_error)?,
             }
             let reply = tokio::select! {
                 biased;
@@ -331,6 +367,7 @@ impl DirectoryClient {
                     .map_err(NetworkDirectoryError::Invalid)
                     .and_then(std::convert::identity)
                 }
+                ReplyPayload::Err(crate::ErrCode::Overloaded, _) => Err(NetworkDirectoryError::Capacity),
                 ReplyPayload::Err(crate::ErrCode::Forbidden, _) => {
                     Err(NetworkDirectoryError::Forbidden)
                 }

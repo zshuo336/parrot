@@ -18,6 +18,62 @@ impl ArcWake for Count {
 }
 
 #[test]
+fn cancelled_waiters_leave_live_receivers_for_delivery_and_disconnect() {
+    let (tx, rx) = flume::bounded(1);
+    let counts: Vec<_> = (0..6)
+        .map(|_| Arc::new(Count(AtomicUsize::new(0))))
+        .collect();
+    let mut waiters: Vec<_> = counts
+        .iter()
+        .map(|count| {
+            let mut receive = Box::pin(rx.recv_async());
+            assert!(receive
+                .as_mut()
+                .poll(&mut Context::from_waker(&futures::task::waker_ref(count)))
+                .is_pending());
+            Some(receive)
+        })
+        .collect();
+    drop(waiters[0].take());
+    drop(waiters[2].take());
+
+    for value in [37, 41] {
+        tx.try_send(value).unwrap();
+        let mut selected = waiters
+            .iter_mut()
+            .zip(&counts)
+            .filter(|(waiter, count)| waiter.is_some() && count.0.load(Ordering::SeqCst) > 0);
+        let (waiter, count) = selected.next().expect("a live receiver must be notified");
+        assert!(selected.next().is_none());
+        let waker = futures::task::waker_ref(count);
+        assert_eq!(
+            waiter
+                .take()
+                .unwrap()
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Ok(value))
+        );
+    }
+
+    drop(tx);
+    assert_eq!(counts[0].0.load(Ordering::SeqCst), 0);
+    assert_eq!(counts[2].0.load(Ordering::SeqCst), 0);
+    for (mut receive, count) in waiters
+        .into_iter()
+        .zip(counts)
+        .filter_map(|(r, c)| r.map(|r| (r, c)))
+    {
+        assert!(count.0.load(Ordering::SeqCst) > 0);
+        let waker = futures::task::waker_ref(&count);
+        assert_eq!(
+            receive.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(flume::RecvError::Disconnected))
+        );
+    }
+}
+
+#[test]
 fn cancelled_selected_receiver_hands_notification_to_next_waiter() {
     let (tx, rx) = flume::bounded(1);
     let first_calls = Arc::new(Count(AtomicUsize::new(0)));

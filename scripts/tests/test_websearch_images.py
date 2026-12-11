@@ -1,5 +1,4 @@
 """Failure and ownership contracts for real-image acceptance (no Docker needed)."""
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -8,9 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('images', Path(__file__).resolve().parents[1]/'verify_websearch_images.py')
-images = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(images)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import verify_websearch_images as images
 
 
 def result(value='', code=0, error=''):
@@ -31,6 +29,22 @@ class AcceptanceContracts(unittest.TestCase):
                     self.acceptance.run('docker')
             event = self.acceptance.events[-1]
             self.assertTrue((self.path/event['log']).read_bytes())
+
+    def test_running_service_must_match_the_verified_image(self):
+        self.acceptance.report['images'] = {role: 'verified-'+role for role in images.ROLES}
+        self.acceptance.compose = lambda project, *args: result(args[-1])
+        def inspect(*args):
+            role = args[-1]
+            return result(json.dumps([{
+                'Config': {'Labels': {'com.docker.compose.project': 'owned'}},
+                'State': {'Running': True}, 'RestartCount': 0, 'Image': 'verified-'+role,
+            }]))
+        self.acceptance.docker = inspect
+        project = {'name': 'owned'}
+        self.assertEqual(set(self.acceptance.containers(project)), set(images.ROLES))
+        self.acceptance.report['images']['jvm'] = 'different-id'
+        with self.assertRaisesRegex(RuntimeError, 'jvm is running a different image'):
+            self.acceptance.containers(project)
 
     def test_network_committed_without_receipt_is_still_cleaned(self):
         calls = []

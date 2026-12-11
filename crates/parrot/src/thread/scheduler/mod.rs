@@ -34,6 +34,8 @@ mod configuration_contracts;
 mod global_budget_contracts;
 #[cfg(test)]
 mod notification_contracts;
+#[cfg(test)]
+mod retirement_submission_contracts;
 
 use std::error::Error;
 use std::fmt;
@@ -48,6 +50,7 @@ use crate::thread::processor::ProcessorInterface;
 use crate::thread::scheduler::dedicated_thread::DedicatedThreadScheduler;
 use crate::thread::scheduler::sharded::ShardedScheduler;
 use crate::thread::scheduler::shared::SharedThreadPool;
+use parrot_api::runtime::LoadBalancingStrategy;
 
 // Failure diagnostics run during cancellation and Drop, too. A subscriber is
 // another user callback; never retry logging a failure from that callback.
@@ -69,8 +72,8 @@ pub(crate) struct StopHookRequest {
     retire_only: bool,
 }
 
-pub(crate) enum ControlEnqueueError {
-    Full(StopHookRequest),
+pub(crate) enum ControlEnqueueError<Request = StopHookRequest> {
+    Full(Request),
     Disconnected,
     Rejected(SystemError),
 }
@@ -285,9 +288,15 @@ impl Drop for CancellationObserver<'_> {
 
 impl StopHookRequest {
     fn run(self) -> impl std::future::Future<Output = ()> + Send {
-        parrot_api::trace::scope(self.trace_context.clone(), self.run_scoped())
+        self.run_until(std::future::pending())
     }
-    async fn run_scoped(self) {
+    fn run_until(
+        self,
+        closing: impl std::future::Future<Output = ()> + Send,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        parrot_api::trace::scope(self.trace_context.clone(), self.run_scoped(closing))
+    }
+    async fn run_scoped(self, closing: impl std::future::Future<Output = ()>) {
         let Self {
             path,
             processor,
@@ -322,6 +331,7 @@ impl StopHookRequest {
         let result = tokio::select! {
             biased;
             _ = completion.closed() => return,
+            () = closing => Err(SystemError::ShuttingDown),
             cancelled = &mut cancellation => {
                 match cancelled {
                     Err(error) => Err(error),
@@ -354,11 +364,31 @@ pub trait ThreadScheduler: fmt::Debug + Send + Sync {
     /// Deschedule an actor from the thread pool
     fn deschedule(&self, path: &str) -> Result<(), Box<dyn Error + Send + Sync>>;
 
+    /// Remove a scheduled path from an async caller. Implementations with
+    /// asynchronous retirement should override the synchronous fallback.
+    fn deschedule_async<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move { self.deschedule(path) })
+    }
+
     /// Check if an actor is currently scheduled
     fn is_scheduled(&self, path: &str) -> bool;
 
-    /// Shut down the thread pool
+    /// Shut down the thread pool. The native shared pool returns a state error
+    /// inside a current-thread executor or LocalSet while retirement is pending.
+    /// Other synchronous callers wait up to five seconds and can retry a timeout.
+    /// A worker cannot join its own retirement.
     fn shutdown(&self) -> Result<(), Box<dyn Error + Send + Sync>>;
+
+    /// Await retirement. The native shared and dedicated pools yield to the
+    /// executor. The default calls the implementation's synchronous shutdown.
+    fn shutdown_async(
+        &self,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move { self.shutdown() })
+    }
 
     /// Owned OS worker threads (including retirement until joined). Tasks on
     /// an external executor do not constitute owned OS threads.
@@ -373,6 +403,7 @@ pub trait ThreadScheduler: fmt::Debug + Send + Sync {
 /// It provides a way to manage and access both schedulers.
 pub struct SchedulerGroup {
     pub shared_scheduler: Arc<SharedThreadPool>,
+    pub(crate) shared_placement: bool,
     pub dedicated_scheduler: Arc<DedicatedThreadScheduler>,
     /// Lazily-started shard pool (ADR-14). Shard count defaults to CPU count;
     /// started on first `Sharded` actor spawn.
@@ -390,6 +421,7 @@ impl SchedulerGroup {
         processor: Arc<dyn ProcessorInterface>,
         slots: Arc<tokio::sync::Semaphore>,
         deadline: tokio::time::Instant,
+        pending_retirement: &mut Option<tokio::sync::oneshot::Receiver<Result<(), SystemError>>>,
     ) -> Result<(), SystemError> {
         if processor.has_failed() {
             return Ok(());
@@ -409,7 +441,25 @@ impl SchedulerGroup {
             completion,
             retire_only: false,
         };
-        if let Err(error) = self.run_control(mode, request, slots).await {
+        let submission = if let SchedulingMode::Sharded { affinity_key } = mode {
+            let scheduler = self
+                .sharded_scheduler
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| SystemError::ActorNotFound(path.into()))?;
+            let (done, retired) = tokio::sync::oneshot::channel();
+            scheduler
+                .enqueue_control_until(affinity_key, request, Some(done))
+                .await
+                .map(|()| {
+                    // Publish ownership before the first cancellable hook wait.
+                    *pending_retirement = Some(retired);
+                })
+        } else {
+            self.run_control(mode, request, slots).await
+        };
+        if let Err(error) = submission {
             // A dedicated member can fail and exit after the cohort reserved a
             // healthy stop. Missing hook execution is then expected; callers
             // must still obtain the separate real retirement receipt.
@@ -480,7 +530,9 @@ impl SchedulerGroup {
             )
             .await;
         if let Err(error) = submitted {
-            tracing::error!(%path, %error, "actor retirement submission failed; retaining registration until disposal receipt");
+            failure_diagnostic(|| {
+                tracing::error!(%path, %error, "actor retirement submission failed; retaining registration until disposal receipt");
+            });
         } else {
             let _ = result.await;
         }
@@ -592,6 +644,21 @@ impl ThreadSchedulerFactory {
         config: Option<shared::SharedThreadPoolConfig>,
         dedicated_config: Option<dedicated_thread::DedicatedThreadConfig>,
     ) -> Result<SchedulerGroup, SystemError> {
+        self.try_create_scheduler_group_with_strategy(
+            config,
+            dedicated_config,
+            LoadBalancingStrategy::RoundRobin,
+        )
+    }
+
+    /// Create schedulers with the requested shared-pool admission strategy.
+    /// Dedicated and sharded modes retain their native ownership semantics.
+    pub fn try_create_scheduler_group_with_strategy(
+        &self,
+        config: Option<shared::SharedThreadPoolConfig>,
+        dedicated_config: Option<dedicated_thread::DedicatedThreadConfig>,
+        worker_strategy: LoadBalancingStrategy,
+    ) -> Result<SchedulerGroup, SystemError> {
         let config = config.unwrap_or_default();
         let dedicated_config = dedicated_config.unwrap_or_default();
         config.validate()?;
@@ -604,12 +671,15 @@ impl ThreadSchedulerFactory {
             DedicatedThreadScheduler::try_new(Some(dedicated_config))?
                 .with_runtime_handle(self.runtime_handle.clone()),
         );
-        let shared_scheduler = Arc::new(SharedThreadPool::try_new(
+        let shared_placement = !matches!(worker_strategy, LoadBalancingStrategy::RoundRobin);
+        let shared_scheduler = Arc::new(SharedThreadPool::try_new_with_strategy(
             Some(config),
             self.runtime_handle.clone(),
+            worker_strategy,
         )?);
         Ok(SchedulerGroup {
             shared_scheduler,
+            shared_placement,
             dedicated_scheduler,
             sharded_scheduler: Mutex::new(None),
             sharded_default_size,

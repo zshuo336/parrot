@@ -86,7 +86,7 @@ impl RouteReflector {
 
     /// 对账 digest（client 与 RR 之间的一致性检查——SWIM 同模式）。
     pub fn digest(&self) -> u64 {
-        crate::topology::route_digest(&self.table.values().cloned().collect::<Vec<_>>())
+        crate::topology::digest_entries(self.table.values())
     }
 }
 

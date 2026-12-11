@@ -11,6 +11,7 @@ pub struct TraceExportConfig {
     pub endpoint: String,
     pub service_name: String,
     pub capacity: usize,
+    pub sample_per_million: u32,
     pub interval: Duration,
     pub request_timeout: Duration,
     pub retry_min: Duration,
@@ -32,6 +33,7 @@ impl TraceExportConfig {
             endpoint: endpoint.into(),
             service_name: service_name.into(),
             capacity: parrot_config::tracing::DEFAULT_CAPACITY,
+            sample_per_million: TraceRecorder::FULL_SAMPLE_RATE,
             interval: Duration::from_millis(parrot_config::tracing::DEFAULT_INTERVAL_MS),
             request_timeout: Duration::from_millis(
                 parrot_config::tracing::DEFAULT_REQUEST_TIMEOUT_MS,
@@ -62,6 +64,7 @@ impl TraceExportConfig {
             || self.service_name.is_empty()
             || self.service_name.len() > MAX_SERVICE_NAME_BYTES
             || !(1..=MAX_RECORD_CAPACITY).contains(&self.capacity)
+            || self.sample_per_million > TraceRecorder::FULL_SAMPLE_RATE
             || !(1..=MAX_OTLP_JSON_BYTES).contains(&self.max_batch_bytes)
             || !(1..=1024 * 1024).contains(&self.max_response_bytes)
             || !(1..=1024).contains(&self.max_attempts)
@@ -246,7 +249,7 @@ impl TraceExporter {
             );
         }
         let client = builder.build().map_err(|_| TraceExportStartError::Client)?;
-        let recorder = TraceRecorder::new(config.capacity)?;
+        let recorder = TraceRecorder::with_sampling(config.capacity, config.sample_per_million)?;
         let history =
             retain_history.then(|| super::TraceHistory::new(recorder.clone(), config.capacity));
         let (stop, stopping) = watch::channel(None);

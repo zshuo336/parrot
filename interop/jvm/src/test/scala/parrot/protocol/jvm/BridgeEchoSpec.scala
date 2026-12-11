@@ -21,10 +21,12 @@ class BridgeEchoSpec extends AnyFunSuite {
   test("component child resolution preserves order and cannot escape the owned root") {
     val system = ActorSystem(Behaviors.empty[Any], "bridge-children-test")
     val name = "owned-child-test"
+    val childReady = scala.concurrent.Promise[Unit]()
     try {
       val wrapper = system.systemActorOf(Behaviors.setup[Any] { outer =>
         outer.spawn(Behaviors.setup[Any] { impl =>
           impl.spawn(Behaviors.setup[Any] { _ =>
+            childReady.success(())
             var values = Vector.empty[Byte]
             Behaviors.receiveMessage[Any] {
               case BridgeTell(_, payload) => values ++= payload.toVector; Behaviors.same
@@ -36,7 +38,8 @@ class BridgeEchoSpec extends AnyFunSuite {
         }, "impl")
         Behaviors.empty[Any]
       }, name)
-      AdminV2Executor.ComponentRoutes(system).put(name, wrapper)
+      Await.result(childReady.future, 5.seconds)
+      assert(AdminV2Executor.ComponentRoutes(system).put(name, wrapper))
       val bridge = system.systemActorOf(BridgeActor(
         AdminV2Executor.ComponentRoutes(system).get,
         path => AdminV2Executor.ComponentRoutes(system).resolveChild(path)(system.executionContext)
@@ -121,7 +124,7 @@ class BridgeEchoSpec extends AnyFunSuite {
       implicit val sch: akka.actor.typed.Scheduler = sys.scheduler
       import akka.actor.typed.scaladsl.AskPattern._
       def hex(text: String): Array[Byte] = text.grouped(2).map(Integer.parseInt(_,16).toByte).toArray
-      val rows = scala.util.Using.resource(scala.io.Source.fromFile("../../docs/vectors/jvm-codecs.tsv")) { source =>
+      val rows = scala.util.Using.resource(scala.io.Source.fromFile("../../protocol/vectors/jvm-codecs.tsv")) { source =>
         source.getLines().filterNot(_.startsWith("#")).map(_.split("\t",-1)).filter(_(0)=="cpu").toVector
       }
       Await.result(bridge.ask[BridgeReply](ref => Ask(999,"cpu","pb:wrong",Array[Byte](41),ref)),3.seconds) match {

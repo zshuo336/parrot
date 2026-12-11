@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 fn keys(value: &toml::Value, prefix: &str, output: &mut BTreeSet<String>) {
     if matches!(
         prefix,
-        "remote.receptionist.roles" | "remote.receptionist.relays"
+        "remote.receptionist.roles" | "remote.receptionist.relays" | "remote.security.actor_acl"
     ) {
         output.insert(prefix.to_owned());
     } else if let Some(table) = value.as_table() {
@@ -39,7 +39,9 @@ fn published_example_contains_every_documented_option_and_valid_data() {
             let table = comment.starts_with('[') && comment.ends_with(']');
             let assignment = comment.split_once('=').is_some_and(|(key, _)| {
                 let key = key.trim();
-                !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                (key.starts_with('"') && key.ends_with('"'))
+                    || (!key.is_empty()
+                        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
             });
             if table || assignment {
                 comment
@@ -60,8 +62,15 @@ fn published_example_contains_every_documented_option_and_valid_data() {
             .collect(),
         "the operator example must cover exactly the documented keys"
     );
-    toml::from_str::<ParrotConfig>(&activated)
-        .unwrap()
-        .build()
-        .unwrap();
+    let config = toml::from_str::<ParrotConfig>(&activated).unwrap();
+    let acl = config.remote.security.actor_acl.as_ref().unwrap();
+    assert_eq!(
+        acl.0["/user/jobs"],
+        BTreeSet::from(["worker.example".into()])
+    );
+    assert_eq!(
+        acl.0["actix://Echo/instance"],
+        BTreeSet::from(["frontend.example".into()])
+    );
+    config.build().unwrap();
 }

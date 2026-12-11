@@ -4,8 +4,11 @@
 use super::DeployError;
 use crate::assemble::{hook_phase, ParrotAppHook};
 use parrot::thread::{
-    config::ThreadActorConfig, context::ThreadContext, error::MailboxError,
-    mailbox::admission::MessageAdmission, system::ThreadActorSystem,
+    config::ThreadActorConfig,
+    context::ThreadContext,
+    error::MailboxError,
+    mailbox::admission::{DrainGate, MessageAdmission},
+    system::ThreadActorSystem,
 };
 use parrot_abi::{
     AbiMsg, AbiReplyBuf, AbiTraceParentV1, DylibLoader, LoadError, NativeArtifact,
@@ -20,10 +23,7 @@ use parrot_api::{
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 mod budget;
@@ -83,16 +83,16 @@ codec!(DylibTell, "bin:parrot.dylib.Tell#v1");
 codec!(DylibReply, "bin:parrot.dylib.Reply#v1");
 
 #[derive(Debug, Default)]
-struct Admission(AtomicBool);
+struct Admission(DrainGate);
 impl MessageAdmission for Admission {
     fn prepare(&self, message: BoxedMessage) -> Result<BoxedMessage, MailboxError> {
-        if message.is::<ParrotAppHook>() {
+        if let Some(hook) = message.downcast_ref::<ParrotAppHook>() {
+            if matches!(hook.0, hook_phase::DRAIN | hook_phase::STOP) {
+                return Ok(self.0.drain(message));
+            }
             return Ok(message);
         }
         let invalid = |s: &str| MailboxError::PushError(s.into());
-        if self.0.load(Ordering::Acquire) {
-            return Err(invalid("dylib is draining; business admission is closed"));
-        }
         let (key, payload) = if let Some(m) = message.downcast_ref::<DylibAsk>() {
             (&m.type_key, &m.payload)
         } else if let Some(m) = message.downcast_ref::<DylibTell>() {
@@ -103,7 +103,7 @@ impl MessageAdmission for Admission {
         if key.len() > MAX_KEY_BYTES || payload.len() > MAX_MESSAGE_BYTES {
             return Err(invalid("dylib message exceeds host byte limit"));
         }
-        Ok(message)
+        self.0.admit(message)
     }
 }
 
@@ -256,11 +256,12 @@ impl Actor for DylibActor {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            let (msg, _permit) = DrainGate::unpack(msg);
             if let Some(hook) = msg.downcast_ref::<ParrotAppHook>() {
                 match hook.0 {
                     hook_phase::START => {} // ABI construct already completed.
                     hook_phase::DRAIN | hook_phase::STOP => {
-                        self.admission.0.store(true, Ordering::Release);
+                        self.admission.0.close();
                         self.control
                             .as_ref()
                             .expect("initialized native worker")
@@ -290,7 +291,7 @@ impl Actor for DylibActor {
         })
     }
     fn before_stop<'a>(&'a mut self, _: &'a mut Self::Context) -> BoxedFuture<'a, ActorResult<()>> {
-        self.admission.0.store(true, Ordering::Release);
+        self.admission.0.close();
         Box::pin(async move {
             let result = match &self.control {
                 Some(control) => control.stop().await,
@@ -494,7 +495,7 @@ impl DylibHost {
             .await;
             match result {
                 Ok((actor, started)) => {
-                    owned.push(actor);
+                    cleanup.record(&mut owned, actor).await?;
                     let result = started.await.unwrap_or_else(|_| {
                         Err(DeployError::Engine(
                             "native initializer retired before startup acknowledgement".into(),
@@ -552,6 +553,7 @@ fn start_worker(
                         return Ok(());
                     }
                 };
+                let mut drain = lifecycle::Drain::default();
                 let component = match lifecycle::run(
                     initialization_context.clone(),
                     "construct",
@@ -565,7 +567,7 @@ fn start_worker(
                             initialization_context.clone(),
                             "retire",
                             &path,
-                            || lifecycle::unload(handle, &mut next_span_handle),
+                            || drain.unload(handle, &mut next_span_handle),
                             lifecycle::unload_status,
                         )
                         .map(|_| ())
@@ -575,7 +577,6 @@ fn start_worker(
                     }
                 };
                 let published = ready.send(Ok(())).is_ok();
-                let mut drain_result = None;
                 if published {
                     while let Some(command) = receiver.blocking_recv() {
                         if worker_stop.requested() {
@@ -616,12 +617,6 @@ fn start_worker(
                                     )
                                 };
                                 messages.complete(&mut result);
-                                if result.is_ok() && out.written as usize > buffer.len() {
-                                    result = Err((
-                                        parrot_abi::ABI_ERR_OVERFLOW,
-                                        "native reply length exceeds host buffer".into(),
-                                    ));
-                                }
                                 session.complete(&mut result);
                                 let result = result
                                     .map_err(|(code, detail)| {
@@ -629,34 +624,21 @@ fn start_worker(
                                     })
                                     .map(|()| {
                                         buffer.truncate(out.written as usize);
-                                        buffer
+                                        buffer.into_boxed_slice().into_vec()
                                     });
                                 let _ = reply.send(result);
                             }
                             Command::Drain { context, reply } => {
-                                let result = drain_result
-                                    .get_or_insert_with(|| {
-                                        lifecycle::run(
-                                            context,
-                                            "drain",
-                                            &path,
-                                            || unsafe {
-                                                lifecycle::drain(
-                                                    &handle,
-                                                    component,
-                                                    &mut next_span_handle,
-                                                )
-                                            },
-                                            lifecycle::drain_status,
-                                        )
-                                        .map_err(
-                                            |(code, detail)| {
-                                                format!("native code {code}: {detail}")
-                                            },
-                                        )
-                                    })
-                                    .clone();
-                                let _ = reply.send(result);
+                                let result = unsafe {
+                                    drain.run(
+                                        context,
+                                        &path,
+                                        &handle,
+                                        component,
+                                        &mut next_span_handle,
+                                    )
+                                };
+                                let _ = reply.send(result.clone());
                             }
                             Command::Stop => break,
                         }
@@ -674,18 +656,18 @@ fn start_worker(
                     "retire",
                     &path,
                     || {
-                        if drain_result.is_none() {
-                            let _ = lifecycle::run(
+                        // The receipt is produced after unload. Drain retains any
+                        // recording failure alongside the loader's cached guest result.
+                        let _ = unsafe {
+                            drain.run(
                                 TraceContext::current(),
-                                "drain",
                                 &path,
-                                || unsafe {
-                                    lifecycle::drain(&handle, component, &mut next_span_handle)
-                                },
-                                lifecycle::drain_status,
-                            );
-                        }
-                        lifecycle::unload(handle, &mut next_span_handle)
+                                &handle,
+                                component,
+                                &mut next_span_handle,
+                            )
+                        };
+                        drain.unload(handle, &mut next_span_handle)
                     },
                     lifecycle::unload_status,
                 )

@@ -56,10 +56,14 @@ async fn counter() -> (Arc<ThreadActorSystem>, Arc<Lookup>) {
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let path = std::env::args_os()
-        .nth(1)
+    let mut args = std::env::args_os().skip(1);
+    let path = args
+        .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("parrot-capture.jsonl"));
+    if args.next().is_some() {
+        return Err("usage: record_replay [NEW_CAPTURE_PATH]".into());
+    }
     let recording = Recording::start(&path, Default::default(), Default::default())?;
     let (original, lookup) = counter().await;
     let server = RemoteActorSystem::new(

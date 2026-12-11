@@ -368,7 +368,7 @@ async fn native_batch_tell_delivers_every_member_in_order() {
     b.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn malformed_batch_and_unimplemented_transforms_never_reach_business_actor() {
+async fn malformed_batch_and_unnegotiated_transforms_never_reach_business_actor() {
     use parrot_remote::{
         codec_registry::CodecRegistry,
         frame::{flags, Frame},

@@ -13,11 +13,14 @@
 -module(parrot_gw).
 -behaviour(supervisor).
 -include_lib("kernel/include/file.hrl").
--export([init/1, start_owned_work/1, start_owned_driver/3]).
+-include_lib("public_key/include/public_key.hrl").
+-export([init/1, start_owned_work/1, start_owned_driver/3, start_owned_driver/4]).
+-export([handle_event/2, handle_call/2, handle_info/2, terminate/2, code_change/3]).
 -export([artifact_source/2, load_beam/2]).
+-export([open_delivery_socket/2, parse_frame_full/2]).
 -export([main/1, start/1, start/2, start/3, service/2, service/3, service/4, build_frame/5, build_frame/6,
          build_frame/9, parse_frame/1, parse_frame_full/1,
-         handshake_body/1, handshake_body/2, handshake_ack_body/1,
+         handshake_body/1, handshake_body/2, handshake_body_with_caps/2, handshake_ack_body/1,
          err_payload/2, parse_port/1, decode_handshake/2,
          %% B4（DEV_09）：admin-v2 编解码 + 四命令（测试直呼）
          encode_admin_cmd_v2/1, decode_admin_cmd_v2/1,
@@ -41,6 +44,7 @@
 -define(TELL_ACK, 16#10).
 -define(TRACE_CONTEXT, 16#40).
 -define(CAPS_TRACE_CONTEXT, 8192).
+-define(CAPS_TELL_COMPLETION, 256).
 -define(TELL_COMPLETION_KEY, <<"parrot:completion#v1">>).
 -define(HANDSHAKE, 16#01).
 -define(HANDSHAKE_ACK, 16#02).
@@ -155,14 +159,16 @@ parse_received_frame(Buf) ->
             Supported = 2 bor 8 bor ?TELL_ACK bor ?TRACE_CONTEXT,
             wire_require(Flags band (bnot Supported) =:= 0, unsupported_payload_flags),
             wire_require(Flags band ?TRACE_CONTEXT =:= 0 orelse
-                         (get(peer_trace) =:= true andalso (Ft =:= ?ASK orelse Ft =:= ?TELL)),
+                         (peer_supports(?CAPS_TRACE_CONTEXT) andalso (Ft =:= ?ASK orelse Ft =:= ?TELL)),
                          causal_context_not_negotiated_or_business),
             case Flags band ?TRACE_CONTEXT of 0 -> ok; _ -> parrot_trace:split(Payload) end,
+            wire_require(Flags band ?TELL_ACK =:= 0 orelse
+                         peer_supports(?CAPS_TELL_COMPLETION), completion_not_negotiated),
             wire_require(Flags band ?TELL_ACK =:= 0 orelse
                          (Ft =:= ?TELL andalso Cid =/= 0 andalso Sequence =:= 0),
                          invalid_completion_identity),
             wire_require(Key =/= <<"parrot:durable#v1">>, durable_delivery_not_supported),
-            legacy_frame(Frame, Tail);
+            {ok, Frame, Tail};
         More -> More
     end.
 
@@ -176,10 +182,13 @@ caps_pb_only() -> 16#03.  %% bin+pb 双栈（07 §8.1 原始 pb-only；crawler-l
                            %% 起 bin: 裸键载荷也走本网关——能力位放宽为双栈）
 
 handshake_body(NodeId) ->
+    handshake_body_with_caps(NodeId, caps_pb_only()).
+
+handshake_body_with_caps(NodeId, Caps) when is_integer(Caps), Caps >= 0, Caps =< 16#ffffffff ->
     Id = to_bin(NodeId),
     wire_node_id(Id),
     [tlv(1, Id),
-     tlv(4, <<(caps_pb_only()):32/little>>),
+     tlv(4, <<Caps:32/little>>),
      tlv(5, <<?GATEWAY_FRAME_LEN:32/little>>),
      tlv(6, <<0:8>>),
      tlv(7, <<8:8>>)].
@@ -223,7 +232,7 @@ decode_handshake(Body, Ack) ->
     end,
     wire_require((Chosen =:= <<"bin">> andalso Common band 1 =/= 0) orelse
                  (Chosen =:= <<"pb">> andalso Common band 2 =/= 0), invalid_codec),
-    #{node => Node, limit => Limit, codec => Chosen, capabilities => Caps}.
+    #{node => Node, role => Role, limit => Limit, codec => Chosen, capabilities => Caps}.
 
 decode_tlvs(<<>>, Acc) -> Acc;
 decode_tlvs(<<Tag, Len:16/little, Value:Len/binary, Tail/binary>>, Acc) ->
@@ -237,10 +246,13 @@ handshake_ack_body(NodeId, Codec) ->
 %% Actual gateway capabilities; generic handshake helpers promise neither
 %% admin metrics nor handler completion.
 gateway_handshake_body(NodeId) ->
-    [case Field of
-        <<4, 4:16/little, Caps:32/little>> -> tlv(4, <<(Caps bor 1024 bor 256 bor ?CAPS_TRACE_CONTEXT):32/little>>);
-        _ -> Field
-     end || Field <- handshake_body(NodeId)].
+    handshake_body_with_caps(NodeId, caps_pb_only() bor 1024 bor ?CAPS_TELL_COMPLETION bor ?CAPS_TRACE_CONTEXT).
+
+peer_supports(Cap) ->
+    case get(peer_capabilities) of
+        Caps when is_integer(Caps) -> Caps band Cap =/= 0;
+        _ -> false
+    end.
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
@@ -248,46 +260,72 @@ begin_connection() ->
     put(wire_phase, handshake),
     put(wire_deadline, now_ms() + 10000),
     put(last_inbound, now_ms()),
-    put(peer_trace, false),
+    put(peer_capabilities, 0),
     put(peer_limit, ?MAX_FRAME_LEN),
     lease_call(begin_lease).
 
-complete_connection() ->
+activate_peer(Peer) ->
+    put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
+    put(peer_capabilities, maps:get(capabilities, Peer)),
     ok = lease_call(complete),
     put(wire_phase, active),
     put(last_inbound, now_ms()),
     ok.
 
-with_connection(Sock, F) ->
+with_connection(Raw, Direction, F) ->
+    Source = get(gateway_security),
     try
         begin_connection(),
-        case get(task_sup) of
-            undefined ->
-                {ok, Sup} = supervisor:start_link(?MODULE, connection),
-                put(task_sup, Sup), put(owns_task_sup, true);
-            _ -> put(owns_task_sup, false)
+        case Source of
+            {live_tls, _, _} ->
+                {Config, ChildSource, Ticket} = parrot_tls_runtime:acquire(Source, Raw),
+                put(gateway_security, Config), put(child_security, ChildSource), put(tls_ticket, Ticket);
+            _ -> put(child_security, Source)
         end,
-        F()
+        {Sock, PeerCert} = secure_socket(Raw, Direction, get(gateway_security)),
+        put(peer_certificate, PeerCert),
+        try
+            case get(task_sup) of
+                undefined ->
+                    {ok, Sup} = supervisor:start_link(?MODULE, connection),
+                    put(task_sup, Sup), put(owns_task_sup, true);
+                _ -> put(owns_task_sup, false)
+            end,
+            F(Sock)
+        after socket_close(Sock) end
     catch C:R -> log("connection exit ~p:~p~n", [C, R])
     after
-        gen_tcp:close(Sock),
-        retire_connection_tasks(),
-        lease_call(retire)
+        try
+            gen_tcp:close(Raw),
+            retire_connection_tasks(),
+            lease_call(retire)
+        after
+            put(gateway_security, Source), erase(child_security),
+            case erase(tls_ticket) of undefined -> ok; T -> parrot_tls_runtime:release(T) end
+        end
     end.
 
 %% A real OTP tree: a direct connection is a child supervisor, so parent
 %% retirement joins all descendants rather than just killing the dialer PID.
+init({{cli_signals,Owner},_}) ->
+    {ok,Default} = erl_signal_handler:init([]),
+    {ok,{Owner,Default}};
 init(connection) ->
     {ok, {#{strategy => one_for_one, intensity => 0, period => 1}, []}};
-init({direct, Node, Addr}) ->
-    Driver = #{id => driver, start => {?MODULE, start_owned_driver, [self(), Node, Addr]},
+init({direct, Node, Addr}) -> init({direct, Node, Addr, gateway_security()});
+init({direct, Node, Addr, Security}) ->
+    Driver = #{id => driver, start => {?MODULE, start_owned_driver, [self(), Node, Addr, Security]},
                restart => temporary, shutdown => brutal_kill, type => worker, significant => true},
     {ok, {#{strategy => one_for_one, intensity => 0, period => 1,
             auto_shutdown => any_significant}, [Driver]}}.
 
 start_owned_work(Fun) -> {ok, spawn_link(Fun)}.
 start_owned_driver(Sup, Node, Addr) ->
-    {ok, spawn_link(fun() -> put(task_sup, Sup), direct_dial(Node, Addr) end)}.
+    start_owned_driver(Sup, Node, Addr, gateway_security()).
+start_owned_driver(Sup, Node, Addr, Security) ->
+    {ok, spawn_link(fun() ->
+        put(task_sup, Sup), put(gateway_security, Security), direct_dial(Node, Addr)
+    end)}.
 
 admit_work(Fun) ->
     Sup = get(task_sup),
@@ -308,7 +346,7 @@ admit_direct(Node, Addr) ->
         true -> ok;
         false when length(Direct) < ?MAX_DIRECT_CHILDREN ->
             supervisor:start_child(Sup, #{id => {direct, Node},
-                start => {supervisor, start_link, [?MODULE, {direct, Node, Addr}]},
+                start => {supervisor, start_link, [?MODULE, {direct, Node, Addr, get(child_security)}]},
                 restart => temporary, shutdown => infinity, type => supervisor});
         false -> {error, overloaded}
     end.
@@ -342,9 +380,9 @@ wire_send(Sock, Data0) ->
     Limit = case get(peer_limit) of undefined -> ?MAX_FRAME_LEN; L -> L end,
     case byte_size(Data) - 4 =< Limit of
         true -> ok;
-        false -> gen_tcp:close(Sock), erlang:error(peer_frame_limit)
+        false -> socket_close(Sock), erlang:error(peer_frame_limit)
     end,
-    case gen_tcp:send(Sock, Data) of
+    case socket_send(Sock, Data) of
         ok ->
             mbump(bytes_tx, byte_size(Data)),
             <<_:4/binary, _Version, Ft, _/binary>> = Data,
@@ -354,7 +392,7 @@ wire_send(Sock, Data0) ->
                 _ -> ok
             end,
             ok;
-        {error, Reason} -> gen_tcp:close(Sock), erlang:error({send_failed, Reason})
+        {error, Reason} -> socket_close(Sock), erlang:error({send_failed, Reason})
     end.
 
 client_handshake(Sock, ExpectedNode) ->
@@ -362,10 +400,9 @@ client_handshake(Sock, ExpectedNode) ->
     ok = wire_send(Sock, build_frame(?HANDSHAKE, 1, <<>>, <<"__handshake__">>, Hs)),
     {ok, ?HANDSHAKE_ACK, _Cid, _Path, _Key, Payload, Tail} = recv_frame(Sock, <<>>),
     Peer = decode_handshake(Payload, true),
+    authenticate_wire(Peer),
     wire_require(ExpectedNode =:= any orelse maps:get(node, Peer) =:= to_bin(ExpectedNode), wrong_direct_peer),
-    put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
-    put(peer_trace, maps:get(capabilities,Peer) band ?CAPS_TRACE_CONTEXT =/= 0),
-    complete_connection(),
+    activate_peer(Peer),
     Tail.
 
 %% ============ B4（DEV_09）：admin-v2 编解码 + Beam 热加载 ============
@@ -373,7 +410,7 @@ client_handshake(Sock, ExpectedNode) ->
 %% bincode varint：值≤250 单字节；0xFB+u16LE / 0xFC+u32LE / 0xFD+u64LE。
 %% serde 形态：enum = [varint 变体索引][字段序体]（externally tagged）；
 %% Option = 0/1+体；String/Vec = varint len + 元素。
-%% 冻结事实源：docs/vectors/admin_v2.json（六向量逐字节互锁）。
+%% 冻结事实源：protocol/vectors/admin_v2.json（六向量逐字节互锁）。
 
 -define(FT_SYSTEM_EVENT, 16#20).  %% B4 对齐修正：Rust frame_type::SYSTEM_EVENT（0x05 是 HEARTBEAT_ACK 段——错值会静默丢帧）
 -define(TAG_ADMIN_CMD_V2, 16#03).
@@ -1042,6 +1079,13 @@ lease_call(Action) ->
 
 lease_owner_loop(Leases, Root) ->
     receive
+        {lease, Caller, Reply, stop_network} ->
+            %% Listeners, the registrar and accepted socket owners all attach
+            %% here. Keep the component registry owner alive during their exit.
+            {links,Links} = process_info(self(),links),
+            Refs = [begin Ref = monitor(process,P), exit(P,kill), Ref end || P <- Links,is_pid(P)],
+            [receive {'DOWN',Ref,process,_,_} -> ok end || Ref <- Refs],
+            Caller ! {Reply,ok};
         {lease, Pid, Reply, own_network} ->
             link(Pid),
             Pid ! {Reply, ok},
@@ -1220,7 +1264,7 @@ admin_handle_frame(Sock, Cid, Path, <<?TAG_ADMIN_CMD_V2:8, _/binary>> = Payload)
         {ok, Cmd} when element(2, Cmd) =/= Cid ->
             {failed, Cid, ?V2_DIALECT_MISMATCH, <<"admin request ID disagrees with frame CID">>};
         {ok, Cmd} ->
-            log("admin cmd decoded: ~p~n", [Cmd]),
+            log("admin command ~p request ~p~n", [element(1, Cmd), Cid]),
             case Cmd of
                 {deploy_component, ReqId, Deploy} ->
                     admin_reply(ReqId, admin_deploy(Deploy));
@@ -1334,17 +1378,319 @@ err_payload(Code, Detail) ->
 gateway_node_id() ->
     case os:getenv("PARROT_NODE_ID") of false -> "erl-gw-1"; Value -> Value end.
 
+%% Configuration is captured before publishing the listener. Direct links reuse
+%% its trust and ACLs, but authenticate the identity named in their own hint.
+gateway_security() -> gateway_security(false).
+
+gateway_security(Registers) ->
+    Options = ["PARROT_TLS_CA", "PARROT_TLS_CERT", "PARROT_TLS_KEY",
+               "PARROT_TLS_PEER", "PARROT_TLS_REQUIRE_CRL", "PARROT_ERL_ACTOR_ACL", "PARROT_ADMIN_NODES"],
+    case os:getenv("PARROT_SECURITY_MODE") of
+        "mtls" ->
+            {ok, _} = application:ensure_all_started(ssl),
+            [Leaf | _] = Chain = certificate_chain("PARROT_TLS_CERT"),
+            RequireCRL = case os:getenv("PARROT_TLS_REQUIRE_CRL", "false") of
+                "true" -> true; "false" -> false; _ -> erlang:error(invalid_tls_require_crl)
+            end,
+            {CA, CRLOpts, Versions} = parrot_tls_crl:trust(tls_file("PARROT_TLS_CA"), Chain, RequireCRL),
+            Cert = certificate_identity(Leaf, to_bin(gateway_node_id()), 0),
+            check_local_purpose(Cert, Registers),
+            Key = verified_private_key(Cert),
+            Peer = case os:getenv("PARROT_TLS_PEER") of
+                false -> any; Name -> principal(to_bin(Name))
+            end,
+            Admins = [principal(to_bin(string:trim(N))) || N <- admin_nodes()],
+            %% Supervisor reports may print child arguments. Keep the private
+            %% key inside the closure shared by this generation's connections.
+            #{tls => fun() -> [{verify, verify_peer}, {cacerts, CA}, {cert, Chain}, {key, Key},
+                               {reuse_sessions, false}, {versions, ['tlsv1.3','tlsv1.2']} | CRLOpts] end,
+              peer => Peer, actors => actor_acl(), admins => Admins, crl_versions => Versions};
+        Mode when Mode =:= false; Mode =:= "insecure-development" ->
+            case lists:any(fun(K) -> os:getenv(K) =/= false end, Options) of
+                false -> plain; true -> erlang:error(security_options_require_mtls)
+            end;
+        _ -> erlang:error(unsupported_gateway_security_mode)
+    end.
+
+check_local_purpose(#'OTPCertificate'{tbsCertificate=Tbs}, Direction) ->
+    case Tbs#'OTPTBSCertificate'.extensions of
+        asn1_NOVALUE -> ok;
+        Extensions ->
+            case lists:keyfind(?'id-ce-extKeyUsage', #'Extension'.extnID, Extensions) of
+                false -> ok;
+                #'Extension'{extnValue=Uses} ->
+                    Required = case Direction of
+                        false -> [?'id-kp-serverAuth'];
+                        true -> [?'id-kp-serverAuth', ?'id-kp-clientAuth'];
+                        sender -> [?'id-kp-clientAuth']
+                    end,
+                    true = lists:member(?'anyExtendedKeyUsage', Uses) orelse
+                        lists:all(fun(Use) -> lists:member(Use, Uses) end, Required),
+                    ok
+            end
+    end.
+
+certificate_chain(Variable) ->
+    Entries = public_key:pem_decode(tls_file(Variable)),
+    Certs = [Der || {'Certificate', Der, not_encrypted} <- Entries],
+    case Certs =/= [] andalso length(Certs) =:= length(Entries) of
+        true -> Certs; false -> erlang:error({expected_only_certificates, Variable})
+    end.
+
+tls_file(Variable) ->
+    Path = os:getenv(Variable),
+    {ok, #file_info{type=regular}} = file:read_file_info(Path),
+    {ok, F} = file:open(Path, [raw,binary,read]),
+    try
+        {ok, #file_info{type=regular, size=Size}} = file:read_file_info(F),
+        true = Size > 0 andalso Size =< 1048576,
+        {ok, Bytes} = file:read(F, 1048577),
+        true = byte_size(Bytes) =< 1048576,
+        Bytes
+    after file:close(F) end.
+
+verified_private_key(#'OTPCertificate'{tbsCertificate=Tbs}) ->
+    try
+        Entries = public_key:pem_decode(tls_file("PARROT_TLS_KEY")),
+        KeyTypes = ['PrivateKeyInfo', 'RSAPrivateKey', 'ECPrivateKey', 'DSAPrivateKey'],
+        [{Type, Der, not_encrypted}=Entry] =
+            [K || {Kind, _, _}=K <- Entries, lists:member(Kind, KeyTypes)],
+        Private = public_key:pem_entry_decode(Entry),
+        #'OTPSubjectPublicKeyInfo'{algorithm=Algorithm, subjectPublicKey=Subject} =
+            Tbs#'OTPTBSCertificate'.subjectPublicKeyInfo,
+        {Public, Digest} = verification_key(Subject, Algorithm),
+        SigningKey = case Private of {RSA, #'RSASSA-PSS-params'{}} -> RSA; _ -> Private end,
+        Probe = crypto:strong_rand_bytes(32),
+        Signature = public_key:sign(Probe, Digest, SigningKey),
+        true = public_key:verify(Probe, Digest, Signature, Public),
+        {Type, Der}
+    %% ASN.1 and crypto errors can contain key bytes. Keep them out of logs.
+    catch _:_ -> erlang:error(invalid_tls_private_key) end.
+
+verification_key(Point, #'PublicKeyAlgorithm'{algorithm=OID})
+  when OID =:= ?'id-Ed25519'; OID =:= ?'id-Ed448' ->
+    {{Point, {namedCurve, OID}}, none};
+verification_key(#'RSAPublicKey'{}=Key, _) -> {Key, sha256};
+verification_key(Key, #'PublicKeyAlgorithm'{parameters=Params}) -> {{Key, Params}, sha256}.
+
+principal(Name) when is_binary(Name) ->
+    wire_node_id(Name),
+    case re:run(Name, <<"[\\s\\p{Z}\\p{Cc}/@?#]">>, [unicode, ucp, {capture,none}]) of
+        nomatch -> Name; _ -> erlang:error(invalid_tls_principal)
+    end.
+
+admin_nodes() ->
+    case string:trim(os:getenv("PARROT_ADMIN_NODES", "")) of
+        "" -> []; Names -> string:split(Names, ",", all)
+    end.
+
+actor_acl() ->
+    case os:getenv("PARROT_ERL_ACTOR_ACL") of
+        false -> any;
+        Json ->
+            Push = fun(Key, Value, Acc) ->
+                false = maps:is_key(Key, Acc), Acc#{Key => Value}
+            end,
+            {Rules, ok, Rest} = json:decode(to_bin(Json), ok, #{
+                object_start => fun(_) -> #{} end, object_push => Push,
+                object_finish => fun(Map, Old) -> {Map, Old} end}),
+            <<>> = string:trim(Rest),
+            maps:map(fun(Path, Nodes) ->
+                <<"/", Tail/binary>> = Path,
+                true = byte_size(Path) =< 4096 andalso is_list(Nodes),
+                nomatch = re:run(Path, <<"[?#\\p{Cc}]">>, [unicode, {capture,none}]),
+                true = lists:all(fun(S) -> S =/= <<>> andalso S =/= <<".">> andalso S =/= <<"..">> end,
+                                 binary:split(Tail, <<"/">>, [global])),
+                maps:from_keys([principal(N) || N <- Nodes], true)
+            end, Rules)
+    end.
+
+certificate_identity(Der, Expected, Role) ->
+    Cert = public_key:pkix_decode_cert(Der, otp),
+    #'OTPCertificate'{tbsCertificate=Tbs} = Cert,
+    {rdnSequence, RDNs} = Tbs#'OTPTBSCertificate'.subject,
+    Values = fun(OID) ->
+        [directory_string(V) || RDN <- RDNs,
+         #'AttributeTypeAndValue'{type=Type, value=V} <- RDN, Type =:= OID]
+    end,
+    [Name] = Values(?'id-at-commonName'),
+    principal(Name),
+    true = Expected =:= any orelse Name =:= Expected,
+    case Role of
+        0 -> ok;
+        _ -> Grant = element(Role, {<<"parrot-role:hub">>, <<"parrot-role:border">>, <<"parrot-role:directory">>}),
+             true = lists:member(Grant, Values(?'id-at-organizationalUnitName'))
+    end,
+    Cert.
+
+directory_string({Type, Value}) when Type =:= utf8String; Type =:= printableString;
+                                    Type =:= universalString; Type =:= bmpString ->
+    unicode:characters_to_binary(Value);
+directory_string(_) -> invalid.
+
+secure_socket(Raw, _, plain) -> {Raw, undefined};
+secure_socket(Raw, Direction, #{tls:=GetOptions, peer:=Peer}) ->
+    Options = GetOptions(),
+    Remaining = get(wire_deadline) - now_ms(),
+    true = Remaining > 0,
+    {Expected, Handshake} = case Direction of
+        listen -> {any, ssl:handshake(Raw, [{fail_if_no_peer_cert,true}|Options], Remaining)};
+        _ ->
+            Name = case Direction of
+                {direct, Node} -> principal(Node);
+                {register, _} when Peer =/= any -> Peer;
+                {register, Host} when is_tuple(Host) -> to_bin(inet:ntoa(Host));
+                {register, Host} -> to_bin(Host)
+            end,
+            SNI = case inet:parse_strict_address(binary_to_list(Name)) of
+                {ok, _} -> disable; _ -> binary_to_list(Name)
+            end,
+            {Name, ssl:connect(Raw, [{server_name_indication,SNI}|Options], Remaining)}
+    end,
+    case Handshake of
+        {ok, Ssl} ->
+            try
+                {ok, Der} = ssl:peercert(Ssl),
+                Cert = certificate_identity(Der, Expected, 0),
+                case Direction of listen -> ok; _ -> verify_server_name(Cert, Expected) end,
+                {{tls,Ssl}, Der}
+            catch C:R:Stack -> ssl:close(Ssl), erlang:raise(C,R,Stack) end;
+        {error, Reason} -> erlang:error({tls_handshake,Reason})
+    end.
+
+verify_server_name(#'OTPCertificate'{tbsCertificate=Tbs}=Cert, Name) ->
+    %% Require the appropriate SAN even on OTP versions that permit CN fallback.
+    {Kind, Reference} = case inet:parse_strict_address(binary_to_list(Name)) of
+        {ok, IP} -> {iPAddress, {ip, IP}}; _ -> {dNSName, {dns_id, binary_to_list(Name)}}
+    end,
+    Extensions = Tbs#'OTPTBSCertificate'.extensions,
+    true = is_list(Extensions) andalso lists:any(fun
+        (#'Extension'{extnID=?'id-ce-subjectAltName',extnValue=SAN}) -> lists:keymember(Kind,1,SAN);
+        (_) -> false
+    end, Extensions),
+    true = public_key:pkix_verify_hostname(Cert, [Reference]),
+    ok.
+
+%% A standalone sender owns its TLS socket; it has no gateway listener or lease table.
+open_delivery_socket(Endpoint, Peer) ->
+    principal(Peer),
+    {Host, Port} = parse_endpoint(Endpoint),
+    Security = gateway_security(sender),
+    wire_require(is_map(Security), delivery_requires_mtls),
+    {ok, Raw} = connect_endpoint(Host, Port),
+    put(wire_deadline, now_ms() + 10000),
+    try
+        {{tls,Ssl}, Cert} = secure_socket(Raw, {direct,Peer}, Security),
+        try
+            Caps = caps_pb_only() bor ?CAPS_TELL_COMPLETION bor ?CAPS_TRACE_CONTEXT,
+            Body = iolist_to_binary(handshake_body_with_caps(gateway_node_id(), Caps)),
+            ok = ssl:send(Ssl, build_frame(?HANDSHAKE, 1, <<>>, <<"__handshake__">>, Body)),
+            <<N:32/little>> = delivery_handshake_read(Ssl, 4),
+            wire_require(N >= 28 andalso N =< ?GATEWAY_FRAME_LEN, invalid_handshake_length),
+            Ack = delivery_handshake_read(Ssl, N),
+            {ok, #{ft:=?HANDSHAKE_ACK, flags:=0, sequence:=0, payload:=Payload}, <<>>} =
+                parse_frame_full(<<N:32/little,Ack/binary>>, ?GATEWAY_FRAME_LEN),
+            #{node:=Peer, role:=Role, capabilities:=PeerCaps, limit:=Limit} = decode_handshake(Payload, true),
+            certificate_identity(Cert, Peer, Role),
+            wire_require(PeerCaps band ?CAPS_TELL_COMPLETION =/= 0, completion_not_negotiated),
+            {Ssl, min(Limit, ?GATEWAY_FRAME_LEN), PeerCaps band ?CAPS_TRACE_CONTEXT =/= 0}
+        catch C:R:Stack -> ssl:close(Ssl), erlang:raise(C,R,Stack) end
+    catch Class:Reason:Trace -> gen_tcp:close(Raw), erlang:raise(Class,Reason,Trace)
+    after erase(wire_deadline) end.
+
+delivery_handshake_read(Ssl, N) ->
+    Remaining = get(wire_deadline) - now_ms(),
+    wire_require(Remaining > 0, handshake_timeout),
+    {ok, Bytes} = ssl:recv(Ssl, N, Remaining),
+    Bytes.
+
+authenticate_wire(#{node:=Name, role:=Role}) ->
+    case get(peer_certificate) of
+        undefined -> ok;
+        Der -> certificate_identity(Der, Name, Role),
+               put(peer_identity, Name), put(peer_role, Role), ok
+    end.
+
+allowed_frame(Ft, Path, Hops) ->
+    case get(gateway_security) of
+        plain -> true;
+        #{admins:=Admins} when Ft =:= ?FT_SYSTEM_EVENT ->
+            Hops =:= 0 andalso lists:member(get(peer_identity), Admins);
+        #{} when Ft =:= ?ROUTE_HINT ->
+            Hops =:= 0 andalso get(peer_role) =:= 1;
+        #{actors:=Rules} when Rules =/= any, (Ft =:= ?ASK orelse Ft =:= ?TELL) ->
+            Hops =:= 0 andalso actor_permitted(Path, Rules);
+        _ -> true
+    end.
+
+actor_permitted(Path, Rules) ->
+    try maps:is_key(get(peer_identity), maps:get(local_actor_path(Path), Rules, #{}))
+    catch error:{route_unreachable, _} -> false end.
+
+deny_frame(Sock, ?FT_SYSTEM_EVENT, _, Cid, Path, <<?TAG_ADMIN_CMD_V2, _/binary>>) ->
+    Reply = encode_admin_reply_v2({failed,Cid,13,<<"administrator access denied">>}),
+    wire_send(Sock, build_frame(?FT_SYSTEM_EVENT,Cid,Path,<<>>,Reply));
+deny_frame(Sock, Ft, Flags, Cid, _, _) when Ft =:= ?ASK; Ft =:= ?TELL, Flags band ?TELL_ACK =/= 0 ->
+    send_business_error(Sock,Cid,13,actor_access_denied);
+deny_frame(_, _, _, _, _, _) -> ok.
+
+socket_send({tls,S}, Data) -> ssl:send(S, Data);
+socket_send(S, Data) -> gen_tcp:send(S, Data).
+socket_recv({tls,S}, Timeout) -> ssl:recv(S, 0, Timeout);
+socket_recv(S, Timeout) -> gen_tcp:recv(S, 0, Timeout).
+socket_close({tls,S}) -> ssl:close(S, 1000);
+socket_close(S) -> gen_tcp:close(S).
+
 main(Args) ->
     try
         {Port, Bind, Target} = gateway_arguments(Args),
-        {ok, RealPort} = start(Port, Bind, fun ?MODULE:service/3),
+        case os:type() of
+            {unix,_} ->
+                Handlers = gen_event:which_handlers(erl_signal_server),
+                Old = case lists:member(?MODULE,Handlers) of true -> ?MODULE; false -> erl_signal_handler end,
+                ok = gen_event:swap_handler(erl_signal_server,{Old,[]},{?MODULE,{cli_signals,self()}});
+            _ -> ok
+        end,
+        Load = fun() -> gateway_security(Target =/= undefined) end,
+        Security = case Load() of
+            plain -> plain;
+            Initial -> parrot_tls_runtime:start(Initial, Load)
+        end,
+        {ok, RealPort} = start_bound(Port, Bind, fun ?MODULE:service/3, Security),
         io:format("PARROT_ERL_PORT=~p~n", [RealPort]),
-        case Target of undefined -> ok; _ -> register_parrot(Target) end,
-        receive stop_gateway -> halt(0) end
+        case Target of undefined -> ok; _ -> register_parrot(Target, Security) end,
+        receive stop_gateway -> shutdown_gateway() end
     catch C:R ->
         io:format(standard_error, "gateway startup failed: ~p:~p~n", [C,R]),
         halt(2)
     end.
+
+%% Only the standalone entry point takes ownership of SIGTERM. Keep the
+%% platform's stock handling of other signals, including SIGQUIT and SIGUSR1.
+handle_event(sigterm,{Owner,Default}=State) ->
+    case is_process_alive(Owner) of
+        true -> Owner ! stop_gateway,{ok,State};
+        false -> {ok,Next} = erl_signal_handler:handle_event(sigterm,Default),{ok,{Owner,Next}}
+    end;
+handle_event(Signal,{Owner,Default}) ->
+    {ok,Next} = erl_signal_handler:handle_event(Signal,Default),{ok,{Owner,Next}}.
+handle_call(_,State) -> {ok,ok,State}.
+handle_info(_,State) -> {ok,State}.
+terminate(_,_) -> ok.
+code_change(_,State,_) -> {ok,State}.
+
+shutdown_gateway() ->
+    Code = try
+        ok = lease_call(stop_network),
+        case parrot_component_runtime:shutdown(30000) of
+            {retired,_,0} -> 0;
+            Other -> log("component shutdown incomplete: ~p~n",[Other]),1
+        end
+    catch C:R -> log("gateway shutdown failed: ~p:~p~n",[C,R]),1 end,
+    %% OTP now stops host applications and their SDK processors. Keep the
+    %% escript entry alive until that shutdown completes.
+    ok = init:stop(Code),
+    receive after infinity -> ok end.
 
 gateway_arguments([]) -> {0, {0,0,0,0}, undefined};
 gateway_arguments([PortText | Options]) ->
@@ -1461,15 +1807,17 @@ connect_address(IP, Port, Timeout) ->
 %%     · 10s 无任何入帧 → 判 hub 半开死亡 → 自杀 → registrar 重拨
 %%   直连学习（方案 A）：收 ROUTE_HINT(node, addr) → spawn 直拨该网关
 %%     建第二条链路（后续对它的帧直发，不经 hub 中转）
-register_parrot(Target) ->
+register_parrot(Target, Security) ->
     {Host, Port} = parse_endpoint(Target),
     Self = self(),
     Pid = spawn(fun() ->
+        put(gateway_security, Security),
         ok = lease_call(own_network),
         registrar(Host, Port, Self, 0)
     end),
     receive
         registered           -> ok;
+        stop_gateway         -> shutdown_gateway();
         {register_failed, R} -> halt(1), exit({register_failed, R})
     after 15000 -> halt(2)
     end,
@@ -1481,8 +1829,8 @@ registrar(Host, Port, Parent, Attempt) ->
     Delay = case Attempt of 0 -> 0; N -> min(60000, 1000 * (1 bsl min(N - 1, 6))) end,
     case Delay of 0 -> ok; D -> timer:sleep(D) end,
     case connect_endpoint(Host, Port) of
-        {ok, Sock} ->
-            with_connection(Sock, fun() ->
+        {ok, Raw} ->
+            with_connection(Raw, {register, Host}, fun(Sock) ->
                 put(service_fun, fun ?MODULE:service/3),
                 Tail = client_handshake(Sock, any),
                 case Parent of P when is_pid(P) -> P ! registered; _ -> ok end,
@@ -1503,12 +1851,12 @@ conn_loop(Sock, Buf) -> loop(Sock, Buf).
 
 recv_frame(Sock, Buf) ->
     case parse_received_frame(Buf) of
-        {ok, Ft, _Flags, Cid, Path, Key, Payload, Tail} ->
+        {ok, #{ft:=Ft, cid:=Cid, path:=Path, key:=Key, payload:=Payload}, Tail} ->
             {ok, Ft, Cid, Path, Key, Payload, Tail};
         {more, Rest} ->
             Remaining = get(wire_deadline) - now_ms(),
             wire_require(Remaining > 0, handshake_timeout),
-            case gen_tcp:recv(Sock, 0, Remaining) of
+            case socket_recv(Sock, Remaining) of
                 {ok, D} -> recv_frame(Sock, <<Rest/binary, D/binary>>);
                 {error, E} -> erlang:error({handshake_recv, E})
             end
@@ -1523,23 +1871,23 @@ start(Port, Bind, ServiceFun) when is_integer(Port), Port >= 0, Port =< 65535,
     (is_function(ServiceFun, 2) orelse is_function(ServiceFun, 3)) ->
     Max = case tuple_size(Bind) of 4 -> 255; 8 -> 65535 end,
     case lists:all(fun(N) -> is_integer(N) andalso N >= 0 andalso N =< Max end, tuple_to_list(Bind)) of
-        true -> start_bound(Port, Bind, ServiceFun);
+        true -> start_bound(Port, Bind, ServiceFun, gateway_security());
         false -> {error, badarg}
     end;
 start(_, _, _) -> {error, badarg}.
 
-start_bound(Port, Bind, ServiceFun) ->
+start_bound(Port, Bind, ServiceFun, Security) ->
     Family = socket_family(Bind),
     FamilyOptions = case Family of inet6 -> [inet6, {ipv6_v6only, true}]; inet -> [inet] end,
     %% A rejected bind must not acquire the shared gateway's lifetime.
     case gen_tcp:listen(Port, FamilyOptions ++ [{ip, Bind}, binary, {packet, raw},
-            {active, false}, {nodelay, true}, {reuseaddr, true},
+            {active, false}, {nodelay, true}, {reuseaddr, true}, {backlog, ?MAX_CONNECTIONS},
             {send_timeout, 5000}, {send_timeout_close, true}]) of
         {error, Reason} -> {error, Reason};
         {ok, LSock} ->
             try
                 initialize_gateway(),
-                start_listener(LSock, ServiceFun)
+                start_listener(LSock, ServiceFun, Security)
             catch Class:Reason:Stack ->
                 gen_tcp:close(LSock),
                 erlang:raise(Class, Reason, Stack)
@@ -1562,7 +1910,7 @@ initialize_gateway_locked() ->
     ensure_metrics_identity(),
     ensure_lease_owner().
 
-start_listener(LSock, ServiceFun) ->
+start_listener(LSock, ServiceFun, Security) ->
     {ok, RealPort} = inet:port(LSock),
     Parent = self(),
     Listener = spawn(fun() ->
@@ -1572,7 +1920,7 @@ start_listener(LSock, ServiceFun) ->
                 erlang:demonitor(Monitor, [flush]),
                 ok = lease_call(own_network),
                 Parent ! {listener_ready, self()},
-                accept_loop(LSock, ServiceFun);
+                accept_loop(LSock, ServiceFun, Security);
             {'DOWN', Monitor, process, Parent, _} -> ok
         end
     end),
@@ -1596,7 +1944,7 @@ start_listener(LSock, ServiceFun) ->
 
 %% 多连接生命周期：每连接独立进程服务（Erlang 原生形态——轻量进程隔离；
 %% 连接断只影响自身；listener 持续 accept）
-accept_loop(LSock, ServiceFun) ->
+accept_loop(LSock, ServiceFun, Security) ->
     case gen_tcp:accept(LSock) of
         {ok, Sock} ->
             Acceptor = self(),
@@ -1606,7 +1954,8 @@ accept_loop(LSock, ServiceFun) ->
                     {serve, Sock} ->
                         erlang:demonitor(Parent, [flush]),
                         put(service_fun, ServiceFun),
-                        with_connection(Sock, fun() -> loop(Sock, <<>>) end);
+                        put(gateway_security, Security),
+                        with_connection(Sock, listen, fun(Stream) -> loop(Stream, <<>>) end);
                     {'DOWN', Parent, process, Acceptor, _} -> ok
                 end
             end),
@@ -1620,9 +1969,9 @@ accept_loop(LSock, ServiceFun) ->
                 end
             catch _:_ -> gen_tcp:close(Sock), exit(Pid, kill)
             end,
-            accept_loop(LSock, ServiceFun);
+            accept_loop(LSock, ServiceFun, Security);
         {error, closed} -> ok;
-        {error, R} -> log("accept ~p~n", [R]), accept_loop(LSock, ServiceFun)
+        {error, R} -> log("accept ~p~n", [R]), accept_loop(LSock, ServiceFun, Security)
     end.
 
 log(Fmt, Args) ->
@@ -1632,9 +1981,9 @@ log(Fmt, Args) ->
 %% loop（被动模式）：Frame path 字段透传 handle（admin 回帧的 reply_to）
 loop(Sock, Buf0) ->
     case parse_received_frame(Buf0) of
-        {ok, Ft, Flags, Cid, Path, Key, Payload, Tail} ->
+        {ok, Frame, Tail} ->
             put(last_inbound, now_ms()),
-            handle(Sock, Ft, Flags, Cid, Path, Key, Payload),
+            handle(Sock, Frame),
             loop(Sock, Tail);
         {more, Rest} ->
             Deadline = case get(wire_phase) of
@@ -1643,25 +1992,28 @@ loop(Sock, Buf0) ->
             end,
             Remaining = Deadline - now_ms(),
             wire_require(Remaining > 0, wire_timeout),
-            case gen_tcp:recv(Sock, 0, Remaining) of
+            case socket_recv(Sock, Remaining) of
                 {ok, Data} -> loop(Sock, <<Rest/binary, Data/binary>>);
                 {error, closed} -> ok;
                 {error, Reason} -> erlang:error({recv_failed, Reason})
             end
     end.
 
-handle(Sock, Ft, Flags, Cid, Path, Key, Payload) ->
+handle(Sock, #{ft:=Ft, flags:=Flags, cid:=Cid, path:=Path, key:=Key, payload:=Payload, hop_count:=Hops}) ->
     case {get(wire_phase), Ft} of
         {handshake, ?HANDSHAKE} ->
             Peer = decode_handshake(Payload, false),
+            authenticate_wire(Peer),
             AckBody = iolist_to_binary(handshake_ack_body(gateway_node_id(), maps:get(codec, Peer))),
             ok = wire_send(Sock, build_frame(?HANDSHAKE_ACK, Cid, <<>>, <<"__handshake__">>, AckBody)),
-            put(peer_limit, min(?GATEWAY_FRAME_LEN, maps:get(limit, Peer))),
-            put(peer_trace, maps:get(capabilities,Peer) band ?CAPS_TRACE_CONTEXT =/= 0),
-            complete_connection();
+            activate_peer(Peer);
         {active, ?HANDSHAKE} -> erlang:error(repeated_handshake);
         {active, ?HANDSHAKE_ACK} -> erlang:error(unexpected_ack);
-        {active, _} -> handle_active(Sock, Ft, Flags, Cid, Path, Key, Payload);
+        {active, _} ->
+            case allowed_frame(Ft, Path, Hops) of
+                true -> handle_active(Sock, Ft, Flags, Cid, Path, Key, Payload);
+                false -> deny_frame(Sock, Ft, Flags, Cid, Path, Payload)
+            end;
         _ -> erlang:error(handshake_required)
     end.
 
@@ -1749,6 +2101,8 @@ dispatch_business(Sock, Mode, Cid, Path, Key, Payload,Parent) ->
         catch
             error:component_overloaded -> {error, 10, component_capacity_exceeded};
             error:component_stopped -> {error, 3, component_stopped};
+            error:{component_codec_error,Text} when is_binary(Text),byte_size(Text)=<4096 ->
+                {error, 5, {error,{component_error,Text}}};
             error:{actor_not_found, Missing} -> {error, 1, {actor_not_found, Missing}};
             error:{route_unreachable, Node} -> {error, 7, {route_unreachable, Node}};
             error:{unknown_service, Key} -> {error, 6, {unknown_service, Key}};
@@ -1782,12 +2136,21 @@ business_result(ask, _) -> {error, 12, invalid_handler_reply};
 business_result(_, Value) -> {ok, Value}.
 
 send_business_error(Sock, Cid, Code, Reason) ->
-    %% Bound remote diagnostics independently of arbitrary handler terms.
-    Detail = unicode:characters_to_binary(io_lib:format("~P", [Reason, 8], [{chars_limit, 1024}])),
+    Detail = business_diagnostic(Reason),
     %% A valid small negotiated frame must still carry a minimal error receipt.
     %% Drop the entire optional diagnostic rather than split a UTF-8 codepoint.
     Bounded=case get(peer_limit) of L when is_integer(L),byte_size(Detail)+32>L -> <<>>; _ -> Detail end,
     wire_send(Sock, build_frame(?REPLY_ERR, Cid, <<>>, <<>>, err_payload(Code, Bounded))).
+
+%% The isolated guest has already rendered its exception. Formatting the
+%% nested host exception a second time truncates even short business errors.
+business_diagnostic({error,{component_error,Text}}) when is_binary(Text), byte_size(Text) =< 4096 ->
+    case unicode:characters_to_binary(Text,utf8,utf8) of
+        Text -> Text;
+        _ -> <<"invalid component diagnostic">>
+    end;
+business_diagnostic(Reason) ->
+    unicode:characters_to_binary(io_lib:format("~P", [Reason, 8], [{chars_limit, 1024}])).
 
 split_reply_to(<<Len:32/little, ReplyTo:Len/binary, Rest/binary>>) ->
     case unicode:characters_to_binary(ReplyTo, utf8, utf8) of
@@ -1820,16 +2183,16 @@ direct_dial_try(Node, Host, Port, Attempt) ->
     Delay = min(30000, 1000 * (1 bsl min(max(0, Attempt - 1), 5))),
     case Attempt of 0 -> ok; _ -> timer:sleep(Delay) end,
     case connect_endpoint(Host, Port) of
-        {ok, Sock} ->
-            try with_connection(Sock, fun() ->
+        {ok, Raw} ->
+            try with_connection(Raw, {direct, Node}, fun(Sock) ->
                 Tail = client_handshake(Sock, Node),
                 ets:insert(?DIRECT_TAB, {Node, Sock, self()}),
                 conn_loop(Sock, Tail)
             end)
             after
                 case ets:lookup(?DIRECT_TAB, Node) of
-                    [{Node, Sock, Owner}] when Owner =:= self() ->
-                        ets:delete_object(?DIRECT_TAB, {Node, Sock, Owner});
+                    [{Node, _, Owner}=Entry] when Owner =:= self() ->
+                        ets:delete_object(?DIRECT_TAB, Entry);
                     _ -> ok
                 end
             end,

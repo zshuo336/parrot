@@ -3,7 +3,7 @@
 payload 布局：`[u8 tag][bincode standard config(body)]`
   tag 0x03 = AdminCommandV2 / 0x04 = AdminReplyV2
 
-bincode standard varint（Python 侧重实现——经 docs/vectors/admin_v2.json
+bincode standard varint（Python 侧重实现——经 protocol/vectors/admin_v2.json
 冻结向量逐字节验证）：
   值 ≤ 250          → 单字节
   0xFB + u16 LE     （251 ..= 65535）
@@ -18,6 +18,7 @@ serde 形态：
 from __future__ import annotations
 
 import struct
+from typing import Optional
 
 TAG_ADMIN_CMD_V2 = 0x03
 TAG_ADMIN_REPLY_V2 = 0x04
@@ -76,7 +77,7 @@ def _read_option_tag(buf: memoryview, off: int) -> tuple[bool, int]:
     return buf[off] == 1, off + 1
 
 
-def _read_opt_str(buf: memoryview, off: int) -> tuple[str | None, int]:
+def _read_opt_str(buf: memoryview, off: int) -> tuple[Optional[str], int]:
     present, off = _read_option_tag(buf, off)
     return read_str(buf, off) if present else (None, off)
 
@@ -102,13 +103,13 @@ def read_str(buf: memoryview, off: int) -> tuple[str, int]:
     return s, off + n
 
 
-def put_opt_bytes(b: bytes | None) -> bytes:
+def put_opt_bytes(b: Optional[bytes]) -> bytes:
     if b is None:
         return b"\x00"
     return b"\x01" + put_varint(len(b)) + b
 
 
-def read_opt_bytes(buf: memoryview, off: int) -> tuple[bytes | None, int]:
+def read_opt_bytes(buf: memoryview, off: int) -> tuple[Optional[bytes], int]:
     present, off = _read_option_tag(buf, off)
     if not present:
         return None, off
@@ -249,8 +250,9 @@ def read_component_deploy(buf: memoryview, off: int) -> tuple[dict, int]:
 
 def encode_admin_cmd_v2(cmd: dict) -> bytes:
     kind = cmd["kind"]
-    if kind == "deploy":
-        body = b"\x00" + put_varint(cmd["req_id"]) + put_component_deploy(cmd["component"])
+    if kind in ("deploy", "deploy_connection"):
+        variant = 0 if kind == "deploy" else 21
+        body = put_varint(variant) + put_varint(cmd["req_id"]) + put_component_deploy(cmd["component"])
     elif kind == "drain":
         body = (
             b"\x01"
@@ -277,10 +279,11 @@ def decode_admin_cmd_v2(payload: bytes) -> dict:
     if buf[0] != TAG_ADMIN_CMD_V2:
         raise ValueError(f"bad tag 0x{buf[0]:02x} (expect 0x03)")
     v, off = read_varint(buf, 1)
-    if v == 0:
+    if v in (0, 21):
         req_id, off = read_varint(buf, off)
         comp, off = read_component_deploy(buf, off)
-        return _finish({"kind": "deploy", "req_id": req_id, "component": comp}, buf, off)
+        kind = "deploy" if v == 0 else "deploy_connection"
+        return _finish({"kind": kind, "req_id": req_id, "component": comp}, buf, off)
     if v == 1:
         req_id, off = read_varint(buf, off)
         prefix, off = read_str(buf, off)

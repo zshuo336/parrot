@@ -21,7 +21,9 @@ pub struct TcpTransport {
     tasks: ConnectionTasks,
     capture: Option<crate::capture::FrameCapture>,
     security: crate::security::RemoteSecurity,
-    tls: Option<(tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector)>,
+    tls: Option<
+        crate::tls::LiveCredentials<(tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector)>,
+    >,
     handshake: HandshakeBody,
     inbound:
         tokio::sync::mpsc::Sender<(crate::frame::Frame, crate::transport::FrameSender, String)>,
@@ -38,6 +40,10 @@ impl Drop for TcpTransport {
 }
 
 impl TcpTransport {
+    pub(crate) fn with_actor_relays(mut self, relays: std::collections::BTreeSet<String>) -> Self {
+        self.tasks.actor_relays = relays;
+        self
+    }
     pub(crate) fn with_admission(mut self, admission: super::ConnectionAdmission) -> Self {
         self.tasks.admission = admission;
         self
@@ -89,9 +95,12 @@ impl TcpTransport {
         self.tls = security
             .credentials()
             .map(|cfg| {
-                Ok::<_, RemoteError>((
-                    crate::tls::server_acceptor(cfg)?,
-                    crate::tls::client_connector(cfg)?,
+                Ok::<_, RemoteError>(crate::tls::LiveCredentials::new(
+                    (
+                        crate::tls::server_acceptor(cfg)?,
+                        crate::tls::client_connector(cfg)?,
+                    ),
+                    cfg.crl_versions()?,
                 ))
             })
             .transpose()?;
@@ -113,13 +122,14 @@ impl TcpTransport {
             .map_err(|e| RemoteError::Transport(e.to_string()))?;
         self.security.check_address(address)?;
         let stream = super::AdmittedIo::new(stream, connection);
-        let (io, trust): (Box<dyn TcpIo>, crate::security::PeerTrust) = match (&self.tls, side) {
-            (Some((_, connector)), ConnSide::Connect) => {
+        let generation = self.tls.as_ref().map(|tls| tls.current());
+        let (io, trust): (Box<dyn TcpIo>, crate::security::PeerTrust) = match (&generation, side) {
+            (Some(tls), ConnSide::Connect) => {
                 let name = rustls::pki_types::ServerName::try_from(expected.unwrap().to_owned())
                     .map_err(|e| RemoteError::Transport(format!("TLS server name: {e}")))?;
-                let stream = connector
-                    .connect(name, stream)
-                    .await
+                let stream = tls
+                    .during_handshake(tls.crypto.1.connect(name, stream))
+                    .await?
                     .map_err(|e| RemoteError::Transport(format!("TLS connect: {e}")))?;
                 let certs = stream
                     .get_ref()
@@ -129,13 +139,13 @@ impl TcpTransport {
                     .to_vec();
                 (
                     Box::new(stream),
-                    crate::security::PeerTrust::Certificates(certs),
+                    crate::security::PeerTrust::Certificates(certs, tls.retired.clone()),
                 )
             }
-            (Some((acceptor, _)), ConnSide::Accept) => {
-                let stream = acceptor
-                    .accept(stream)
-                    .await
+            (Some(tls), ConnSide::Accept) => {
+                let stream = tls
+                    .during_handshake(tls.crypto.0.accept(stream))
+                    .await?
                     .map_err(|e| RemoteError::Transport(format!("TLS accept: {e}")))?;
                 let certs = stream
                     .get_ref()
@@ -145,7 +155,7 @@ impl TcpTransport {
                     .to_vec();
                 (
                     Box::new(stream),
-                    crate::security::PeerTrust::Certificates(certs),
+                    crate::security::PeerTrust::Certificates(certs, tls.retired.clone()),
                 )
             }
             (None, _) => (
@@ -180,6 +190,24 @@ impl TcpTransport {
 }
 
 impl super::OwnedTransport for TcpTransport {
+    fn reload_mtls(&self, cfg: &crate::tls::TlsConfig) -> Result<(), RemoteError> {
+        let live = self
+            .tls
+            .as_ref()
+            .ok_or_else(|| RemoteError::Transport("credential reload requires mTLS".into()))?;
+        crate::tls::validate_replacement(
+            cfg,
+            &self.handshake.node_id,
+            self.handshake.topology_role,
+        )?;
+        live.replace(
+            (
+                crate::tls::server_acceptor(cfg)?,
+                crate::tls::client_connector(cfg)?,
+            ),
+            cfg.crl_versions()?,
+        )
+    }
     fn close_admission(&self) {
         self.tasks.close_admission();
     }
@@ -242,13 +270,9 @@ impl Transport for TcpTransport {
                     .await
                     .map_err(|e| RemoteError::Transport(format!("tcp accept: {e}")))?;
                 let (connection, _handshake) = self.tasks.admit()?;
-                crate::security::handshake_deadline(self.establish(
-                    stream,
-                    connection,
-                    ConnSide::Accept,
-                    None,
-                ))
-                .await
+                // Idle accepts only need the listener. Allocate handshake state after admission.
+                let handshake = self.establish(stream, connection, ConnSide::Accept, None);
+                crate::security::handshake_deadline(Box::pin(handshake)).await
             })
             .await
     }

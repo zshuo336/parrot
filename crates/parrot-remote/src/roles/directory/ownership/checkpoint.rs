@@ -42,6 +42,78 @@ enum Outcome {
 }
 
 impl State {
+    pub(in super::super) fn check_window_scopes(
+        &self,
+        floors: &super::super::history::Floors,
+    ) -> Result<(), DirectoryApplyError> {
+        for (client, id) in self.requests.keys() {
+            if let Some((scope, _, _)) = window::parts(id) {
+                if !floors.contains(super::super::history::Domain::ShardWrites(scope), client) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Checkpoint validation ties live values and observations to the original
+    /// write and generation. Keep those proofs even after the caller gives up
+    /// the corresponding retry result.
+    pub(in super::super) fn prune(&mut self, floors: &super::super::history::Floors) {
+        let mut generations: HashSet<_> = self.records.values().map(|r| r.generation).collect();
+        let mut revisions: HashSet<_> = self.values.values().map(|v| v.revision).collect();
+        for ((client, id), (_, status)) in &self.requests {
+            if id.starts_with('\x01') || floors.ownership_retired(client, id) {
+                continue;
+            }
+            if let OwnershipStatus::Applied { outcome, .. } = status {
+                let record = match outcome {
+                    OwnershipOutcome::Changed(record) => Some(record),
+                    OwnershipOutcome::Observed(record)
+                    | OwnershipOutcome::Rejected {
+                        current: record, ..
+                    } => record.as_ref(),
+                    OwnershipOutcome::ValueChanged { ownership, value } => {
+                        revisions.insert(value.revision);
+                        Some(ownership)
+                    }
+                    OwnershipOutcome::ValueObserved { ownership, value } => {
+                        if let Some(value) = value {
+                            revisions.insert(value.revision);
+                        }
+                        ownership.as_ref()
+                    }
+                };
+                if let Some(record) = record {
+                    generations.insert(record.generation);
+                }
+            }
+        }
+        for (_, status) in self.requests.values() {
+            if let OwnershipStatus::Applied {
+                outcome: OwnershipOutcome::ValueChanged { ownership, value },
+                ..
+            } = status
+            {
+                if revisions.contains(&value.revision) {
+                    generations.insert(ownership.generation);
+                }
+            }
+        }
+        self.requests.retain(|(client, id), (_, status)| {
+            (!id.starts_with('\x01') && !floors.ownership_retired(client, id))
+                || match status {
+                    OwnershipStatus::Applied {
+                        outcome: OwnershipOutcome::Changed(record),
+                        ..
+                    } => generations.contains(&record.generation),
+                    OwnershipStatus::Applied {
+                        outcome: OwnershipOutcome::ValueChanged { value, .. },
+                        ..
+                    } => revisions.contains(&value.revision),
+                    _ => false,
+                }
+        });
+    }
     pub(in super::super) fn check_positions(
         &self,
         positions: &mut HashSet<u64>,
@@ -193,7 +265,44 @@ impl Image {
         let mut previous = None;
         let mut positions = HashSet::new();
         for request in self.requests {
-            super::super::request::identity(&request.client, &request.id)?;
+            if let Some((scope, epoch)) = control::parts(&request.id) {
+                super::super::request::identity(&request.client, "control")?;
+                let generation = u64::from_str_radix(epoch, 16).map_err(|_| invalid())?;
+                let Outcome::Changed(record) = &request.outcome else {
+                    return Err(invalid());
+                };
+                if generation >= request.index
+                    || window::scope(&record.resource) != scope
+                    || (generation == 0 && record.holder.is_none())
+                {
+                    return Err(invalid());
+                }
+            } else {
+                window::validate_stored_id(&request.client, &request.id)?;
+            }
+            if let Some((scope, epoch, _)) = window::parts(&request.id) {
+                let record = match &request.outcome {
+                    Outcome::ValueChanged { ownership, .. } => Some(ownership),
+                    Outcome::Rejected {
+                        reason: OwnershipRejection::GenerationConflict,
+                        current,
+                    } => current.as_ref(),
+                    Outcome::Rejected {
+                        reason: OwnershipRejection::NotHolder,
+                        current: Some(r),
+                    } if r.holder.as_ref() != Some(&request.client) => Some(r),
+                    Outcome::Rejected {
+                        reason: OwnershipRejection::ValueRevisionConflict,
+                        current: Some(r),
+                    } if r.holder.as_ref() == Some(&request.client) => Some(r),
+                    _ => return Err(invalid()),
+                };
+                if epoch == "0000000000000000"
+                    || record.is_some_and(|r| window::scope(&r.resource) != scope)
+                {
+                    return Err(invalid());
+                }
+            }
             let key = (request.client, request.id);
             if previous.as_ref().is_some_and(|old| old >= &key)
                 || request.index == 0
@@ -431,6 +540,59 @@ mod tests {
             );
         }
         state
+    }
+    #[test]
+    fn control_checkpoint_accepts_only_an_earlier_source_and_matching_ownership_change() {
+        for (original, resource, source, valid) in [
+            ("claim", "resource", 0, true),
+            ("release", "resource", 1, true),
+            ("release", "resource", 0, false),
+            ("claim", "other", 0, false),
+            ("claim", "resource", 1, false),
+            ("write", "resource", 1, false),
+        ] {
+            let mut image = state().capture();
+            image
+                .requests
+                .iter_mut()
+                .find(|r| r.id == original)
+                .unwrap()
+                .id = control::key(resource, source);
+            image
+                .requests
+                .sort_by(|a, b| (&a.client, &a.id).cmp(&(&b.client, &b.id)));
+            assert_eq!(
+                image.restore(8, 2).is_ok(),
+                valid,
+                "{original} {resource} {source}"
+            );
+        }
+    }
+    #[test]
+    fn window_receipts_bind_a_canonical_key_to_a_write_and_its_resource() {
+        for (original, resource, window, valid) in [
+            ("write", "resource", 1, true),
+            ("read", "resource", 1, false),
+            ("release", "resource", 1, false),
+            ("write", "other", 1, false),
+            ("write", "resource", 0, false),
+        ] {
+            let mut image = state().capture();
+            image
+                .requests
+                .iter_mut()
+                .find(|r| r.id == original)
+                .unwrap()
+                .id = window::key(resource, window, "opaque/id");
+            image
+                .requests
+                .sort_by(|a, b| (&a.client, &a.id).cmp(&(&b.client, &b.id)));
+            assert_eq!(
+                image.restore(8, 2).is_ok(),
+                valid,
+                "{original} {resource} {window}"
+            );
+        }
     }
     #[test]
     fn ownership_image_references_original_changes_and_latest_live_state() {

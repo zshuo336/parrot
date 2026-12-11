@@ -16,6 +16,40 @@ fn done(context: &TraceContext, status: SpanStatus) {
     context.in_scope(|| SpanGuard::current(SpanKind::Application, "/work").finish(status));
 }
 #[test]
+fn sampling_uses_trace_identity_and_distinguishes_policy_loss_and_close() {
+    let range = 1u64 << 56;
+    let parent = |low: u64| {
+        let mut id = [0xffu8; 16];
+        id[9..].copy_from_slice(&low.to_be_bytes()[1..]);
+        trace::TraceParent::new(id, [7; 8]).unwrap()
+    };
+    assert!(TraceRecorder::with_sampling(1, 1_000_001).is_err());
+    for (ppm, cut) in [
+        (0, range),
+        (1, range - range / 1_000_000),
+        (500_000, range / 2),
+        (1_000_000, 0),
+    ] {
+        let recorder = TraceRecorder::with_sampling(1, ppm).unwrap();
+        let mut selected = 0;
+        for low in [0, cut.saturating_sub(1), cut.min(range - 1), range - 1] {
+            let ctx = recorder.remote_parent(parent(low));
+            for _ in 0..2 {
+                done(&ctx.child(), SpanStatus::Ok);
+                selected += u64::from(low >= cut);
+            }
+        }
+        recorder.close();
+        done(&recorder.remote_parent(parent(0)).child(), SpanStatus::Ok);
+        let snapshot = recorder.drain();
+        assert!(snapshot.terminal);
+        assert_eq!(snapshot.counts.sampled_out, 8 - selected);
+        assert_eq!(snapshot.counts.completed, selected);
+        assert_eq!(snapshot.counts.overwritten, selected.saturating_sub(1));
+        assert_eq!(snapshot.counts.rejected_after_close, 1);
+    }
+}
+#[test]
 fn context_only_and_untraced_calls_are_inert() {
     let recorder = TraceRecorder::new(4).unwrap();
     done(&TraceContext::root(), SpanStatus::Ok);

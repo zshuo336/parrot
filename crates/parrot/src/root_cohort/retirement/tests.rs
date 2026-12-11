@@ -160,12 +160,23 @@ impl Drop for Policy {
     }
 }
 
+struct ReserveOnWake {
+    driver: Arc<Driver>,
+    observed: mpsc::Sender<bool>,
+}
+impl futures::task::ArcWake for ReserveOnWake {
+    fn wake_by_ref(this: &Arc<Self>) {
+        let _ = this.observed.send(this.driver.reserve().is_ok());
+    }
+}
+
 fn capacity(retain_handle: bool) {
     // Keep an external driver owner until every task and reservation is retired.
     let driver = Driver::start(1, build, |job| std::thread::Builder::new().spawn(job)).unwrap();
     let retirement = Arc::new(Retirement {
         reservation: driver.reserve().unwrap(),
-        completion: Mutex::new(None),
+        finished: OnceLock::new(),
+        started: std::sync::Once::new(),
     });
     assert!(driver.reserve().is_err());
     let gate = Arc::new(Gate::default());
@@ -179,7 +190,7 @@ fn capacity(retain_handle: bool) {
             decider: parrot_api::supervisor::BasicDecisionFn::new(move |_| policy.decide()),
         },
     ));
-    let waiting = retirement.start(scope, Weak::new());
+    let mut waiting = retirement.start(scope, Weak::new());
     let mut retained = Some(retirement);
     if !retain_handle {
         drop(retained.take());
@@ -194,9 +205,25 @@ fn capacity(retain_handle: bool) {
             "pending cleanup released its reservation"
         );
         assert_eq!(gate.disposed.load(Ordering::SeqCst), 0);
+        let (observed, receipt) = mpsc::channel();
+        let waker = futures::task::waker(Arc::new(ReserveOnWake {
+            driver: driver.clone(),
+            observed,
+        }));
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
         gate.release();
+        let admitted_at_publication = receipt.recv_timeout(WAIT).unwrap();
         tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
         assert_eq!(gate.disposed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            admitted_at_publication, !retain_handle,
+            "unexpected retirement capacity at receipt publication"
+        );
         if retain_handle {
             assert!(
                 driver.reserve().is_err(),
@@ -204,17 +231,10 @@ fn capacity(retain_handle: bool) {
             );
             drop(retained.take());
         }
-        tokio::time::timeout(WAIT, async {
-            loop {
-                if let Ok(reservation) = driver.reserve() {
-                    drop(reservation);
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("actual disposal did not restore capacity");
+        assert!(
+            driver.reserve().is_ok(),
+            "retirement capacity remained held"
+        );
     });
     drop(observer);
     drop(driver);
@@ -226,4 +246,59 @@ fn pending_cleanup_retains_capacity_after_last_public_handle() {
 #[test]
 fn completed_handle_retains_capacity_until_last_clone_is_released() {
     capacity(true);
+}
+
+fn check_registry_capacity(guardian: bool) {
+    let driver = Driver::shared().unwrap();
+    let available = driver.slots.available_permits();
+    let owner = Arc::new(RootCohorts::new().unwrap());
+    let slots = Arc::new(Semaphore::new(1));
+    let host = build().unwrap();
+    let handle = if guardian {
+        host.block_on(owner.install_guardian(Default::default(), WAIT, slots))
+            .unwrap();
+        None
+    } else {
+        let group = host
+            .block_on(owner.create(Default::default(), WAIT, slots))
+            .unwrap();
+        Some(group.clone())
+    };
+    assert_eq!(driver.slots.available_permits(), available - 1);
+    owner.close();
+    drop(host);
+    let observer = build().unwrap();
+    observer.block_on(async {
+        tokio::time::timeout(WAIT, owner.join())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(group) = handle {
+            assert_eq!(driver.slots.available_permits(), available - 1);
+            group.stop().await.unwrap();
+            drop(group);
+        }
+        assert_eq!(
+            driver.slots.available_permits(),
+            available,
+            "a stopped registry retained retirement capacity after its last group handle"
+        );
+        owner.join().await.unwrap();
+    });
+}
+
+#[test]
+fn closed_registry_returns_group_capacity_after_last_handle() {
+    crate::test_support::isolated(
+        "root_cohort::retirement::tests::closed_registry_returns_group_capacity_after_last_handle",
+        || check_registry_capacity(false),
+    );
+}
+
+#[test]
+fn closed_registry_returns_guardian_capacity_after_host_exit() {
+    crate::test_support::isolated(
+        "root_cohort::retirement::tests::closed_registry_returns_guardian_capacity_after_host_exit",
+        || check_registry_capacity(true),
+    );
 }

@@ -151,7 +151,7 @@ fn all_removal_paths_refund_exact_node_and_total_usage() {
     assert_usage(&table);
     assert_eq!(
         table
-            .remove_unavailable("local", &HashSet::from(["live".into()]))
+            .remove_unavailable("local", |node| node == "live")
             .len(),
         1
     );

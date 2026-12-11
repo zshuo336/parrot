@@ -2,7 +2,11 @@
 use crate::error_receipt::ActorReceipt;
 use crate::{children::ChildLifetime, supervision_policy::reply_error};
 use parrot_api::types::{ActorResult, BoxedFuture};
-use parrot_api::{errors::ActorError, typed::ParrotTypedDispatch, typed_channel::TypedEnvelope};
+use parrot_api::{
+    errors::ActorError,
+    typed::ParrotTypedDispatch,
+    typed_channel::{ManagedEnvelope, ManagedReply},
+};
 use std::{
     future::Future,
     pin::Pin,
@@ -64,7 +68,14 @@ impl<'a> DispatchCleanup<'a> {
 }
 
 fn dispose<T>(value: T, cleanup: &mut DispatchCleanup<'_>) -> ActorResult<()> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).map_err(|payload| {
+    cleanup_call(cleanup, || drop(value))
+}
+
+fn cleanup_call<T>(
+    cleanup: &mut DispatchCleanup<'_>,
+    action: impl FnOnce() -> T,
+) -> ActorResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).map_err(|payload| {
         let message = crate::owned_payload::panic_message(payload);
         cleanup
             .first
@@ -317,14 +328,14 @@ async fn recorded_stage_with<T, F: Future<Output = ActorResult<T>> + Unpin>(
 
 pub(crate) async fn dispatch<A: ParrotTypedDispatch>(
     actor: &mut A,
-    envelope: TypedEnvelope<A>,
+    envelope: ManagedEnvelope<A>,
     lifetime: &Arc<ChildLifetime>,
     runtime: &tokio::runtime::Handle,
     timeout: Duration,
     context: Option<&parrot_api::typed_context::TypedContext>,
     cleanup: DispatchCleanup<'_>,
 ) -> Result<(), crate::error_receipt::ActorReceipt> {
-    let TypedEnvelope {
+    let ManagedEnvelope {
         msg,
         reply,
         trace_context,
@@ -350,7 +361,7 @@ pub(crate) async fn dispatch<A: ParrotTypedDispatch>(
 pub(crate) async fn dispatch_stage<T, F: Future<Output = ActorResult<T>> + Unpin>(
     target: &str,
     construct: impl FnOnce() -> F,
-    reply: Option<flume::Sender<ActorResult<T>>>,
+    reply: Option<ManagedReply<T>>,
     lifetime: &Arc<ChildLifetime>,
     runtime: &tokio::runtime::Handle,
     timeout: Duration,
@@ -384,14 +395,11 @@ pub(crate) async fn dispatch_stage<T, F: Future<Output = ActorResult<T>> + Unpin
         }
     };
     let disposed = if let Some(reply) = reply {
-        // Successful delivery transfers ownership to the channel. A cancelled
-        // caller returns the value to this generation; retire it explicitly.
-        // The sender may itself own the last channel reference after a racing
-        // receiver cancellation, so its Drop needs an independent boundary too.
-        let sent = reply.try_send(reply_value);
-        let sender_disposed = dispose(reply, &mut cleanup);
-        let value_disposed = dispose(sent, &mut cleanup);
-        sender_disposed.and(value_disposed)
+        // Publication can wake user code after committing a reply. Capture
+        // that error separately from the handler result and from a cancelled
+        // caller's undelivered value.
+        cleanup_call(&mut cleanup, || reply.send(reply_value))
+            .and_then(|sent| dispose(sent, &mut cleanup))
     } else {
         // TELL still constructs the handler's result. The runtime owns that
         // discarded value, including its physical cleanup failure.

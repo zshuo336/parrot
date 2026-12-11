@@ -39,6 +39,7 @@ enum LaneKind {
     Business,
     Resolve,
     Mirror,
+    Topology,
 }
 type LaneKey = (usize, LaneKind);
 type Completion = (LaneKey, usize);
@@ -46,6 +47,20 @@ type Completion = (LaneKey, usize);
 fn lane_kind(frame: &Frame) -> LaneKind {
     if frame.header.frame_type == frame_type::RESOLVE_Q {
         LaneKind::Resolve
+    } else if frame.header.frame_type == frame_type::SYSTEM_EVENT
+        && matches!(
+            frame.payload.first(),
+            Some(&sys_event_tag::MEMBERSHIP_GOSSIP)
+                | Some(&sys_event_tag::PREFIX_ROUTES)
+                | Some(&sys_event_tag::RECEPTIONIST_SYNC)
+                | Some(&sys_event_tag::RECEPTIONIST_SEGMENT)
+                | Some(&sys_event_tag::RECEPTIONIST_ROUTES)
+                | Some(&sys_event_tag::RECEPTIONIST_ROUTES_SEGMENT)
+        )
+    {
+        // Keep ordered topology updates flowing while an actor or a management
+        // operation waits. Both lanes still charge the same connection budget.
+        LaneKind::Topology
     } else if frame.header.frame_type == frame_type::SYSTEM_EVENT
         && frame.payload.first() == Some(&sys_event_tag::ADMIN_CMD_V2)
         // Read only the bounded, allocation-free enum discriminant, including

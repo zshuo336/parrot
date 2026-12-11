@@ -481,3 +481,47 @@ fn sigkill_after_applied_receipt_recovers_exact_directory_and_releases_lock() {
         );
     }
 }
+
+#[test]
+fn raw_state_view_tracks_compact_updates_removal_and_recovery() {
+    let t = Temp::new();
+    let clock = Arc::new(ManualClock::new());
+    let reopen =
+        || DurableDirectory::open(&t.0, "compact-view", "solo", vec![], clock.clone()).unwrap();
+    let mut host = reopen();
+    clock.advance(1400);
+    host.tick().unwrap();
+    assert!(host.state_local().unwrap().nodes.is_empty());
+    host.propose(&put("n")).unwrap();
+    let original = host.state_local().unwrap().nodes["n"].clone();
+    let change = DirCmd::Upsert {
+        node: "n".into(),
+        endpoints: vec![
+            "mem://second".into(),
+            "mem://first".into(),
+            "mem://second".into(),
+        ],
+    };
+    host.submit_request("writer", "change-1", &change).unwrap();
+    let updated = host.state_local().unwrap().nodes["n"].clone();
+    assert_eq!(updated.version, original.version + 1);
+    assert_eq!(
+        updated.endpoints,
+        ["mem://second", "mem://first", "mem://second"]
+    );
+    host.compact().unwrap();
+    drop(host);
+    let mut host = reopen();
+    assert_eq!(
+        host.query_local(&query("n")).unwrap(),
+        Some(updated.clone())
+    );
+    assert_eq!(host.state_local().unwrap().nodes["n"], updated);
+    clock.advance(1400);
+    host.tick().unwrap();
+    host.propose(&DirCmd::Remove { node: "n".into() }).unwrap();
+    assert!(host.query_local(&query("n")).unwrap().is_none());
+    assert!(host.state_local().unwrap().nodes.is_empty());
+    drop(host);
+    assert!(reopen().state_local().unwrap().nodes.is_empty());
+}

@@ -15,6 +15,15 @@ import scala.concurrent.duration._
 object BridgeActor {
 
   sealed trait BridgeMsg
+  sealed trait Request extends BridgeMsg with CausalTrace.Carrier {
+    def cid: Long
+    def akkaPath: String
+    def typeKey: String
+    def payload: Array[Byte]
+    def replyTo: ActorRef[BridgeReply]
+  }
+  final case class Deliver(cid: Long, akkaPath: String, typeKey: String, payload: Array[Byte],
+                           replyTo: ActorRef[BridgeReply], traceParent: Option[CausalTrace.Parent]) extends Request
   final case class Ask(
       cid: Long,
       akkaPath: String,
@@ -22,7 +31,7 @@ object BridgeActor {
       payload: Array[Byte],
       replyTo: ActorRef[BridgeReply],
       traceParent: Option[CausalTrace.Parent]
-  ) extends BridgeMsg with CausalTrace.Carrier {
+  ) extends Request {
     require(traceParent != null && traceParent.forall(_ != null), "null parent option or identity")
     def this(cid: Long, akkaPath: String, typeKey: String, payload: Array[Byte], replyTo: ActorRef[BridgeReply]) =
       this(cid, akkaPath, typeKey, payload, replyTo, CausalTrace.current)
@@ -75,22 +84,30 @@ object BridgeActor {
       var pendingCount = 0
       var pendingBytes = 0L
       def weight(message: BridgeMsg): Long = message match {
-        case request @ Ask(_, path, key, payload, _) => payload.length.toLong + path.length * 2L + key.length * 2L + request.traceParent.fold(0)(_ => 25)
+        case r: Request => r.payload.length.toLong + r.akkaPath.length * 2L + r.typeKey.length * 2L + r.traceParent.fold(0)(_ => 25)
         case request @ Tell(path, key, payload) => payload.length.toLong + path.length * 2L + key.length * 2L + request.traceParent.fold(0)(_ => 25)
         case _ => 0L
       }
       def dispatch(message: BridgeMsg, target: Option[ActorRef[Any]]): Unit = message match {
-        case request @ Ask(cid, path, key, payload, replyTo) => target match {
+        case request: Request => target match {
           case Some(actor) =>
             import akka.actor.typed.scaladsl.AskPattern._
-            val fut: Future[Any] = actor.ask[Any](ref => BridgeAsk(key, payload, ref, request.traceParent))
+            val cid = request.cid
+            val replyTo = request.replyTo
+            val delivery = request.isInstanceOf[Deliver]
+            val fut = actor.ask[Any] { ref =>
+              if (delivery) BridgeDeliver(request.typeKey, request.payload, ref, request.traceParent)
+              else BridgeAsk(request.typeKey, request.payload, ref, request.traceParent)
+            }
             ctx.pipeToSelf(fut) {
-              case scala.util.Success(BridgeReplyOk(rkey, rpayload)) => PipeBack(replyTo, Replied(cid, rkey, rpayload))
+              case scala.util.Success(BridgeCompleted) if delivery =>
+                PipeBack(replyTo, Replied(cid, WireFrame.CompletionKey, Array.emptyByteArray))
+              case scala.util.Success(BridgeReplyOk(rkey, rpayload)) if !delivery => PipeBack(replyTo, Replied(cid, rkey, rpayload))
               case scala.util.Success(BridgeReplyErr(code, detail)) => PipeBack(replyTo, ReplyErr(cid, code, detail.take(1024)))
               case scala.util.Success(other) => PipeBack(replyTo, ReplyErr(cid, WireFrame.ErrCode.CodecError, s"unexpected: $other"))
               case scala.util.Failure(ex) => PipeBack(replyTo, ReplyErr(cid, WireFrame.ErrCode.Timeout, Option(ex.getMessage).getOrElse("ask failed")))
             }
-          case None => replyTo ! ReplyErr(cid, WireFrame.ErrCode.ActorNotFound, path)
+          case None => request.replyTo ! ReplyErr(request.cid, WireFrame.ErrCode.ActorNotFound, request.akkaPath)
         }
         case request @ Tell(_, key, payload) => target.foreach(_ ! BridgeTell(key, payload, request.traceParent))
         case _ => ()
@@ -102,7 +119,7 @@ object BridgeActor {
           val bytes = weight(message)
           if (pendingCount >= 1024 || pendingBytes + bytes > 16L * 1024 * 1024) {
             message match {
-              case Ask(cid, _, _, _, replyTo) => replyTo ! ReplyErr(cid, WireFrame.ErrCode.Overloaded, "child resolution capacity exhausted")
+              case r: Request => r.replyTo ! ReplyErr(r.cid, WireFrame.ErrCode.Overloaded, "child resolution capacity exhausted")
               case _ => ()
             }
           } else {
@@ -120,7 +137,7 @@ object BridgeActor {
           }
       }
       Behaviors.receiveMessage {
-        case request: Ask =>
+        case request: Request =>
           route(request, request.akkaPath)
           Behaviors.same
         case request: Tell =>
@@ -167,6 +184,9 @@ object BridgeActor {
     def unapply(value: BridgeTell): Option[(String, Array[Byte])] = Option(value).map(v => (v.typeKey, v.payload))
   }
   /** Explicit application rejection; forwarded as Wire REPLY_ERR with the original correlation ID. */
+  final case class BridgeDeliver(typeKey: String, payload: Array[Byte], replyTo: ActorRef[Any],
+                                 traceParent: Option[CausalTrace.Parent]) extends CausalTrace.Carrier
+  case object BridgeCompleted
   final case class BridgeReplyErr(code: Int, detail: String)
   final case class BridgeReplyOk(typeKey: String, payload: Array[Byte])
 }

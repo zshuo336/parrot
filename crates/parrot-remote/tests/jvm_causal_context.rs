@@ -1,6 +1,9 @@
 //! Production Rust sender and a separate, owned JVM process on real TCP.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "jvm_causal_context/receiver_exit.rs"]
+mod receiver_exit;
+
 use futures::FutureExt;
 use parrot_api::{
     address::ActorRef,
@@ -46,6 +49,18 @@ async fn receipt(path: &Path) -> serde_json::Value {
     })
     .await
     .expect("JVM did not publish its lifecycle receipt")
+}
+
+fn evidence_directory(prefix: &str) -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    match std::env::var_os("PARROT_JVM_CAUSAL_EVIDENCE") {
+        Some(parent) => {
+            std::fs::create_dir_all(&parent).unwrap();
+            builder.disable_cleanup(true).tempdir_in(parent).unwrap()
+        }
+        None => builder.tempdir().unwrap(),
+    }
 }
 
 async fn observe_owned_exit(pid: u32) {
@@ -94,24 +109,15 @@ async fn observe_owned_exit(pid: u32) {
 async fn rust_sender_observes_actual_jvm_handler_children_and_retirement() {
     let classpath = std::env::var_os("PARROT_JVM_CP").expect("explicit JVM test classpath");
     assert!(!classpath.is_empty(), "JVM classpath must be nonempty");
-    let directory = match std::env::var_os("PARROT_JVM_CAUSAL_EVIDENCE") {
-        Some(parent) => {
-            std::fs::create_dir_all(&parent).unwrap();
-            tempfile::Builder::new()
-                .prefix("jvm-causal-")
-                .tempdir_in(parent)
-        }
-        None => tempfile::Builder::new().prefix("jvm-causal-").tempdir(),
-    }
-    .unwrap()
-    .keep();
+    let evidence = evidence_directory("jvm-causal-");
+    let directory = evidence.path();
     let log = std::fs::File::create(directory.join("gateway.log")).unwrap();
     let mut command = Command::new("java");
     command
         .arg("-cp")
         .arg(classpath)
         .arg("parrot.protocol.jvm.RustCausalGatewayFixture")
-        .arg(&directory)
+        .arg(directory)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let mut owner = PinnedProcess::spawn(command).expect("owned JVM process");

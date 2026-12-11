@@ -65,6 +65,10 @@ ERL_DIR  := interop/erlang
 check-mailbox-thread-exhaustion:
 	python3 scripts/check_mailbox_thread_exhaustion.py $(if $(filter 1,$(RELEASE)),--release,)
 
+.PHONY: check-native-join-thread-exhaustion
+check-native-join-thread-exhaustion:
+	python3 scripts/check_mailbox_thread_exhaustion.py --native-join $(if $(filter 1,$(RELEASE)),--release,)
+
 # GNU Make 3.81 (the macOS system make) ignores .SHELLFLAGS. Put the
 # required failure policy in SHELL so compound recipes and pipelines cannot
 # report success after a failed build/test on either old or modern GNU Make.
@@ -102,6 +106,12 @@ help: ## 显示本帮助
 	@echo "  make test MODE=stress CRATE=parrot"
 	@echo "  make build-all && make test MODE=full-polyglot"
 
+# libtest exits successfully when a filter selects zero tests.
+run_lite_case = $(CARGO) test --locked -p parrot --test test_lite_interop $(1) -- --exact --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py $(1)
+# Run the whole integration binary, then check its required parent test results.
+run_gateway_suite = $(CARGO) test --locked $(CARGO_REL) -p $(1) --test $(2) -- --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # 编译
 # ══════════════════════════════════════════════════════════════════════════
@@ -134,25 +144,109 @@ build-cpp: ## 编译 C++ lite 测试（clang++ -O1，产物在 target/cpp-lite/�
 	clang++ -std=c++17 -O1 -Wall -Wextra parrot_lite.cpp test_vectors.cpp -o "$(CPP_BUILD_DIR)/test_vectors" && \
 	clang++ -std=c++17 -O1 -Wall -Wextra parrot_lite.cpp test_interop.cpp -o "$(CPP_BUILD_DIR)/test_interop"
 
+CPP_TLS_PROFILE ?= release
+CPP_TLS_TARGET = $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(CURDIR)/target)
+CPP_TLS_OUT = $(CPP_TLS_TARGET)/$(if $(filter dev,$(CPP_TLS_PROFILE)),debug,$(CPP_TLS_PROFILE))
+CPP_TLS_EXT = $(if $(filter Darwin,$(shell uname -s)),dylib,so)
+CPP_TLS_RPATH = $(if $(filter Darwin,$(shell uname -s)),@loader_path,$$ORIGIN)
+
+.PHONY: build-cpp-mtls test-cpp-mtls
+build-cpp-mtls: ## Build the authenticated C ABI and its TLS library together
+	$(CARGO) build --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot-cpp-tls
+	$(CXX) -std=c++17 -O2 -fPIC -shared -pthread -DPL_WITH_MTLS $(CPP_DIR)/parrot_lite.cpp $(CPP_DIR)/parrot_poll.cpp \
+	  -L"$(CPP_TLS_OUT)" -lparrot_cpp_tls -Wl,-rpath,'$(CPP_TLS_RPATH)' -o "$(CPP_TLS_OUT)/libparrot_lite.$(CPP_TLS_EXT)"
+
+test-cpp-mtls: build-cpp-mtls ## Authenticate the C ABI against a real Rust node
+	$(CARGO) build --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot-node --bin parrot-node
+	python3 $(CPP_DIR)/test_mtls.py "$(CPP_TLS_OUT)/libparrot_lite.$(CPP_TLS_EXT)" "$(CPP_TLS_OUT)/parrot-node"
+	$(CARGO) test --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot --test test_cpp_outbox
+
+.PHONY: test-erl-cpp-delivery
+test-erl-cpp-delivery: build-cpp-mtls ## Erlang completion sender through Rust to the C++ ledger callback
+	@set -eu; out=$$(mktemp -d); trap 'rm -rf "$$out"' EXIT; \
+	erlc -o "$$out" $(ERL_DIR)/parrot_*.erl $(ERL_DIR)/tests/cpp_version_sender.erl; \
+	$(CXX) -std=c++17 -O2 -I$(CPP_DIR) $(CPP_DIR)/version_ledger.cpp -L"$(CPP_TLS_OUT)" -lparrot_lite \
+	  -Wl,-rpath,"$(CPP_TLS_OUT)" -o "$$out/receiver"; \
+	PARROT_ERLANG_EBIN="$$out" PARROT_CPP_RECEIVER="$$out/receiver" \
+	  $(call run_lite_case,erlang_cpp_delivery::sender_to_callback)
+
 build-jvm: ## 打包 JVM 网关 jar（mvn -q package）
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml package -DskipTests
 	cd $(JVM_DIR) && mvn -q -s settings-central.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -Dmdep.outputFile=target/cp.txt
+	cd $(JVM_DIR) && mvn -q -s settings-central.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=runtime -Dmdep.regenerateFile=true -Dmdep.outputFile=target/runtime-cp.txt
 
 .PHONY: test-app-host test-app-startup-shutdown test-app-polyglot build-crawler-components build-erl test-crawler-app check-crawler-launcher
 .PHONY: test-container
+.PHONY: test-app-examples-linux-release
+.PHONY: test-app-routed-replay
+test-app-routed-replay: ## 运行真实单 Hub 与双 Hub 的录制、回放及错误输入回归
+	@set -eu; \
+	export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$PWD/target}"; \
+	export PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}"; \
+	$(CARGO) build --locked -p parrot-app --features host --bin parrot-app --example replay_cli; \
+	stock="$$CARGO_TARGET_DIR/debug/parrot-app"; app="$$CARGO_TARGET_DIR/debug/examples/replay_cli"; \
+	python3 -B crates/parrot-app/tests/routed_replay_cli.py "$$app"; \
+	python3 -B crates/parrot-app/tests/routed_selection.py "$$stock" "$$app"; \
+	python3 -B crates/parrot-app/tests/multihub_capture.py "$$stock" "$$app"; \
+	python3 -B crates/parrot-app/tests/routed_key_rotation.py "$$stock" "$$app"
+
+test-app-examples-linux-release: ## Linux Release 的八个应用示例业务回归
+	@set -eu; \
+	export CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$$PWD/target}"; \
+	out=$$(mktemp -d "$${TMPDIR:-/tmp}/parrot-app-examples.XXXXXXXX"); \
+	printf 'Example results: %s\n' "$$out"; \
+	$(CARGO) build --locked --release -p parrot-app --features wasm,dylib --examples \
+	  --message-format=json-render-diagnostics > "$$out/artifacts.jsonl"; \
+	RUSTFLAGS="$${RUSTFLAGS:+$$RUSTFLAGS }-C prefer-dynamic" CARGO_TARGET_DIR="$$CARGO_TARGET_DIR/app-example-fixtures" \
+	  $(CARGO) build --locked --release --manifest-path crates/parrot-abi/tests/fixtures/Cargo.toml \
+	  -p parrot-abi-hostcomp -p parrot-abi-messagingcomp; \
+	python3 scripts/check_app_examples.py --artifacts "$$out/artifacts.jsonl" \
+	  --native-dir "$$CARGO_TARGET_DIR/app-example-fixtures/release" --output "$$out/results"
+
 test-container: ## 构建Linux镜像，验证非root健康检查、真实组网/拒绝旁路、SIGTERM退出
 	python3 scripts/verify_container.py
 
 test-app-startup-shutdown: build-jvm ## Real CLI TERM/INT during first/partial startup and independent retirement oracle
+	python3 -BO crates/parrot-app/tests/test_cli_shutdown_observer.py
 	CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py
 
 test-app-host: build-jvm ## 应用配置、真实 JVM 组件及 CLI 业务链路（依赖缺失即失败）
 	$(CARGO) test --locked -p parrot-app --features host --lib --test test_assemble_helper --test application_admission --test application_wiring --test application_lifecycle --test application_ref_disposal --test host_ref_disposal --test chaos_scenarios -- --include-ignored
 
 build-erl: ## 构建通用 Erlang 网关及组件宿主
-	cd $(ERL_DIR) && erlc parrot_gw.erl parrot_trace.erl parrot_component_runtime.erl parrot_beam_snapshot.erl parrot_beam_guest.erl parrot_beam_host.erl
+	cd $(ERL_DIR) && erlc parrot_gw.erl parrot_delivery.erl parrot_outbox.erl parrot_inbox.erl parrot_trace.erl parrot_component_runtime.erl parrot_tls_crl.erl parrot_tls_runtime.erl parrot_beam_snapshot.erl parrot_beam_guest.erl parrot_beam_host.erl
 
-.PHONY: test-erl-causal test-erl-causal-rust
+.PHONY: test-erl-durable
+test-erl-durable: ## Erlang transactional sender and receiver with real crash recovery
+	$(CARGO) build --locked -p parrot-remote --bin parrot-erl-outbox --bin parrot-erl-inbox
+	bash scripts/run_durable_interop.sh erlang $(CARGO)
+
+.PHONY: test-erl-durable-sdk
+test-erl-durable-sdk: ## Check actual OpenTelemetry context inside recovered BEAM transactions
+	python3 -B $(ERL_DIR)/trace_test_deps.py
+	ERL_LIBS="$(abspath $(ERL_DIR)/target/trace-deps)" PARROT_ERL_INBOX_SDK=1 $(MAKE) test-erl-durable
+
+.PHONY: test-erl-delivery
+test-erl-delivery: ## Erlang outbound mTLS completion, cancellation and timeout against a Rust actor
+	$(call run_lite_case,python_delivery::erlang_sender_waits_for_rust_handler)
+
+.PHONY: build-erl-otel test-erl-causal test-erl-causal-rust test-erl-mtls
+build-erl-otel: build-erl ## Optional batch receipts for hosts with the OpenTelemetry SDK on their Erlang code path
+	cd $(ERL_DIR) && erlc -Werror otel/*.erl
+
+test-erl-mtls: ## Real OTP gateway, Rust TLS peers, actor and admin authorization
+	$(call run_gateway_suite,parrot-remote,erlang_gateway_mtls) \
+	  completion::rust_waits_for_deployed_erlang_handler \
+	  credential_purpose_matches_the_enabled_directions \
+	  full_frames_reach_deployed_beam_component \
+	  invalid_or_missing_revocation_data_rejects_startup \
+	  listener_authenticates_and_applies_separate_permissions \
+	  live_reload_preserves_state_and_retires_incomplete_handshakes \
+	  mismatched_key_rejects_startup_before_readiness \
+	  registration_and_hinted_link_authenticate_their_own_peer \
+	  revocation_applies_to_listener_registration_and_direct_link \
+	  rsa_and_ed25519_gateway_keys_serve_real_requests
+
 test-erl-causal: ## Actual SDK, TCP, serial worker and isolated BEAM tracing contracts
 	python3 -B $(ERL_DIR)/run_causal.py
 
@@ -189,13 +283,41 @@ test-crawler-app: build-crawler-components build-ts ## 实际应用 CLI：正常
 test-ts-jvm: build-jvm build-ts ## TS bin 编码栈与真实 JVM 网关互通（缺依赖即失败）
 	cd $(TS_DIR) && npm run test:jvm
 
+.PHONY: test-jvm-ts-delivery
+test-jvm-ts-delivery: build-jvm build-ts ## JVM delivery through a Rust relay to an asynchronous TypeScript handler
+	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
+	$(call run_lite_case,jvm_to_typescript_callback)
+
 test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖缺失即失败）
-	$(CARGO) test --locked -p parrot-node --test jvm_gateway_admin jvm_gateway_admin_v2_full_chain -- --ignored --exact --nocapture
+	$(call run_gateway_suite,parrot-node,jvm_gateway_admin) \
+	  failed_gateway_startup_is_bounded_and_reaped \
+	  jvm_gateway_admin_v2_full_chain \
+	  mtls::authenticated_listener_enforces_actor_admin_and_role \
+	  mtls::authenticated_registration_checks_server_before_wire_and_authorizes_requests \
+	  mtls::completion::rust_delivery_waits_for_deployed_jvm_ledger \
+	  mtls::full_frames::full_frames_reach_deployed_component \
+	  mtls::live_rotation_retires_old_links_and_preserves_last_good_credentials \
+	  mtls::registration_redials_only_a_current_upstream_after_reload \
+	  mtls::required_crls_are_checked_before_publishing_a_listener \
+	  ready_gateway_retains_process_until_explicit_cleanup
+
+.PHONY: test-jvm-delivery
+.PHONY: test-jvm-durable
+test-jvm-durable: build-jvm ## JVM transactional WAL and mTLS recovery after both peers exit
+	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
+	bash scripts/run_durable_interop.sh jvm $(CARGO)
+
+test-jvm-delivery: build-jvm ## JVM outbound mTLS completion, cancellation and timeout against a Rust actor
+	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/classes):$$(cat $(JVM_DIR)/target/cp.txt)" \
+	$(call run_lite_case,python_delivery::jvm_sender_waits_for_rust_handler)
 
 .PHONY: test-jvm-causal
 test-jvm-causal: build-jvm ## Production Rust sender, JVM handler spans, panic recovery and process retirement
 	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/classes):$$(cat $(JVM_DIR)/target/cp.txt)" \
-	$(CARGO) test --locked -p parrot-remote --test jvm_causal_context -- --ignored --exact rust_sender_observes_actual_jvm_handler_children_and_retirement --nocapture
+	$(call run_gateway_suite,parrot-remote,jvm_causal_context) \
+	  receiver_exit::graceful::standalone_sigterm_unbinds_before_commit_and_waits_for_component_export \
+	  receiver_exit::independent_receiver_exit_reconciles_commits_replies_and_export \
+	  rust_sender_observes_actual_jvm_handler_children_and_retirement
 
 build-python: ## Python 语法预热（compileall；依赖见 pyproject.toml）
 	cd $(PY_DIR) && python3 -m compileall -q parrot_protocol tests
@@ -243,15 +365,18 @@ endif
 
 # ---- 全模式：debug 全量 + release 阈值 + ignored 压测 + lint ---------------
 test-full: test-fast lint
+ifeq ($(strip $(filter-out parrot,$(CRATE))),)
 	@echo ""
 	@echo "==> release 当前阈值测试（A5 stretch 另行执行）"
 	@$(MAKE) --no-print-directory check-thread-perf
+endif
 	@echo ""
 	@echo "==> release 压测（包含 ignored 用例，A5 stretch 另行执行）"
 	$(CARGO) test --release $(CARGO_SCOPE) $(CARGO_FEAT) --lib --bins --tests -- --include-ignored --skip thread_exhaustion_ $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS)
 ifeq ($(shell uname -s),Linux)
 ifeq ($(strip $(filter-out parrot,$(CRATE))),)
 	@$(MAKE) --no-print-directory check-mailbox-thread-exhaustion RELEASE=1
+	@$(MAKE) --no-print-directory check-native-join-thread-exhaustion RELEASE=1
 endif
 endif
 	@echo "✓ 全模式完成（debug 全量 + release 当前阈值 + 压测 + lint；A5 stretch 另行执行；doc-tests 的 ignore 示例不参与压测——与 test-stress 同语义）"
@@ -265,6 +390,7 @@ endif
 ifeq ($(shell uname -s),Linux)
 ifeq ($(strip $(filter-out parrot,$(CRATE))),)
 	@$(MAKE) --no-print-directory check-mailbox-thread-exhaustion RELEASE=1
+	@$(MAKE) --no-print-directory check-native-join-thread-exhaustion RELEASE=1
 endif
 endif
 	@echo "✓ 压测模式完成（release --include-ignored，A5 stretch 另行执行；doc-tests 由 fast/full 覆盖——ignore 示例不参与压测语义）"
@@ -276,6 +402,75 @@ test-polyglot: check-ts check-py check-jvm check-erl check-cpp test-jvm-gateway 
 # ---- 五运行时全链集成场景（crawler-lab：大规模爬虫+索引+Web 检索）----------
 # 验收入口：依赖缺失即失败，不把未执行当作通过。
 LAB_SCRIPT := apps/crawler-lab/deploy/run-lab.sh
+.PHONY: test-livekit-media
+LIVEKIT_SERVER ?= livekit-server
+ifndef LIVEKIT_DIRECTORY
+LIVEKIT_DIRECTORY := $(or $(CARGO_TARGET_DIR),target)/debug/livekit-directory
+.PHONY: build-livekit-directory
+build-livekit-directory:
+	cargo build --locked -p parrot-remote --bin livekit-directory
+	cargo build --locked -p livekit-room-host
+test-livekit-discovery test-livekit-recovery test-livekit-gateway-restart test-livekit-owner-loss test-livekit-room-reopen test-livekit-policy test-livekit-federation test-livekit-ai: build-livekit-directory
+endif
+.PHONY: test-livekit-discovery
+test-livekit-discovery: ## LiveKit 轨道经 Parrot Receptionist 注册、调用、撤回及同名重发
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/discovery" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_discovery.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/discovery"
+
+.PHONY: test-livekit-recovery
+test-livekit-recovery: ## LiveKit 桥强杀后的 Ray 组件回收、独立组件隔离及重新播放
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/recovery" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_recovery.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/recovery"
+
+.PHONY: test-livekit-gateway-restart
+test-livekit-gateway-restart: ## LiveKit 单网关重启、轨道路由撤回与同 SID 自动恢复
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/restart" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_gateway_restart.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/restart"
+
+.PHONY: test-livekit-owner-loss
+test-livekit-owner-loss: ## LiveKit 部署已提交、回执未送达时同时终止两个控制进程
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/owner-loss" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_owner_loss.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/owner-loss"
+
+.PHONY: test-livekit-room-reopen
+test-livekit-room-reopen: ## LiveKit 删房、旧路由回收与同名新房间播放
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/reopen" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_room_reopen.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/reopen"
+
+.PHONY: test-livekit-policy
+test-livekit-policy: ## 验证房间策略授权、策略不可用与 SFU 撤权
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/policy" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_policy.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/policy"
+
+.PHONY: test-livekit-federation
+test-livekit-federation: ## 验证两个独立中继的 mTLS 订阅、身份鉴权及真实媒体
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/federation" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_federation.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/federation"
+
+LIVEKIT_PATH_IMAGE ?= parrot-livekit-paths:local
+LIVEKIT_BIN_DIR ?= $(or $(CARGO_TARGET_DIR),target)/debug
+.PHONY: test-livekit-network-paths
+test-livekit-network-paths: ## Linux 隔离网络抓包验证三跳订阅和 SFU 媒体路径
+	python3 apps/livekit/tests/path_lab.py --image "$(LIVEKIT_PATH_IMAGE)" --bin-dir "$(LIVEKIT_BIN_DIR)"
+
+.PHONY: test-livekit-ai
+test-livekit-ai: ## 真实视频采样并核对接收 Actor 的 TELL 频率
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/ai" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_ai.py \
+	 --directory "$(LIVEKIT_DIRECTORY)" --server "$(LIVEKIT_SERVER)" --output "$$directory/ai"
+
+test-livekit-media: ## 真实 LiveKit 订阅、媒体解码、取消、撤权及 Actor 退休
+	@directory=$$(mktemp -d) && echo "LiveKit results: $$directory/media" && \
+	 PYTHONPATH="$(CURDIR)/interop/python:$${PYTHONPATH:-}" python3 apps/livekit/tests/run_media.py \
+	 --server "$(LIVEKIT_SERVER)" --output "$$directory/media"
+
 check-crawler-launcher: ## 真实子进程故障、信号、后代清理与并发隔离契约
 	python3 -m unittest discover -s apps/crawler-lab/tests -p 'test_*.py' -v
 
@@ -304,7 +499,6 @@ py: build-python
 	cd $(PY_DIR) && python3 -m pytest tests/ -q
 
 jvm: build-jvm
-	cd $(JVM_DIR) && mvn -q -s settings-central.xml test
 
 ERL_RUN := erl -noshell -pa . -eval '{ok,parrot_test_vectors}=c:c(parrot_test_vectors), {ok,parrot_trace}=c:c(parrot_trace), {ok,parrot_beam_snapshot}=c:c(parrot_beam_snapshot), {ok,parrot_beam_guest}=c:c(parrot_beam_guest), {ok,parrot_beam_host}=c:c(parrot_beam_host), {ok,parrot_component_runtime}=c:c(parrot_component_runtime), {ok,parrot_gw}=c:c(parrot_gw), {ok,test_wire}=c:c(test_wire), {ok,test_admin_v2}=c:c(test_admin_v2), {ok,test_measured}=c:c(test_measured), ok=test_wire:run(), ok=test_admin_v2:run(), ok=test_measured:run(), {ok,test_component_routes}=c:c(test_component_routes), ok=test_component_routes:run(), {ok,test_endpoints}=c:c(test_endpoints), ok=test_endpoints:run(), halt().'
 
@@ -359,6 +553,11 @@ check-ts:
 		echo "==> [npm] ERROR：未安装 npm" >&2; exit 1; \
 	fi
 
+.PHONY: check-ts-inbox
+check-ts-inbox:
+	cd $(TS_DIR) && npm run test:inbox
+	$(call run_lite_case,sqlite_inbox_restarts_with_rust_outbox)
+
 check-py:
 	@if command -v python3 >/dev/null 2>&1; then \
 		echo "==> [python3] pytest 协议向量测试"; \
@@ -367,13 +566,17 @@ check-py:
 		echo "==> [python3] ERROR：未安装 python3" >&2; exit 1; \
 	fi
 
-check-jvm:
-	@if command -v mvn >/dev/null 2>&1; then \
-		echo "==> [mvn] JVM 协议测试"; \
-		(cd $(JVM_DIR) && mvn -q -s settings-central.xml test); \
-	else \
-		echo "==> [mvn] ERROR：未安装 mvn" >&2; exit 1; \
-	fi
+.PHONY: test-ray-mtls test-python-delivery
+test-python-delivery: ## Python mTLS receipts and bidirectional transactional crash recovery against Rust
+	PYTHONOPTIMIZE=1 $(call run_lite_case,python_delivery::python_sender_waits_for_rust_handler)
+	bash scripts/run_durable_interop.sh python $(CARGO)
+
+test-ray-mtls: ## Real Ray gateway, Rust TLS peers, actor and admin authorization
+	$(CARGO) test --locked -p parrot-remote --test ray_gateway_mtls -- --ignored --test-threads=1 --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py listener_enforces_identity_actor_and_admin_permissions registration_and_hints_bind_each_dial_to_its_peer
+
+jvm check-jvm:
+	python3 scripts/check_jvm_tests.py "$(JVM_DIR)"
 
 check-erl: check-erl-compile
 	@if command -v erl >/dev/null 2>&1; then \
@@ -466,7 +669,8 @@ distclean: clean
 # 默认输入：crawler-lab 迁移后的 crawler.app.toml（M1+M2 联合验收）
 MANIFEST ?= apps/crawler-lab/crawler.app.toml
 twin-app:
-	$(CARGO) run -p federation-lab -- twin-app --manifest $(MANIFEST)
+	$(CARGO) run --locked -p federation-lab -- twin-app --manifest "$$MANIFEST"
+twin-app: export MANIFEST := $(MANIFEST)
 
 .PHONY: test-python-apps
 test-python-apps:
@@ -482,16 +686,26 @@ test-jvm-apps: ## JVM 应用真实 actor 请求边界、失败恢复与排名存
 	bash apps/test_support/test_jvm_requests.sh
 	bash apps/websearch/jvm/test.sh
 
-.PHONY: check-cpp-perf
+.PHONY: check-cpp-perf check-cpp-large-frames
+check-cpp-large-frames: ## 两分钟 C++ 大帧 ASK、业务配对与资源回收回归
+	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_LARGE_SOAK=1 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_large_ask -- --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact cpp_large_ask
+
 check-cpp-perf: ## 独立release性能门禁（20k ASK/s、decoder 300ms；需记录运行环境）
-	PL_CPP_MIN_QPS=20000 PL_CPP_MAX_DECODE_MS=300 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_interop_ask -- --exact --nocapture
+	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_MIN_QPS=20000 PL_CPP_MAX_DECODE_MS=300 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_interop_ask -- --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact cpp_interop_ask
 
 .PHONY: check-akka-bench
 check-akka-bench: ## Akka Typed 正确性、失败传播及20个小规模场景
 	python3 bench/akka-bench/tests/test_launcher.py
 	bench/akka-bench/run.sh --check
 
-.PHONY: check-ray-bench
+.PHONY: check-ray-protobuf check-ray-protobuf-business check-ray-bench
+check-ray-protobuf-business: ## 两条路径各校验 1000 个 protobuf 回复
+check-ray-protobuf check-ray-protobuf-business: ## 真实 Parrot actor 经 TCP 网关发起 1000 项 protobuf ASK，与同集群纯 Ray 比较
+	$(CARGO) build --locked --release -p parrot --example ray_proto_batch --target-dir "$${CARGO_TARGET_DIR:-target}"
+	PARROT_RAY_GW_MAX_PENDING_ASKS="$${PARROT_RAY_GW_MAX_PENDING_ASKS:-1024}" PARROT_RAY_GW_MAX_REPLY_FRAMES="$${PARROT_RAY_GW_MAX_REPLY_FRAMES:-1024}" PARROT_RAY_GW_ASK_BATCH_SIZE="$${PARROT_RAY_GW_ASK_BATCH_SIZE:-32}" PYTHONPATH=interop/python "$${PYTHON:-python3}" interop/python/tests/run_ray_proto_batch.py $(if $(filter check-ray-protobuf-business,$@),--check-business) --driver "$${CARGO_TARGET_DIR:-target}/release/examples/ray_proto_batch"
+
 check-ray-bench: ## Ray 结果/生命周期/双集群隔离契约及20个小规模场景
 	"$${PYTHON:-python3}" bench/ray-bench/tests/test_launcher.py
 	"$${PYTHON:-python3}" bench/ray-bench/tests/test_ownership.py
@@ -501,16 +715,21 @@ check-ray-bench: ## Ray 结果/生命周期/双集群隔离契约及20个小规�
 .PHONY: check-thread-perf check-a5-perf check-a5-stretch
 check-thread-perf: ## Thread acceptance thresholds; original A5 stretch is explicit
 	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { a++ } $$0 == "a1_dedicated_thread_isolation: test" { b++ } END { if (a != 1 || b != 1) { print "ERROR: expected exactly one current A5 and one A1 isolation test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --nocapture
+	$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py a1_dedicated_thread_isolation a5_herd_spawn_throughput_thread
 
 check-a5-perf: ## Current A5 reference-host gate: >50000 registrations/s
 	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --nocapture
+	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact a5_herd_spawn_throughput_thread
 
 check-a5-stretch: ## Original A5 target: >300000 registrations/s; failures are preserved
 	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread_stretch: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread_stretch test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --nocapture
+	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py --exact a5_herd_spawn_throughput_thread_stretch
 
 .PHONY: check-m4-perf
 check-m4-perf: ## M4双向交替采样release门禁（跨线程echo，配对延迟中位比值<=1.15）
-	$(CARGO) test --locked --release -p parrot --test bench_m4_actix_parity -- --include-ignored --nocapture --test-threads=1
+	$(CARGO) test --locked --release -p parrot --test bench_m4_actix_parity -- \
+	  --include-ignored --test-threads=1 --format=pretty --color=never --show-output | \
+	  python3 scripts/require_libtest_cases.py m4_echo_semantics_in_every_profile m4_static_track_matches_pure_actix

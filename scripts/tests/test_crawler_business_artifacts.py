@@ -16,6 +16,9 @@ MODULE = Path(__file__).resolve().parents[1] / 'crawler_business_artifacts.py'
 spec = importlib.util.spec_from_file_location('business_artifacts', MODULE)
 business = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(business)
+driver_spec = importlib.util.spec_from_file_location('crawler_wasm_rustc', MODULE.with_name('crawler_wasm_rustc.py'))
+driver = importlib.util.module_from_spec(driver_spec)
+driver_spec.loader.exec_module(driver)
 
 
 class BuildReceipts(unittest.TestCase):
@@ -44,11 +47,11 @@ class BuildReceipts(unittest.TestCase):
     def metadata(self, wasm):
         name = 'crawler-lab-wasm' if wasm else 'crawler-lab-dylib'
         directory = 'wasm' if wasm else 'dylib'
-        packages = [dict(id=name, name=name, source=None,
+        packages = [dict(id=name, name=name, version='1', source=None,
                          manifest_path=str(self.root / 'apps/crawler-lab' / directory / 'Cargo.toml')),
-                    dict(id='crawler-lab', name='crawler-lab', source=None,
+                    dict(id='crawler-lab', name='crawler-lab', version='1', source=None,
                          manifest_path=str(self.root / 'apps/crawler-lab/Cargo.toml')),
-                    dict(id='core', name='crawler-lab-core', source=None,
+                    dict(id='core', name='crawler-lab-core', version='1', source=None,
                          manifest_path=str(self.root / 'apps/crawler-lab/core/Cargo.toml'))]
         return dict(target_directory=str(self.target), packages=packages,
                     resolve=dict(nodes=[dict(id=name, deps=[dict(pkg='core', dep_kinds=[dict(kind=None)])]),
@@ -59,9 +62,13 @@ class BuildReceipts(unittest.TestCase):
         self.commands.append(command)
         if self.fail_command and self.fail_command(command):
             raise subprocess.CalledProcessError(23, command)
+        if '--print' in command and 'sysroot' in command:
+            return subprocess.CompletedProcess(command, 0, stdout='/toolchain\n')
         if '--version' in command:
             return subprocess.CompletedProcess(command, 0, stdout='fixture tool 1\n')
         if 'metadata' in command:
+            if 'PARROT_GUEST_PROBE' in environment:
+                Path(environment['PARROT_GUEST_PROBE']).write_text('rustc')
             self.target = Path(environment.get('CARGO_TARGET_DIR', str(self.root / 'target')))
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.metadata('--manifest-path' in command)))
         if '--message-format=json' in command and '--bin' in command:
@@ -97,6 +104,34 @@ class BuildReceipts(unittest.TestCase):
         with patch.object(business, 'run', side_effect=AssertionError('verification must not build')):
             self.assertEqual(self.verify(), artifacts)
         self.assertEqual(self.commands, [])
+
+    def test_wasm_unit_identity_distinguishes_source_and_features_but_ignores_host_paths(self):
+        args = ['--crate-name', 'test_lib', '--crate-type', 'lib', '--cfg', 'feature="x"',
+                '-C', 'metadata=cargo_host_specific', '--target', 'wasm32-unknown-unknown']
+        def compile_at(folder, origin, flags):
+            env = {'CARGO_MANIFEST_DIR': folder, 'PARROT_GUEST_LOCK': 'locked',
+                   'PARROT_GUEST_PACKAGES': json.dumps({folder: ['test-lib', '1', origin]}),
+                   'PARROT_GUEST_PATHS': json.dumps([[folder, '/parrot']])}
+            return driver.target_arguments(flags, env)
+        first = compile_at('/a', 'local/test-lib', args)
+        other = compile_at('/b', 'local/test-lib', [s.replace('host_specific', 'other_host') for s in args])
+        self.assertEqual(first[:-1], other[:-1])
+        self.assertEqual(other[-1], '--remap-path-prefix=/b=/parrot')
+        index = args.index('metadata=cargo_host_specific')
+        self.assertNotEqual(first[index], args[index])
+        self.assertNotEqual(compile_at('/a', 'registry+another', args)[index], first[index])
+        self.assertNotEqual(compile_at('/a', 'local/test-lib', args + ['--cfg', 'feature="y"'])[index], first[index])
+        self.assertEqual(driver.target_arguments(['-vV'], {}), ['-vV'])
+
+    def test_wasm_lock_change_uses_a_new_compiler_cache(self):
+        self.build()
+        def last_cache():
+            command = next(cmd for cmd in reversed(self.commands) if '--target' in cmd and '--release' in cmd)
+            return command[command.index('--target-dir') + 1]
+        before = last_cache()
+        (self.root / 'apps/crawler-lab/wasm/Cargo.lock').write_text('different graph\n')
+        self.build()
+        self.assertNotEqual(last_cache(), before)
 
     def test_missing_receipt_rejects_even_when_both_artifacts_exist(self):
         artifacts = self.build()
@@ -336,7 +371,7 @@ class BuildReceipts(unittest.TestCase):
         original = self.metadata
         def with_helper(wasm):
             metadata = original(wasm)
-            metadata['packages'].append(dict(id='helper', name='business-helper', source=None,
+            metadata['packages'].append(dict(id='helper', name='business-helper', version='1', source=None,
                                               manifest_path=str(directory / 'Cargo.toml')))
             metadata['resolve']['nodes'][1]['deps'].append(dict(pkg='helper', dep_kinds=[dict(kind='build')]))
             metadata['resolve']['nodes'].append(dict(id='helper', deps=[]))

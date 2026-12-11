@@ -7,6 +7,7 @@ use crate::sync::mpsc::error::TryRecvError;
 use crate::sync::mpsc::{bounded, list, unbounded};
 use crate::sync::notify::Notify;
 use crate::util::cacheline::CachePadded;
+use crate::util::WakePanic;
 
 use std::fmt;
 use std::panic;
@@ -69,6 +70,9 @@ pub(super) struct Chan<T, S> {
 
     /// Tracks the number of outstanding weak sender handles.
     tx_weak_count: AtomicUsize,
+
+    /// Removed values whose capacity is still owned by a deferred receive guard.
+    deferred_receives: AtomicUsize,
 
     /// Only accessed by `Rx` handle.
     rx_fields: UnsafeCell<RxFields<T>>,
@@ -138,6 +142,7 @@ fn channel_from_list<T, S: Semaphore>(
         rx_waker: CachePadded::new(AtomicWaker::new()),
         tx_count: AtomicUsize::new(1),
         tx_weak_count: AtomicUsize::new(0),
+        deferred_receives: AtomicUsize::new(0),
         rx_fields: UnsafeCell::new(RxFields {
             list: rx,
             rx_closed: false,
@@ -260,6 +265,45 @@ impl<T, S> Drop for Tx<T, S> {
 
 // ===== impl Rx =====
 
+pub(super) struct DeferredRecvPermit<T, S: Semaphore> {
+    inner: Option<Arc<Chan<T, S>>>,
+}
+
+impl<T, S: Semaphore> DeferredRecvPermit<T, S> {
+    pub(super) fn replace(&mut self, value: T) -> Result<(Tx<T, S>, Option<std::task::Waker>), T> {
+        let inner = self.inner.as_ref().expect("live receive reservation");
+        if inner.semaphore.is_closed() {
+            return Err(value);
+        }
+        // Upgrade atomically with the last sender's close. Merely owning an
+        // Arc does not keep the list's send half open for a replacement.
+        let Some(sender) = Tx::upgrade(inner.clone()) else {
+            return Err(value);
+        };
+        let inner = self.inner.take().unwrap();
+        let waker = sender.send_deferred(value);
+        inner.deferred_receives.fetch_sub(1, Release);
+        Ok((sender, waker))
+    }
+}
+
+impl<T, S: Semaphore> Drop for DeferredRecvPermit<T, S> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let mut panics = WakePanic::default();
+            panics.capture(|| inner.semaphore.add_permit());
+            inner.deferred_receives.fetch_sub(1, Release);
+            panics.capture(|| {
+                if inner.semaphore.is_closed() && inner.semaphore.is_idle() {
+                    inner.rx_waker.wake();
+                }
+            });
+            panics.capture(|| drop(inner));
+            panics.resume();
+        }
+    }
+}
+
 impl<T, S: Semaphore> Rx<T, S> {
     fn new(chan: Arc<Chan<T, S>>) -> Rx<T, S> {
         Rx { inner: chan }
@@ -276,8 +320,10 @@ impl<T, S: Semaphore> Rx<T, S> {
             rx_fields.rx_closed = true;
         });
 
-        self.inner.semaphore.close();
-        self.inner.notify_rx_closed.notify_waiters();
+        let mut panics = WakePanic::default();
+        panics.capture(|| self.inner.semaphore.close());
+        panics.capture(|| self.inner.notify_rx_closed.notify_waiters());
+        panics.resume();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -332,7 +378,10 @@ impl<T, S: Semaphore> Rx<T, S> {
                             // dropped. Dropping a tx handle releases memory,
                             // which ensures that if dropping the tx handle is
                             // visible, then all messages sent are also visible.
-                            debug_assert!(self.inner.semaphore.is_idle());
+                            debug_assert!(
+                                self.inner.deferred_receives.load(Acquire) != 0
+                                    || self.inner.semaphore.is_idle()
+                            );
                             coop.made_progress();
                             return Ready(None);
                         }
@@ -404,7 +453,10 @@ impl<T, S: Semaphore> Rx<T, S> {
                                 // dropped. Dropping a tx handle releases memory,
                                 // which ensures that if dropping the tx handle is
                                 // visible, then all messages sent are also visible.
-                                debug_assert!(self.inner.semaphore.is_idle());
+                                debug_assert!(
+                                    self.inner.deferred_receives.load(Acquire) != 0
+                                        || self.inner.semaphore.is_idle()
+                                );
                                 coop.made_progress();
                                 return Ready(number_added);
                             }
@@ -444,6 +496,23 @@ impl<T, S: Semaphore> Rx<T, S> {
 
     /// Try to receive the next value.
     pub(crate) fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        self.try_recv_inner(true)
+    }
+
+    pub(super) fn try_recv_deferred(
+        &mut self,
+    ) -> (Result<T, TryRecvError>, Option<DeferredRecvPermit<T, S>>) {
+        let result = self.try_recv_inner(false);
+        let permit = result.is_ok().then(|| {
+            self.inner.deferred_receives.fetch_add(1, Relaxed);
+            DeferredRecvPermit {
+                inner: Some(self.inner.clone()),
+            }
+        });
+        (result, permit)
+    }
+
+    fn try_recv_inner(&mut self, release_permit: bool) -> Result<T, TryRecvError> {
         use super::list::TryPopResult;
 
         self.inner.rx_fields.with_mut(|rx_fields_ptr| {
@@ -453,7 +522,9 @@ impl<T, S: Semaphore> Rx<T, S> {
                 () => {
                     match rx_fields.list.try_pop(&self.inner.tx) {
                         TryPopResult::Ok(value) => {
-                            self.inner.semaphore.add_permit();
+                            if release_permit {
+                                self.inner.semaphore.add_permit();
+                            }
                             return Ok(value);
                         }
                         TryPopResult::Closed => return Err(TryRecvError::Disconnected),

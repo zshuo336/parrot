@@ -38,7 +38,7 @@ class SharedWireVectorsSpec extends AnyFunSuite {
   }
 
   private def fixture(root: Path): Path = {
-    val path = root.resolve("docs/vectors/wire1.json")
+    val path = root.resolve("protocol/vectors/wire1.json")
     Files.createDirectories(path.getParent)
     Files.writeString(path, base, UTF_8)
     path.toAbsolutePath.normalize()

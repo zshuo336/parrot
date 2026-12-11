@@ -88,7 +88,7 @@ class SanitizerGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             scripts = repo / 'interop/cpp-lite'; scripts.mkdir(parents=True)
-            vectors = repo / 'docs/vectors'; vectors.mkdir(parents=True)
+            vectors = repo / 'protocol/vectors'; vectors.mkdir(parents=True)
             source = ('import unittest\nclass Cases(unittest.TestCase):\n'
                       ' def test_one(self): raise AssertionError("must only discover")\n')
             for name in ['transport', 'interop_cli']:

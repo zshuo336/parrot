@@ -91,3 +91,36 @@ and timed-out registrations must not steal later sends or retain queued payloads
 A separate five-second watchdog detects a stuck test. These functional checks
 no longer need the previous macOS/Windows ignore attributes. This does not change
 channel implementation, performance gates, or claim real-time scheduling bounds.
+
+Relative send, receive and selector timeouts accept the full range of
+`Duration`. A deadline beyond the platform monotonic clock's range waits for a
+channel event, including disconnection. Representable deadlines use the same
+timed wait as the absolute-deadline APIs. The maximum-duration contracts cover
+rendezvous, buffered values, and the original payload on failed delivery.
+
+Selector receive arms rearm under the queue lock when another receiver takes
+the signalled value. Repeated empty polls retain a single registration.
+The selector consumes queued operation tokens before parking because multiple
+thread notifications can share a single unpark permit.
+
+Async send and receive futures report termination after their own result has
+been observed. This lets a fused select deliver the queued handoff or the
+unsent value on disconnect and prevents a completed receive from consuming
+another item. Receive streams continue to drain buffered messages on closure.
+
+With the async feature, `SendGate::send_deferred` admits a value immediately
+or registers a revocable offer in the bounded channel's normal sender queue.
+Receivers can claim an offer through the existing synchronous, asynchronous or
+selector APIs, including on a zero-capacity channel. Each pending offer shares
+one waker between transport completion and gate closure. A deferred callback
+can arrive after the receipt has observed the outcome. Closing a gate revokes
+its unclaimed offers across channels. A receiver that claimed an offer before
+close keeps the value. Dropping an unclaimed receipt withdraws the offer.
+Tests cover both ownership outcomes, sender callbacks and cancellation.
+The new send gate module and its tests are licensed under AGPL-3.0-only.
+
+When a receive also transfers waiting senders into a buffered channel, their
+notifications run after the transport lock is released. A panic in a sender
+callback must allow the receiver to return the previously queued head and the
+next receiver to obtain the newly admitted value. The mixed-sender regression
+checks both values, the sender receipt and the empty queue after both reads.

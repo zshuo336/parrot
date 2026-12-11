@@ -2,6 +2,20 @@ package contextcontracts
 
 import "testing"
 
+func TestRuntimeContextsIncludeProjectLicense(t *testing.T) {
+	for _, dockerfile := range []string{
+		"deploy/Dockerfile", "deploy/images/gw-app.Dockerfile", "deploy/images/gw-erl.Dockerfile",
+		"deploy/images/gw-jvm.Dockerfile", "deploy/images/gw-ray.Dockerfile",
+	} {
+		t.Run(dockerfile, func(t *testing.T) {
+			excluded, err := matcher(t, dockerfile).MatchesOrParentMatches("LICENSE")
+			if err != nil || excluded {
+				t.Fatalf("project LICENSE excluded from final image context: %v", err)
+			}
+		})
+	}
+}
+
 func TestDefaultContextExcludesLocalInputs(t *testing.T) {
 	m := matcher(t, "Dockerfile")
 	for _, path := range []string{".env", ".env.production", "apps/websearch/.env", "apps/websearch/.env.local",
@@ -31,6 +45,14 @@ func TestNodeContextExcludesLocalInputs(t *testing.T) {
 	}
 }
 
+func TestNodeContextIncludesFoldLauncher(t *testing.T) {
+	m := matcher(t, "deploy/Dockerfile")
+	excluded, err := m.MatchesOrParentMatches("deploy/parrot-fold")
+	if err != nil || excluded {
+		t.Fatalf("fold launcher excluded from node context: %v", err)
+	}
+}
+
 func TestNodeContextExcludesUnrelatedSources(t *testing.T) {
 	m := matcher(t, "deploy/Dockerfile")
 	for _, path := range []string{".git/config", "docs/review/execution.log", "docs/review/evidence.tar.gz",
@@ -48,7 +70,7 @@ func TestNodeContextExcludesUnrelatedSources(t *testing.T) {
 func TestErlangRuntimeSourcesReachBuildContext(t *testing.T) {
 	m := matcher(t, "deploy/images/gw-erl.Dockerfile")
 	for _, path := range []string{"interop/erlang/parrot_gw.erl", "interop/erlang/parrot_component_runtime.erl",
-		"interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_beam_guest.erl", "interop/erlang/parrot_beam_host.erl"} {
+		"interop/erlang/parrot_tls_crl.erl", "interop/erlang/parrot_tls_runtime.erl", "interop/erlang/parrot_beam_snapshot.erl", "interop/erlang/parrot_beam_guest.erl", "interop/erlang/parrot_beam_host.erl"} {
 		t.Run(path, func(t *testing.T) {
 			excluded, err := m.MatchesOrParentMatches(path)
 			if err != nil || excluded {

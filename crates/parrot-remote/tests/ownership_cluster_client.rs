@@ -29,6 +29,121 @@ fn claim() -> Command {
 }
 
 type RawInput = (Frame, FrameSender, String);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_views_do_not_grow_the_log_and_ignore_retired_request_ids() {
+    use parrot_remote::roles::directory::ownership::OwnershipClient;
+    let root = tempfile::tempdir().unwrap();
+    let name = format!("views-{}", uuid::Uuid::new_v4());
+    let mut host = NetworkDirectory::start_with_timing(
+        root.path(),
+        "views",
+        RemoteConfig::mem(&name),
+        vec![],
+        Arc::new(Empty),
+        DirectoryTiming {
+            election_ms: 100,
+            heartbeat_ms: 20,
+            rpc_timeout_ms: 200,
+        },
+    )
+    .await
+    .unwrap();
+    let route = NodeAddr::mem(&name);
+    let remote = remote(&format!("reader-{name}"));
+    remote.start().await.unwrap();
+    let direct = OwnershipClient::new(remote.clone(), "views").unwrap();
+    let cluster =
+        OwnershipClusterClient::new(remote.clone(), "views", vec![route.clone()]).unwrap();
+    let timeout = Duration::from_secs(5);
+    let change = cluster
+        .submit_and_wait("claim", &claim(), timeout)
+        .await
+        .unwrap();
+    let Status::Applied {
+        index,
+        outcome: Outcome::Changed(record),
+        ..
+    } = change
+    else {
+        panic!("{change:?}");
+    };
+    let before = host.handle().compact().await.unwrap();
+    assert_eq!(before, index);
+    let checkpoint = std::fs::read(root.path().join("raft.state")).unwrap();
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let (direct, cluster, route, record) = (
+            direct.clone(),
+            cluster.clone(),
+            route.clone(),
+            record.clone(),
+        );
+        reads.spawn(async move {
+            for _ in 0..8 {
+                let a=direct.observe(&route,"entity",timeout).await.unwrap();
+                let b=cluster.read_value("entity",timeout).await.unwrap();
+                assert!(matches!(a, Status::Applied{outcome:Outcome::Observed(Some(r)), ..} if r==record));
+                assert!(matches!(b, Status::Applied{outcome:Outcome::ValueObserved{ownership:Some(r), value:None}, ..} if r==record));
+            }
+        });
+    }
+    while let Some(done) = reads.join_next().await {
+        done.unwrap();
+    }
+    let after = host.handle().compact().await.unwrap();
+    assert_eq!(
+        after, before,
+        "fresh observations appended to the replicated log"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("raft.state")).unwrap(),
+        checkpoint
+    );
+    assert_eq!(
+        direct.retire_through(&route, "z", timeout).await.unwrap(),
+        Status::Retired
+    );
+    let visible = cluster.observe("entity", timeout).await.unwrap();
+    assert!(matches!(visible,Status::Applied{outcome:Outcome::Observed(Some(r)),..} if r==record));
+    assert_eq!(
+        direct
+            .submit_and_wait(&route, "claim", &claim(), timeout)
+            .await
+            .unwrap(),
+        Status::Retired
+    );
+    let historical = Command::ReadValue {
+        resource: "entity".into(),
+    };
+    let original = cluster
+        .submit_and_wait("zz-read", &historical, timeout)
+        .await
+        .unwrap();
+    let update = Command::WriteValue {
+        resource: "entity".into(),
+        generation: record.generation,
+        expected_revision: None,
+        value: vec![7],
+    };
+    cluster
+        .submit_and_wait("zz-write", &update, timeout)
+        .await
+        .unwrap();
+    assert_eq!(
+        cluster
+            .submit_and_wait("zz-read", &historical, timeout)
+            .await
+            .unwrap(),
+        original
+    );
+    assert!(
+        matches!(direct.read_value(&route,"entity",timeout).await.unwrap(),Status::Applied{outcome:Outcome::ValueObserved{value:Some(v),..},..} if v.value.as_ref()==[7])
+    );
+    eprintln!("OWNERSHIP_VIEWS samples=192 before={before} after={after} checkpoint_bytes={} historical_retry=true",checkpoint.len());
+    host.close().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
 async fn raw_peer() -> (
     Arc<RemoteActorSystem>,
     MemoryTransport,
@@ -286,6 +401,139 @@ async fn admission_errors_are_terminal_and_transient_hints_keep_the_original_rou
     assert_eq!(remote.callbacks.len(), 0);
     remote.shutdown().await.unwrap();
     peer.shutdown().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AdmissionLimit {
+    Callback,
+    Outbound,
+    Inbound,
+}
+
+async fn check_admission_limit(limit: AdmissionLimit) {
+    use parrot_remote::transport::RuntimeKnobs;
+    let id = uuid::Uuid::new_v4();
+    let member = format!("owner-{id}");
+    let mut caller = RemoteConfig::mem(format!("caller-{id}"));
+    let mut server = RemoteConfig::mem(&member);
+    match limit {
+        AdmissionLimit::Callback => caller.callback_capacity = 1,
+        AdmissionLimit::Outbound => {
+            caller = caller.with_knobs(RuntimeKnobs {
+                outbound_bytes: 768,
+                ..Default::default()
+            })
+        }
+        AdmissionLimit::Inbound => {
+            server = server.with_knobs(RuntimeKnobs {
+                inbound_ask_bytes: 768,
+                ..Default::default()
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut host = NetworkDirectory::start_with_timing(
+        root.path(),
+        "admission",
+        server,
+        vec![],
+        Arc::new(Empty),
+        DirectoryTiming {
+            election_ms: 100,
+            heartbeat_ms: 20,
+            rpc_timeout_ms: 200,
+        },
+    )
+    .await
+    .unwrap();
+    let remote = RemoteActorSystem::new(caller, Arc::new(Empty)).unwrap();
+    remote.start().await.unwrap();
+    let client =
+        OwnershipClusterClient::new(remote.clone(), "admission", vec![NodeAddr::mem(member)])
+            .unwrap();
+    let timeout = Duration::from_secs(5);
+    let status = client
+        .submit_shard_control("claim", &claim(), timeout)
+        .await
+        .unwrap();
+    let Status::Applied {
+        outcome: Outcome::Changed(record),
+        ..
+    } = status
+    else {
+        panic!("{status:?}");
+    };
+    let write = |value| Command::WriteValue {
+        resource: "entity".into(),
+        generation: record.generation,
+        expected_revision: None,
+        value,
+    };
+    let occupied = if matches!(limit, AdmissionLimit::Callback) {
+        let cid = remote.callbacks.next_cid();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        remote.callbacks.insert(cid, "existing", tx).unwrap();
+        Some((cid, rx))
+    } else {
+        None
+    };
+
+    // One connected client issues one invocation. Sample the CID allocator to detect
+    // any retry, even if it obtained a terminal response on a later attempt.
+    let before = remote.callbacks.next_cid();
+    let refused = client
+        .write_in_window(1, "large", &write(vec![7; 2048]), Duration::from_secs(1))
+        .await;
+    let attempts = remote.callbacks.next_cid() - before - 1;
+    assert!(
+        matches!(refused, Err(NetworkDirectoryError::Capacity)),
+        "{limit:?}: {refused:?}, {attempts} attempts"
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(remote.callbacks.len(), usize::from(occupied.is_some()));
+    if let Some((cid, _rx)) = occupied {
+        assert!(remote.callbacks.remove(cid));
+    }
+
+    assert!(matches!(
+        client.read_value("entity", timeout).await.unwrap(),
+        Status::Applied {
+            outcome: Outcome::ValueObserved { value: None, .. },
+            ..
+        }
+    ));
+    let saved = client
+        .write_in_window(1, "small", &write(vec![42]), timeout)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&saved, Status::Applied { outcome: Outcome::ValueChanged { value, .. }, .. } if value.value.as_ref() == [42])
+    );
+    assert_eq!(
+        client
+            .write_in_window(1, "small", &write(vec![42]), timeout)
+            .await
+            .unwrap(),
+        saved
+    );
+    assert_eq!(remote.callbacks.len(), 0);
+    host.close().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn callback_admission_capacity_is_terminal() {
+    check_admission_limit(AdmissionLimit::Callback).await;
+}
+
+#[tokio::test]
+async fn outbound_admission_capacity_is_terminal() {
+    check_admission_limit(AdmissionLimit::Outbound).await;
+}
+
+#[tokio::test]
+async fn inbound_admission_capacity_is_terminal() {
+    check_admission_limit(AdmissionLimit::Inbound).await;
 }
 
 #[test]

@@ -11,6 +11,13 @@ use tokio::{
 };
 
 struct Fixture(PathBuf);
+#[path = "node_process/credential_feed.rs"]
+mod credential_feed;
+#[path = "node_process/durable_inbox.rs"]
+mod durable_inbox;
+#[cfg(unix)]
+#[path = "node_process/tenant_resources.rs"]
+mod tenant_resources;
 impl Fixture {
     fn new() -> Self {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -129,6 +136,16 @@ async fn malformed_seed_is_fatal() {
     rejects(cmd).await;
 }
 #[tokio::test]
+async fn invalid_runtime_worker_budget_is_rejected_before_readiness() {
+    let fixture = Fixture::new();
+    for value in ["0", "4097", "eight", ""] {
+        let mut cmd = fixture.command();
+        cmd.env("PARROT_NODE_WORKER_THREADS", value);
+        rejects(cmd).await;
+    }
+}
+
+#[tokio::test]
 async fn tcp_backlog_is_not_a_healthy_node() {
     let f = Fixture::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -210,7 +227,8 @@ async fn file_configuration_reaches_wire_healthcheck_and_env_override() {
             .env("PARROT_CONFIG", &path)
             .env("PARROT_READY_FILE", &ready);
         if let Some(id) = override_id {
-            cmd.env("PARROT_NODE_ID", id);
+            cmd.env("PARROT_NODE_ID", id)
+                .env("PARROT_NODE_WORKER_THREADS", "1");
         }
         let mut child = cmd.spawn().unwrap();
         let endpoint = exited_or_ready(&mut child)
@@ -307,6 +325,21 @@ async fn quic_node_executes_real_actor_calls_and_protocol_probe() {
         .env("PARROT_BIND", &endpoint);
     assert!(probe(cmd).await);
     client.shutdown().await.unwrap();
+    child.kill().await.unwrap();
+    finish(&mut child).await;
+}
+#[tokio::test]
+async fn unavailable_discovery_name_allows_local_handshakes() {
+    let f = Fixture::new();
+    let mut child = f
+        .command()
+        .env("PARROT_SEEDS", "absent=seed-not-registered.invalid:9801")
+        .spawn()
+        .unwrap();
+    let endpoint = exited_or_ready(&mut child)
+        .await
+        .expect("listener is ready");
+    assert_eq!(handshake(&endpoint).await.node_id, "node-1");
     child.kill().await.unwrap();
     finish(&mut child).await;
 }
@@ -680,6 +713,181 @@ async fn probe_observer_preserves_pipelined_bytes_and_identifies_reset() {
     .expect("probe relay reset fixture stalled");
 }
 
+fn certificate_authority(f: &Fixture) -> (String, rcgen::Issuer<'static, rcgen::KeyPair>) {
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap().pem();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    std::fs::write(f.0.join("ca.pem"), &ca).unwrap();
+    (ca, issuer)
+}
+
+fn node_credentials(
+    f: &Fixture,
+    ca: &str,
+    issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+    name: &str,
+    serial: u64,
+) -> parrot_remote::tls::TlsConfig {
+    let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+    params.serial_number = Some(serial.into());
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, issuer).unwrap();
+    let cert_path = f.0.join(format!("{name}.crt"));
+    let key_path = f.0.join(format!("{name}.key"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    parrot_remote::tls::TlsConfig {
+        cert_pem: cert.pem().into_bytes(),
+        key_pem: key.serialize_pem().into_bytes(),
+        ca_pem: ca.as_bytes().to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn file_actor_grants_apply_to_builtin_counter_independently_of_admin_status() {
+    use parrot_api::{address::ActorRef, errors::ActorError};
+    use parrot_node::{NGetTotal, NInc, NTotal};
+    use parrot_remote::{NodeAddr, RemoteActorSystem, RemoteConfig};
+    let f = Fixture::new();
+    let (ca, issuer) = certificate_authority(&f);
+    node_credentials(&f, &ca, &issuer, "server.test", 1);
+    let file = f.config(
+        r#"
+[remote.node]
+node_id = "server.test"
+[remote.security]
+mode = "mtls"
+cert_path = "server.test.crt"
+key_path = "server.test.key"
+ca_path = "ca.pem"
+admin_nodes = ["admin.test"]
+[remote.security.actor_acl]
+"/user/counter" = ["writer.test"]
+"#,
+    );
+    let mut child = f
+        .command()
+        .env("PARROT_CONFIG", file)
+        .env("PARROT_ACTORS", "counter")
+        .spawn()
+        .unwrap();
+    let address = NodeAddr::tcp(
+        "server.test",
+        exited_or_ready(&mut child).await.unwrap().parse().unwrap(),
+    );
+    let client = |name: &str, serial| {
+        RemoteActorSystem::new(
+            RemoteConfig::tcp(name, None)
+                .with_mtls(node_credentials(&f, &ca, &issuer, name, serial), []),
+            std::sync::Arc::new(EmptyLookup),
+        )
+        .unwrap()
+    };
+    let admin = client("admin.test", 2);
+    let writer = client("writer.test", 3);
+    for source in [&admin, &writer] {
+        source.start().await.unwrap();
+        source.connect(&address).await.unwrap();
+    }
+    let path = "parrot://server.test/user/counter";
+    let wait = Duration::from_secs(3);
+    let denied = admin
+        .remote_ref(path)
+        .unwrap()
+        .deliver_with_ack(Box::new(NInc(100)), wait)
+        .await;
+    assert!(
+        matches!(denied, Err(ActorError::MessageHandlingError(detail)) if detail == "forbidden: actor access denied")
+    );
+    let counter = writer.remote_ref(path).unwrap();
+    counter
+        .deliver_with_ack(Box::new(NInc(7)), wait)
+        .await
+        .unwrap();
+    let total = counter
+        .send_with_timeout(Box::new(NGetTotal), Some(wait))
+        .await
+        .unwrap();
+    assert_eq!(total.downcast_ref::<NTotal>().unwrap().0, 7);
+    admin.shutdown().await.unwrap();
+    writer.shutdown().await.unwrap();
+    child.kill().await.unwrap();
+    finish(&mut child).await;
+}
+
+#[tokio::test]
+async fn mtls_healthcheck_disconnect_preserves_the_live_owner_record() {
+    use parrot_remote::{NodeAddr, RemoteActorSystem, RemoteConfig};
+    use std::sync::Arc;
+
+    let f = Fixture::new();
+    let (ca, issuer) = certificate_authority(&f);
+    let name = "server.test";
+    let server = RemoteActorSystem::new(
+        RemoteConfig::tcp(name, Some("127.0.0.1:0".parse().unwrap()))
+            .with_mtls(node_credentials(&f, &ca, &issuer, name, 1), []),
+        Arc::new(EmptyLookup),
+    )
+    .unwrap();
+    server.start().await.unwrap();
+    let endpoint = server.local_addr().unwrap();
+    let original = server.membership.lock().await.members[name].clone();
+    let file = f.config(
+        "[remote.node]\nnode_id='server.test'\n[remote.security]\nmode='mtls'\ncert_path='server.test.crt'\nkey_path='server.test.key'\nca_path='ca.pem'\n",
+    );
+    let mut health = f.command();
+    health
+        .env("PARROT_CONFIG", file)
+        .env("PARROT_BIND", endpoint.to_string());
+    assert!(probe(health).await);
+
+    // Drive a distinct peer through the same disconnect path. Its suspicion
+    // confirms that the server is still processing real membership failures.
+    let peer = RemoteActorSystem::new(
+        RemoteConfig::tcp("peer.test", None)
+            .with_mtls(node_credentials(&f, &ca, &issuer, "peer.test", 2), []),
+        Arc::new(EmptyLookup),
+    )
+    .unwrap();
+    peer.connect(&NodeAddr::tcp(name, endpoint)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server
+            .membership
+            .lock()
+            .await
+            .members
+            .contains_key("peer.test")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    peer.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let members = server.membership.lock().await;
+            assert_eq!(
+                members.members[name], original,
+                "healthcheck changed the owner record"
+            );
+            if members.members["peer.test"].status != parrot_remote::swim::MemberStatus::Alive {
+                break;
+            }
+            drop(members);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.shutdown().await.unwrap();
+}
+
 /// Real child process, Thread actors, TLS transport and the packaged probe CLI.
 /// This complements remote's executor spies with executable-level side effects.
 #[tokio::test]
@@ -687,32 +895,11 @@ async fn mtls_node_health_and_admin_probe_use_real_verified_connections() {
     use parrot_remote::{NodeAddr, RemoteActorSystem, RemoteConfig};
     use std::sync::Arc;
     let f = Fixture::new();
-    let mut ca_params = rcgen::CertificateParams::default();
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_key = rcgen::KeyPair::generate().unwrap();
-    let ca = ca_params.self_signed(&ca_key).unwrap().pem();
-    let issuer = rcgen::Issuer::new(ca_params, ca_key);
-    std::fs::write(f.0.join("ca.pem"), &ca).unwrap();
-    let credentials = |name: &str| {
-        let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, name);
-        let key = rcgen::KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, &issuer).unwrap();
-        let cert_path = f.0.join(format!("{name}.crt"));
-        let key_path = f.0.join(format!("{name}.key"));
-        std::fs::write(&cert_path, cert.pem()).unwrap();
-        std::fs::write(&key_path, key.serialize_pem()).unwrap();
-        parrot_remote::tls::TlsConfig {
-            cert_pem: cert.pem().into_bytes(),
-            key_pem: key.serialize_pem().into_bytes(),
-            ca_pem: ca.as_bytes().to_vec(),
-        }
-    };
-    let _server = credentials("server.test");
-    let operator = credentials("operator.test");
-    let _ordinary = credentials("ordinary.test");
+    let (ca, issuer) = certificate_authority(&f);
+    let credentials = |name: &str, serial| node_credentials(&f, &ca, &issuer, name, serial);
+    let _server = credentials("server.test", 1);
+    let operator = credentials("operator.test", 2);
+    let _ordinary = credentials("ordinary.test", 3);
     let config_file = |name: &str, admins: &[&str]| {
         let path = f.0.join(format!("{name}.toml"));
         let text = format!("[remote.node]\nnode_id={name:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\nadmin_nodes={admins:?}\n",
@@ -796,6 +983,48 @@ async fn mtls_node_health_and_admin_probe_use_real_verified_connections() {
     })
     .await
     .unwrap();
+    #[cfg(unix)]
+    {
+        let old_link = client.links_snapshot().await[0].1.clone();
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2020, 1, 1),
+            next_update: rcgen::date_time_ymd(2099, 1, 1),
+            crl_number: 1u64.into(),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: 2u64.into(),
+                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap()
+        .pem()
+        .unwrap();
+        std::fs::write(f.0.join("ca.pem"), format!("{ca}{crl}")).unwrap();
+        let pid = child.id().unwrap();
+        assert!(Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success());
+        tokio::time::timeout(Duration::from_secs(5), old_link.closed())
+            .await
+            .unwrap();
+        let endpoint = NodeAddr::tcp("server.test", endpoint.parse().unwrap());
+        assert!(client.connect(&endpoint).await.is_err());
+        client
+            .reload_mtls(&credentials("operator.test", 4))
+            .await
+            .unwrap();
+        client.connect(&endpoint).await.unwrap();
+        let after = client.measured_metrics("server.test").await.unwrap();
+        assert_eq!(after.epoch, sample.epoch);
+        assert_eq!(after.processes, sample.processes);
+    }
     client.shutdown().await.unwrap();
     child.kill().await.unwrap();
     finish(&mut child).await;

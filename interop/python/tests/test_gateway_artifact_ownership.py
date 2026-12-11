@@ -294,8 +294,48 @@ def test_user_task_exception_is_not_actor_death_confirmation(monkeypatch):
         _kill_and_confirm(ray,host,Method(failure))
 
 
-def test_confirmed_dead_host_can_retire_paths_and_snapshot_without_another_rpc(setup):
+@pytest.mark.parametrize("legacy", [False, True], ids=["specific-death", "legacy-death"])
+def test_kill_confirmation_rejects_wrapped_death_and_uncertain_actor_errors(legacy):
+    from parrot_protocol.ray_gw import _kill_and_confirm
+
+    class ActorError(Exception):
+        pass
+
+    class Died(ActorError):
+        pass
+
+    terminal = ActorError if legacy else Died
+
+    class WrappedDeath(terminal):
+        pass
+
+    ray = Ray()
+    ray.exceptions = types.SimpleNamespace(RayActorError=ActorError)
+    if not legacy:
+        ray.exceptions.ActorDiedError = Died
+    host = Host(ray)
+
+    def probe():
+        raise error
+
+    for error in (WrappedDeath(), TimeoutError(), RuntimeError()):
+        with pytest.raises(type(error)) as observed:
+            _kill_and_confirm(ray, host, Method(probe))
+        assert observed.value is error
+    if not legacy:
+        error = ActorError()
+        with pytest.raises(ActorError) as observed:
+            _kill_and_confirm(ray, host, Method(probe))
+        assert observed.value is error
+    error = terminal()
+    _kill_and_confirm(ray, host, Method(probe))
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["specific-death", "legacy-death"])
+def test_confirmed_dead_host_can_retire_paths_and_snapshot_without_another_rpc(setup, legacy):
     runtime, ray, source = setup
+    if legacy:
+        ray.exceptions = types.SimpleNamespace(RayActorError=ActorDied)
     assert mount(runtime, source)['ok']
     host=ray.hosts[0]
     root=Path(runtime._deployments['app']['snapshot'].root)

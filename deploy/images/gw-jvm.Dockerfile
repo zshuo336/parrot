@@ -21,16 +21,21 @@
 #  基镜像加速：同 gw-erl.Dockerfile（REGISTRY_PREFIX build-arg）。
 # ============================================================================
 ARG REGISTRY_PREFIX=""
+FROM ${REGISTRY_PREFIX}python:3.11-slim AS dependencies
+WORKDIR /verify
+COPY interop/jvm/runtime_dependencies.py .
+COPY interop/jvm/target/parrot-protocol-jvm-0.1.0.jar gateway.jar
+ARG LIBS_TAR=gw-jvm-libs.tar
+COPY ${LIBS_TAR} runtime.tar.gz
+RUN python3 runtime_dependencies.py gateway.jar runtime.tar.gz libs
+
 FROM ${REGISTRY_PREFIX}eclipse-temurin:21-jdk
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY LICENSE /usr/share/doc/parrot/LICENSE
 
 WORKDIR /gw
-# 框架网关宿主 fat（协议层——单一真源）
-COPY interop/jvm/target/parrot-protocol-jvm-0.1.0.jar .
-# prep-jvm-libs.sh validates every cp.txt JAR and atomically publishes this archive.
-# A custom LIBS_TAR also needs an entry in gw-jvm.Dockerfile.dockerignore.
-ARG LIBS_TAR=gw-jvm-libs.tar
-COPY ${LIBS_TAR} .
-RUN mkdir -p libs && tar xzf ${LIBS_TAR} -C libs && rm ${LIBS_TAR}
+COPY --from=dependencies /verify/gateway.jar parrot-protocol-jvm-0.1.0.jar
+COPY --from=dependencies /verify/libs/ libs/
 
 # app jar 只读挂载点（deploy uri: file:///app/app.jar）
 RUN mkdir -p /app/data

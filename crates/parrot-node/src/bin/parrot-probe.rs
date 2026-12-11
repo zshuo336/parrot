@@ -15,6 +15,8 @@ use parrot_remote::{
 };
 use std::{
     collections::HashSet,
+    ffi::{OsStr, OsString},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -37,27 +39,39 @@ impl LocalLookup for NoopLookup {
 struct Options {
     seeds: Vec<String>,
     full: bool,
-    config: Option<String>,
+    config: Option<PathBuf>,
     insecure: bool,
+    via: Option<String>,
 }
 impl Options {
-    fn parse(args: &[String]) -> Result<Self, Error> {
+    fn parse(args: &[OsString]) -> Result<Self, Error> {
         let mut seeds = Vec::new();
         let mut mode = None;
         let mut config = None;
         let mut insecure = false;
+        let mut via = None;
         let mut ids = HashSet::new();
         for arg in args {
-            match arg.as_str() {
-                "--insecure-development" => insecure = true,
-                value if value.starts_with("--config=") => {
-                    let path = value
-                        .strip_prefix("--config=")
-                        .expect("matched config flag");
-                    if path.is_empty() || config.replace(path.to_owned()).is_some() {
-                        return Err("--config requires one nonempty path".into());
-                    }
+            if let Some(path) = arg.as_encoded_bytes().strip_prefix(b"--config=") {
+                // SAFETY: the suffix comes from this OsStr, split immediately after ASCII '='.
+                let path = unsafe { OsStr::from_encoded_bytes_unchecked(path) };
+                if path.is_empty() || config.replace(PathBuf::from(path)).is_some() {
+                    return Err("--config requires one nonempty path".into());
                 }
+                continue;
+            }
+            let arg = arg
+                .to_str()
+                .ok_or("target and option names must be UTF-8")?;
+            if let Some(id) = arg.strip_prefix("--via=") {
+                parrot_config::endpoint::validate_node_id(id)?;
+                if via.replace(id.to_owned()).is_some() {
+                    return Err("duplicate --via".into());
+                }
+                continue;
+            }
+            match arg {
+                "--insecure-development" => insecure = true,
                 "--smoke" | "--full" => {
                     let full = arg == "--full";
                     if mode.is_some_and(|previous| previous != full) {
@@ -88,7 +102,14 @@ impl Options {
         if seeds.is_empty() {
             return Err("at least one target is required".into());
         }
+        if via
+            .as_ref()
+            .is_some_and(|id| !ids.contains(id) || ids.len() < 2)
+        {
+            return Err("--via requires a named entry target and at least one destination".into());
+        }
         Ok(Self {
+            via,
             seeds,
             full: mode.unwrap_or(true),
             config,
@@ -120,11 +141,11 @@ async fn resolve(options: &Options) -> Result<Vec<Target>, Error> {
     Ok(targets)
 }
 fn main() -> std::process::ExitCode {
-    let options = match Options::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let options = match Options::parse(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(options) => options,
         Err(error) => {
             eprintln!(
-                "[probe] {error}\nusage: parrot-probe <node-id=host:port>... [--smoke | --full] [--config=path | --insecure-development]"
+                "[probe] {error}\nusage: parrot-probe <node-id=host:port>... [--smoke | --full] [--via=node-id] [--config=path | --insecure-development]"
             );
             return 2.into();
         }
@@ -143,18 +164,19 @@ fn main() -> std::process::ExitCode {
     let result = rt.block_on(async {
         let targets = resolve(&options).await?;
         let cfg = if let Some(path) = &options.config {
-            let resolved = parrot_config::ParrotConfig::builder()
+            let mut resolved = parrot_config::ParrotConfig::builder()
                 .load_file(path)?
                 .build()?;
             if resolved.remote.node.node_id.is_none() {
                 return Err("probe config requires remote.node.node_id".into());
             }
-            let mut cfg = RemoteConfig::from_resolved(&resolved)?;
+            // A probe dials only its explicit targets and never listens as this node.
+            resolved.remote.node.seeds.clear();
+            resolved.remote.node.bind = None;
+            let cfg = RemoteConfig::from_resolved(&resolved)?;
             if cfg.scheme != "tcp" {
                 return Err("parrot-probe currently requires TCP".into());
             }
-            cfg.bind = None;
-            cfg.seeds.clear();
             cfg
         } else {
             let identity = probe_identity(
@@ -168,7 +190,7 @@ fn main() -> std::process::ExitCode {
                 cfg
             }
         };
-        run(&targets, options.full, cfg).await
+        run(&targets, options.full, options.via.as_deref(), cfg).await
     });
     // A timed-out OS DNS lookup cannot hold process exit indefinitely.
     rt.shutdown_timeout(Duration::from_secs(1));
@@ -300,7 +322,7 @@ impl Wire {
             .into());
         }
         if let Some(certs) = certs {
-            parrot_remote::tls::verify_node_identity(&certs, &ack.node_id)?;
+            parrot_remote::tls::verify_node_role(&certs, &ack.node_id, ack.topology_role)?;
         }
         parrot_remote::handshake::negotiate_caps(
             parrot_remote::handshake::caps::BIN,
@@ -368,18 +390,39 @@ impl Wire {
         Ok(())
     }
 }
-async fn cross_route(from: &Target, to: &Target, config: &RemoteConfig) -> Result<(), Error> {
-    let mut wire = Wire::connect(from, config).await?;
-    for (cid, value) in [(1, 99), (2, 107)] {
-        wire.ask(
-            cid,
-            &format!("parrot://{}/user/echo", to.id),
-            Box::new(NEcho(value)),
-        )
-        .await?;
-        wire.expect_echo(cid, value).await?;
+async fn cross_route(
+    from: &Target,
+    to: &Target,
+    client: &Arc<RemoteActorSystem>,
+    owned: &mut OwnedActors,
+) -> Result<(), Error> {
+    // All nodes have an identical /user/echo. Only this destination owns
+    // the freshly created counter, and only the entry socket carries writes.
+    let counter = owned.spawn(client, &to.id, "deploy.counter").await?;
+    let mut entry = Wire::connect(from, &client.config).await?;
+    let mut destination = Wire::connect(to, &client.config).await?;
+    verify_routed_counter(&mut entry, &mut destination, &counter.path()).await
+}
+
+async fn verify_routed_counter(
+    entry: &mut Wire,
+    destination: &mut Wire,
+    path: &str,
+) -> Result<(), Error> {
+    for (cid, increment, total) in [(1, 17, 17), (2, 23, 40)] {
+        entry.ask(cid, path, Box::new(NInc(increment))).await?;
+        let (reply_id, reply) = entry.reply().await?;
+        ensure(
+            reply_id == cid && reply.downcast_ref::<NTotal>().map(|n| n.0) == Some(total),
+            "wrong routed counter receipt",
+        )?;
     }
-    Ok(())
+    destination.ask(3, path, Box::new(NGetTotal)).await?;
+    let (reply_id, reply) = destination.reply().await?;
+    ensure(
+        reply_id == 3 && reply.downcast_ref::<NTotal>().map(|n| n.0) == Some(40),
+        "destination counter did not record both routed increments",
+    )
 }
 struct OwnedActors {
     paths: Vec<(String, String)>,
@@ -411,7 +454,12 @@ impl OwnedActors {
         }
     }
 }
-async fn run(targets: &[Target], full: bool, config: RemoteConfig) -> Result<(), Error> {
+async fn run(
+    targets: &[Target],
+    full: bool,
+    via: Option<&str>,
+    config: RemoteConfig,
+) -> Result<(), Error> {
     let client = RemoteActorSystem::new(config, Arc::new(NoopLookup))?;
     let mut owned = OwnedActors { paths: Vec::new() };
     let result = std::panic::AssertUnwindSafe(async {
@@ -419,7 +467,7 @@ async fn run(targets: &[Target], full: bool, config: RemoteConfig) -> Result<(),
         for target in targets {
             connect(&client, target).await?;
         }
-        checks(&client, targets, full, &mut owned).await
+        checks(&client, targets, full, via, &mut owned).await
     })
     .catch_unwind()
     .await
@@ -446,6 +494,7 @@ async fn checks(
     client: &Arc<RemoteActorSystem>,
     targets: &[Target],
     full: bool,
+    via: Option<&str>,
     owned: &mut OwnedActors,
 ) -> Result<(), Error> {
     let primary = &targets[0];
@@ -493,24 +542,35 @@ async fn checks(
         )
     })
     .await?;
-    // Adjacent pairs in both directions plus first/last, without duplicates.
-    let mut pairs: Vec<(usize, usize)> = (0..targets.len().saturating_sub(1))
-        .map(|i| (i, i + 1))
-        .collect();
-    if targets.len() > 2 {
-        pairs.push((0, targets.len() - 1));
+    let mut paths = Vec::new();
+    if let Some(id) = via {
+        let entry = targets
+            .iter()
+            .position(|target| target.id == id)
+            .ok_or("missing entry")?;
+        paths.extend(
+            (0..targets.len())
+                .filter(|&i| i != entry)
+                .map(|i| (entry, i)),
+        );
+    } else {
+        // Both directions on adjacent pairs and the first/last pair.
+        for i in 1..targets.len() {
+            paths.extend([(i - 1, i), (i, i - 1)]);
+        }
+        if targets.len() > 2 {
+            paths.extend([(0, targets.len() - 1), (targets.len() - 1, 0)]);
+        }
     }
-    if pairs.is_empty() {
+    if paths.is_empty() {
         println!("[probe] P2 NOT APPLICABLE: one target; no cross-node route was tested");
     }
-    for (a, b) in pairs {
-        for (from, to) in [(a, b), (b, a)] {
-            check(
-                &format!("P2 cross-route {} -> {}", targets[from].id, targets[to].id),
-                cross_route(&targets[from], &targets[to], &client.config),
-            )
-            .await?;
-        }
+    for (from, to) in paths {
+        check(
+            &format!("P2 cross-route {} -> {}", targets[from].id, targets[to].id),
+            cross_route(&targets[from], &targets[to], client, owned),
+        )
+        .await?;
     }
     if !full {
         return Ok(());
@@ -659,7 +719,7 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn args(values: &[&str]) -> Vec<String> {
+    fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(|s| (*s).into()).collect()
     }
     #[test]
@@ -667,6 +727,9 @@ mod tests {
         for values in [
             vec![],
             vec!["--typo"],
+            vec!["--via=a", "a=localhost:1"],
+            vec!["--via=c", "a=localhost:1", "b=localhost:2"],
+            vec!["--via=a", "--via=b", "a=localhost:1", "b=localhost:2"],
             vec!["--typo=localhost:42"],
             vec!["a=localhost:1", "bad"],
             vec!["a=localhost:1", "--smoke", "--full"],
@@ -699,6 +762,52 @@ mod tests {
             },
             Framed::new(server.unwrap().0, FrameCodec),
         )
+    }
+
+    #[tokio::test]
+    async fn matching_relay_receipts_cannot_hide_a_missing_destination_write() {
+        for actual in [0, 17, 40] {
+            let (mut entry, mut ingress) = socket_pair().await;
+            let (mut destination, mut target) = socket_pair().await;
+            let path = "parrot://target/user/owned-counter";
+            let nodes = async {
+                for (cid, increment, total) in [(1, 17, 17), (2, 23, 40)] {
+                    let ask = ingress.next().await.unwrap().unwrap();
+                    assert_eq!((ask.path.as_str(), ask.header.correlation_id), (path, cid));
+                    let message = CodecRegistry::global()
+                        .decode_incoming(&ask.type_key, &ask.split_reply_to().unwrap().1)
+                        .unwrap();
+                    assert_eq!(message.downcast_ref::<NInc>().unwrap().0, increment);
+                    let reply: BoxedMessage = Box::new(NTotal(total));
+                    let (key, bytes) = CodecRegistry::global().encode_outgoing(&reply).unwrap();
+                    ingress
+                        .send(Frame::reply(cid, "", &key, bytes.into()))
+                        .await
+                        .unwrap();
+                }
+                let read = target.next().await.unwrap().unwrap();
+                assert_eq!((read.path.as_str(), read.header.correlation_id), (path, 3));
+                let message = CodecRegistry::global()
+                    .decode_incoming(&read.type_key, &read.split_reply_to().unwrap().1)
+                    .unwrap();
+                assert!(message.is::<NGetTotal>());
+                let reply: BoxedMessage = Box::new(NTotal(actual));
+                let (key, bytes) = CodecRegistry::global().encode_outgoing(&reply).unwrap();
+                target
+                    .send(Frame::reply(3, "", &key, bytes.into()))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    verify_routed_counter(&mut entry, &mut destination, path),
+                    nodes
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), actual == 40);
+        }
     }
 
     #[tokio::test]

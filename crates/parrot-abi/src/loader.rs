@@ -208,8 +208,8 @@ pub enum UnloadError {
 #[derive(Default)]
 struct InstanceRegistry {
     /// 存活实例（addr → in-flight 计数——Arc 便于句柄表共享递增）。
-    alive: Mutex<std::collections::HashMap<usize, Arc<AtomicUsize>>>,
-    drained: Mutex<std::collections::HashMap<usize, u32>>,
+    alive: Mutex<std::collections::HashMap<*mut AbiComponent, Arc<AtomicUsize>>>,
+    drained: Mutex<std::collections::HashMap<*mut AbiComponent, u32>>,
 }
 
 /// 已加载 dylib 句柄（libloading::Library + 实例登记 + 状态机）。
@@ -225,7 +225,7 @@ pub struct DylibHandle {
     messaging_v1: Option<AbiMessagingV1>,
     services_v1: Option<AbiServicesV1>,
     lifecycle_v1: Option<crate::AbiLifecycleV1>,
-    registry: Arc<InstanceRegistry>,
+    registry: InstanceRegistry,
     /// Quarantine 后为 true（新消息拒绝进入）。
     quarantined: std::sync::atomic::AtomicBool,
     /// Cleanup has started (idempotence guard), not proof of completed dlclose.
@@ -309,7 +309,7 @@ impl DylibHandle {
             }
             return Err(UnloadError::InstancesAlive(busy));
         }
-        let instances: Vec<_> = registry.drain().map(|(addr, _)| addr).collect();
+        let instances: Vec<_> = registry.drain().map(|(comp, _)| comp).collect();
         drop(registry);
         let drained = std::mem::take(
             &mut *self
@@ -324,10 +324,9 @@ impl DylibHandle {
         // SAFETY: load's trust contract guarantees valid unique instances,
         // non-unwinding hooks, and destroy validity even after a drain error.
         unsafe {
-            for &addr in &instances {
-                let comp = addr as *mut AbiComponent;
+            for &comp in &instances {
                 let code = drained
-                    .get(&addr)
+                    .get(&comp)
                     .copied()
                     .unwrap_or_else(|| self.invoke_drain(comp, call));
                 if code == ABI_OK {
@@ -338,8 +337,8 @@ impl DylibHandle {
             }
             // Complete the drain phase before destroying any instance: another
             // instance's drain hook may still need shared library-owned state.
-            for addr in instances {
-                let code = self.invoke_destroy(addr as *mut AbiComponent, call);
+            for comp in instances {
+                let code = self.invoke_destroy(comp, call);
                 if code != ABI_OK {
                     destroy_codes.push(code);
                 }
@@ -388,9 +387,9 @@ impl Drop for InFlightGuard {
 /// while native calls borrow that handle. If an internal invariant is violated,
 /// cleanup observes the active counter and permanently retains the native image
 /// instead of destroying active state.
-fn acquire_inflight(registry: &InstanceRegistry, addr: usize) -> Option<InFlightGuard> {
+fn acquire_inflight(registry: &InstanceRegistry, comp: *mut AbiComponent) -> Option<InFlightGuard> {
     let entries = registry.alive.lock().unwrap();
-    let counter = entries.get(&addr).cloned()?;
+    let counter = entries.get(&comp).cloned()?;
     counter.fetch_add(1, Ordering::AcqRel);
     Some(InFlightGuard { counter })
 }
@@ -527,7 +526,7 @@ impl DylibLoader {
                 messaging_v1,
                 services_v1,
                 lifecycle_v1,
-                registry: Arc::new(InstanceRegistry::default()),
+                registry: InstanceRegistry::default(),
                 quarantined: std::sync::atomic::AtomicBool::new(false),
                 closed: std::sync::atomic::AtomicBool::new(false),
             })
@@ -571,8 +570,7 @@ impl DylibLoader {
             len,
         };
         unsafe {
-            let out: *mut AbiComponent = std::ptr::null_mut();
-            let mut out = out;
+            let mut out: *mut AbiComponent = std::ptr::null_mut();
             let construct_fn = (*h.meta).hooks.construct;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let (Some(extension), Some(call)) = (h.lifecycle_v1, call) {
@@ -583,10 +581,16 @@ impl DylibLoader {
             }))
             .unwrap_or(99); // 宿主侧 panic 码（ABI_ERR_* 之外——诊断可辨）
                             // 注：99 = 宿主侧 panic 码（ABI_ERR_* 之外——诊断可辨）
-            if r != ABI_OK || out.is_null() {
+            if r != ABI_OK {
                 return Err(LoadError::Construct {
                     code: r,
-                    detail: "construct returned non-OK or null".into(),
+                    detail: "construct returned a failure code".into(),
+                });
+            }
+            if out.is_null() {
+                return Err(LoadError::Construct {
+                    code: crate::ABI_ERR_STATE,
+                    detail: "construct returned ABI_OK without an instance".into(),
                 });
             }
             // 登记（in-flight 从 0 起计）
@@ -594,12 +598,15 @@ impl DylibLoader {
                 .alive
                 .lock()
                 .unwrap()
-                .insert(out as usize, Arc::new(AtomicUsize::new(0)));
+                .insert(out, Arc::new(AtomicUsize::new(0)));
             Ok(out)
         }
     }
 
     /// 消息处理入口（in-flight 计数 + catch_unwind）。
+    ///
+    /// Each call starts with an empty reply. On success only the reported
+    /// prefix of the caller's buffer is published. Errors leave `written` at zero.
     ///
     /// # Safety
     /// `comp` must be a live instance constructed by this handle. The caller
@@ -729,6 +736,7 @@ impl DylibLoader {
         messaging: Option<Option<&AbiMessagingHostV1>>,
         services: Option<Option<&AbiServicesHostV1>>,
     ) -> Result<(), (u32, String)> {
+        out.written = 0;
         if parent.is_some_and(|parent| !parent.is_valid()) {
             return Err((crate::ABI_ERR_STATE, "invalid trace parent".into()));
         }
@@ -737,14 +745,9 @@ impl DylibLoader {
         }
         // Preserve atomic registry admission as a defensive invariant in
         // addition to the shared-borrow/exclusive-ownership lifecycle boundary.
-        let _guard = acquire_inflight(&h.registry, comp as usize)
+        let _guard = acquire_inflight(&h.registry, comp)
             .ok_or((crate::ABI_ERR_STATE, "component not registered".into()))?;
-        if h.registry
-            .drained
-            .lock()
-            .unwrap()
-            .contains_key(&(comp as usize))
-        {
+        if h.registry.drained.lock().unwrap().contains_key(&comp) {
             return Err((crate::ABI_ERR_STATE, "component is drained".into()));
         }
         let vt = (*comp).vt;
@@ -753,12 +756,13 @@ impl DylibLoader {
         }
         let f = (*vt).handle_msg;
         let self_ = (*comp).self_;
+        let mut response = *out;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let (Some(extension), Some(services)) = (h.services_v1, services) {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                     recording
                         .flatten()
@@ -772,7 +776,7 @@ impl DylibLoader {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                     recording
                         .flatten()
@@ -783,7 +787,7 @@ impl DylibLoader {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                     recording.map_or(std::ptr::null(), std::ptr::from_ref),
                 )
@@ -791,15 +795,26 @@ impl DylibLoader {
                 (extension.handle_msg)(
                     self_,
                     msg,
-                    out as *mut AbiReplyBuf,
+                    &mut response,
                     parent.map_or(std::ptr::null(), std::ptr::from_ref),
                 )
             } else {
-                f(self_, msg, out as *mut AbiReplyBuf)
+                f(self_, msg, &mut response)
             }
         }));
         match r {
-            Ok(code) if code == ABI_OK => Ok(()),
+            Ok(ABI_OK) if response.buf != out.buf || response.cap != out.cap => Err((
+                crate::ABI_ERR_STATE,
+                "native hook replaced the reply buffer".into(),
+            )),
+            Ok(ABI_OK) if response.written > out.cap => Err((
+                crate::ABI_ERR_OVERFLOW,
+                "native reply length exceeds host buffer".into(),
+            )),
+            Ok(ABI_OK) => {
+                out.written = response.written;
+                Ok(())
+            }
             Ok(code) => Err((code, format!("handle_msg code={code}"))),
             Err(p) => Err((crate::ABI_ERR_PANIC, format!("dylib panic: {p:?}"))),
         }
@@ -827,15 +842,14 @@ impl DylibLoader {
         comp: *mut AbiComponent,
         call: Option<LifecycleCall<'_>>,
     ) -> Result<(), (u32, String)> {
-        let addr = comp as usize;
-        let _guard = acquire_inflight(&h.registry, addr)
+        let _guard = acquire_inflight(&h.registry, comp)
             .ok_or((crate::ABI_ERR_STATE, "component not registered".into()))?;
-        let cached = h.registry.drained.lock().unwrap().get(&addr).copied();
+        let cached = h.registry.drained.lock().unwrap().get(&comp).copied();
         let code = match cached {
             Some(code) => code,
             None => {
                 let code = h.invoke_drain(comp, call);
-                h.registry.drained.lock().unwrap().insert(addr, code);
+                h.registry.drained.lock().unwrap().insert(comp, code);
                 code
             }
         };
@@ -861,7 +875,8 @@ impl DylibLoader {
     /// A stuck native hook therefore retains its worker and resources. Use a
     /// process boundary when hard termination of untrusted code is required.
     ///
-    /// The deadline covers the entire cleanup, starting at this call. Await
+    /// The deadline covers the entire cleanup, starting at this call. A delayed
+    /// poll preserves the outcome observed at native cleanup completion. Await
     /// inside a Tokio runtime **with time enabled**. A handle dropped directly
     /// instead runs the same cleanup synchronously, without a runtime.
     ///
@@ -887,6 +902,11 @@ impl DylibLoader {
             .name("parrot-native-cleanup".into())
             .spawn(move || {
                 let result = h.cleanup();
+                let result = if deadline.is_some_and(|limit| Instant::now() > limit) {
+                    Err(UnloadError::TimedOut)
+                } else {
+                    result
+                };
                 let _ = sender.send(result);
             });
         async move {
@@ -1113,9 +1133,67 @@ mod inflight_tests {
     use super::*;
 
     #[test]
+    fn cleanup_owns_constructor_pointers_through_cached_and_implicit_drain() {
+        use crate::{AbiHooks, AbiVt};
+
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn message(_: *mut (), _: AbiMsg, _: *mut AbiReplyBuf) -> u32 {
+            ABI_OK
+        }
+        unsafe extern "C" fn drain(state: *mut ()) -> u32 {
+            *state.cast::<u8>() += 1;
+            ABI_OK
+        }
+        static VTABLE: AbiVt = AbiVt {
+            handle_msg: message,
+            on_drain: drain,
+        };
+        unsafe extern "C" fn construct(_: AbiStr, out: *mut *mut AbiComponent) -> u32 {
+            *out = Box::into_raw(Box::new(AbiComponent {
+                vt: &VTABLE,
+                self_: Box::into_raw(Box::new(0u8)).cast(),
+            }));
+            ABI_OK
+        }
+        unsafe extern "C" fn destroy(ptr: *mut AbiComponent) {
+            let component = Box::from_raw(ptr);
+            let state = Box::from_raw(component.self_.cast::<u8>());
+            RELEASED.fetch_add(usize::from(*state == 1), Ordering::Relaxed);
+        }
+        static META: AbiMeta = AbiMeta {
+            abi_version: PARROT_ABI_VERSION,
+            parrot_min: PARROT_ABI_VERSION,
+            name: b"in-process".as_ptr(),
+            name_len: 10,
+            hooks: AbiHooks { construct, destroy },
+        };
+        let handle = DylibHandle {
+            name: "in-process".into(),
+            path: PathBuf::new(),
+            lib: None,
+            staged: None,
+            meta: &META,
+            trace_v1: None,
+            recording_v1: None,
+            messaging_v1: None,
+            services_v1: None,
+            lifecycle_v1: None,
+            registry: Default::default(),
+            quarantined: false.into(),
+            closed: false.into(),
+        };
+        let first = DylibLoader.construct(&handle, "").unwrap();
+        DylibLoader.construct(&handle, "").unwrap();
+        // SAFETY: the test exclusively owns both live instances.
+        unsafe { DylibLoader.drain_instance(&handle, first) }.unwrap();
+        assert_eq!(DylibLoader.unload_blocking(handle).unwrap().drained, 2);
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn cleanup_observes_an_admitted_call_before_draining() {
         let registry = InstanceRegistry::default();
-        let addr = 7usize;
+        let addr = std::ptr::dangling_mut::<AbiComponent>();
         registry
             .alive
             .lock()
@@ -1141,7 +1219,7 @@ mod inflight_tests {
     #[test]
     fn cleanup_removal_wins_before_a_late_admission() {
         let registry = InstanceRegistry::default();
-        let addr = 9usize;
+        let addr = std::ptr::dangling_mut::<AbiComponent>();
         registry
             .alive
             .lock()

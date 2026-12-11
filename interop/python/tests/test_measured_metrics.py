@@ -12,7 +12,7 @@ import pytest
 from parrot_protocol import admin_v2 as admin, ray_gw as gateway, wire
 from test_gateway_registry import connection
 
-VECTORS = json.loads((Path(__file__).resolve().parents[3] / 'docs/vectors/measured_metrics.json').read_text())['vectors']
+VECTORS = json.loads((Path(__file__).resolve().parents[3] / 'protocol/vectors/measured_metrics.json').read_text())['vectors']
 
 
 @pytest.mark.parametrize('vector', VECTORS, ids=lambda v: v['name'])

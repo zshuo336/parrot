@@ -6,8 +6,10 @@ members = [
     "crates/parrot-api",
     "crates/parrot-api-derive",
     "crates/parrot-api-derive-tests",
+    "crates/parrot-api-consumer-tests",
     "crates/parrot-config",
     "crates/parrot-remote",
+    "crates/parrot-cpp-tls",
     "crates/parrot-app",
     "crates/parrot-node",
     "crates/parrot-wasm",
@@ -16,6 +18,7 @@ members = [
     "apps/crawler-lab/core",
     "apps/crawler-lab/dylib",
     "apps/websearch",
+    "apps/livekit",
     "tools/federation-lab",
     "tools/parrot-obs"
 ]

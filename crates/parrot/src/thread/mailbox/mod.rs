@@ -3,14 +3,14 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::Ordering;
+use std::sync::atomic;
 
 use async_trait::async_trait;
 
 use parrot_api::address::ActorPath;
 use parrot_api::types::BoxedMessage;
 
+use crate::owned_payload::notification;
 use crate::thread::config::BackpressureStrategy;
 use crate::thread::error::MailboxError;
 use crate::thread::processor::ProcessorInterface;
@@ -21,6 +21,8 @@ pub mod spsc;
 pub mod spsc_ringbuf;
 
 mod drain;
+mod schedule_state;
+pub use schedule_state::ScheduleState;
 
 #[cfg(test)]
 mod drain_budget_contracts;
@@ -31,7 +33,9 @@ type Input<T> = crate::owned_payload::OwnedPayload<T>;
 // Each detached value therefore needs its own synchronous unwind boundary.
 fn retire_on_drop<T>(value: T, stage: &'static str) {
     if let Err(error) = crate::owned_payload::PublicationInput::new(value).retire() {
-        tracing::error!(stage, error = %error, "final mailbox owner disposal failed");
+        crate::owned_payload::cleanup_diagnostic(|| {
+            tracing::error!(stage, error = %error, "final mailbox owner disposal failed");
+        });
     }
 }
 
@@ -45,7 +49,9 @@ async fn finish_push<T: Send + 'static>(
     if let Some(rejected) = rejected
         && let Err(error) = rejected.retire().await
     {
-        tracing::error!(error = %error, rejection = ?result, "rejected mailbox input disposal failed");
+        crate::owned_payload::cleanup_diagnostic(|| {
+            tracing::error!(error = %error, rejection = ?result, "rejected mailbox input disposal failed");
+        });
     }
     if let Some(evicted) = evicted
         && let Err(error) = evicted.retire().await
@@ -56,7 +62,9 @@ async fn finish_push<T: Send + 'static>(
                 crate::error_receipt::actor_summary(&error)
             )));
         }
-        tracing::error!(error = %error, rejection = ?result, "evicted mailbox input disposal failed after rejection");
+        crate::owned_payload::cleanup_diagnostic(|| {
+            tracing::error!(error = %error, rejection = ?result, "evicted mailbox input disposal failed after rejection");
+        });
     }
     result
 }
@@ -91,19 +99,13 @@ enum CloseAttempt<T> {
 /// cancelled waiter therefore cannot abandon cleanup, and a later close cannot
 /// report completion before the first drain has finished.
 /// Admission waits happen before claiming or detaching the queue.
+#[derive(Default)]
 pub(crate) struct CloseState {
     status: Mutex<CloseStatus>,
     complete: tokio::sync::Notify,
 }
 
 impl CloseState {
-    pub(crate) fn new() -> Self {
-        Self {
-            status: Mutex::new(CloseStatus::default()),
-            complete: tokio::sync::Notify::new(),
-        }
-    }
-
     fn claim(&self, has_values: bool, reserved: bool) -> CloseAttempt<()> {
         let mut status = self.status.lock().unwrap();
         if status.claimed {
@@ -158,7 +160,7 @@ impl CloseState {
             status.error = error;
             status.complete = true;
         }
-        self.complete.notify_waiters();
+        notification::all(&self.complete);
     }
 
     pub(crate) async fn wait(&self) {
@@ -176,7 +178,7 @@ impl CloseState {
                 }
                 return;
             }
-            notified.await;
+            notification::observe(notified).await;
         }
     }
 }
@@ -197,6 +199,18 @@ pub enum MailboxItem {
 }
 
 impl MailboxItem {
+    /// Prepare the boxed queue representation while retaining the original reply sender.
+    fn into_queued_box(self) -> BoxedMessage {
+        let mut message = self.into_boxed_message();
+        if cfg!(feature = "parrot_envelope_legacy")
+            && let Some(envelope) = message.downcast_mut::<crate::thread::envelope::AskEnvelope>()
+            && let crate::thread::envelope::AskPayload::Inline(value) = envelope.payload
+        {
+            envelope.payload = crate::thread::envelope::AskPayload::Boxed(value.into_boxed());
+        }
+        message
+    }
+
     /// 兼容还原：把条目转回 `BoxedMessage`（AskEnvelope 装箱一次）。
     /// 供旧消费路径（`pop` + `downcast::<AskEnvelope>`）使用。
     pub fn into_boxed_message(self) -> BoxedMessage {
@@ -205,6 +219,59 @@ impl MailboxItem {
             MailboxItem::Plain(m) => m,
         }
     }
+}
+
+fn drain_probe() -> (
+    crate::thread::envelope::AskEnvelope,
+    crate::thread::reply::ReplyReceiver,
+) {
+    crate::thread::envelope::AskEnvelope::new_typed(
+        crate::thread::envelope::ControlMessage::HealthCheck,
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn business_drain_wakes_blocked_producers_and_waits_for_the_worker_receipt() {
+    use crate::thread::envelope::{AskEnvelope, AskPayload, ControlMessage};
+    let path = ActorPath::for_test("/draining");
+    let mailboxes: [Arc<dyn Mailbox>; 2] = [
+        Arc::new(mpsc::MpscMailbox::new(2, path.clone())),
+        Arc::new(spsc_ringbuf::SpscRingbufMailbox::new(2, path)),
+    ];
+    for mailbox in mailboxes {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let strategy = BackpressureStrategy::Block;
+            mailbox.push(Box::new(1u64), strategy.clone()).await.unwrap();
+            let priority = mailbox.push_with_priority(Box::new(2u64), strategy.clone(), true).await.unwrap();
+            let producer = mailbox.push(Box::new(3u64), strategy);
+            tokio::pin!(producer);
+            assert!(futures::poll!(&mut producer).is_pending());
+            let drain = mailbox.drain_business();
+            tokio::pin!(drain);
+            assert!(futures::poll!(&mut drain).is_pending());
+            assert!(matches!(producer.await, Err(MailboxError::Closed)));
+            assert!(matches!(mailbox.push_with_priority(Box::new(4u64), BackpressureStrategy::DropOldest, true).await, Err(MailboxError::Closed)));
+            let first = mailbox.pop().await.unwrap().downcast::<u64>().unwrap();
+            assert!(futures::poll!(&mut drain).is_pending());
+            let second = mailbox.pop().await.unwrap().downcast::<u64>().unwrap();
+            assert_eq!((*first, *second), if priority { (2, 1) } else { (1, 2) });
+            let probe = mailbox.pop().await.unwrap().downcast::<AskEnvelope>().unwrap();
+            assert!(matches!(&probe.payload, AskPayload::Boxed(value) if matches!(value.downcast_ref::<ControlMessage>(), Some(ControlMessage::HealthCheck))));
+            assert!(futures::poll!(&mut drain).is_pending());
+            probe.reply_sync(Ok(Box::new(())));
+            drain.await.unwrap().unwrap();
+            assert!(mailbox.is_empty().await);
+        }).await.expect("mailbox drain deadline");
+    }
+}
+
+async fn drain_receipt(reply: crate::thread::reply::ReplyReceiver) -> Result<(), MailboxError> {
+    reply
+        .await
+        .map_err(|_| MailboxError::Closed)?
+        .map(|_| ())
+        .map_err(|error| MailboxError::PushError(error.to_string()))
 }
 
 /// Weak reference to a mailbox.
@@ -238,77 +305,6 @@ fn invoke_wake_hook(hook: Option<WakeHook>) {
             crate::owned_payload::panic_message(payload),
             crate::error_receipt::actor_summary(&error)
         ),
-    }
-}
-
-/// Scheduling-slot state ensuring at most one queue entry (and at most one
-/// owning worker) per mailbox.
-///
-/// The state machine is:
-/// - `OWNED` bit clear: idle; anyone may acquire the slot and push
-///   the mailbox into the scheduling queue.
-/// - `OWNED` bit set: the mailbox is either sitting in the
-///   scheduling queue or is being processed by a worker. Concurrent enqueue
-///   attempts are rejected and recorded in the `WAKE` bit so the owning
-///   worker takes over the re-queue on release instead of losing the wakeup.
-///
-/// This preserves actor semantics: a single actor's mailbox is processed by
-/// exactly one worker at a time.
-#[derive(Debug, Default)]
-pub struct ScheduleState {
-    // Ownership and pending wake must change atomically. Two separate bools
-    // allow a releasing worker to reclaim a slot already taken by a producer.
-    state: AtomicU8,
-}
-
-impl ScheduleState {
-    const OWNED: u8 = 1;
-    const WAKE: u8 = 2;
-
-    /// Acquire a free slot, or record a wake for its current owner.
-    pub fn try_enqueue(&self) -> bool {
-        let mut current = self.state.load(Ordering::Acquire);
-        loop {
-            let free = current & Self::OWNED == 0;
-            let next = if free {
-                Self::OWNED
-            } else {
-                current | Self::WAKE
-            };
-            match self.state.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return free,
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    /// Release ownership, or retain it for exactly one re-enqueue. The CAS
-    /// makes producer takeover and worker re-enqueue mutually exclusive.
-    pub fn release(&self, has_more: bool) -> bool {
-        let mut current = self.state.load(Ordering::Acquire);
-        loop {
-            let requeue = has_more || current & Self::WAKE != 0;
-            let next = if requeue { Self::OWNED } else { 0 };
-            match self.state.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return requeue,
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    /// Discard ownership and pending wakes after terminal processing failure.
-    pub fn force_release(&self) {
-        self.state.store(0, Ordering::Release);
     }
 }
 
@@ -385,7 +381,7 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
         envelope: crate::thread::envelope::AskEnvelope,
         strategy: BackpressureStrategy,
     ) -> Result<(), MailboxError> {
-        self.push(Box::new(envelope) as BoxedMessage, strategy)
+        self.push(MailboxItem::Ask(envelope).into_queued_box(), strategy)
             .await
     }
 
@@ -422,6 +418,28 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
     /// Reject new mailbox delivery without running message destructors.
     /// This must be synchronous and must wake producers waiting for capacity.
     fn seal(&self);
+
+    /// Close business admission without waiting for queued or running work.
+    /// Return true when the mailbox can retain this seal across retries.
+    async fn seal_business(&self) -> bool {
+        false
+    }
+
+    /// Wait for this dynamic worker to pass a normal-lane marker. Callers
+    /// must first stop the producer whose earlier messages they want to fence.
+    /// Other producers, including later lifecycle hooks, remain admissible.
+    async fn wait_for_prior_messages(&self) -> Result<(), MailboxError> {
+        let (probe, reply) = drain_probe();
+        self.push_ask(probe, BackpressureStrategy::Block).await?;
+        drain_receipt(reply).await
+    }
+
+    /// Seal ordinary producers while keeping the worker live. A successful
+    /// receipt means the worker processed a normal-lane probe after earlier
+    /// work. Custom mailboxes can leave this capability unsupported.
+    async fn drain_business(&self) -> Option<Result<(), MailboxError>> {
+        None
+    }
 
     /// Seal and drain the mailbox. Dropping user messages can execute user code;
     /// lifecycle callers isolate this operation from their deadline timers.
@@ -477,7 +495,7 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
 #[cfg(test)]
 mod schedule_state_tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn concurrent_wake_and_release_have_exactly_one_enqueue_owner() {

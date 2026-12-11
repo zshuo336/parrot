@@ -16,7 +16,7 @@ private[jvm] object SharedWireVectors {
   private val mapper = new ObjectMapper()
     .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-  private val relative = Paths.get("docs", "vectors", "wire1.json")
+  private val relative = Paths.get("protocol", "vectors", "wire1.json")
 
   def resolve(property: Option[String], environment: Option[String], cwd: Path): Path = {
     val configured = property.orElse(environment)

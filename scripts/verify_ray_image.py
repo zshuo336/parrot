@@ -34,7 +34,8 @@ def prepare_harness(destination, protocol_root=Path("/gw")):
         "apps/test_support/run_ray_job_output.py",
         "tools/parrot-obs/process_owner.py", "tools/parrot-obs/process_session.py", "tools/parrot-obs/gateway_worker.py",
         "apps/test_support/reply_proxy.py", "apps/websearch/tests/run_integration.py",
-        "apps/websearch/tests/ray_gateway.py", "scripts/tests/test_ray_image_runtime.py",
+        "apps/websearch/tests/ray_gateway.py", "apps/websearch/tests/source_download.py",
+        "scripts/tests/test_ray_image_runtime.py",
         "scripts/check_packaged_protocol.py", "deploy/images/requirements-ray-build.lock",
         "deploy/images/requirements-ray.lock",
     ]:

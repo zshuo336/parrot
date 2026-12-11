@@ -1,4 +1,6 @@
 [package]
+license = "AGPL-3.0-only"
+license-file = "../../LICENSE"
 name = "production-envelope-safety"
 version = "0.0.0"
 edition = "2024"
@@ -6,7 +8,30 @@ publish = false
 
 [workspace]
 
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+name = "envelope_operations"
+path = "fuzz_targets/envelope_operations.rs"
+test = false
+bench = false
+doc = false
+required-features = ["fuzzing"]
+
+[features]
+fuzzing = ["dep:libfuzzer-sys"]
+
+[[test]]
+name = "message_pool_ownership"
+path = "../../crates/parrot/tests/test_message_pool_ownership.rs"
+
+[[test]]
+name = "single_alloc_operations"
+path = "../../crates/parrot/tests/test_single_alloc_operations.rs"
+
 [dependencies]
+libfuzzer-sys = { version = "0.4.12", optional = true }
 parrot = { path = "../../crates/parrot" }
 parrot-api = { path = "../../crates/parrot-api" }
 tokio = { version = "=1.53.3", features = ["sync"] }

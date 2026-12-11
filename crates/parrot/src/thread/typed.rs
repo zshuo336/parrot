@@ -9,14 +9,17 @@
 //! M4 引擎中立化：通道机制、`TypedActorRef`、桥接与错误语义全部在
 //! 规范面 `parrot_api::typed_channel`（与 actix 引擎共享通道准入和回复实现，
 //! 生命周期仍由各自引擎负责，不能由共用通道推断完全等价）；本文件负责 thread 引擎接线：
-//! 系统持有注册与清理；用户 poll 在有界阻塞池许可下隔离执行。
+//! 系统持有注册与清理；SharedPool 使用有界隔离 poll，DedicatedThread 与
+//! Sharded 在现有原生调度器的所属线程执行整个静态生命周期。
 
 #[cfg(test)]
 mod admission_contracts;
 #[cfg(test)]
 mod admission_lifecycle_contracts;
 mod factory;
+mod scheduler;
 
+use parrot_api::typed_channel::ManagedEnvelope;
 pub use parrot_api::typed_channel::{DEFAULT_ASK_TIMEOUT, TypedActorRef, TypedEnvelope};
 
 use parrot_api::message::Message;
@@ -125,6 +128,8 @@ pub(crate) struct TypedControl {
     explicit_stop: std::sync::atomic::AtomicBool,
     stop_context: crate::stop_context::StopContext,
     channel: TypedChannelState,
+    drain_requested: tokio::sync::Notify,
+    drain_receipt: tokio::sync::watch::Sender<()>,
     lifetime: Arc<crate::children::ChildLifetime>,
     deadline: Mutex<Option<tokio::time::Instant>>,
     deadline_changed: tokio::sync::Notify,
@@ -141,6 +146,58 @@ pub(crate) struct TypedControl {
     pub(crate) legacy_watch: parrot_api::death_watch::DeathWatch,
 }
 impl TypedControl {
+    pub(super) fn lifetime(&self) -> &crate::children::ChildLifetime {
+        &self.lifetime
+    }
+    pub(super) fn seal_business(&self) {
+        self.channel.seal_business();
+        self.lifetime
+            .business_seal()
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) async fn wait_for_drain(&self) -> Result<(), SystemError> {
+        let mut receipt = self.drain_receipt.subscribe();
+        self.drain_requested.notify_one();
+        tokio::select! {
+            biased;
+            _ = self.channel.closed() => Err(SystemError::ShuttingDown),
+            result = receipt.changed() => result.map_err(|_| SystemError::NotRunning),
+        }
+    }
+
+    // Only the worker enters here, after initialization and between handlers.
+    // A request may race the receive poll. Recheck the sealed queue before
+    // acknowledging, and carry the request across the last pending handler.
+    async fn receive<T>(&self, receiver: &flume::Receiver<T>) -> Result<T, flume::RecvError> {
+        loop {
+            tokio::select! {
+                biased;
+                message = receiver.recv_async() => return message,
+                _ = self.drain_requested.notified() => match receiver.try_recv() {
+                    Ok(message) => {
+                        self.drain_requested.notify_one();
+                        return Ok(message);
+                    }
+                    Err(flume::TryRecvError::Disconnected) => return Err(flume::RecvError::Disconnected),
+                    Err(flume::TryRecvError::Empty) => self.drain_receipt.send_replace(()),
+                }
+            }
+        }
+    }
+    pub(super) fn ownership(
+        &self,
+    ) -> (
+        Arc<crate::children::ChildLifetime>,
+        Arc<crate::children::ChildScope>,
+        uuid::Uuid,
+    ) {
+        (
+            self.lifetime.clone(),
+            self.tree.child_scope(),
+            self.death_watch.id(),
+        )
+    }
     fn initialization_deadline(&self) -> Option<tokio::time::Instant> {
         *self.initialization_deadline.lock().unwrap()
     }
@@ -344,7 +401,7 @@ impl TypedActorLifecycle for TypedControl {
 struct TypedInputs<A: ParrotTypedDispatch> {
     actor: Option<A>,
     creation_context: Option<parrot_api::trace::TraceContext>,
-    receiver: Option<flume::Receiver<TypedEnvelope<A>>>,
+    receiver: Option<flume::Receiver<ManagedEnvelope<A>>>,
     factory: Option<Arc<crate::constructor::Factory<A>>>,
     cleanup_error: Option<crate::error_receipt::ActorReceipt>,
     dispatch_cancel_failed: bool,
@@ -473,7 +530,7 @@ async fn run_typed_actor<A: ParrotTypedDispatch>(
         let mut reductions = 0;
         control.finish_initialization();
         loop {
-            let message = match control.wait_typed_stage(receiver.recv_async(), &runtime).await {
+            let message = match control.wait_typed_stage(control.receive(receiver), &runtime).await {
                 Step::Stopped => break,
                 Step::Escalated(error) => {was_escalated=true;failure=Some(error.clone());return Err(escalation_error(&error));},
                 Step::Recovery(group) => {group.abort("non-repeatable parent cannot recover");return Err(SystemError::WorkerStateError("non-repeatable parent cannot recover".into()));},
@@ -870,12 +927,7 @@ impl ThreadActorSystem {
             Some(reservation) => policy.with_reservation(reservation),
             None => policy,
         };
-        let cohort = cohort.or_else(|| {
-            parent
-                .is_none()
-                .then(|| self.root_cohorts.guardian())
-                .flatten()
-        });
+        let cohort = self.root_cohorts.admission(cohort, parent.is_none());
         let policy = if cohort.is_some() {
             if let Err(error) = policy.retire().await {
                 retire_source(payload, factory, None).await?;
@@ -893,9 +945,6 @@ impl ThreadActorSystem {
         let mut factory = factory;
         let mut policy = Some(policy);
         let mut admit = |lifetime: Option<Arc<crate::children::ChildLifetime>>| {
-            let (sender, receiver) = parrot_api::typed_channel::typed_channel::<A>(
-                self.config().default_mailbox_capacity,
-            );
             let (finished, completion) = tokio::sync::watch::channel(None);
             let (retired, retirement) = tokio::sync::watch::channel(None);
             let own = Arc::new(std::sync::OnceLock::new());
@@ -943,6 +992,8 @@ impl ThreadActorSystem {
                     explicit_stop: std::sync::atomic::AtomicBool::new(false),
                     stop_context: Default::default(),
                     channel: TypedChannelState::default(),
+                    drain_requested: Default::default(),
+                    drain_receipt: tokio::sync::watch::channel(()).0,
                     lifetime: lifetime.unwrap_or_else(|| {
                         crate::children::ChildLifetime::with_policy(
                             std::sync::Weak::new(),
@@ -971,6 +1022,10 @@ impl ThreadActorSystem {
                     legacy_watch: parrot_api::death_watch::DeathWatch::new(1024),
                 }
             });
+            control
+                .tree
+                .child_scope()
+                .bind_thread_lifetime(&control.lifetime);
             if factory.is_some() {
                 let weak = Arc::downgrade(&control);
                 control.lifetime.bind_recovery(Arc::new(move |group| {
@@ -986,8 +1041,12 @@ impl ThreadActorSystem {
                     }
                 }));
             }
-            let actor_ref = TypedActorRef::new(sender, path.to_owned())
-                .with_lifecycle(control.clone(), self.config().default_ask_timeout);
+            let (actor_ref, receiver) = TypedActorRef::managed_channel(
+                self.config().default_mailbox_capacity,
+                path.to_owned(),
+                control.clone(),
+                self.config().default_ask_timeout,
+            );
             actor_ref.install_termination_recipient()?;
             {
                 let mut registry = self.registry.write().unwrap();
@@ -1003,6 +1062,7 @@ impl ThreadActorSystem {
                 own.set(Arc::downgrade(&erased))
                     .unwrap_or_else(|_| unreachable!("one logical reference"));
                 crate::thread::death_watch::install_typed_legacy(&control.legacy_watch, &erased);
+                self.bind_publishing_root(path, control.lifetime());
                 registry.insert(
                     path.to_owned(),
                     ActorRegistryEntry::Typed(TypedRegistration {
@@ -1020,7 +1080,10 @@ impl ThreadActorSystem {
                 let system = Arc::downgrade(self);
                 let path = path.to_owned();
                 let slots = self.typed_slots.clone();
-                let batch_size = match self.config().default_scheduling_mode {
+                let mode = self.config().default_scheduling_mode.clone();
+                let group = self.scheduler_group.clone();
+                let cleanup_slots = self.cleanup_slots.clone();
+                let batch_size = match mode {
                     crate::thread::config::SchedulingMode::SharedPool {
                         max_messages_per_run,
                     } => max_messages_per_run,
@@ -1048,18 +1111,34 @@ impl ThreadActorSystem {
                 let retirement_runtime = self.retirement_runtime().clone();
                 self.retirement_runtime().spawn(async move {
                 let task_control = control.clone();
-                let execution = execution_runtime.spawn(async move {
-                    let permit = slots.clone().acquire_owned().await?;
-                    crate::thread::scheduler::shared::poll_isolated_with_retirement(
-                        async move {
+                let work = async move {
                             let mut inputs = inputs.take();
                             inputs.actor = payload.map(|value| value.take());
                             let strategy = policy.take();
                             task_control.lifetime.set_strategy(strategy);
                             run_typed_actor(inputs, task_control, batch_size, runtime).await
-                        }, permit, slots, Arc::new(tokio::sync::Notify::new()), retirement_runtime
-                    ).await
-                });
+                };
+                let (execution, driver) = if matches!(mode, crate::thread::config::SchedulingMode::SharedPool { .. }) && !group.shared_placement {
+                    let task = execution_runtime.spawn(async move {
+                        let permit = slots.clone().acquire_owned().await?;
+                        crate::thread::scheduler::shared::poll_isolated_with_retirement(
+                            work, permit, slots, Arc::new(tokio::sync::Notify::new()), retirement_runtime
+                        ).await
+                    });
+                    (futures::future::Either::Left(task), None)
+                } else {
+                    let (driver, result) = scheduler::Driver::new(work, retirement_runtime, cleanup_slots.clone(), &mode);
+                    let task_driver = driver.clone();
+                    let scheduled_control = control.clone();
+                    let group = group.clone();
+                    let path = path.clone();
+                    let mode = mode.clone();
+                    let execution = scheduler::native_completion(
+                        execution_runtime, scheduler::CancelOnDrop(driver.clone()), result,
+                        move || task_driver.schedule(&group, &path, &mode, &scheduled_control),
+                    );
+                    (futures::future::Either::Right(execution), Some(driver))
+                };
                 let (execution, mut timed_out) = control.join_until_expired(execution, || {
                     control.request_stop(control.deadline());
                     crate::owned_payload::publish_watch(
@@ -1070,10 +1149,26 @@ impl ThreadActorSystem {
                     );
                 }).await;
                 control.begin_cleanup(control.deadline());
+                let native_retirement = if let Some(driver) = driver {
+                    let (retired, expired) = control.join_until_expired(
+                        driver.finish(&group, &path, &mode, cleanup_slots, control.deadline()), || {
+                            crate::owned_payload::publish_watch(&finished, StopOutcome::TimedOut(format!(
+                                "typed actor {path} native worker join exceeded configured deadline"
+                            )));
+                        }
+                    ).await;
+                    timed_out |= expired;
+                    retired
+                } else { Ok(()) };
                 let (result, mut reason, cleanup_failed, failure) = match execution {
                     Ok(Ok(exit)) => (exit.result, Some(exit.reason), exit.cleanup_failed, exit.failure),
                     error => (Err(SystemError::ActorCreationError(format!("typed actor {path} execution failed without a disposal receipt: {error:?}"))), None, false, None),
                 };
+                if let Err(error) = &native_retirement {
+                    reason = Some(DeathReason::Failed(crate::error_receipt::system_summary(error)));
+                }
+                let cleanup_failed = cleanup_failed || native_retirement.is_err();
+                let result = result.and(native_retirement);
                 let mut result = result.map_err(crate::error_receipt::SystemReceipt::new);
                 let mut retirement = if cleanup_failed { result.as_ref().map(|_| ()).map_err(|error| error.actor_receipt()) } else { Ok(()) };
                 let disposal = async {

@@ -133,6 +133,60 @@ async fn original_typed_and_erased_references_survive_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_seal_survives_supervision_but_not_independent_path_reuse() {
+    for mode in modes() {
+        let system = ThreadActorSystem::shared(ThreadActorSystemConfig {
+            default_scheduling_mode: mode,
+            ..Default::default()
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        let actor = supervised(&system, count.clone()).await;
+        let watch = actor.death_watch().unwrap().id();
+        let old = system.generation_mailbox("/victim", watch).unwrap();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        actor
+            .deliver(Box::new(PausedMessage {
+                entered,
+                release: resume,
+                crash: true,
+            }))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), started)
+            .await
+            .unwrap()
+            .unwrap();
+        system.seal_dynamic_tree("/victim", watch).await.unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if system
+                    .generation_mailbox("/victim", watch)
+                    .is_some_and(|current| !Arc::ptr_eq(&old, &current))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            system.drain_dynamic_tree("/victim", watch).await.unwrap();
+        })
+        .await
+        .expect("replacement worker did not acknowledge the barrier");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            actor.deliver(Box::new(())).await,
+            Err(parrot_api::errors::ActorError::Stopped)
+        ));
+        system.stop_actor("/victim").await.unwrap();
+        let independent = supervised(&system, count.clone()).await;
+        assert!(system.seal_dynamic_tree("/victim", watch).await.is_err());
+        generation(&independent, 2).await;
+        system.shutdown_internal().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_retries_produce_exactly_three_generations() {
     let system = ThreadActorSystem::shared(Default::default());
     let count = Arc::new(AtomicUsize::new(0));

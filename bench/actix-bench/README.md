@@ -12,6 +12,8 @@ kernels. Reference generation heats the host; this is a verified workload run,
 not a controlled cold-start performance certification. Wall time includes reply
 validation and orchestration. Measurements use monotonic `Instant`; the report
 also records wall-clock run identity, OS, architecture, worker count and build.
+After all arbiters join, requested spawns must match actors actually constructed
+and destroyed. A factory discarded by a stopped arbiter fails the run.
 
 The native suite currently records 22 rows:
 

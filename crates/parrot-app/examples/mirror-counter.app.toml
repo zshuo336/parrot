@@ -19,6 +19,7 @@ engine = "parrot"
 artifact = { Props = { factory = "example.replay-counter" } }
 [components.config]
 journal = "mirror-shadow.log"
+publish_state = true
 
 [config_overlay.remote.node]
 bind = "127.0.0.1:0"

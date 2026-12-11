@@ -9,20 +9,35 @@
     <version>0.1.0</version>
     <packaging>jar</packaging>
 
+    <licenses>
+        <license>
+            <name>AGPL-3.0-only</name>
+            <url>https://www.gnu.org/licenses/agpl-3.0.html</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
     <properties>
         <maven.compiler.source>21</maven.compiler.source>
         <maven.compiler.target>21</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.build.outputTimestamp>2000-01-01T00:00:00Z</project.build.outputTimestamp>
         <scala.major>2.13</scala.major>
         <scala.version>${scala.major}.16</scala.version>
         <akka.version>2.6.20</akka.version>
         <protobuf.version>3.25.5</protobuf.version>
         <netty.version>4.1.115.Final</netty.version>
+        <parrot.junitxml>.</parrot.junitxml>
         <scalatest.version>3.2.19</scalatest.version>
         <opentelemetry.version>1.67.0</opentelemetry.version>
     </properties>
 
     <dependencies>
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+            <version>5.13.0</version>
+        </dependency>
         <dependency>
             <groupId>org.scala-lang</groupId>
             <artifactId>scala-library</artifactId>
@@ -48,6 +63,13 @@
             <artifactId>opentelemetry-api</artifactId>
             <version>${opentelemetry.version}</version>
         </dependency>
+        <!-- Hosts supply their SDK when opting into Parrot sampling or batch receipts. -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-trace</artifactId>
+            <version>${opentelemetry.version}</version>
+            <scope>provided</scope>
+        </dependency>
         <!-- test -->
         <dependency>
             <groupId>io.opentelemetry</groupId>
@@ -59,7 +81,6 @@
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>2.22.4</version>
-            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.scalatest</groupId>
@@ -70,7 +91,49 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource><directory>src/main/resources</directory></resource>
+            <resource>
+                <directory>${project.build.directory}/source-release</directory>
+                <includes><include>${project.build.finalName}-sources.jar</include></includes>
+                <targetPath>META-INF/parrot/source</targetPath>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/../..</directory>
+                <includes><include>LICENSE</include></includes>
+                <targetPath>META-INF</targetPath>
+            </resource>
+        </resources>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.5.0</version>
+                <configuration><forceCreation>true</forceCreation></configuration>
+                <executions>
+                    <execution>
+                        <id>gateway-source-distribution</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>jar</goal></goals>
+                        <configuration>
+                            <classifier>sources</classifier>
+                            <classesDirectory>${project.basedir}/../..</classesDirectory>
+                            <outputDirectory>${project.build.directory}/source-release</outputDirectory>
+                            <includes>
+                                <include>LICENSE</include>
+                                <include>interop/jvm/pom.xml</include>
+                                <include>interop/jvm/settings-central.xml</include>
+                                <include>interop/jvm/src/main/java/**/*.java</include>
+                                <include>interop/jvm/src/main/scala/**/*.scala</include>
+                                <include>interop/jvm/src/main/resources/**</include>
+                                <include>interop/jvm/src/test/scala/**/*.scala</include>
+                                <include>protocol/vectors/*.tsv</include>
+                                <include>protocol/vectors/*.json</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>net.alchim31.maven</groupId>
                 <artifactId>scala-maven-plugin</artifactId>
@@ -91,7 +154,7 @@
                 <version>2.2.0</version>
                 <configuration>
                     <reportsDirectory>${project.build.directory}/surefire-reports</reportsDirectory>
-                    <junitxml>.</junitxml>
+                    <junitxml>${parrot.junitxml}</junitxml>
                     <filereports>WDF TestSuite.txt</filereports>
                 </configuration>
                 <executions>

@@ -455,3 +455,57 @@ async fn causal_prefix_counts_against_command_budget_without_poisoning_next_subm
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn traced_retry_at_command_budget_returns_committed_untraced_receipt() {
+    use parrot_remote::durable::OutboxError;
+    bounded(async {
+        let dir = Scratch::new();
+        let pair = Pair::new(&dir.0, false).await;
+        let mut options = config(true);
+        options.command_bytes = ("id".len() + "delta".len() + PAYLOAD.len()) as u32;
+        let mut outbox = DurableOutbox::open(
+            dir.0.join("outbox"),
+            &pair.client,
+            pair.address(),
+            "/state",
+            "session",
+            options,
+        )
+        .await
+        .unwrap();
+        let handle = outbox.handle();
+        assert_eq!(
+            handle
+                .enqueue_idempotent("id", "delta", &PAYLOAD)
+                .await
+                .unwrap(),
+            1
+        );
+        handle.wait_acked(1).await.unwrap();
+        let parent = TraceContext::root();
+        let submit = |id, bytes| parent.in_scope(|| handle.enqueue_idempotent(id, "delta", bytes));
+        assert_eq!(
+            submit("id", &PAYLOAD)
+                .await
+                .expect("existing receipt at command limit"),
+            1
+        );
+        assert!(matches!(
+            submit("id", &[0; 8]).await,
+            Err(OutboxError::Rejected(_))
+        ));
+        assert!(matches!(
+            submit("no", &PAYLOAD).await,
+            Err(OutboxError::Capacity)
+        ));
+        assert!(handle.lookup_submission("no").await.unwrap().is_none());
+        assert_eq!(handle.status().last_enqueued, 1);
+        outbox.close().await.unwrap();
+        let (events, _) = pair.close().await;
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.is_none());
+    })
+    .await;
+}

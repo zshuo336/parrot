@@ -1,7 +1,7 @@
 """B3（DEV_09）：admin-v2 ray 方言契约测试。
 
 三段：
-  1. wire 编解码：docs/vectors/admin_v2.json 冻结向量逐字节 roundtrip
+  1. wire 编解码：protocol/vectors/admin_v2.json 冻结向量逐字节 roundtrip
      （四方言共享事实源——Rust bincode ↔ Python 重实现互锁）
   2. 契约（无 ray 集群——桩替换 ray API）：网关帧级四命令全弧
      Deploy{PyModule} → parrot_entry 起命名 actor → Status/Stop/Drain
@@ -25,7 +25,7 @@ from parrot_protocol import admin_v2, wire
 from parrot_protocol.ray_gw import ParrotDispatcher, RayAdminExecutor, serve
 
 VECTORS = json.loads(
-    (pathlib.Path(__file__).resolve().parents[3] / "docs" / "vectors" / "admin_v2.json").read_text()
+    (pathlib.Path(__file__).resolve().parents[3] / "protocol" / "vectors" / "admin_v2.json").read_text()
 )
 
 
@@ -578,7 +578,8 @@ def test_real_ray_deploy_lifecycle(ray_ctx, monkeypatch):
             {"kind": "stop", "req_id": 32, "path_prefix": "/user/recho"}))
         assert r2["kind"] == "stopped"
         # Timeout or a business exception does not establish actor death.
-        with pytest.raises(r.exceptions.ActorDiedError):
+        from parrot_protocol.ray_gw import _actor_death_type
+        with pytest.raises(_actor_death_type(r)):
             r.get(h.__ray_ready__.remote(), timeout=5)
     finally:
         try:

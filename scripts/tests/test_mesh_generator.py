@@ -84,14 +84,19 @@ class MeshGeneratorTests(unittest.TestCase):
 export -f docker
 '''
         log = self.directory / "calls"
+        self.output.write_text("existing deployment")
         result = self.run_generator("2", "probe", functions=functions,
                                     env={**self.env, "FAKE_DOCKER_LOG": str(log)})
         self.assertEqual(result.returncode, 23, result.stderr)
         calls = log.read_text().splitlines()
-        self.assertEqual(len(calls), 3)
-        self.assertIn("--wait --wait-timeout 120", calls[0])
-        self.assertTrue(calls[-1].endswith(" down"), calls)
-        self.assertTrue(self.output.exists())
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(calls[0].endswith(" build parrot-1"))
+        self.assertIn("--wait --wait-timeout 120", calls[1])
+        self.assertTrue(calls[-1].endswith(" down --rmi all"), calls)
+        project = re.search(r" -p (parrot-mesh-probe-[a-z0-9]+) ", calls[0]).group(1)
+        self.assertTrue(all(f" -p {project} " in call for call in calls))
+        self.assertEqual(self.output.read_text(), "existing deployment")
+        self.assertFalse(list(self.directory.glob(".parrot-mesh-probe.*")))
 
 
 if __name__ == "__main__":

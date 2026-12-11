@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ParrotLite, FrameDecoder, FT, buildFrame, handshakeBody, handshakeAckBody, parseTlv, withReplyToPrefix } from '../dist/index.js';
 const empty = new Uint8Array();
@@ -21,7 +22,7 @@ function decode(bytes) { const d=new FrameDecoder();d.feed(bytes);return d.nextF
 async function until(predicate, ms=2000) { const end=Date.now()+ms; while(!predicate()) { if(Date.now()>end) throw new Error('fixture event missing'); await delay(2); } }
 function fixture(options={}) {
   const sockets=[];
-  const connecting=ParrotLite.connect({url:'ws://fixture',nodeId:'client',connectTimeoutMs:100,reconnectDelayMs:10,
+  const connecting=ParrotLite.connect({url:'ws://fixture',nodeId:'client',reconnectDelayMs:10,
     ...options,wsFactory:()=>{ const ws=socket();sockets.push(ws);queueMicrotask(()=>ws.open());return ws; }});
   // Rejections are observed immediately even before the test awaits the result.
   connecting.catch(()=>{});
@@ -123,6 +124,76 @@ test('pending count and byte admission return capacity after replies and timeout
       assert.equal((await node.ask('/x','pb:k',empty)).length,0);
     } finally {node.close();}
   }
+});
+
+test('ASK checks its complete negotiated size before copying business bytes', async () => {
+  const {sockets, connecting} = fixture({nodeId:'客户'});
+  await until(() => sockets[0]?.sent.length);
+  sockets[0].deliver(ack(ackBody(256)));
+  const node = await connecting;
+  const path = '/业务', key = 'pb:键', replyTo = '客户/lite';
+  const size = 256 - 28 - Buffer.byteLength(path + key + replyTo) - 4;
+  const exact = Buffer.alloc(size, 97), large = Buffer.alloc(size + 1, 98);
+  // Count payload-sized writes only inside the synchronous encode and send path.
+  const original = Uint8Array.prototype.set;
+  const copied = [];
+  function observedAsk(payload) {
+    Uint8Array.prototype.set = function(source, offset) {
+      if (source.length >= size) copied.push(source.length);
+      return original.call(this, source, offset);
+    };
+    try { return node.ask(path, key, payload, 2000); }
+    finally { Uint8Array.prototype.set = original; }
+  }
+  try {
+    const before = sockets[0].sent.length;
+    await assert.rejects(observedAsk(large), /too large/);
+    assert.deepEqual(copied, [], 'oversize business payload copied before rejection');
+    assert.equal(sockets[0].sent.length, before);
+    const result = observedAsk(exact);
+    result.catch(() => {});
+    assert.deepEqual(copied, [size], 'accepted business payload encoded more than once');
+    const wire = sockets[0].sent.at(-1);
+    assert.equal(wire.length, 260);
+    const cid = decode(wire).cid;
+    assert.deepEqual(wire, buildFrame(FT.ASK, cid, path, key, withReplyToPrefix(replyTo, exact)));
+    sockets[0].deliver(buildFrame(FT.REPLY, cid, '', '', Buffer.from([42])));
+    assert.deepEqual(Array.from(await result), [42]);
+  } finally { node.close(); }
+});
+test('pending byte exhaustion rejects each request before copying its payload', async () => {
+  const f = fixture({maxPending: 8, maxPendingBytes: 400});
+  await until(() => f.sockets[0]?.sent.length);
+  const ws = f.sockets[0];
+  ws.deliver(ack(codecAck(0x302, 'pb')));
+  const node = await f.connecting;
+  const payload = new Uint8Array(256);
+  const id = {receiver:'peer', session:'s', sequence:1n};
+  const methods = [
+    () => node.ask('/x', 'pb:k', payload),
+    () => node.tellWithAck('/x', 'pb:k', payload),
+    () => node.tellDurable(id, '/x', 'pb:k', payload),
+  ];
+  try {
+    const held = methods[0]();
+    held.catch(() => {});
+    const first = decode(ws.sent.at(-1)), sent = ws.sent.length;
+    const copies = [];
+    const original = Uint8Array.prototype.set;
+    for (const send of methods) {
+      let rejected;
+      Uint8Array.prototype.set = function(source, offset) {
+        if (source === payload) copies.push(source.length);
+        return original.call(this, source, offset);
+      };
+      try { rejected = send(); } finally { Uint8Array.prototype.set = original; }
+      await assert.rejects(rejected, /pending byte limit reached/);
+    }
+    assert.deepEqual(copies, [], 'byte-budget rejection copied business payload');
+    assert.equal(ws.sent.length, sent);
+    ws.deliver(buildFrame(FT.REPLY, first.cid, '', '', payload));
+    assert.deepEqual(await held, payload);
+  } finally { node.close(); }
 });
 test('buffer, actor and registration limits reject before transport publication',async()=>{
   const {node,sockets}=await ready({maxBufferedBytes:2000,maxActors:1,maxRegistrations:1});try {
@@ -323,7 +394,10 @@ test('explicit bin stack advertises only bin and survives actual socket replacem
       await until(()=>f.sockets[generation]?.sent.length);
       const ws=f.sockets[generation];
       const fields=new Map(parseTlv(decode(ws.sent[0]).payload));
-      assert.equal(Buffer.from(fields.get(4)).readUInt32LE(),1);
+      const capabilities = Buffer.from(fields.get(4)).readUInt32LE();
+      assert.equal(capabilities & 3, 1, 'bin is the only advertised payload codec');
+      assert.equal(capabilities & 0x100, 0x100, 'handler completion supported');
+      assert.equal(capabilities & 0x200, 0, 'no local durable inbox');
       ws.deliver(ack(codecAck(3,'bin')));
       if(generation===0)node=await f.connecting;
       ws.onSend=frame=>{if(frame.ft===FT.ASK)ws.deliver(buildFrame(FT.REPLY,frame.cid,'','',Buffer.from([255])));};
@@ -343,6 +417,108 @@ test('legacy omitted ACK choice is bin and requires explicit bin admission',asyn
   const f=fixture({codec:'bin'});let node;
   try {await until(()=>f.sockets[0]?.sent.length);f.sockets[0].deliver(ack(codecAck(1,undefined)));node=await f.connecting;}
   finally{node?.close();for(const ws of f.sockets)ws.close();}
+});
+
+test('legacy peer rejects completion and durable sends before writing a frame', async () => {
+  const {node, sockets} = await ready();
+  try {
+    const writes = sockets[0].sent.length;
+    await assert.rejects(node.tellWithAck('/user/x', 'pb:k', empty), /lacks TELL completion/);
+    await assert.rejects(node.tellDurable({receiver:'peer', session:'s', sequence:1n}, '/user/x', 'pb:k', empty),
+      /lacks durable delivery/);
+    assert.equal(sockets[0].sent.length, writes);
+  } finally { node.close(); }
+});
+
+test('abort releases each request slot and late replies cannot settle its replacement', async () => {
+  const f = fixture({maxPending: 1, maxPendingBytes: 240});
+  await until(() => f.sockets[0]?.sent.length);
+  const ws = f.sockets[0];
+  ws.deliver(ack(codecAck(0x302, 'pb')));
+  const node = await f.connecting;
+  try {
+    const durable = {receiver:'peer', session:'s', sequence:1n};
+    const payload = new Uint8Array(90);
+    for (const send of [
+      signal => node.ask('/user/x', 'pb:k', payload, 5000, signal),
+      signal => node.tellWithAck('/user/x', 'pb:k', payload, 5000, signal),
+      signal => node.tellDurable(durable, '/user/x', 'pb:k', payload, 5000, signal),
+    ]) {
+      const already = AbortSignal.abort();
+      const writes = ws.sent.length;
+      await assert.rejects(send(already), {name: 'AbortError'});
+      assert.equal(ws.sent.length, writes);
+      const control = new AbortController();
+      const waiting = send(control.signal);
+      const old = decode(ws.sent.at(-1));
+      assert.equal(ws.sent.length, writes + 1);
+      control.abort(null);
+      await waiting.then(() => assert.fail('aborted request resolved'), reason => assert.equal(reason, null));
+      assert.equal(getEventListeners(control.signal, 'abort').length, 0);
+      const active = new AbortController();
+      const next = node.ask('/user/x', 'pb:k', payload, 5000, active.signal);
+      const fresh = decode(ws.sent.at(-1));
+      assert.notEqual(old.cid, fresh.cid);
+      ws.deliver(buildFrame(FT.REPLY, old.cid, '', 'unused', Uint8Array.of(33)));
+      ws.deliver(buildFrame(FT.REPLY, fresh.cid, '', 'pb:k', Uint8Array.of(44)));
+      assert.deepEqual(await next, Uint8Array.of(44));
+      assert.equal(getEventListeners(active.signal, 'abort').length, 0);
+    }
+  } finally { node.close(); }
+});
+
+test('TELL completion follows handler settlement and reports handler failures', async () => {
+  const {node, sockets} = await ready();
+  const ws = sockets[0];
+  let release;
+  try {
+    node.spawn('x', {onTell: () => new Promise(resolve => { release = resolve; })});
+    ws.deliver(buildFrame(FT.TELL, 6n, '/user/x', 'pb:k', empty, 0x10));
+    await until(() => release);
+    assert.equal(ws.sent.map(decode).some(frame => frame.cid === 6n && frame.ft === FT.REPLY), false);
+    release();
+    await turn();
+    const completed = decode(ws.sent.at(-1));
+    assert.deepEqual([completed.ft, completed.cid, completed.typeKey, completed.payload.length],
+      [FT.REPLY, 6n, 'parrot:completion#v1', 0]);
+    node.spawn('broken', {onTell: async () => { throw new Error('handler failed'); }});
+    ws.deliver(buildFrame(FT.TELL, 7n, '/user/broken', 'pb:k', empty, 0x10));
+    await turn();
+    const error = decode(ws.sent.at(-1));
+    assert.deepEqual([error.ft, error.cid], [FT.REPLY_ERR, 7n]);
+  } finally { release?.(); node.close(); }
+});
+
+test('TELL senders validate the receipt type, body and durable sequence', async () => {
+  const f = fixture();
+  await until(() => f.sockets[0]?.sent.length);
+  const ws = f.sockets[0];
+  ws.deliver(ack(codecAck(0x302, 'pb')));
+  const node = await f.connecting;
+  try {
+    const completion = 'parrot:completion#v1';
+    const durable = 'parrot:durable-completed#v1';
+    const seq = Buffer.alloc(8);
+    seq.writeBigUInt64LE(2n);
+    const answer = (key, body) => {
+      ws.onSend = frame => ws.deliver(buildFrame(FT.REPLY, frame.cid, '', key, body));
+    };
+    const tell = () => node.tellWithAck('/user/x', 'pb:k', empty);
+    const retry = () => node.tellDurable({receiver:'peer', session:'s', sequence:2n}, '/user/x', 'pb:k', empty);
+    answer(durable, empty);
+    await assert.rejects(tell(), /invalid TELL receipt/);
+    answer(completion, Uint8Array.of(1));
+    await assert.rejects(tell(), /invalid TELL receipt/);
+    answer(completion, empty);
+    await tell();
+    await assert.rejects(retry(), /invalid TELL receipt/);
+    answer(durable, empty);
+    await assert.rejects(retry(), /invalid TELL receipt/);
+    answer(durable, Buffer.alloc(8));
+    await assert.rejects(retry(), /invalid TELL receipt/);
+    answer(durable, seq);
+    await retry();
+  } finally { node.close(); }
 });
 test('invalid runtime codec options are rejected before any dial',async()=>{
   for(const codec of ['json','',null,0,{},Object.create(null)]) {

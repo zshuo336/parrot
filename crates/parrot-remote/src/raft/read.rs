@@ -2,7 +2,7 @@ use super::{LogIndex, NodeId, RaftNode, RaftRpc, Role, Term};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -15,6 +15,12 @@ pub(super) struct Reads {
     identity: Arc<()>,
     pub(super) pending: HashMap<u64, Pending>,
 }
+impl Reads {
+    pub(super) fn invalidate_configuration(&mut self) {
+        self.identity = Arc::new(());
+        self.pending.clear();
+    }
+}
 
 pub(super) struct Pending {
     state: Weak<State>,
@@ -24,8 +30,10 @@ struct State {
     // Zero means waiting for a current-term commit before sending any probe.
     index: AtomicU64,
     quorum: AtomicBool,
+    confirmations: AtomicUsize,
 }
 pub(crate) struct ReadTicket {
+    pub(crate) context: u64,
     identity: Arc<()>,
     state: Arc<State>,
     term: Term,
@@ -40,6 +48,13 @@ impl std::fmt::Debug for ReadTicket {
     }
 }
 impl ReadTicket {
+    pub(crate) fn progress(&self) -> (u64, usize, bool) {
+        (
+            self.state.index.load(Ordering::Acquire),
+            self.state.confirmations.load(Ordering::Acquire),
+            self.state.quorum.load(Ordering::Acquire),
+        )
+    }
     pub(crate) fn term(&self) -> Term {
         self.term
     }
@@ -53,7 +68,7 @@ pub(super) enum ReadError {
 
 impl RaftNode {
     pub(super) fn begin_read(&mut self) -> Result<ReadTicket, ReadError> {
-        if self.role != Role::Leader || self.current_term == 0 {
+        if self.role != Role::Leader || self.current_term == 0 || !self.can_vote(&self.id) {
             return Err(ReadError::NotLeader);
         }
         self.reads
@@ -71,6 +86,7 @@ impl RaftNode {
         let state = Arc::new(State {
             index: AtomicU64::new(0),
             quorum: AtomicBool::new(false),
+            confirmations: AtomicUsize::new(1),
         });
         self.reads.pending.insert(
             context,
@@ -81,6 +97,7 @@ impl RaftNode {
         );
         self.send_read_probes(false);
         Ok(ReadTicket {
+            context,
             identity: self.reads.identity.clone(),
             state,
             term: self.current_term,
@@ -123,7 +140,10 @@ impl RaftNode {
                 .retain(|_, pending| pending.state.strong_count() != 0);
             return;
         }
-        let quorum = self.quorum();
+        let self_quorum = self.voter_configuration().map_or_else(
+            || self.quorum() == 1,
+            |config| config.quorum(|id| id == &self.id),
+        );
         self.reads.pending.retain(|context, pending| {
             let Some(state) = pending.state.upgrade() else {
                 return false;
@@ -134,7 +154,7 @@ impl RaftNode {
             } else if !retry {
                 return true;
             }
-            if quorum == 1 {
+            if self_quorum {
                 state.quorum.store(true, Ordering::Release);
                 return false;
             }
@@ -160,6 +180,9 @@ impl RaftNode {
         context: u64,
     ) {
         if from != leader || !self.peers.contains(&from) {
+            return;
+        }
+        if !self.can_vote(&self.id) || !self.can_vote(&from) {
             return;
         }
         if term >= self.current_term {
@@ -190,6 +213,10 @@ impl RaftNode {
             return;
         }
         let quorum = self.quorum();
+        let config = self
+            .membership
+            .as_ref()
+            .map(super::membership::MembershipLog::active);
         let Some(pending) = self.reads.pending.get_mut(&context) else {
             return;
         };
@@ -200,8 +227,15 @@ impl RaftNode {
         if state.index.load(Ordering::Acquire) == 0 {
             return;
         }
-        pending.voters.insert(from);
-        if pending.voters.len() >= quorum {
+        if pending.voters.insert(from) {
+            state
+                .confirmations
+                .store(pending.voters.len(), Ordering::Release);
+        }
+        if config.map_or_else(
+            || pending.voters.len() >= quorum,
+            |c| c.quorum(|id| pending.voters.contains(id)),
+        ) {
             state.quorum.store(true, Ordering::Release);
             self.reads.pending.remove(&context);
         }

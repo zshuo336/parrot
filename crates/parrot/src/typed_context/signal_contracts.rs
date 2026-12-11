@@ -654,3 +654,48 @@ duplicate_test!(local_duplicate_recursive_reentry, 2, Some(true));
 duplicate_test!(thread_resume_waker_reenters_signal_and_deadline, 0, None);
 duplicate_test!(actix_resume_waker_reenters_signal_and_deadline, 1, None);
 duplicate_test!(local_resume_waker_reenters_signal_and_deadline, 2, None);
+
+#[tokio::test]
+async fn handler_error_and_reply_notification_failure_retain_separate_causes() {
+    use std::task::{Context, Wake, Waker};
+
+    struct FailedNotification;
+    impl Wake for FailedNotification {
+        fn wake(self: Arc<Self>) {
+            panic!("reply notification failed");
+        }
+    }
+
+    let (sender, receiver) = parrot_api::typed_channel::ManagedReply::channel();
+    let mut reply = Box::pin(receiver);
+    let waker = Waker::from(Arc::new(FailedNotification));
+    assert!(
+        std::future::Future::poll(reply.as_mut(), &mut Context::from_waker(&waker)).is_pending()
+    );
+    let mut cleanup = None;
+    let mut cancelled = false;
+    let result = crate::typed_supervision::dispatch_stage(
+        "/reply-failure",
+        || {
+            std::future::ready(Err::<(), _>(ActorError::MessageHandlingError(
+                "business".into(),
+            )))
+        },
+        Some(sender),
+        &crate::children::ChildLifetime::new(std::sync::Weak::new()),
+        &tokio::runtime::Handle::current(),
+        Duration::from_secs(2),
+        crate::typed_supervision::DispatchCleanup::new(&mut cleanup, &mut cancelled),
+    )
+    .await;
+    assert!(
+        matches!(result.unwrap_err().into_error(), ActorError::MessageHandlingError(text) if text == "business")
+    );
+    assert!(
+        matches!(reply.await.unwrap(), Err(ActorError::MessageHandlingError(text)) if text == "business")
+    );
+    assert!(
+        matches!(cleanup.unwrap().into_error(), ActorError::Panic(text) if text == "reply notification failed")
+    );
+    assert!(!cancelled);
+}

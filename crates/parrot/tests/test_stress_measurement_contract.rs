@@ -141,6 +141,21 @@ fn sampling_rejects_reversed_time_and_does_not_invent_progress_from_empty_sample
     );
 }
 #[test]
+fn printed_rates_and_measured_microseconds_survive_rounding() {
+    let mut measured = scenario("slow", true);
+    measured.total_messages = 1;
+    measured.elapsed = Duration::from_secs(4000);
+    measured.latencies = latency_stats(vec![1]);
+    let report = Report::new();
+    report.push(measured);
+    let markdown = report.dump_markdown();
+    assert!(
+        markdown.contains("| 0.00025 | 0.001 | 0.001 | 0.001 | 0.001 | 1 |"),
+        "{markdown}"
+    );
+}
+
+#[test]
 fn low_nonzero_throughput_is_not_rounded_to_zero() {
     let mut measured = scenario("slow", true);
     measured.total_messages = 1;

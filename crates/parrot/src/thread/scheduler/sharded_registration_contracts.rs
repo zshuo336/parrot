@@ -152,7 +152,11 @@ fn closed_shard_wake_releases_the_acquired_schedule_slot() {
     let registration = ShardRegistration {
         active: Arc::new(AtomicBool::new(true)),
         mailbox: Arc::downgrade(&mailbox_trait),
-        shard: Arc::new(Shard { tx, stop_tx }),
+        shard: Arc::new(Shard {
+            tx,
+            stop_tx,
+            closing_actors: Mutex::default(),
+        }),
     };
 
     assert!(!registration.enqueue());
@@ -555,3 +559,139 @@ async fn late_old_hook_publication_cannot_hide_the_current_registration() {
     assert!(mailbox.is_empty().await);
     assert!(replies.try_recv().is_err());
 }
+
+use crate::thread::scheduler::shared::{SharedThreadPool, SharedThreadPoolConfig};
+
+#[derive(Clone)]
+enum MigrationOwner {
+    Shared(Arc<SharedThreadPool>),
+    Shard(Arc<ShardedScheduler>),
+}
+
+impl MigrationOwner {
+    fn shared() -> Self {
+        let config = SharedThreadPoolConfig {
+            pool_size: 1,
+            burst_workers_max: 0,
+            ..Default::default()
+        };
+        Self::Shared(Arc::new(SharedThreadPool::new(
+            Some(config),
+            tokio::runtime::Handle::current(),
+        )))
+    }
+
+    fn shard() -> Self {
+        Self::Shard(ShardedScheduler::start(1, 1))
+    }
+
+    fn register(&self, mailbox: Arc<dyn Mailbox>) -> Result<(), String> {
+        match self {
+            Self::Shared(pool) => pool
+                .schedule_now("/handoff", mailbox, None)
+                .map_err(|e| e.to_string()),
+            Self::Shard(pool) => pool.schedule_affinity("/handoff", mailbox, "owner"),
+        }
+    }
+
+    async fn detach(&self) {
+        match self {
+            Self::Shared(pool) => pool.deschedule("/handoff").await.unwrap(),
+            Self::Shard(pool) => pool.deschedule("/handoff").unwrap(),
+        }
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            Self::Shared(pool) => pool.shutdown(2000).await.unwrap(),
+            Self::Shard(pool) => pool.shutdown_result().unwrap(),
+        }
+    }
+}
+
+async fn late_install_after_migration(old: MigrationOwner, current: MigrationOwner) {
+    let (inner, processor, mut replies) = mailbox(false);
+    let gate = Gate::default();
+    let release = ReleaseGate(gate.clone());
+    let (entered, first_hook) = tokio::sync::oneshot::channel();
+    let mailbox = Arc::new(DelayedHook {
+        inner,
+        first: AtomicBool::new(true),
+        entered: Mutex::new(Some(entered)),
+        release: gate,
+    });
+    let old_install = {
+        let old = old.clone();
+        let mailbox = mailbox.clone();
+        std::thread::spawn(move || old.register(mailbox))
+    };
+    tokio::time::timeout(Duration::from_secs(2), first_hook)
+        .await
+        .unwrap()
+        .unwrap();
+    old.detach().await;
+    current.register(mailbox.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), processor.empty.notified())
+        .await
+        .unwrap();
+    mailbox
+        .push(Box::new(47u64), BackpressureStrategy::Block)
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(&mut replies)
+            .await
+            .expect("new registration failed before old hook resumed")
+            .0,
+        47
+    );
+    drop(release);
+    // The detached registration may report shutdown when its initial enqueue resumes.
+    let _old_result = old_install.join().unwrap();
+    old.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !mailbox.schedule_state().is_idle() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("scheduler still owns the slot after handoff");
+
+    mailbox
+        .push(Box::new(53u64), BackpressureStrategy::Block)
+        .await
+        .unwrap();
+    let delivery = receive(&mut replies).await;
+    let remaining = mailbox.len().await;
+    current.shutdown().await;
+    assert_eq!(
+        delivery
+            .expect("late callback stranded the migrated mailbox")
+            .0,
+        53
+    );
+    assert_eq!(remaining, 0);
+    assert_eq!(processor.initialized.load(Ordering::SeqCst), 1);
+    assert_eq!(processor.max_live.load(Ordering::SeqCst), 1);
+    assert!(replies.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn migrated_hook_shared_to_shared() {
+    late_install_after_migration(MigrationOwner::shared(), MigrationOwner::shared()).await;
+}
+#[tokio::test]
+async fn migrated_hook_shared_to_shard() {
+    late_install_after_migration(MigrationOwner::shared(), MigrationOwner::shard()).await;
+}
+#[tokio::test]
+async fn migrated_hook_shard_to_shared() {
+    late_install_after_migration(MigrationOwner::shard(), MigrationOwner::shared()).await;
+}
+#[tokio::test]
+async fn migrated_hook_shard_to_shard() {
+    late_install_after_migration(MigrationOwner::shard(), MigrationOwner::shard()).await;
+}
+
+#[path = "sharded_shutdown_contracts.rs"]
+pub(super) mod shutdown;

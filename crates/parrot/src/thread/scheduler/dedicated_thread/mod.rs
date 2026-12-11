@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
@@ -143,7 +143,7 @@ pub struct DedicatedThreadScheduler {
     /// Configuration
     config: DedicatedThreadConfig,
 
-    /// Runtime handle (used to join worker threads through blocking tasks)
+    /// Retained host handle for schedulers constructed by an existing host.
     runtime_handle: Option<Handle>,
 
     /// Process-wide admission shared with Sharded and Actix workers.
@@ -180,7 +180,7 @@ impl DedicatedThreadScheduler {
         Ok(scheduler)
     }
 
-    /// Attach a runtime handle (used for join bookkeeping).
+    /// Retain the host handle. Native worker joins have an independent owner.
     pub fn with_runtime_handle(mut self, handle: Handle) -> Self {
         self.runtime_handle = Some(handle);
         self
@@ -251,7 +251,7 @@ impl DedicatedThreadScheduler {
             self.config.apply_defaults(config),
             self.config.max_messages_per_batch,
             Some(reservation),
-        ));
+        )?);
 
         worker.start_with_startup(startup).map_err(|e| {
             SystemError::ThreadSetupError(format!(
@@ -294,32 +294,43 @@ impl DedicatedThreadScheduler {
         processor: Option<&Arc<dyn ProcessorInterface>>,
         deadline: tokio::time::Instant,
     ) -> Result<(), SystemError> {
-        let worker = {
-            let workers = self.workers.lock().unwrap();
-            let worker = workers
-                .get(path)
-                .filter(|w| processor.is_none_or(|p| Arc::ptr_eq(&w.processor, p)))
-                .cloned();
-            if worker.is_none() {
-                // Keep the registry lock until receipt lookup. Reaping publishes
-                // a generation receipt before removing that registry entry.
-                return self
-                    .receipts
-                    .lock()
-                    .unwrap()
-                    .find(path, processor)
-                    .map_or_else(
-                        || Err(SystemError::ActorNotFound(path.into())),
-                        |r| dedicated_exit(path, r),
-                    );
-            }
-            worker.unwrap()
+        let Some(worker) = self.worker_for_removal(path, processor)? else {
+            return Ok(());
         };
         let result = worker.stop_until(deadline).await;
-        if let Some(joined) = worker.join_result() {
-            self.remove_finished(path, &worker, joined);
-        }
+        self.record_worker_exit(&worker);
         result
+    }
+
+    fn worker_for_removal(
+        &self,
+        path: &str,
+        processor: Option<&Arc<dyn ProcessorInterface>>,
+    ) -> Result<Option<Arc<DedicatedWorker>>, SystemError> {
+        let workers = self.workers.lock().unwrap();
+        if let Some(worker) = workers
+            .get(path)
+            .filter(|w| processor.is_none_or(|p| Arc::ptr_eq(&w.processor, p)))
+        {
+            worker.check_wait()?;
+            return Ok(Some(worker.clone()));
+        }
+        // Keep the registry lock through lookup: reaping records the receipt
+        // before removing the worker generation.
+        let receipt = self
+            .receipts
+            .lock()
+            .unwrap()
+            .find(path, processor)
+            .ok_or_else(|| SystemError::ActorNotFound(path.into()))?;
+        dedicated_exit(path, receipt)?;
+        Ok(None)
+    }
+
+    fn record_worker_exit(&self, worker: &Arc<DedicatedWorker>) {
+        if let Some(joined) = worker.join_result() {
+            self.remove_finished(&worker.path, worker, joined);
+        }
     }
 
     fn try_enqueue_stop_hook(&self, request: StopHookRequest) -> Result<(), ControlEnqueueError> {
@@ -342,8 +353,12 @@ impl DedicatedThreadScheduler {
         }
         match worker.stop_tx.try_send(request) {
             Ok(()) => Ok(()),
-            Err(flume::TrySendError::Full(request)) => Err(ControlEnqueueError::Full(request)),
-            Err(flume::TrySendError::Disconnected(_)) => Err(ControlEnqueueError::Disconnected),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(request)) => {
+                Err(ControlEnqueueError::Full(request))
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(ControlEnqueueError::Rejected(SystemError::ShuttingDown))
+            }
         }
     }
 
@@ -420,26 +435,34 @@ impl DedicatedThreadScheduler {
     }
 
     pub async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Result<(), SystemError> {
-        self.status.store(2, Ordering::SeqCst); // ShuttingDown
-        self.is_shutting_down.store(true, Ordering::SeqCst);
+        let mut failure = None;
+        for worker in self.begin_shutdown()? {
+            if let Err(error) = worker.stop_until(deadline).await {
+                failure = Some(error);
+            }
+            self.record_worker_exit(&worker);
+        }
+        self.finish_shutdown(failure)
+    }
 
+    fn begin_shutdown(&self) -> Result<Vec<Arc<DedicatedWorker>>, SystemError> {
         let workers: Vec<Arc<DedicatedWorker>> = {
             let workers = self.workers.lock().unwrap();
+            for worker in workers.values() {
+                worker.check_wait()?;
+            }
+            self.status.store(2, Ordering::SeqCst); // ShuttingDown
+            self.is_shutting_down.store(true, Ordering::SeqCst);
             workers.values().cloned().collect()
         };
 
         for worker in &workers {
             worker.request_stop();
         }
-        let mut failure = None;
-        for worker in workers {
-            if let Err(error) = worker.stop_until(deadline).await {
-                failure = Some(error);
-            }
-            if let Some(result) = worker.join_result() {
-                self.remove_finished(&worker.path, &worker, result);
-            }
-        }
+        Ok(workers)
+    }
+
+    fn finish_shutdown(&self, mut failure: Option<SystemError>) -> Result<(), SystemError> {
         // Reaping must not consume an error or turn repeated close into Ok.
         if failure.is_none()
             && let Some(error) = &self.receipts.lock().unwrap().first_failure
@@ -492,30 +515,41 @@ impl ThreadScheduler for DedicatedThreadScheduler {
     }
 
     fn deschedule(&self, path: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if let Some(handle) = &self.runtime_handle {
-            return handle
-                .block_on(async { self.deschedule(path).await })
-                .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>);
-        }
-        Handle::current()
-            .block_on(async { self.deschedule(path).await })
-            .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
+        let Some(worker) = self.worker_for_removal(path, None)? else {
+            return Ok(());
+        };
+        let result = worker.stop_blocking_until(std::time::Instant::now() + Duration::from_secs(5));
+        self.record_worker_exit(&worker);
+        Ok(result?)
     }
 
     fn is_scheduled(&self, path: &str) -> bool {
         self.is_scheduled(path)
     }
 
+    fn deschedule_async<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move { Ok(self.deschedule(path).await?) })
+    }
+
+    fn shutdown_async(
+        &self,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move { Ok(self.shutdown().await?) })
+    }
+
     fn shutdown(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let fut = async { self.shutdown().await };
-        if let Some(handle) = &self.runtime_handle {
-            return handle
-                .block_on(fut)
-                .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut failure = None;
+        for worker in self.begin_shutdown()? {
+            if let Err(error) = worker.stop_blocking_until(deadline) {
+                failure = Some(error);
+            }
+            self.record_worker_exit(&worker);
         }
-        Handle::current()
-            .block_on(fut)
-            .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
+        Ok(self.finish_shutdown(failure)?)
     }
 }
 
@@ -648,11 +682,14 @@ struct DedicatedWorker {
 
     /// Join slot for the OS thread
     join_slot: Mutex<Option<std::thread::JoinHandle<DedicatedExit>>>,
+    // TLS destruction can reenter after the handle has moved to the join owner.
+    thread_id: OnceLock<std::thread::ThreadId>,
     join_claimed: AtomicBool,
     join_receipt: Arc<Mutex<Option<DedicatedExit>>>,
+    join_runtime: Handle,
     reservation: Mutex<Option<NativeWorkerReservation>>,
-    stop_tx: flume::Sender<StopHookRequest>,
-    stop_rx: Mutex<Option<flume::Receiver<StopHookRequest>>>,
+    stop_tx: tokio::sync::mpsc::Sender<StopHookRequest>,
+    stop_rx: Mutex<Option<tokio::sync::mpsc::Receiver<StopHookRequest>>>,
 }
 
 impl std::fmt::Debug for DedicatedWorker {
@@ -795,7 +832,7 @@ impl DedicatedWorker {
         config: ThreadActorConfig,
         batch_size: usize,
     ) -> Self {
-        Self::new_with_reservation(path, mailbox, processor, config, batch_size, None)
+        Self::new_with_reservation(path, mailbox, processor, config, batch_size, None).unwrap()
     }
 
     fn new_with_reservation(
@@ -805,9 +842,9 @@ impl DedicatedWorker {
         config: ThreadActorConfig,
         batch_size: usize,
         reservation: Option<NativeWorkerReservation>,
-    ) -> Self {
-        let (stop_tx, stop_rx) = flume::bounded(super::MAX_CONTROL_QUEUE);
-        Self {
+    ) -> Result<Self, SystemError> {
+        let (stop_tx, stop_rx) = tokio::sync::mpsc::channel(super::MAX_CONTROL_QUEUE);
+        Ok(Self {
             path,
             mailbox,
             processor,
@@ -817,17 +854,19 @@ impl DedicatedWorker {
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             state: Arc::new(AtomicUsize::new(WorkerState::Initializing as usize)),
             join_slot: Mutex::new(None),
+            thread_id: OnceLock::new(),
             join_claimed: AtomicBool::new(false),
             join_receipt: Arc::new(Mutex::new(None)),
+            join_runtime: crate::thread::native_budget::join_runtime()?,
             reservation: Mutex::new(reservation),
             stop_tx,
             stop_rx: Mutex::new(Some(stop_rx)),
-        }
+        })
     }
 
     /// Spawn the dedicated OS thread.
     fn start_with_startup<F: FnOnce() + Send + 'static>(&self, startup: F) -> Result<(), String> {
-        let stop_rx = self
+        let mut stop_rx = self
             .stop_rx
             .lock()
             .unwrap()
@@ -931,8 +970,8 @@ impl DedicatedWorker {
                                 if let Err(error) = result { notify_dedicated_error(&*processor, error); }
                                 break;
                             },
-                            request = stop_rx.recv_async() => {
-                                let Ok(request) = request else { break };
+                            request = stop_rx.recv() => {
+                                let Some(request) = request else { break };
                                 stopping.push(request.run());
                             }
                             _ = stopping.next(), if !stopping.is_empty() => {}
@@ -944,6 +983,12 @@ impl DedicatedWorker {
                                 break;
                             }
                         }
+                    }
+                    // No more hooks can run. Resolve requests accepted before close
+                    // while the registry can still retain this worker's sender.
+                    stop_rx.close();
+                    while let Ok(request) = stop_rx.try_recv() {
+                        let _ = request.completion.send(Err(SystemError::ShuttingDown));
                     }
                     // Dispose the observer before releasing the work and actor storage.
                     if let Some(observer) = cancellation.as_mut()
@@ -976,7 +1021,20 @@ impl DedicatedWorker {
             })
             .map_err(|e| e.to_string())?;
 
+        self.thread_id
+            .set(handle.thread().id())
+            .expect("dedicated worker started twice");
         *self.join_slot.lock().unwrap() = Some(handle);
+        Ok(())
+    }
+
+    fn check_wait(&self) -> Result<(), SystemError> {
+        if self.thread_id.get() == Some(&std::thread::current().id()) {
+            return Err(SystemError::WorkerStateError(format!(
+                "dedicated actor {} cannot join its own worker",
+                self.path
+            )));
+        }
         Ok(())
     }
 
@@ -1004,16 +1062,34 @@ impl DedicatedWorker {
                 return dedicated_exit(&self.path, result);
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(SystemError::Timeout(format!(
-                    "dedicated actor {} did not exit before the shutdown deadline",
-                    self.path
-                )));
+                return Err(self.stop_timeout());
             }
             tokio::time::sleep_until(
                 deadline.min(tokio::time::Instant::now() + Duration::from_millis(1)),
             )
             .await;
         }
+    }
+
+    fn stop_blocking_until(&self, deadline: std::time::Instant) -> Result<(), SystemError> {
+        self.request_stop();
+        loop {
+            if let Some(result) = self.join_if_finished() {
+                return dedicated_exit(&self.path, result);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(self.stop_timeout());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+    }
+
+    fn stop_timeout(&self) -> SystemError {
+        SystemError::Timeout(format!(
+            "dedicated actor {} did not exit before the shutdown deadline",
+            self.path
+        ))
     }
 
     fn join_result(&self) -> Option<DedicatedExit> {
@@ -1043,11 +1119,7 @@ impl DedicatedWorker {
             // Keep the retirement owner on the lifecycle executor. A finished
             // OS handle can still carry thread-local destruction ordering that
             // must not be completed by the scheduler caller itself.
-            if let Ok(handle) = Handle::try_current() {
-                drop(handle.spawn_blocking(move || drop(job)));
-            } else {
-                drop(job);
-            }
+            drop(self.join_runtime.spawn_blocking(move || drop(job)));
         }
         self.join_result()
     }
@@ -1133,8 +1205,8 @@ mod tests {
             1,
         );
         assert_eq!(
-            worker.stop_tx.capacity(),
-            Some(super::super::MAX_CONTROL_QUEUE)
+            worker.stop_tx.max_capacity(),
+            super::super::MAX_CONTROL_QUEUE
         );
 
         for index in 0..=super::super::MAX_CONTROL_QUEUE {
@@ -1151,12 +1223,52 @@ mod tests {
             if index < super::super::MAX_CONTROL_QUEUE {
                 assert!(result.is_ok(), "request {index} should fit in the queue");
             } else {
-                let Err(flume::TrySendError::Full(request)) = result else {
+                let Err(tokio::sync::mpsc::error::TrySendError::Full(request)) = result else {
                     panic!("the first request beyond the bound must be rejected");
                 };
                 assert_eq!(request.path, "/control/128");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn queued_stop_hook_receives_shutdown_when_dedicated_worker_exits() {
+        let path = "/dedicated/queued-stop";
+        let (mailbox, processor) = build_actor_stack(path);
+        let scheduler = DedicatedThreadScheduler::new(None);
+        let (release, startup) = std::sync::mpsc::channel();
+        scheduler
+            .schedule_with_startup(
+                path,
+                mailbox,
+                processor.clone(),
+                ThreadActorConfig::default(),
+                move || startup.recv().unwrap(),
+            )
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let (completion, mut receipt) = tokio::sync::oneshot::channel();
+        scheduler
+            .enqueue_stop_hook_until(StopHookRequest {
+                trace_context: None,
+                path: path.into(),
+                processor,
+                deadline,
+                completion,
+                retire_only: false,
+            })
+            .await
+            .unwrap();
+        // Keep the registered worker (and its sender) alive across the real join.
+        let worker = scheduler.workers.lock().unwrap().get(path).unwrap().clone();
+        worker.request_stop();
+        release.send(()).unwrap();
+        worker.stop_until(deadline).await.unwrap();
+        let result = receipt.try_recv();
+        assert!(
+            matches!(result, Ok(Err(SystemError::ShuttingDown))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1169,7 +1281,7 @@ mod tests {
             ThreadActorConfig::default(),
             1,
         ));
-        let receiver = worker.stop_rx.lock().unwrap().take().unwrap();
+        let mut receiver = worker.stop_rx.lock().unwrap().take().unwrap();
         for index in 0..super::super::MAX_CONTROL_QUEUE {
             let (completion, _result) = tokio::sync::oneshot::channel();
             worker
@@ -1209,10 +1321,10 @@ mod tests {
             "a full control queue must retain the request while no slot is available"
         );
 
-        let released = receiver.recv_async().await.unwrap();
+        let released = receiver.recv().await.unwrap();
         assert_eq!(released.path, "/control/0");
         enqueue.await.unwrap();
-        assert_eq!(worker.stop_tx.len(), super::super::MAX_CONTROL_QUEUE);
+        assert_eq!(receiver.len(), super::super::MAX_CONTROL_QUEUE);
 
         let mut retried = false;
         while let Ok(request) = receiver.try_recv() {

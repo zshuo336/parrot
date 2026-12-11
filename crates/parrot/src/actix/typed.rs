@@ -17,6 +17,7 @@ mod ready_budget;
 #[cfg(test)]
 mod ready_budget_contracts;
 use futures::FutureExt;
+use parrot_api::typed_channel::ManagedEnvelope;
 pub use parrot_api::typed_channel::{DEFAULT_ASK_TIMEOUT, TypedActorRef, TypedEnvelope};
 use parrot_api::{
     errors::ActorError,
@@ -31,7 +32,7 @@ use std::sync::Arc;
 struct TypedInputs<A: ParrotTypedDispatch> {
     actor: Option<A>,
     creation_context: Option<parrot_api::trace::TraceContext>,
-    receiver: Option<flume::Receiver<TypedEnvelope<A>>>,
+    receiver: Option<flume::Receiver<ManagedEnvelope<A>>>,
     factory: Option<Arc<crate::constructor::Factory<A>>>,
     policy_slots: Arc<tokio::sync::Semaphore>,
     cleanup_error: Option<crate::error_receipt::ActorReceipt>,
@@ -129,9 +130,10 @@ async fn run_actor<A: ParrotTypedDispatch>(
         }
         control.finish_initialization();
         let mut budget = ready_budget::ReadyBudget::default();
+        let mut interrupts = std::pin::pin!(control.typed_interrupts());
         loop {
             let envelope = match budget
-                .wait(control.wait_typed_stage(receiver.recv_async(), &runtime))
+                .wait(control.wait_typed_stage_with(receiver.recv_async(), &runtime, interrupts.as_mut()))
                 .await
             {
                 Step::Stopped => break,
@@ -150,7 +152,7 @@ async fn run_actor<A: ParrotTypedDispatch>(
             };
             control.channel.notify_capacity();
             match budget
-                .wait(control.wait_typed_stage(
+                .wait(control.wait_typed_stage_with(
                     crate::typed_supervision::dispatch(
                         actor,
                         envelope,
@@ -164,6 +166,7 @@ async fn run_actor<A: ParrotTypedDispatch>(
                         ).with_timeout(control.message_timeout),
                     ),
                     &runtime,
+                    interrupts.as_mut(),
                 ))
                 .await
             {
@@ -527,12 +530,7 @@ impl ActixActorSystem {
         M: ParrotMsgVariant<A>,
     {
         let creation_context = parrot_api::trace::TraceContext::current();
-        let cohort = cohort.or_else(|| {
-            parent
-                .is_none()
-                .then(|| self.root_cohorts.guardian())
-                .flatten()
-        });
+        let cohort = self.root_cohorts.admission(cohort, parent.is_none());
         let policy = if cohort.is_some() {
             policy.retire().await?;
             crate::owned_payload::OwnedPayload::new(None, &self.runtime, &self.cleanup_slots)
@@ -564,8 +562,6 @@ impl ActixActorSystem {
                     "static creation exceeded original deadline".into(),
                 ));
             }
-            let (sender, receiver) =
-                parrot_api::typed_channel::typed_channel::<A>(self.settings.mailbox_capacity);
             let lifetime = lifetime.unwrap_or_else(|| {
                 crate::children::ChildLifetime::with_policy(
                     std::sync::Weak::new(),
@@ -645,8 +641,12 @@ impl ActixActorSystem {
                     }
                 }));
             }
-            let actor_ref = TypedActorRef::new(sender, path.to_owned())
-                .with_lifecycle(control.clone(), self.settings.ask_timeout);
+            let (actor_ref, receiver) = TypedActorRef::managed_channel(
+                self.settings.mailbox_capacity,
+                path.to_owned(),
+                control.clone(),
+                self.settings.ask_timeout,
+            );
             actor_ref.install_termination_recipient()?;
             let mut registry = self.registry.write().unwrap();
             if registry.shutting_down {

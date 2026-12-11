@@ -47,9 +47,11 @@ mod input;
 use input::expand_env_with;
 pub use input::MAX_CONFIG_BYTES;
 
+pub mod actor_acl;
 pub mod directory;
 pub mod endpoint;
 pub mod receptionist;
+pub mod swim;
 pub mod topology;
 pub mod tracing;
 
@@ -64,8 +66,10 @@ pub mod tracing;
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParrotConfig {
+    pub swim: swim::SwimSection,
     pub tracing: tracing::TracingSection,
     pub topology: topology::TopologySection,
+    pub mesh: topology::MeshSection,
     /// `[thread]` 共享调度池。
     pub thread: ThreadSection,
     /// `[remote.*]` 远程层全域。
@@ -110,7 +114,11 @@ pub struct RemoteSecuritySection {
     pub cert_path: Option<String>,
     pub key_path: Option<String>,
     pub ca_path: Option<String>,
+    /// Require at least one X509 CRL in the CA bundle, even after replacement.
+    pub require_crl: Option<bool>,
     pub admin_nodes: Option<Vec<String>>,
+    pub actor_acl: Option<actor_acl::ActorAcl>,
+    pub actor_relays: Option<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,7 +129,10 @@ pub enum RemoteSecurityResolved {
         cert_path: String,
         key_path: String,
         ca_path: String,
+        require_crl: bool,
         admin_nodes: Vec<String>,
+        actor_acl: Option<actor_acl::ActorAcl>,
+        actor_relays: std::collections::BTreeSet<String>,
     },
     InsecureDevelopment,
 }
@@ -141,6 +152,11 @@ impl RemoteSecuritySection {
                     .ok_or_else(|| invalid(name, "required and nonempty in mtls mode"))
             };
             let admin_nodes = self.admin_nodes.clone().unwrap_or_default();
+            let actor_relays = self.actor_relays.clone().unwrap_or_default();
+            actor_acl::validate_relays(&actor_relays)?;
+            if let Some(policy) = &self.actor_acl {
+                policy.validate()?;
+            }
             for node in &admin_nodes {
                 endpoint::validate_node_id(node).map_err(|e| invalid("admin_nodes", &e))?;
             }
@@ -148,17 +164,23 @@ impl RemoteSecuritySection {
                 cert_path: required("cert_path", &self.cert_path)?,
                 key_path: required("key_path", &self.key_path)?,
                 ca_path: required("ca_path", &self.ca_path)?,
+                require_crl: self.require_crl.unwrap_or(false),
                 admin_nodes,
+                actor_acl: self.actor_acl.clone(),
+                actor_relays,
             })
         } else {
             if self.cert_path.is_some()
                 || self.key_path.is_some()
                 || self.ca_path.is_some()
+                || self.require_crl.is_some()
                 || self.admin_nodes.is_some()
+                || self.actor_acl.is_some()
+                || self.actor_relays.is_some()
             {
                 return Err(invalid(
                     "mode",
-                    "credentials and admin_nodes require mtls mode",
+                    "credentials, require_crl, admin_nodes, actor_acl and actor_relays require mtls mode",
                 ));
             }
             match mode {
@@ -177,6 +199,8 @@ impl RemoteSecuritySection {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RemoteNodeSection {
+    /// Dedicated directory for source retirement, dispatch intents and bound target receipts.
+    pub mirror_receipt_dir: Option<String>,
     pub node_id: Option<String>,
     pub bind: Option<String>,
     pub topology_role: Option<String>,
@@ -194,8 +218,19 @@ pub struct TransportSection {
     pub heartbeat_interval_ms: Option<u64>,
     pub heartbeat_max_loss: Option<u32>,
     pub outbound_queue: Option<usize>,
+    pub outbound_frames: Option<usize>,
+    pub outbound_bytes: Option<usize>,
+    pub decode_bytes: Option<usize>,
+    pub resolve_cache_capacity: Option<usize>,
+    pub direct_sequence_capacity: Option<usize>,
+    pub resolve_cache_bytes: Option<usize>,
+    pub resolve_cache_stale_window_s: Option<u64>,
     pub inbound_ask_capacity: Option<usize>,
     pub inbound_ask_bytes: Option<usize>,
+    pub inbound_ask_per_source: Option<usize>,
+    pub inbound_ask_bytes_per_source: Option<usize>,
+    pub relay_capacity: Option<usize>,
+    pub relay_per_source: Option<usize>,
     pub inbound_dispatch_capacity: Option<usize>,
     pub inbound_dispatch_per_connection: Option<usize>,
     pub inbound_dispatch_bytes: Option<usize>,
@@ -208,6 +243,29 @@ pub struct TransportSection {
 pub struct ReorderSection {
     pub gap_timeout_ms: Option<u64>,
     pub buffer_cap: Option<usize>,
+    pub stream_capacity: Option<usize>,
+    pub frame_capacity: Option<usize>,
+    pub byte_capacity: Option<usize>,
+    pub ordered_relays: Option<Vec<String>>,
+    pub receiver_state: Option<OrderedReceiverState>,
+    pub persist_sender_sessions: Option<bool>,
+}
+
+/// Cooperative, stable local directory for ordered receiver restart ownership.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderedReceiverState {
+    pub directory: std::path::PathBuf,
+    pub realm: String,
+}
+impl OrderedReceiverState {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.directory.is_absolute() {
+            return Err("ordered receiver state directory must be absolute".into());
+        }
+        endpoint::validate_node_id(&self.realm)
+            .map_err(|e| format!("invalid ordered receiver realm: {e}"))
+    }
 }
 
 /// `[remote.codec]` 编解码协商。
@@ -241,11 +299,44 @@ impl Defaults {
     pub fn outbound_queue() -> usize {
         1024
     }
+    pub fn outbound_frames() -> usize {
+        8192
+    }
+    pub fn outbound_bytes() -> usize {
+        128 * 1024 * 1024
+    }
+    pub fn decode_bytes() -> usize {
+        128 * 1024 * 1024
+    }
+    pub fn resolve_cache_capacity() -> usize {
+        65_536
+    }
+    pub fn resolve_cache_stale_window_s() -> u64 {
+        300
+    }
+    pub fn direct_sequence_capacity() -> usize {
+        1024
+    }
+    pub fn resolve_cache_bytes() -> usize {
+        64 * 1024 * 1024
+    }
     pub fn inbound_ask_capacity() -> usize {
         1024
     }
     pub fn inbound_ask_bytes() -> usize {
         64 * 1024 * 1024
+    }
+    pub fn inbound_ask_per_source() -> usize {
+        256
+    }
+    pub fn inbound_ask_bytes_per_source() -> usize {
+        16 * 1024 * 1024
+    }
+    pub fn relay_capacity() -> usize {
+        65_536
+    }
+    pub fn relay_per_source() -> usize {
+        4096
     }
     pub fn inbound_dispatch_capacity() -> usize {
         1024
@@ -264,6 +355,15 @@ impl Defaults {
     }
     pub fn reorder_buffer_cap() -> usize {
         1024
+    }
+    pub fn reorder_stream_capacity() -> usize {
+        256
+    }
+    pub fn reorder_frame_capacity() -> usize {
+        4096
+    }
+    pub fn reorder_byte_capacity() -> usize {
+        64 * 1024 * 1024
     }
     pub fn callback_capacity() -> usize {
         65536
@@ -313,6 +413,8 @@ fn num_cpus_default() -> usize {
 /// `build()` 产物：数值与策略默认值已折叠，可选身份、端点和服务保留 Option。
 #[derive(Debug, Clone)]
 pub struct Resolved {
+    pub swim_mode: swim::GossipMode,
+    pub swim_probe_interval: std::time::Duration,
     pub tracing: tracing::TracingResolved,
     pub topology: topology::TopologyResolved,
     pub thread: ThreadResolved,
@@ -440,6 +542,7 @@ pub struct RemoteResolved {
 
 #[derive(Debug, Clone)]
 pub struct RemoteNodeResolved {
+    pub mirror_receipt_dir: Option<String>,
     pub node_id: Option<String>,
     pub bind: Option<String>,
     pub topology_role: TopologyRoleValue,
@@ -485,8 +588,19 @@ pub struct TransportResolved {
     pub heartbeat_interval_ms: u64,
     pub heartbeat_max_loss: u32,
     pub outbound_queue: usize,
+    pub outbound_frames: usize,
+    pub outbound_bytes: usize,
+    pub decode_bytes: usize,
+    pub resolve_cache_capacity: usize,
+    pub direct_sequence_capacity: usize,
+    pub resolve_cache_bytes: usize,
+    pub resolve_cache_stale_window_s: u64,
     pub inbound_ask_capacity: usize,
     pub inbound_ask_bytes: usize,
+    pub inbound_ask_per_source: usize,
+    pub inbound_ask_bytes_per_source: usize,
+    pub relay_capacity: usize,
+    pub relay_per_source: usize,
     pub inbound_dispatch_capacity: usize,
     pub inbound_dispatch_per_connection: usize,
     pub inbound_dispatch_bytes: usize,
@@ -497,6 +611,12 @@ pub struct TransportResolved {
 pub struct ReorderResolved {
     pub gap_timeout_ms: u64,
     pub buffer_cap: usize,
+    pub stream_capacity: usize,
+    pub frame_capacity: usize,
+    pub byte_capacity: usize,
+    pub ordered_relays: Vec<String>,
+    pub receiver_state: Option<OrderedReceiverState>,
+    pub persist_sender_sessions: bool,
 }
 
 // ============================================================================
@@ -566,18 +686,20 @@ impl ParrotConfig {
                 $(target.$field = target.$field.take().or(source.$field);)+
             }};
         }
+        merge!(self.swim, fallback.swim; mode, probe_interval_ms);
         merge!(self.thread, fallback.thread; shared_pool_size, shared_burst_workers_max,
             shared_burst_backlog_threshold_ms, shared_burst_idle_timeout_ms,
             shared_queue_capacity, shared_work_stealing, max_dedicated_threads, default_mailbox_capacity,
             max_context_tasks, default_ask_timeout_ms, shutdown_timeout_ms);
-        merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme);
-        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, inbound_ask_capacity, inbound_ask_bytes, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
-        merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap);
+        merge!(self.remote.node, fallback.remote.node; node_id, bind, topology_role, direct_addr, seeds, scheme, mirror_receipt_dir);
+        merge!(self.remote.transport, fallback.remote.transport; connection_capacity, handshake_capacity, heartbeat_interval_ms, heartbeat_max_loss, outbound_queue, outbound_frames, outbound_bytes, decode_bytes, resolve_cache_capacity, resolve_cache_bytes, resolve_cache_stale_window_s, direct_sequence_capacity, inbound_ask_capacity, inbound_ask_bytes, inbound_ask_per_source, inbound_ask_bytes_per_source, relay_capacity, relay_per_source, inbound_dispatch_capacity, inbound_dispatch_per_connection, inbound_dispatch_bytes, default_hop_limit);
+        merge!(self.remote.reorder, fallback.remote.reorder; gap_timeout_ms, buffer_cap, stream_capacity, frame_capacity, byte_capacity, ordered_relays, receiver_state, persist_sender_sessions);
         merge!(self.remote.codec, fallback.remote.codec; extra_caps);
-        merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, admin_nodes);
+        merge!(self.remote.security, fallback.remote.security; mode, cert_path, key_path, ca_path, require_crl, admin_nodes, actor_acl, actor_relays);
         merge!(self.remote.receptionist, fallback.remote.receptionist; default_deny, roles, relays, max_subscriptions, max_subscription_bytes, max_registrations, max_registration_bytes);
-        merge!(self.tracing, fallback.tracing; enabled, otlp_endpoint, allow_insecure_http, capacity, socket, interval_ms, request_timeout_ms, max_attempts);
+        merge!(self.tracing, fallback.tracing; enabled, otlp_endpoint, allow_insecure_http, capacity, sample_per_million, socket, interval_ms, request_timeout_ms, max_attempts);
         self.topology = self.topology.with_fallback(fallback.topology);
+        merge!(self.mesh, fallback.mesh; direct_min_qos);
         self.remote.directory = match (self.remote.directory, fallback.remote.directory) {
             (Some(primary), Some(fallback)) => Some(primary.with_fallback(fallback)),
             (primary, fallback) => primary.or(fallback),
@@ -647,8 +769,21 @@ impl ParrotConfig {
         for (name, value) in [
             ("connection_capacity", tr.connection_capacity),
             ("handshake_capacity", tr.handshake_capacity),
+            ("outbound_frames", tr.outbound_frames),
+            ("outbound_bytes", tr.outbound_bytes),
+            ("decode_bytes", tr.decode_bytes),
+            ("resolve_cache_capacity", tr.resolve_cache_capacity),
+            ("direct_sequence_capacity", tr.direct_sequence_capacity),
+            ("resolve_cache_bytes", tr.resolve_cache_bytes),
             ("inbound_ask_capacity", tr.inbound_ask_capacity),
             ("inbound_ask_bytes", tr.inbound_ask_bytes),
+            ("inbound_ask_per_source", tr.inbound_ask_per_source),
+            ("relay_capacity", tr.relay_capacity),
+            ("relay_per_source", tr.relay_per_source),
+            (
+                "inbound_ask_bytes_per_source",
+                tr.inbound_ask_bytes_per_source,
+            ),
             ("inbound_dispatch_capacity", tr.inbound_dispatch_capacity),
             (
                 "inbound_dispatch_per_connection",
@@ -665,6 +800,45 @@ impl ParrotConfig {
                     reason: format!("must be within 1..={max}"),
                 });
             }
+        }
+        for (name, value) in [
+            ("stream_capacity", self.remote.reorder.stream_capacity),
+            ("frame_capacity", self.remote.reorder.frame_capacity),
+            ("byte_capacity", self.remote.reorder.byte_capacity),
+        ] {
+            let max = (usize::MAX >> 3).min(u32::MAX as usize);
+            if value.is_some_and(|v| v == 0 || v > max) {
+                return Err(ConfigError::Invalid {
+                    key: format!("remote.reorder.{name}"),
+                    reason: format!("must be within 1..={max}"),
+                });
+            }
+        }
+        if let Some(nodes) = &self.remote.reorder.ordered_relays {
+            if nodes.len() > 4096
+                || nodes
+                    .iter()
+                    .any(|node| endpoint::validate_node_id(node).is_err())
+            {
+                return Err(ConfigError::Invalid {
+                    key: "remote.reorder.ordered_relays".into(),
+                    reason: "must contain at most 4096 valid relay node IDs".into(),
+                });
+            }
+        }
+        if self.remote.reorder.persist_sender_sessions == Some(true)
+            && self.remote.reorder.receiver_state.is_none()
+        {
+            return Err(ConfigError::Invalid {
+                key: "remote.reorder.persist_sender_sessions".into(),
+                reason: "requires remote.reorder.receiver_state".into(),
+            });
+        }
+        if let Some(state) = &self.remote.reorder.receiver_state {
+            state.validate().map_err(|reason| ConfigError::Invalid {
+                key: "remote.reorder.receiver_state".into(),
+                reason,
+            })?;
         }
         if let Some(v) = tr.heartbeat_interval_ms {
             if v == 0 {
@@ -717,6 +891,18 @@ impl ParrotConfig {
                 });
             }
         }
+        if self
+            .remote
+            .node
+            .mirror_receipt_dir
+            .as_ref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid {
+                key: "remote.node.mirror_receipt_dir".into(),
+                reason: "expected a non-empty directory path".into(),
+            });
+        }
         if let Some(node_id) = &self.remote.node.node_id {
             endpoint::validate_node_id(node_id).map_err(|reason| ConfigError::Invalid {
                 key: "remote.node.node_id".into(),
@@ -765,9 +951,26 @@ impl ParrotConfig {
             .as_deref()
             .and_then(TopologyRoleValue::parse)
             .unwrap_or_default();
+        let swim_probe_interval = std::time::Duration::from_millis(
+            self.swim
+                .probe_interval_ms
+                .unwrap_or(swim::DEFAULT_PROBE_INTERVAL_MS),
+        );
+        if swim_probe_interval.is_zero()
+            || std::time::Instant::now()
+                .checked_add(swim_probe_interval)
+                .is_none()
+        {
+            return Err(ConfigError::Invalid {
+                key: "swim.probe_interval_ms".into(),
+                reason: "must be positive and fit the monotonic clock".into(),
+            });
+        }
         let resolved = Resolved {
+            swim_probe_interval,
+            swim_mode: self.swim.mode.unwrap_or_default(),
             tracing,
-            topology: self.topology.resolve(),
+            topology: self.topology.resolve(self.mesh),
             thread: ThreadResolved {
                 shared_pool_size: self
                     .thread
@@ -816,6 +1019,7 @@ impl ParrotConfig {
                 receptionist,
                 security,
                 node: RemoteNodeResolved {
+                    mirror_receipt_dir: self.remote.node.mirror_receipt_dir,
                     node_id: self.remote.node.node_id,
                     bind: self.remote.node.bind,
                     topology_role: role,
@@ -837,12 +1041,37 @@ impl ParrotConfig {
                         .heartbeat_max_loss
                         .unwrap_or_else(Defaults::heartbeat_max_loss),
                     outbound_queue: tr.outbound_queue.unwrap_or_else(Defaults::outbound_queue),
+                    outbound_frames: tr.outbound_frames.unwrap_or_else(Defaults::outbound_frames),
+                    outbound_bytes: tr.outbound_bytes.unwrap_or_else(Defaults::outbound_bytes),
+                    decode_bytes: tr.decode_bytes.unwrap_or_else(Defaults::decode_bytes),
+                    direct_sequence_capacity: tr
+                        .direct_sequence_capacity
+                        .unwrap_or_else(Defaults::direct_sequence_capacity),
+                    resolve_cache_capacity: tr
+                        .resolve_cache_capacity
+                        .unwrap_or_else(Defaults::resolve_cache_capacity),
+                    resolve_cache_bytes: tr
+                        .resolve_cache_bytes
+                        .unwrap_or_else(Defaults::resolve_cache_bytes),
+                    resolve_cache_stale_window_s: tr
+                        .resolve_cache_stale_window_s
+                        .unwrap_or_else(Defaults::resolve_cache_stale_window_s),
                     inbound_ask_capacity: tr
                         .inbound_ask_capacity
                         .unwrap_or_else(Defaults::inbound_ask_capacity),
                     inbound_ask_bytes: tr
                         .inbound_ask_bytes
                         .unwrap_or_else(Defaults::inbound_ask_bytes),
+                    inbound_ask_per_source: tr
+                        .inbound_ask_per_source
+                        .unwrap_or_else(Defaults::inbound_ask_per_source),
+                    inbound_ask_bytes_per_source: tr
+                        .inbound_ask_bytes_per_source
+                        .unwrap_or_else(Defaults::inbound_ask_bytes_per_source),
+                    relay_capacity: tr.relay_capacity.unwrap_or_else(Defaults::relay_capacity),
+                    relay_per_source: tr
+                        .relay_per_source
+                        .unwrap_or_else(Defaults::relay_per_source),
                     inbound_dispatch_capacity: tr
                         .inbound_dispatch_capacity
                         .unwrap_or_else(Defaults::inbound_dispatch_capacity),
@@ -867,6 +1096,33 @@ impl ParrotConfig {
                         .reorder
                         .buffer_cap
                         .unwrap_or_else(Defaults::reorder_buffer_cap),
+                    stream_capacity: self
+                        .remote
+                        .reorder
+                        .stream_capacity
+                        .unwrap_or_else(Defaults::reorder_stream_capacity),
+                    frame_capacity: self
+                        .remote
+                        .reorder
+                        .frame_capacity
+                        .unwrap_or_else(Defaults::reorder_frame_capacity),
+                    byte_capacity: self
+                        .remote
+                        .reorder
+                        .byte_capacity
+                        .unwrap_or_else(Defaults::reorder_byte_capacity),
+                    ordered_relays: self
+                        .remote
+                        .reorder
+                        .ordered_relays
+                        .clone()
+                        .unwrap_or_default(),
+                    receiver_state: self.remote.reorder.receiver_state.clone(),
+                    persist_sender_sessions: self
+                        .remote
+                        .reorder
+                        .persist_sender_sessions
+                        .unwrap_or(false),
                 },
                 extra_caps: self.remote.codec.extra_caps.unwrap_or(0),
             },
@@ -879,6 +1135,11 @@ impl ParrotConfig {
     pub fn documented() -> BTreeMap<&'static str, &'static str> {
         let mut m = BTreeMap::new();
         m.insert("tracing.enabled", "Application runner recording/export switch; defaults to endpoint presence; false suppresses inherited tracing; replay does not activate it");
+        m.insert("swim.probe_interval_ms", "Time between periodic membership probes in milliseconds (default 500); explicit and disconnect probes run immediately");
+        m.insert(
+            "swim.mode",
+            "Membership gossip mode: auto (default; full through 200 members), full, or digest",
+        );
         m.insert("tracing.otlp_endpoint", "Exact OTLP/HTTP JSON collector URL, at most 8192 bytes; HTTPS by default; validated by the application runner before owning resources");
         m.insert("tracing.allow_insecure_http", "Explicit plaintext collector permission (default false); does not affect actor transport authentication");
         m.insert(
@@ -886,6 +1147,10 @@ impl ParrotConfig {
             "Completed span/history capacity, 1..=65536 (default 4096)",
         );
         m.insert("tracing.socket", "Optional private Unix query socket path; relative to runner working directory; requires enabled tracing");
+        m.insert(
+            "tracing.sample_per_million",
+            "Deterministic trace-ID sampling rate from 0 to 1000000; defaults to 1000000",
+        );
         m.insert(
             "tracing.interval_ms",
             "Export polling interval, 1..=3600000 milliseconds (default 1000)",
@@ -920,13 +1185,29 @@ impl ParrotConfig {
             "Hub: direct fallback; hybrid: relay fallback; mesh: no relay",
         );
         m.insert(
+            "mesh.direct_min_qos",
+            "Hybrid direct link preference: lan (<1 ms heartbeat RTT, default) or wan (any RTT)",
+        );
+        m.insert(
             "remote.directory.storage_dir",
             "现有私有目录；显式开启持久Directory宿主",
         );
+        m.insert(
+            "remote.directory.compressed_snapshots",
+            "写入分块压缩的 v3 节点快照，默认 false",
+        );
         m.insert("remote.directory.group", "固定Raft组身份，1–1011字节");
         m.insert(
+            "remote.directory.automatic_snapshots",
+            "自动发布已应用日志的快照，默认 true",
+        );
+        m.insert(
             "remote.directory.peers",
-            "显式投票成员，与发现seeds独立；[]为单节点组",
+            "其他副本的显式复制地址；默认全部投票，[] 为单节点组",
+        );
+        m.insert(
+            "remote.directory.initial_voters",
+            "可选的初始投票节点 ID 集合；启用在线变更，重开时仍使用原始值",
         );
         m.insert(
             "remote.directory.election_ms",
@@ -979,6 +1260,10 @@ impl ParrotConfig {
         );
         m.insert("thread.shutdown_timeout_ms", "系统关闭超时（默认 10000ms）");
         m.insert(
+            "remote.node.mirror_receipt_dir",
+            "源节点退休、镜像派发意图及目标实例逐笔回执的独占本地持久目录，需预先创建",
+        );
+        m.insert(
             "remote.node.node_id",
             "节点唯一 id（部署身份——必填于多节点拓扑）",
         );
@@ -1008,7 +1293,19 @@ impl ParrotConfig {
             "mtls 节点 PEM 证书；CN 与 SAN 对应 node_id",
         );
         m.insert("remote.security.key_path", "mtls 节点 PEM 私钥路径");
+        m.insert(
+            "remote.security.actor_relays",
+            "允许在 mTLS 连接上证明普通业务消息来源的中继节点",
+        );
+        m.insert(
+            "remote.security.actor_acl",
+            "本地 actor 精确地址到认证来源节点的授权表，显式空表拒绝所有远程业务消息",
+        );
         m.insert("remote.security.ca_path", "mtls 信任 CA PEM 集合路径");
+        m.insert(
+            "remote.security.require_crl",
+            "mtls 启动时要求 CA PEM 包含签发者撤销列表",
+        );
         m.insert(
             "remote.security.admin_nodes",
             "允许管理命令的已认证节点 ID 列表；默认空",
@@ -1046,6 +1343,47 @@ impl ParrotConfig {
             "慢入站分发总数量上限（含排队与执行，默认 1024）",
         );
         m.insert(
+            "remote.transport.inbound_ask_per_source",
+            "每来源在途 ASK 与确认 TELL 数量上限（默认 256）",
+        );
+        m.insert(
+            "remote.transport.outbound_frames",
+            "节点出站帧数上限，写完归还（默认 8192）",
+        );
+        m.insert(
+            "remote.transport.decode_bytes",
+            "节点在读取和解码中的帧编码字节总上限，含长度前缀（默认 134217728）",
+        );
+        m.insert(
+            "remote.transport.resolve_cache_capacity",
+            "节点目录路由及失效版本记录总数上限（默认 65536）",
+        );
+        m.insert("remote.transport.resolve_cache_stale_window_s", "Maximum age since last successful Directory lookup for reuse after TTL expiry, in seconds (default 300, zero disables stale reuse)");
+        m.insert(
+            "remote.transport.direct_sequence_capacity",
+            "节点保留的旧协议直连目标精确序号条数（默认 1024）",
+        );
+        m.insert(
+            "remote.transport.resolve_cache_bytes",
+            "节点目录缓存记录、键和端点存储总字节上限（默认 67108864）",
+        );
+        m.insert(
+            "remote.transport.outbound_bytes",
+            "节点出站帧编码字节上限，含长度前缀（默认 134217728）",
+        );
+        m.insert(
+            "remote.transport.relay_capacity",
+            "节点等待转发回复的关联记录上限（默认 65536）",
+        );
+        m.insert(
+            "remote.transport.relay_per_source",
+            "每来源等待转发回复的关联记录上限（默认 4096）",
+        );
+        m.insert(
+            "remote.transport.inbound_ask_bytes_per_source",
+            "每来源在途请求编码字节上限（默认 16777216）",
+        );
+        m.insert(
             "remote.transport.inbound_dispatch_per_connection",
             "每条连接的慢入站分发数量上限（默认 64）",
         );
@@ -1062,6 +1400,34 @@ impl ParrotConfig {
             "TELL 重排缺口等待上限（默认 250ms）",
         );
         m.insert("remote.reorder.buffer_cap", "重排缓冲帧数上限（默认 1024）");
+        m.insert(
+            "remote.reorder.stream_capacity",
+            "节点累计存活重排worker上限（默认256）",
+        );
+        m.insert(
+            "remote.reorder.frame_capacity",
+            "节点累计重排排队、缓冲、投递帧上限（默认4096）",
+        );
+        m.insert(
+            "remote.reorder.byte_capacity",
+            "节点累计重排编码字节上限，含帧头和长度前缀（默认67108864）",
+        );
+        m.insert(
+            "remote.reorder.ordered_relays",
+            "可为有序TELL原始来源背书的已认证中继节点（默认空）",
+        );
+        m.insert(
+            "remote.reorder.persist_sender_sessions",
+            "将发送会话的关闭信息持久化到实例恢复目录（默认关闭）",
+        );
+        m.insert(
+            "remote.reorder.receiver_state.directory",
+            "可选接收实例恢复目录，须为稳定本机绝对路径",
+        );
+        m.insert(
+            "remote.reorder.receiver_state.realm",
+            "恢复目录绑定的独立集群作用域，须与node身份共同保持",
+        );
         m.insert(
             "remote.codec.extra_caps",
             "附加能力位（连 pb-only 对端时叠加）",
@@ -1111,6 +1477,10 @@ impl ParrotConfig {
     }
     pub fn topology_relay_fallback(mut self, enabled: bool) -> Self {
         self.topology.relay_fallback = Some(enabled);
+        self
+    }
+    pub fn mesh_direct_min_qos(mut self, qos: topology::QoS) -> Self {
+        self.mesh.direct_min_qos = Some(qos);
         self
     }
     pub fn remote_bind(mut self, v: impl Into<String>) -> Self {
@@ -1457,11 +1827,16 @@ mod tests {
         std::fs::write(
             &tmp,
             r#"
+[swim]
+mode = "digest"
+probe_interval_ms = 700
+
 [tracing]
 enabled = true
 otlp_endpoint = "https://collector.example/v1/traces"
 allow_insecure_http = false
 capacity = 512
+sample_per_million = 125000
 socket = "/private/parrot/trace.sock"
 interval_ms = 200
 request_timeout_ms = 1500
@@ -1470,6 +1845,9 @@ max_attempts = 3
 [topology]
 mode = "hub"
 relay_fallback = false
+
+[mesh]
+direct_min_qos = "wan"
 
 [thread]
 shared_pool_size = 3
@@ -1486,6 +1864,7 @@ shutdown_timeout_ms = 2500
 
 [remote.node]
 node_id = "hub-1"
+mirror_receipt_dir = "/private/parrot/mirror-receipts"
 bind = "0.0.0.0:9800"
 topology_role = "hub"
 direct_addr = "10.1.1.1:9800"
@@ -1498,8 +1877,19 @@ handshake_capacity = 11
 heartbeat_interval_ms = 1500
 heartbeat_max_loss = 3
 outbound_queue = 512
+outbound_frames = 712
+outbound_bytes = 710000
+decode_bytes = 720000
+resolve_cache_capacity = 73
+direct_sequence_capacity = 71
+resolve_cache_bytes = 84000
+resolve_cache_stale_window_s = 19
 inbound_ask_capacity = 19
 inbound_ask_bytes = 98304
+inbound_ask_per_source = 7
+inbound_ask_bytes_per_source = 24576
+relay_capacity = 33
+relay_per_source = 9
 inbound_dispatch_capacity = 23
 inbound_dispatch_per_connection = 5
 inbound_dispatch_bytes = 131072
@@ -1508,6 +1898,14 @@ default_hop_limit = 12
 [remote.reorder]
 gap_timeout_ms = 100
 buffer_cap = 128
+stream_capacity = 17
+frame_capacity = 257
+byte_capacity = 262144
+ordered_relays = ["hub-1", "relay-1"]
+persist_sender_sessions = true
+[remote.reorder.receiver_state]
+directory = "/var/lib/parrot/ordered-receiver"
+realm = "contract-cluster"
 
 [remote.codec]
 extra_caps = 2
@@ -1517,7 +1915,10 @@ mode = "mtls"
 cert_path = "cert.pem"
 key_path = "key.pem"
 ca_path = "ca.pem"
+require_crl = true
 admin_nodes = ["operator"]
+actor_acl = { "/user/echo" = ["operator"] }
+actor_relays = ["hub-1"]
 
 [remote.receptionist]
 default_deny = true
@@ -1532,6 +1933,9 @@ max_registration_bytes = 67108864
 storage_dir = "/private/directory"
 group = "services"
 peers = ["tcp://voter@127.0.0.1:9801"]
+initial_voters = ["hub-1", "voter"]
+automatic_snapshots = false
+compressed_snapshots = true
 election_ms = 1800
 heartbeat_ms = 90
 rpc_timeout_ms = 2400
@@ -1552,7 +1956,9 @@ rpc_timeout_ms = 2400
         ) {
             if matches!(
                 prefix,
-                "remote.receptionist.roles" | "remote.receptionist.relays"
+                "remote.receptionist.roles"
+                    | "remote.receptionist.relays"
+                    | "remote.security.actor_acl"
             ) {
                 keys.insert(prefix.to_owned());
                 return;
@@ -1585,6 +1991,8 @@ rpc_timeout_ms = 2400
             "documentation must enumerate exactly the exercised configuration keys"
         );
         let r = layer.build().unwrap();
+        assert_eq!(r.swim_mode, swim::GossipMode::Digest);
+        assert_eq!(r.swim_probe_interval, std::time::Duration::from_millis(700));
         assert!(r.tracing.enabled);
         assert_eq!(
             r.tracing.otlp_endpoint.as_deref(),
@@ -1592,6 +2000,7 @@ rpc_timeout_ms = 2400
         );
         assert!(!r.tracing.allow_insecure_http);
         assert_eq!(r.tracing.capacity, 512);
+        assert_eq!(r.tracing.sample_per_million, 125_000);
         assert_eq!(
             r.tracing.socket.as_deref(),
             Some(Path::new("/private/parrot/trace.sock"))
@@ -1601,6 +2010,7 @@ rpc_timeout_ms = 2400
         assert_eq!(r.tracing.max_attempts, 3);
         assert_eq!(r.topology.mode, topology::TopologyMode::Hub);
         assert!(!r.topology.relay_fallback);
+        assert_eq!(r.topology.mesh_direct_min_qos, topology::QoS::Wan);
         std::fs::remove_file(&tmp).ok();
         assert_eq!(r.thread.shared_pool_size, 3);
         assert_eq!(r.thread.shared_burst_workers_max, 2);
@@ -1614,6 +2024,10 @@ rpc_timeout_ms = 2400
         assert_eq!(r.thread.default_ask_timeout_ms, 1500);
         assert_eq!(r.thread.shutdown_timeout_ms, 2500);
         assert_eq!(r.remote.node.node_id.as_deref(), Some("hub-1"));
+        assert_eq!(
+            r.remote.node.mirror_receipt_dir.as_deref(),
+            Some("/private/parrot/mirror-receipts")
+        );
         assert_eq!(r.remote.node.bind.as_deref(), Some("0.0.0.0:9800"));
         assert_eq!(r.remote.node.topology_role, TopologyRoleValue::Hub);
         assert_eq!(r.remote.node.direct_addr.as_deref(), Some("10.1.1.1:9800"));
@@ -1623,15 +2037,38 @@ rpc_timeout_ms = 2400
         assert_eq!(r.remote.transport.connection_capacity, 127);
         assert_eq!(r.remote.transport.handshake_capacity, 11);
         assert_eq!(r.remote.transport.outbound_queue, 512);
+        assert_eq!(r.remote.transport.outbound_frames, 712);
+        assert_eq!(r.remote.transport.outbound_bytes, 710000);
+        assert_eq!(r.remote.transport.decode_bytes, 720000);
+        assert_eq!(r.remote.transport.resolve_cache_capacity, 73);
+        assert_eq!(r.remote.transport.direct_sequence_capacity, 71);
+        assert_eq!(r.remote.transport.resolve_cache_bytes, 84000);
+        assert_eq!(r.remote.transport.resolve_cache_stale_window_s, 19);
         assert_eq!(r.remote.transport.inbound_ask_capacity, 19);
         assert_eq!(r.remote.transport.inbound_ask_bytes, 98304);
+        assert_eq!(r.remote.transport.inbound_ask_per_source, 7);
+        assert_eq!(r.remote.transport.inbound_ask_bytes_per_source, 24576);
+        assert_eq!(r.remote.transport.relay_capacity, 33);
+        assert_eq!(r.remote.transport.relay_per_source, 9);
         assert_eq!(r.remote.transport.inbound_dispatch_capacity, 23);
         assert_eq!(r.remote.transport.inbound_dispatch_per_connection, 5);
         assert_eq!(r.remote.transport.inbound_dispatch_bytes, 131072);
         assert_eq!(r.remote.transport.default_hop_limit, 12);
         assert_eq!(r.remote.reorder.gap_timeout_ms, 100);
         assert_eq!(r.remote.reorder.buffer_cap, 128);
+        assert_eq!(r.remote.reorder.stream_capacity, 17);
+        assert!(r.remote.reorder.persist_sender_sessions);
+        assert_eq!(r.remote.reorder.frame_capacity, 257);
+        assert_eq!(r.remote.reorder.byte_capacity, 262144);
+        assert_eq!(r.remote.reorder.ordered_relays, ["hub-1", "relay-1"]);
         assert_eq!(r.remote.extra_caps, 2);
+        assert!(matches!(
+            r.remote.security,
+            RemoteSecurityResolved::MutualTls {
+                require_crl: true,
+                ..
+            }
+        ));
         assert!(r.remote.receptionist.default_deny);
         assert_eq!(r.remote.receptionist.roles.len(), 2);
         assert_eq!(r.remote.receptionist.roles["hub-1"], ["edge/public"]);
@@ -1649,6 +2086,9 @@ rpc_timeout_ms = 2400
             134217728
         );
         let directory = r.remote.directory.unwrap();
+        assert_eq!(directory.initial_voters.unwrap(), ["hub-1", "voter"]);
+        assert!(!directory.automatic_snapshots);
+        assert!(directory.compressed_snapshots);
         assert_eq!(directory.storage_dir, "/private/directory");
         assert_eq!(directory.group, "services");
         assert_eq!(directory.peers, ["tcp://voter@127.0.0.1:9801"]);

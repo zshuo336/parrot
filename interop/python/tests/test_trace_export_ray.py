@@ -11,7 +11,7 @@ import pytest
 import ray
 
 from parrot_protocol import wire
-from parrot_protocol.ray_gw import ParrotDispatcher, _kill_and_confirm
+from parrot_protocol.ray_gw import ParrotDispatcher, _actor_death_type, _kill_and_confirm
 from parrot_protocol.ray_hosts import IsolatedRuntime
 from parrot_protocol.trace_recording import TraceConfig, TraceExportConfig
 from ray_test_cluster import owned_ray_cluster
@@ -131,7 +131,7 @@ def test_collector_failure_retains_native_owner_until_successful_retry(exporting
         sink.set_response()
         second = ray.get(worker.retire_paths.remote('sync', ['/user/sync']), timeout=20)
         assert second == {'/user/sync': None}
-        with pytest.raises(ray.exceptions.ActorDiedError):
+        with pytest.raises(_actor_death_type(ray)):
             ray.get(actor.__ray_ready__.remote(), timeout=5)
         # Earlier HTTP failures are observations, not accepted-span receipts.
         assert len({s['spanId'] for s in sink.spans()}) == 1
@@ -209,7 +209,7 @@ def test_deployment_host_is_retained_until_its_export_thread_retirement_is_confi
         assert len(sink.spans()) == 1
         second = ray.get(worker.retire_paths.remote('dispatcher', ['/user/dispatcher']), timeout=20)
         assert second == {'/user/dispatcher': None}
-        with pytest.raises(ray.exceptions.ActorDiedError):
+        with pytest.raises(_actor_death_type(ray)):
             ray.get(host.ready.remote(), timeout=5)
         case = root/'host-retirement'
         case.mkdir()

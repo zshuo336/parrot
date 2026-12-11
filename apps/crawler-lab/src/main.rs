@@ -549,7 +549,7 @@ async fn run_scenario_inner(
         );
     }
 
-    run_business(
+    let expected_hits = run_business(
         &frontier,
         &indexer,
         &searcher,
@@ -561,8 +561,12 @@ async fn run_scenario_inner(
         },
         hub,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    println!(
+        "PARROT_CRAWLER_EXPECTED_HITS={}",
+        serde_json::to_string(&expected_hits).map_err(|e| e.to_string())?
+    );
+    Ok(())
 }
 
 async fn run_business(

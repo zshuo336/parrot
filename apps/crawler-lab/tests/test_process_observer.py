@@ -1,6 +1,9 @@
+import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from process_observer import command_line
+from process_observer import command_line, record_raylet
 
 
 class Process:
@@ -11,6 +14,22 @@ class Process:
 
 
 class ProcessObserverContracts(unittest.TestCase):
+    def test_only_the_installed_raylet_executable_proves_runtime_presence(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            raylet = root / 'installed' / 'raylet'
+            raylet.parent.mkdir()
+            raylet.touch()
+            alias = root / 'alias'
+            alias.symlink_to(raylet)
+            row = {'command': ['python', '--raylet-name=/tmp/raylet.sock']}
+            for executable in ('', sys.executable, str(root / 'other' / 'raylet')):
+                record_raylet(row, executable, raylet)
+                self.assertNotIn('raylet_executable', row)
+            record_raylet(row, str(alias), raylet)
+            record_raylet(row, '', raylet)
+            self.assertEqual(row['raylet_executable'], str(alias))
+
     def test_exiting_macos_process_keeps_an_explicit_metadata_marker(self):
         process = Process(OSError(0, 'Undefined error: 0 (originated from sysctl(KERN_PROCARGS2))'))
         with patch('process_observer.sys.platform', 'darwin'):

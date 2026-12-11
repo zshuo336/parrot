@@ -168,14 +168,18 @@ fn cohort(phase: Phase, throwing: Throw, close: bool, panic_drop: bool) {
     let owner = ContextTasks::new(1);
     let token = Arc::new(ScheduleCancellation::default());
     let id = Uuid::new_v4();
-    owner.insert_schedule(id, token.clone()).unwrap();
+
     let cleaned = Arc::new(AtomicUsize::new(0));
     let mut task = Some(
         owner
-            .user_task(TaskInput {
-                cleaned: cleaned.clone(),
-                panic_drop,
-            })
+            .register_owned(
+                TaskInput {
+                    cleaned: cleaned.clone(),
+                    panic_drop,
+                },
+                TaskKind::Schedule(id, token.clone()),
+                "context.schedule.once",
+            )
             .unwrap(),
     );
     let mut waiters = Vec::new();

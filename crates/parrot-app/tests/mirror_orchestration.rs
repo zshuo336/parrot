@@ -1,5 +1,9 @@
 #![cfg(unix)]
 //! Persistent ownership exercised over actual transports and Thread actors.
+#[path = "mirror_orchestration/custom_mailbox.rs"]
+mod custom_mailbox;
+#[path = "mirror_orchestration/remote_retirement.rs"]
+mod remote_retirement;
 use parrot::thread::{context::ThreadContext, system::ThreadActorSystem};
 use parrot_api::{
     actor::{Actor, ActorState, EmptyConfig},
@@ -30,7 +34,7 @@ parrot_api::message::inventory::submit! {
         encode: |message| parrot_api::message::serde_remote_serialize(message.downcast_ref::<Work>().ok_or("Work required")?),
         decode: |bytes| {
             if std::env::var_os("PARROT_MIRROR_SOURCE_NO_DECODER").is_some() { return Err("source process has no business decoder".into()); }
-            Ok(Box::new(parrot_api::message::serde_remote_deserialize::<Work>(bytes)?) as BoxedMessage)
+            remote_retirement::decode_work(parrot_api::message::serde_remote_deserialize::<Work>(bytes)?)
         },
     }
 }
@@ -38,7 +42,9 @@ type Seen = Arc<Mutex<Vec<(&'static str, u64, Option<TraceContext>)>>>;
 struct Observe {
     name: &'static str,
     seen: Seen,
+    hold: Option<Arc<tokio::sync::Notify>>,
 }
+struct MailboxBarrier;
 impl Actor for Observe {
     type Config = EmptyConfig;
     type Context = ThreadContext<Self>;
@@ -48,11 +54,22 @@ impl Actor for Observe {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if message.is::<MailboxBarrier>() {
+                return Ok(Box::new(()) as BoxedMessage);
+            }
             let work = message.downcast::<Work>().unwrap();
             self.seen
                 .lock()
                 .unwrap()
                 .push((self.name, work.0, TraceContext::current()));
+            if let Some(hold) = &self.hold {
+                hold.notified().await;
+                self.seen.lock().unwrap().push((
+                    "completed-shadow",
+                    work.0,
+                    TraceContext::current(),
+                ));
+            }
             Ok(Box::new(Work(work.0 + 1)) as BoxedMessage)
         })
     }
@@ -60,11 +77,35 @@ impl Actor for Observe {
         ActorState::Running
     }
 }
-struct Lookup(Arc<ThreadActorSystem>);
+struct Lookup {
+    engine: Arc<ThreadActorSystem>,
+    shadow: Option<custom_mailbox::CustomMailbox>,
+}
 #[async_trait::async_trait]
 impl LocalLookup for Lookup {
+    fn mirror_path_mailbox_receipt(
+        &self,
+        _: &str,
+        target: &dyn ActorRef,
+    ) -> Option<BoxedFuture<'static, Result<(), String>>> {
+        let actor = target.clone_boxed();
+        Some(Box::pin(async move {
+            actor
+                .send(Box::new(MailboxBarrier))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }))
+    }
     async fn lookup(&self, path: &str) -> Option<Box<dyn ActorRef>> {
-        self.0.get_actor_ref(path).map(|actor| actor.clone_boxed())
+        if path == "/user/shadow" {
+            if let Some(shadow) = &self.shadow {
+                return Some(shadow.clone_boxed());
+            }
+        }
+        self.engine
+            .get_actor_ref(path)
+            .map(|actor| actor.clone_boxed())
     }
 }
 struct Host {
@@ -75,6 +116,14 @@ struct Host {
 }
 impl Host {
     async fn new(tcp: bool, authorized: bool) -> Self {
+        Self::with_shadow_gate(tcp, authorized, None, false).await
+    }
+    async fn with_shadow_gate(
+        tcp: bool,
+        authorized: bool,
+        hold: Option<Arc<tokio::sync::Notify>>,
+        custom_mailbox: bool,
+    ) -> Self {
         let engine = ThreadActorSystem::shared(Default::default());
         let seen: Seen = Default::default();
         for (name, path) in [
@@ -87,6 +136,7 @@ impl Host {
                     Observe {
                         name,
                         seen: seen.clone(),
+                        hold: if name == "shadow" { hold.clone() } else { None },
                     },
                     path,
                     None,
@@ -111,10 +161,14 @@ impl Host {
             }
             c
         };
-        let node =
-            RemoteActorSystem::new(config("node"), Arc::new(Lookup(engine.clone()))).unwrap();
-        let client =
-            RemoteActorSystem::new(config("client"), Arc::new(Lookup(engine.clone()))).unwrap();
+        let lookup = Arc::new(Lookup {
+            engine: engine.clone(),
+            shadow: custom_mailbox.then(|| {
+                custom_mailbox::CustomMailbox::new(engine.get_actor_ref("/user/shadow").unwrap())
+            }),
+        });
+        let node = RemoteActorSystem::new(config("node"), lookup.clone()).unwrap();
+        let client = RemoteActorSystem::new(config("client"), lookup).unwrap();
         node.start().await.unwrap();
         client.start().await.unwrap();
         let addr = if tcp {
@@ -368,6 +422,132 @@ async fn memory_transport_survives_all_durable_boundaries() {
 async fn tcp_transport_survives_all_durable_boundaries() {
     durable_business(true).await;
 }
+
+async fn blocked_path_retirement(tcp: bool, separate: bool, custom_mailbox: bool) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let target = Host::with_shadow_gate(tcp, true, Some(gate.clone()), custom_mailbox).await;
+    let source = if separate {
+        Some(Host::new(tcp, true).await)
+    } else {
+        None
+    };
+    let host = source.as_ref().unwrap_or(&target);
+    let mut state = observed(host);
+    if separate {
+        let target_id = &target.node.config.node_id;
+        let address = if tcp {
+            NodeAddr::tcp(target_id, target.node.local_addr().unwrap())
+        } else {
+            NodeAddr::mem(target_id)
+        };
+        host.node.connect(&address).await.unwrap();
+        state.live_nodes.push(target_id.clone());
+        state
+            .component_nodes
+            .insert("shadow".into(), target_id.clone());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut controller = owner(&dir);
+    converge(&mut controller, host, &state).await;
+    let node = &host.node.config.node_id;
+    let session = controller.responsibilities()[node].session;
+    let observer = Host::new(tcp, true).await;
+    let source_address = if tcp {
+        NodeAddr::tcp(node, host.node.local_addr().unwrap())
+    } else {
+        NodeAddr::mem(node)
+    };
+    observer.client.connect(&source_address).await.unwrap();
+    host.send(41).await;
+    target.wait("shadow", 41).await;
+    let mut removed = controller.desired().clone();
+    removed.mirrors.clear();
+    controller.submit(removed).unwrap();
+    {
+        let closing = controller.reconcile_once(&state, &host.client);
+        tokio::pin!(closing);
+        let fenced = async {
+            loop {
+                match observer
+                    .client
+                    .control_mirror(node, C::Status { session })
+                    .await
+                    .unwrap()
+                {
+                    R::Session {
+                        phase: Phase::Closing,
+                        ..
+                    } => break,
+                    R::Retired { .. } => {
+                        panic!("original mailbox handler still blocked at retirement")
+                    }
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut closing => panic!("original mailbox handler still blocked at close: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), fenced) => result.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut closing)
+                .await
+                .is_err(),
+            "original mailbox handler still blocked after source fence"
+        );
+    }
+    drop(controller);
+    let mut controller = owner(&dir);
+    assert_eq!(controller.responsibilities()[node].session, session);
+    assert!(!target
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, _, _)| *name == "completed-shadow"));
+    gate.notify_one();
+    converge(&mut controller, host, &state).await;
+    assert!(controller.responsibilities().is_empty());
+    assert_eq!(
+        target
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(name, value, _)| (*name == "completed-shadow").then_some(*value))
+            .collect::<Vec<_>>(),
+        vec![41]
+    );
+    assert_eq!(
+        host.command(C::Status { session }).await,
+        R::Retired { session }
+    );
+    observer.close().await;
+    if let Some(source) = source {
+        source.close().await;
+    }
+    target.close().await;
+}
+#[tokio::test]
+async fn development_colocated_path_waits_for_handler() {
+    blocked_path_retirement(true, false, false).await;
+}
+#[tokio::test]
+async fn development_remote_path_waits_for_handler() {
+    blocked_path_retirement(true, true, false).await;
+}
+#[tokio::test]
+async fn memory_remote_path_waits_for_handler() {
+    blocked_path_retirement(false, true, false).await;
+}
+#[tokio::test]
+async fn custom_mailbox_colocated_tcp_waits_for_original_handler() {
+    blocked_path_retirement(true, false, true).await;
+}
+#[tokio::test]
+async fn custom_mailbox_remote_tcp_waits_for_original_handler() {
+    blocked_path_retirement(true, true, true).await;
+}
 #[tokio::test]
 async fn retired_allocation_can_never_be_reopened_by_a_delayed_request() {
     let host = Host::new(true, true).await;
@@ -480,6 +660,54 @@ async fn stale_active_metadata_does_not_prove_current_policy_convergence() {
     assert_ne!(c.responsibilities()[&host.node.config.node_id].session, old);
     host.send(45).await;
     host.wait("shadow", 45).await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn external_revisions_cannot_erase_a_previous_publication() {
+    let host = Host::new(true, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = observed(&host);
+    let node = &host.node.config.node_id;
+    let entry = {
+        let mut c = owner(&dir);
+        converge(&mut c, &host, &state).await;
+        c.responsibilities()[node].clone()
+    };
+    let session = entry.session;
+    host.send(41).await;
+    host.wait("shadow", 41).await;
+    for revision in 2..=4 {
+        let mut policies = entry.policies.clone();
+        policies[0].capacity += revision as u32;
+        host.command(C::Apply {
+            session,
+            revision,
+            policies,
+        })
+        .await;
+    }
+    let mut c = owner(&dir);
+    let mut removed = c.desired().clone();
+    removed.mirrors.clear();
+    c.submit(removed).unwrap();
+    assert!(c
+        .reconcile_once(&state, &host.client)
+        .await
+        .unwrap_err()
+        .contains("ownership or revision changed"));
+    drop(c);
+    assert_eq!(
+        host.command(C::Close { session }).await,
+        R::Retired { session }
+    );
+    let mut c = owner(&dir);
+    assert!(c
+        .reconcile_once(&state, &host.client)
+        .await
+        .unwrap_err()
+        .contains("unknown for a retired session"));
+    assert_eq!(c.responsibilities()[node].session, session);
     host.close().await;
 }
 
@@ -742,7 +970,13 @@ async fn cancelling_each_network_wait_keeps_a_recoverable_responsibility() {
                             ..
                         })
                     ),
-                    MirrorIntentPhase::Closing => matches!(reply, Ok(R::Retired { .. })),
+                    MirrorIntentPhase::Closing => matches!(
+                        reply,
+                        Ok(R::Session {
+                            phase: Phase::Closing,
+                            ..
+                        })
+                    ),
                     _ => unreachable!(),
                 };
                 if reached {
@@ -930,8 +1164,11 @@ impl LocalLookup for ForwardTo {
         (path == "/user/primary").then(|| format!("parrot://{}/user/primary", self.0))
     }
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_process_fixture() {
+    if std::env::var_os(remote_retirement::FIXTURE).is_some() {
+        return remote_retirement::ledger_node().await;
+    }
     let Some(ready) = std::env::var_os("PARROT_MIRROR_SOURCE_READY") else {
         let bytes = parrot_api::message::serde_remote_serialize(&Work(41)).unwrap();
         let decoded = parrot_remote::codec_registry::CodecRegistry::global()

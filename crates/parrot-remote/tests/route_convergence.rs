@@ -18,6 +18,17 @@ fn gossip(entries: Vec<RouteEntry>) -> RouteGossip {
 }
 
 #[test]
+fn route_digest_matches_published_field_encoding() {
+    let east = route("parrot://east/user/收件箱", "hub-1", 2, 257);
+    let west = route("parrot://west/", "edge", 0x1234_5678, 0x0123_4567_89ab_cdef);
+    assert_eq!(
+        route_digest(std::slice::from_ref(&east)),
+        0x0ced8731e57fbe0e
+    );
+    assert_eq!(route_digest(&[west, east]), 0x1aef5c2bc38765f2);
+}
+
+#[test]
 fn digest_distinguishes_cost() {
     let a = route("parrot://node/user/", "hub", 1, 8);
     for cost in [0, 2, u32::MAX] {

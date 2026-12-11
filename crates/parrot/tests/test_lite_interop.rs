@@ -6,8 +6,44 @@
 //! 前置：cd interop/typescript-lite && npm ci
 //! 跑法：cargo test --locked -p parrot --test test_lite_interop -- --nocapture
 
+#[path = "support/delivery_relay.rs"]
+mod delivery_relay;
+
+mod erlang_cpp_delivery {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Erlang sender BEAMs and a compiled C++ mTLS ledger receiver"]
+    async fn sender_to_callback() {
+        super::delivery_relay::run(
+            "erlang",
+            "cpp",
+            "python3",
+            "erlang/tests/run_cpp_delivery.py",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the JVM sender and a built TypeScript lite package"]
+async fn jvm_to_typescript_callback() {
+    delivery_relay::run(
+        "jvm",
+        "ts",
+        "node",
+        "typescript-lite/tests/integration/jvm_delivery_ledger.mjs",
+    )
+    .await;
+}
 #[path = "support/network.rs"]
 mod network_support;
+#[path = "support/python_delivery.rs"]
+mod python_delivery;
+#[path = "support/ts_completion.rs"]
+mod ts_completion;
+#[path = "support/ts_durable.rs"]
+mod ts_durable;
+#[path = "support/ts_inbox.rs"]
+mod ts_inbox;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,6 +115,12 @@ struct Lookup {
     facade: Arc<ParrotActorSystem>,
 }
 
+#[path = "support/lite_tls.rs"]
+mod lite_tls;
+use lite_tls::tls_test_nodes;
+#[path = "support/durable_counter.rs"]
+mod durable_counter;
+
 #[async_trait::async_trait]
 impl LocalLookup for Lookup {
     async fn lookup(&self, path: &str) -> Option<Box<dyn ActorRef>> {
@@ -86,24 +128,11 @@ impl LocalLookup for Lookup {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lite_handshake_negotiation_with_rust() {
-    if network_support::skip_tcp("TypeScript TCP interop") {
-        return;
-    }
-    struct OwnedBuild(std::path::PathBuf);
-    impl Drop for OwnedBuild {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+async fn compile_lite() -> (std::path::PathBuf, tempfile::TempDir) {
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/typescript-lite");
-    let build = OwnedBuild(
-        std::env::temp_dir().join(format!("parrot-ts-interop-{}", uuid::Uuid::new_v4())),
-    );
-    std::fs::create_dir(&build.0).expect("create owned TypeScript build directory");
-    std::fs::write(build.0.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    let build = tempfile::tempdir().unwrap();
+    std::fs::write(build.path().join("package.json"), r#"{"type":"module"}"#).unwrap();
     let compilation = tokio::time::timeout(
         Duration::from_secs(30),
         tokio::process::Command::new("node")
@@ -111,7 +140,7 @@ async fn lite_handshake_negotiation_with_rust() {
             .arg("-p")
             .arg(source.join("tsconfig.json"))
             .arg("--outDir")
-            .arg(&build.0)
+            .arg(build.path())
             .kill_on_drop(true)
             .output(),
     )
@@ -124,6 +153,35 @@ async fn lite_handshake_negotiation_with_rust() {
         String::from_utf8_lossy(&compilation.stdout),
         String::from_utf8_lossy(&compilation.stderr)
     );
+    (source, build)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node with node:sqlite; run make check-ts-inbox"]
+async fn sqlite_inbox_restarts_with_rust_outbox() {
+    let (source, build) = compile_lite().await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        ts_inbox::restart(&source, build.path()),
+    )
+    .await
+    .expect("TypeScript SQLite recovery deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lite_handshake_negotiation_with_rust() {
+    if let Some(dir) = std::env::var_os("PARROT_TS_DURABLE_TEST_PEER") {
+        durable_counter::peer(
+            std::path::Path::new(&dir),
+            std::env::var_os("PARROT_TS_TEST_EXIT_AFTER_COMMIT").is_some(),
+        )
+        .await;
+        return;
+    }
+    if network_support::skip_tcp("TypeScript TCP interop") {
+        return;
+    }
+    let (source, build) = compile_lite().await;
     let facade = Arc::new(
         ParrotActorSystem::new(ActorSystemConfig::default())
             .await
@@ -141,7 +199,8 @@ async fn lite_handshake_negotiation_with_rust() {
     let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut cfg = RemoteConfig::tcp("interop-lite-rust", Some(bind));
     cfg.extra_caps = parrot_remote::handshake::caps::PB; // lite pb-only
-    let server = Arc::new(RemoteActorSystem::new(cfg, Arc::new(Lookup { facade })).unwrap());
+    let lookup = Arc::new(Lookup { facade });
+    let server = Arc::new(RemoteActorSystem::new(cfg, lookup.clone()).unwrap());
     server.start().await.unwrap();
     let port = server.local_addr().expect("bound").port();
     println!("PARROT_LITE_PORT={port}");
@@ -159,7 +218,7 @@ async fn lite_handshake_negotiation_with_rust() {
         tokio::process::Command::new("node")
             .arg(manifest)
             .arg(port.to_string())
-            .arg(&build.0)
+            .arg(build.path())
             .kill_on_drop(true)
             .output(),
     )
@@ -173,6 +232,89 @@ async fn lite_handshake_negotiation_with_rust() {
     assert!(stdout.contains("LITE-INTEROP PASS"));
 
     server.shutdown().await.expect("retire Rust peer");
+
+    let mut nodes = tls_test_nodes(&[
+        ("rust.test", "rust.test"),
+        ("reader.test", "reader.test"),
+        ("guest.test", "guest.test"),
+        ("other.test", "guest.test"),
+        ("guest.test", "other.test"),
+    ])
+    .into_iter();
+    let mut secure =
+        RemoteConfig::tcp("rust.test", Some(bind)).with_mtls(nodes.next().unwrap(), []);
+    secure.extra_caps = parrot_remote::handshake::caps::PB;
+    secure.actor_acl = Some(parrot_config::actor_acl::ActorAcl(
+        ["/user/echo", "/user/forward"]
+            .map(|path| (path.into(), ["reader.test".into()].into()))
+            .into(),
+    ));
+    let server = RemoteActorSystem::new(secure, lookup).unwrap();
+    let effects = tempfile::tempdir().unwrap();
+    ts.spawn_at(
+        ts_completion::Forwarder::new(&server, effects.path()),
+        "/user/forward",
+        None,
+        ThreadActorConfig::default(),
+    )
+    .await
+    .unwrap();
+    server.start().await.unwrap();
+    let pem = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    let clients: Vec<_> = nodes
+        .map(|node| {
+            serde_json::json!({
+                "ca": pem(node.ca_pem), "cert": pem(node.cert_pem), "key": pem(node.key_pem),
+                "serverName": "rust.test",
+            })
+        })
+        .collect();
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(
+        fixture.as_file(),
+        &serde_json::json!({
+            "credentials": clients,
+            "otherCa": pem(tls_test_nodes(&[("other.test", "other.test")]).pop().unwrap().ca_pem),
+        }),
+    )
+    .unwrap();
+    let soak_seconds = std::env::var("PARROT_TS_FULL_ASK_SECONDS")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("invalid TypeScript soak duration")
+        })
+        .unwrap_or(0);
+    assert!(
+        soak_seconds <= 3600,
+        "TypeScript soak duration exceeds one hour"
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(40 + soak_seconds),
+        tokio::process::Command::new("node")
+            .arg(source.join("tests/mtls_with_rust.mjs"))
+            .arg(server.local_addr().unwrap().port().to_string())
+            .arg(build.path())
+            .arg(fixture.path())
+            .arg(effects.path())
+            .arg(soak_seconds.to_string())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    server
+        .shutdown()
+        .await
+        .expect("retire authenticated Rust peer");
+    let out = result.expect("mTLS deadline").expect("start Node");
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.ends_with(b"LITE-MTLS PASS\n"));
+    ts_durable::restart(&source, build.path()).await;
 }
 
 /// Rust 侧自环（不依赖 node——CI 基线）：echo 语义回归锚点。

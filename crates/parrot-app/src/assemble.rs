@@ -98,6 +98,38 @@ impl DeployError {
     }
 }
 
+/// Admission for the business routes of one assembly attempt. Reassembling
+/// creates another handle; a closed generation never reopens.
+#[derive(Clone, Debug)]
+pub struct ApplicationAdmission(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ApplicationAdmission {
+    #[cfg(feature = "host")]
+    pub(crate) fn flag(&self) -> &std::sync::Arc<std::sync::atomic::AtomicBool> {
+        &self.0
+    }
+    pub(crate) fn open() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))
+    }
+    pub fn is_open(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn component_ref(
+        &self,
+        actor: std::sync::Arc<dyn parrot_api::address::ActorRef>,
+    ) -> BoxedActorRef {
+        Box::new(crate::wiring::WiredRef::owned_component(
+            actor,
+            self.0.clone(),
+        ))
+    }
+    pub(crate) fn close(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// 本地网关工厂（A4 的四引擎内嵌实现点；测试替身 = memory transport 对）。
 #[async_trait::async_trait]
 pub trait GatewayFactory: Send + Sync {
@@ -110,6 +142,17 @@ pub trait GatewayFactory: Send + Sync {
         paths: &[String],
         version: &str,
     ) -> Result<Vec<BoxedActorRef>, DeployError>;
+    /// Factories publishing application routes can capture this lifetime at
+    /// deployment. Standalone factories retain their original start protocol.
+    fn start_application_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        paths: &'a [String],
+        version: &'a str,
+        _admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        self.start_gateway(comp, paths, version)
+    }
     /// Resolve a child hook within this component's owned gateway.
     async fn hook_target(
         &self,
@@ -123,6 +166,15 @@ pub trait GatewayFactory: Send + Sync {
     }
     /// 停网关（回滚/teardown 用）。
     async fn stop_gateway(&self, comp: &ComponentSpec) -> Result<(), DeployError>;
+    /// Retire a ready component during teardown. Factories with a distinct
+    /// graceful protocol can await its business receipts before releasing it.
+    fn shutdown_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        _timeout: Duration,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<(), DeployError>> {
+        self.stop_gateway(comp)
+    }
 }
 
 /// parrot 组件 spawn 面（host 通过 ThreadPropsFactory 注入引擎与组件配置；
@@ -166,6 +218,17 @@ pub trait ParrotSpawner: Send + Sync {
             ))),
         }
     }
+    /// Factories that publish additional business endpoints bind them to this
+    /// assembly's admission. Standalone spawns retain their original lifetime.
+    fn spawn_application_artifact<'a>(
+        &'a self,
+        artifact: &'a crate::manifest::ArtifactRef,
+        paths: &'a [String],
+        config: Option<&'a toml::Table>,
+        _admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        self.spawn_artifact(artifact, paths, config)
+    }
     /// 按上下文工厂名在给定路径 spawn，并传入业务配置。
     async fn spawn_props(
         &self,
@@ -173,6 +236,16 @@ pub trait ParrotSpawner: Send + Sync {
         paths: &[String],
         config: Option<&toml::Table>,
     ) -> Result<Vec<BoxedActorRef>, DeployError>;
+    /// Bind a receipt to the original local mirror target. The assembler first
+    /// polls it after mirror workers exit. Custom spawners without this
+    /// capability retain their cooperative on_drain hook contract.
+    fn mirror_mailbox_receipt(
+        &self,
+        _path: &str,
+        _owner: &std::sync::Arc<dyn parrot_api::address::ActorRef>,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), DeployError>>> {
+        None
+    }
     /// Resolve a child hook on the supplied local engine; never use a global engine.
     async fn hook_target(&self, path: &str) -> Result<BoxedActorRef, DeployError> {
         Err(DeployError::Engine(format!(
@@ -185,14 +258,22 @@ pub trait ParrotSpawner: Send + Sync {
     async fn stop_paths(&self, paths: &[String]) -> Result<(), DeployError>;
 }
 
+struct MirrorMailbox {
+    sources: Vec<String>,
+    receipt:
+        futures::future::Shared<parrot_api::types::BoxedFuture<'static, Result<(), DeployError>>>,
+}
+
 /// 装配上下文：registry + started 逆序停用栈。
 pub struct AssemblingContext {
+    admission: ApplicationAdmission,
     limits: crate::limits::ApplicationLimits,
-    registry: HashMap<String, Vec<BoxedActorRef>>,
+    registry: HashMap<String, Vec<std::sync::Arc<dyn parrot_api::address::ActorRef>>>,
     wires: HashMap<String, BoxedActorRef>,
     public_refs: HashMap<String, Vec<BoxedActorRef>>,
     mirror_host: Option<std::sync::Weak<parrot_remote::system::RemoteActorSystem>>,
     mirror_group: Option<parrot_remote::mirror::WireMirrorGroup>,
+    mirror_receipts: Vec<MirrorMailbox>,
     // Owned during resolution, but unpublished until every endpoint resolves.
     pending_wires: HashMap<String, BoxedActorRef>,
     wire_admission: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -233,12 +314,14 @@ impl AssemblingContext {
     /// relax it; each assembly rechecks this policy before any host side effect.
     pub fn new_with_limits(limits: crate::limits::ApplicationLimits) -> Self {
         Self {
+            admission: ApplicationAdmission::open(),
             limits,
             registry: HashMap::new(),
             wires: HashMap::new(),
             public_refs: HashMap::new(),
             mirror_host: None,
             mirror_group: None,
+            mirror_receipts: Vec::new(),
             pending_wires: HashMap::new(),
             wire_admission: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             started: Vec::new(),
@@ -276,6 +359,18 @@ impl AssemblingContext {
         manifest: &AppManifest,
         cfg: &parrot_config::ParrotConfig,
     ) -> Result<(), DeployError> {
+        self.assemble_with_admission(plan, deployer, manifest, cfg, ApplicationAdmission::open())
+            .await
+    }
+
+    pub(crate) async fn assemble_with_admission(
+        &mut self,
+        plan: &Plan,
+        deployer: &LocalDeployer<'_>,
+        manifest: &AppManifest,
+        cfg: &parrot_config::ParrotConfig,
+        admission: ApplicationAdmission,
+    ) -> Result<(), DeployError> {
         if !self.started.is_empty() || self.mirror_group.is_some() {
             return Err(DeployError::Engine(
                 "context is already assembled; teardown before reusing it".into(),
@@ -303,6 +398,7 @@ impl AssemblingContext {
             ));
         }
         aggregate(self.close_wires())?;
+        self.admission = admission;
         self.wire_admission = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if self.hooks_timeout.is_zero()
             || tokio::time::Instant::now()
@@ -420,6 +516,7 @@ impl AssemblingContext {
                 &paths,
                 &manifest.version,
                 deployer,
+                self.admission.clone(),
             ))
             .catch_unwind()
             .await
@@ -434,8 +531,8 @@ impl AssemblingContext {
                 Ok(refs) => refs,
                 Err(error) => {
                     if !error.retained_actors().is_empty() {
-                        self.registry.insert(
-                            comp.name.clone(),
+                        self.register_instances(
+                            &comp.name,
                             error
                                 .retained_actors()
                                 .iter()
@@ -461,7 +558,7 @@ impl AssemblingContext {
                 }
             };
             let valid_count = refs.len() == paths.len() && !refs.is_empty();
-            self.registry.insert(comp.name.clone(), refs);
+            self.register_instances(&comp.name, refs);
             self.paths.insert(comp.name.clone(), paths);
             self.specs.insert(comp.name.clone(), comp.clone());
             self.started.push(comp.name.clone());
@@ -485,7 +582,7 @@ impl AssemblingContext {
             }
             self.ready.insert(comp.name.clone());
         }
-        if let Err(error) = self.install_mirrors(manifest) {
+        if let Err(error) = self.install_mirrors(manifest, deployer.parrot_spawner) {
             return Err(with_cleanup(error, self.teardown(deployer).await));
         }
         if let Err(error) = self.resolve_wires(manifest, deployer).await {
@@ -498,12 +595,11 @@ impl AssemblingContext {
 
     /// Cooperative drain in reverse dependency order. A successful acknowledgement
     /// is remembered per instance; hooks must quiesce their own business work.
-    /// This does not independently fence arbitrary actor references or network ingress.
+    /// Application component references, wiring, and process gateway routes
+    /// close before the first await. Independently obtained raw actor refs and
+    /// operations already admitted require their own retirement semantics.
     pub async fn drain(&mut self, deployer: &LocalDeployer<'_>) -> Result<(), DeployError> {
-        let mut errors = self.close_wires();
-        if let Err(error) = self.close_mirrors().await {
-            errors.push(error);
-        }
+        let mut errors = self.retire_routes().await?;
         for name in self.started.clone().into_iter().rev() {
             if self.ready.contains(&name) {
                 if let Err(error) = self.run_hooks(&name, hook_phase::DRAIN, deployer).await {
@@ -518,10 +614,7 @@ impl AssemblingContext {
     /// owned actors/processes. A failed hook cannot skip resource cleanup. Failed
     /// termination retains ownership for a subsequent teardown attempt.
     pub async fn teardown(&mut self, deployer: &LocalDeployer<'_>) -> Result<(), DeployError> {
-        let mut errors = self.close_wires();
-        if let Err(error) = self.close_mirrors().await {
-            errors.push(error);
-        }
+        let mut errors = self.retire_routes().await?;
         for name in self.started.clone().into_iter().rev() {
             if self.ready.contains(&name) {
                 if let Err(error) = self.run_hooks(&name, hook_phase::DRAIN, deployer).await {
@@ -575,9 +668,16 @@ impl AssemblingContext {
                     }
                     aggregate(failures)
                 } else {
+                    let stop = if self.ready.contains(&name) {
+                        deployer
+                            .gateway_factory
+                            .shutdown_gateway(spec, self.cleanup_timeout)
+                    } else {
+                        deployer.gateway_factory.stop_gateway(spec)
+                    };
                     match tokio::time::timeout(
                         self.cleanup_timeout,
-                        crate::disposal::catch_future(deployer.gateway_factory.stop_gateway(spec)),
+                        crate::disposal::catch_future(stop),
                     )
                     .await
                     {
@@ -801,6 +901,17 @@ impl AssemblingContext {
         aggregate(errors)
     }
 
+    fn register_instances(&mut self, name: &str, actors: Vec<BoxedActorRef>) {
+        let owned: Vec<std::sync::Arc<dyn parrot_api::address::ActorRef>> =
+            actors.into_iter().map(std::sync::Arc::from).collect();
+        let public = owned
+            .iter()
+            .map(|actor| self.admission.component_ref(actor.clone()))
+            .collect();
+        self.registry.insert(name.to_owned(), owned);
+        self.public_refs.insert(name.to_owned(), public);
+    }
+
     // Detach all metadata before invoking arbitrary user destructors. Retirement
     // has already been confirmed; a disposal failure must not re-run stop/hooks.
     fn release_component(&mut self, name: &str) -> Vec<DeployError> {
@@ -816,7 +927,7 @@ impl AssemblingContext {
         self.started.retain(|component| component != name);
         let mut errors = Vec::new();
         for actor in public {
-            release_reference(actor, "mirror component", &mut errors);
+            release_reference(actor, "public component", &mut errors);
         }
         for (index, actor) in actors.into_iter().enumerate() {
             release_reference(actor, &format!("component {name}[{index}]"), &mut errors);
@@ -839,7 +950,11 @@ impl AssemblingContext {
         errors
     }
 
-    fn install_mirrors(&mut self, manifest: &AppManifest) -> Result<(), DeployError> {
+    fn install_mirrors(
+        &mut self,
+        manifest: &AppManifest,
+        spawner: &dyn ParrotSpawner,
+    ) -> Result<(), DeployError> {
         if manifest.mirrors.is_empty() {
             return Ok(());
         }
@@ -850,10 +965,58 @@ impl AssemblingContext {
             .ok_or_else(|| DeployError::Config("mirror host retired during assembly".into()))?;
         let policies =
             crate::mirror::expand(manifest, &self.limits).map_err(DeployError::Config)?;
+        let mut receipts = Vec::new();
+        let mut owners = std::collections::BTreeMap::new();
+        for (name, actors) in &self.registry {
+            let shadow = manifest.mirrors.iter().any(|mirror| mirror.shadow == *name);
+            if !shadow && !manifest.mirrors.iter().any(|mirror| mirror.source == *name) {
+                continue;
+            }
+            for (path, actor) in self.paths[name].iter().zip(actors) {
+                let bound = crate::wiring::WiredRef::owned_component(
+                    actor.clone(),
+                    self.wire_admission.clone(),
+                );
+                owners.insert(
+                    path.clone(),
+                    std::sync::Arc::new(bound) as std::sync::Arc<dyn parrot_api::address::ActorRef>,
+                );
+                if !shadow {
+                    continue;
+                }
+                let receipt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    spawner.mirror_mailbox_receipt(path, actor)
+                }))
+                .map_err(|panic| {
+                    crate::disposal::drop_catching(panic);
+                    DeployError::Engine(format!("bind mirror mailbox {path} panicked"))
+                })?;
+                if let Some(receipt) = receipt {
+                    let path = path.clone();
+                    let sources = policies
+                        .iter()
+                        .filter(|(policy, _)| policy.shadow_path == path)
+                        .map(|(policy, _)| policy.source_prefix.clone())
+                        .collect();
+                    let receipt = crate::disposal::catch_future(receipt);
+                    receipts.push(MirrorMailbox {
+                        sources,
+                        receipt: async move {
+                            receipt.await.map_err(|()| {
+                                DeployError::Engine(format!("mirror mailbox {path} panicked"))
+                            })?
+                        }
+                        .boxed()
+                        .shared(),
+                    });
+                }
+            }
+        }
         self.mirror_group = Some(
-            host.register_wire_mirror_group(policies)
+            host.register_assembly_mirrors(policies, &owners)
                 .map_err(|e| DeployError::Engine(e.to_string()))?,
         );
+        self.mirror_receipts = receipts;
         // Retain originals exclusively for lifecycle ownership and raw host lookup.
         for (name, refs) in &self.registry {
             if manifest.mirrors.iter().any(|policy| policy.source == *name) {
@@ -900,25 +1063,69 @@ impl AssemblingContext {
             None => target,
         }
     }
-    async fn close_mirrors(&mut self) -> Result<(), DeployError> {
-        if let Some(group) = &self.mirror_group {
-            tokio::time::timeout(self.cleanup_timeout, group.close())
-                .await
-                .map_err(|_| {
+    async fn retire_routes(&mut self) -> Result<Vec<DeployError>, DeployError> {
+        let mut errors = self.close_wires();
+        match tokio::time::timeout(self.cleanup_timeout, self.finish_mirrors()).await {
+            Ok(results) => errors.extend(results),
+            Err(_) => {
+                return Err(with_cleanup(
                     DeployError::Engine(
                         "mirror retirement timed out; teardown must be retried".into(),
-                    )
-                })?;
+                    ),
+                    aggregate(errors),
+                ))
+            }
         }
+        Ok(errors)
+    }
+
+    async fn finish_mirrors(&mut self) -> Vec<DeployError> {
+        let Some(group) = &self.mirror_group else {
+            return Vec::new();
+        };
+        group.close().await;
+        // Shared futures retain already enqueued markers across timeout or
+        // caller cancellation. No component can begin stopping during the wait.
+        let receipts = self
+            .mirror_receipts
+            .iter()
+            .filter(|target| {
+                target.sources.iter().any(|source| {
+                    group
+                        .handle_for(source)
+                        .is_some_and(|handle| handle.stats().enqueued > 0)
+                })
+            })
+            .map(|target| target.receipt.clone());
+        let results = futures::future::join_all(receipts).await;
+        self.mirror_receipts.clear();
         self.mirror_group.take();
-        Ok(())
+        results.into_iter().filter_map(Result::err).collect()
+    }
+
+    /// The CLI owns the final teardown. It must keep the original components
+    /// alive until their mirror callbacks return, even after reporting a timeout.
+    #[cfg(feature = "host")]
+    pub(crate) async fn teardown_for_host_exit(
+        &mut self,
+        deployer: &LocalDeployer<'_>,
+    ) -> Result<(), DeployError> {
+        match self.teardown(deployer).await {
+            Err(error) if self.mirror_group.is_some() => {
+                let mut errors = self.finish_mirrors().await;
+                errors.extend(self.teardown(deployer).await.err());
+                Err(with_cleanup(error, aggregate(errors)))
+            }
+            result => result,
+        }
     }
     fn close_wires(&mut self) -> Vec<DeployError> {
+        self.admission.close();
+        self.wire_admission
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Some(group) = &self.mirror_group {
             group.cancel();
         }
-        self.wire_admission
-            .store(false, std::sync::atomic::Ordering::Release);
         let mut errors = Vec::new();
         for (source, actor) in self.wires.drain().chain(self.pending_wires.drain()) {
             release_reference(actor, &format!("wire {source}"), &mut errors);
@@ -997,6 +1204,24 @@ impl AssemblingContext {
             .map(|handle| handle.stats())
     }
 
+    #[cfg(unix)]
+    pub(crate) fn debug_mirrors(
+        &self,
+        manifest: &AppManifest,
+    ) -> std::collections::BTreeMap<String, parrot_remote::mirror::WireMirrorHandle> {
+        let mut handles = std::collections::BTreeMap::new();
+        if let Some(group) = &self.mirror_group {
+            for spec in &manifest.mirrors {
+                for path in self.component_paths(&spec.source).unwrap_or_default() {
+                    if let Some(handle) = group.handle_for(path) {
+                        handles.insert(path.clone(), handle);
+                    }
+                }
+            }
+        }
+        handles
+    }
+
     /// Resolve a declared source endpoint, e.g. `crawler:/user/frontier`, to
     /// the exact target reference captured by this successful assembly.
     /// Clones reject new sends after drain, teardown or context drop and never
@@ -1008,17 +1233,11 @@ impl AssemblingContext {
 
     /// 组件入口 ref 快查（wiring 解析面）。
     pub fn component_ref(&self, name: &str) -> Option<&BoxedActorRef> {
-        self.public_refs
-            .get(name)
-            .or_else(|| self.registry.get(name))
-            .and_then(|v| v.first())
+        self.public_refs.get(name).and_then(|v| v.first())
     }
 
     pub fn component_refs(&self, name: &str) -> Option<&[BoxedActorRef]> {
-        self.public_refs
-            .get(name)
-            .or_else(|| self.registry.get(name))
-            .map(|v| v.as_slice())
+        self.public_refs.get(name).map(|v| v.as_slice())
     }
 
     pub fn component_paths(&self, name: &str) -> Option<&[String]> {
@@ -1049,7 +1268,7 @@ impl Drop for AssemblingContext {
 
 // Catch each reference independently, never an entire owning container: a second
 // destructor panicking while the first unwinds would otherwise abort the process.
-fn release_reference(actor: BoxedActorRef, owner: &str, errors: &mut Vec<DeployError>) {
+fn release_reference(actor: impl Sized, owner: &str, errors: &mut Vec<DeployError>) {
     if !crate::disposal::drop_catching(actor) {
         errors.push(DeployError::Engine(format!(
             "release {owner} reference panicked"
@@ -1082,20 +1301,26 @@ async fn spawn_component(
     paths: &[String],
     version: &str,
     deployer: &LocalDeployer<'_>,
+    admission: ApplicationAdmission,
 ) -> Result<Vec<BoxedActorRef>, DeployError> {
     let stage = format!("spawn component {}", comp.name);
     match comp.engine {
         crate::manifest::EngineKind::Parrot => {
             guarded_spawn(&stage, paths, || {
-                deployer
-                    .parrot_spawner
-                    .spawn_artifact(&comp.artifact, paths, comp.config.as_ref())
+                deployer.parrot_spawner.spawn_application_artifact(
+                    &comp.artifact,
+                    paths,
+                    comp.config.as_ref(),
+                    admission,
+                )
             })
             .await
         }
         _ => {
             guarded_spawn(&stage, paths, || {
-                deployer.gateway_factory.start_gateway(comp, paths, version)
+                deployer
+                    .gateway_factory
+                    .start_application_gateway(comp, paths, version, admission)
             })
             .await
         }

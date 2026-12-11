@@ -122,7 +122,7 @@ def listener_peer(port):
 
 class TerminalError(unittest.TestCase):
     def test_payload_vectors_close_listener(self):
-        corpus = Path(__file__).resolve().parents[2] / 'docs/vectors/error-payloads.tsv'
+        corpus = Path(__file__).resolve().parents[2] / 'protocol/vectors/error-payloads.tsv'
         rows = [line.split('\t') for line in corpus.read_text().splitlines() if line and not line.startswith('#')]
         self.assertEqual(len(rows), 30)
         with retained_gateway_process(['0']) as (process, port):

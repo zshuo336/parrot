@@ -143,6 +143,10 @@ impl NodeSettings {
         };
         for (key, field) in [
             ("PARROT_NODE_ID", &mut cfg.remote.node.node_id),
+            (
+                "PARROT_MIRROR_RECEIPT_DIR",
+                &mut cfg.remote.node.mirror_receipt_dir,
+            ),
             ("PARROT_BIND", &mut cfg.remote.node.bind),
             ("PARROT_SCHEME", &mut cfg.remote.node.scheme),
             ("PARROT_TOPOLOGY_ROLE", &mut cfg.remote.node.topology_role),
@@ -173,6 +177,9 @@ impl NodeSettings {
             "PARROT_DIRECTORY_PATH",
             "PARROT_DIRECTORY_GROUP",
             "PARROT_DIRECTORY_PEERS",
+            "PARROT_DIRECTORY_INITIAL_VOTERS",
+            "PARROT_DIRECTORY_AUTOMATIC_SNAPSHOTS",
+            "PARROT_DIRECTORY_COMPRESSED_SNAPSHOTS",
             "PARROT_DIRECTORY_ELECTION_MS",
             "PARROT_DIRECTORY_HEARTBEAT_MS",
             "PARROT_DIRECTORY_RPC_TIMEOUT_MS",
@@ -183,6 +190,24 @@ impl NodeSettings {
                 match key {
                     "PARROT_DIRECTORY_PATH" => section.storage_dir = Some(value),
                     "PARROT_DIRECTORY_GROUP" => section.group = Some(value),
+                    "PARROT_DIRECTORY_INITIAL_VOTERS" => {
+                        section.initial_voters =
+                            Some(value.split(',').map(|id| id.trim().to_owned()).collect());
+                    }
+                    "PARROT_DIRECTORY_COMPRESSED_SNAPSHOTS" => {
+                        section.compressed_snapshots = Some(
+                            value
+                                .parse()
+                                .map_err(|_| invalid(key, "expected true or false"))?,
+                        );
+                    }
+                    "PARROT_DIRECTORY_AUTOMATIC_SNAPSHOTS" => {
+                        section.automatic_snapshots = Some(
+                            value
+                                .parse()
+                                .map_err(|_| invalid(key, "expected true or false"))?,
+                        );
+                    }
                     "PARROT_DIRECTORY_PEERS" => {
                         section.peers = Some(seed_strings_for(
                             &value,

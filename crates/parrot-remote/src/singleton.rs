@@ -1,10 +1,9 @@
-//! Local singleton lease bookkeeping for a host-provided authority protocol.
+//! Singleton election through the durable Directory, and local lease bookkeeping.
 //!
-//! This module performs no network voting, persistence or resource fencing.
-//! SWIM reachability and a caller-supplied boolean alone cannot prove exclusive
-//! ownership: two independent candidates can both receive `true`. Production
-//! hosts need an authenticated authority protocol, durable epochs and fencing
-//! at the resource before using this state to control singleton work.
+//! [`SingletonElection`] obtains and renews authority through committed
+//! conditional transitions. Its acquisition epoch can identify an activation
+//! at a fenced resource. Installing and enforcing the fence belongs to the
+//! receiver. [`SingletonLease`] models local state for host-supplied confirmations.
 //!
 //! Hosts drive `tick` with fresh confirmations and inspect state after every
 //! observation. A lost local lease emits one `SteppedDown` on the next tick,
@@ -13,6 +12,9 @@
 //! it is not a substitute for persistent fencing across processes or restarts.
 
 use std::time::{Duration, Instant};
+
+mod election;
+pub use election::{SingletonElection, SingletonGrant, SingletonLeaseView};
 
 /// Host lease duration and suggested tick cadence. These are not a measured
 /// cluster takeover bound. Zero or unrepresentable leases do not grant authority.

@@ -195,8 +195,25 @@ impl Pki {
         }
     }
     fn node(&self, name: &str) -> parrot_remote::tls::TlsConfig {
+        self.issue(name, None)
+    }
+    fn issue(&self, name: &str, serial: Option<u64>) -> parrot_remote::tls::TlsConfig {
+        self.issue_with_ou(name, serial, None)
+    }
+    fn issue_with_ou(
+        &self,
+        name: &str,
+        serial: Option<u64>,
+        ou: Option<&str>,
+    ) -> parrot_remote::tls::TlsConfig {
         let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        params.serial_number = serial.map(Into::into);
         params.distinguished_name = rcgen::DistinguishedName::new();
+        if let Some(ou) = ou {
+            params
+                .distinguished_name
+                .push(rcgen::DnType::OrganizationalUnitName, ou);
+        }
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
@@ -209,6 +226,10 @@ impl Pki {
         }
     }
 }
+#[path = "control_authentication/revocation.rs"]
+mod revocation;
+#[path = "control_authentication/topology_roles.rs"]
+mod topology_roles;
 fn config(scheme: &str, name: &str) -> RemoteConfig {
     let bind = Some("127.0.0.1:0".parse().unwrap());
     if scheme == "tcp" {

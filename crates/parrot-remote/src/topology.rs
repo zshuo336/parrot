@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 
 /// 拓扑模式（07 §5.1）。
-pub use parrot_config::topology::TopologyMode;
+pub use parrot_config::topology::{QoS, TopologyMode};
 
 /// Originating mode/fallback policy plus legacy helper configuration fields.
-/// Only `mode` and `relay_fallback` are consumed by RemoteActorSystem.
+/// The hub listener and advertisement fields are standalone helper settings.
 #[derive(Debug, Clone)]
 pub struct TopologyConfig {
     pub mode: TopologyMode,
@@ -23,18 +23,8 @@ pub struct TopologyConfig {
     pub hub_bind: Option<String>,
     /// Helper-only advertisement; the runtime uses remote.node.direct_addr.
     pub hub_advertise: Option<String>,
-    /// Helper-only threshold; the runtime has no measured QoS classification yet.
+    /// Preferred direct-link quality in Hybrid when another route is available.
     pub mesh_direct_min_qos: QoS,
-}
-
-/// QoS classification values for standalone helpers, not a runtime measurement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum QoS {
-    /// WAN classification (the default helper value).
-    #[default]
-    Wan,
-    /// LAN 亚毫秒（直连绿色）。
-    Lan,
 }
 
 impl Default for TopologyConfig {
@@ -85,29 +75,26 @@ pub struct RouteGossip {
 /// Order-independent change fingerprint over every field, with explicit string
 /// lengths and little-endian integers. This is not an authentication digest.
 pub fn route_digest(entries: &[RouteEntry]) -> u64 {
-    let mut d: u64 = 0;
-    for e in entries {
-        let mut h = fnv_offset();
-        for b in (e.prefix.len() as u64)
-            .to_le_bytes()
-            .into_iter()
-            .chain(e.prefix.bytes())
-            .chain((e.next_hop.len() as u64).to_le_bytes())
-            .chain(e.next_hop.bytes())
-            .chain(e.cost.to_le_bytes())
-            .chain(e.version.to_le_bytes())
-        {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        d ^= mix64(h);
-    }
-    d
+    digest_entries(entries)
 }
 
-const FNV_PRIME: u64 = 0x100_0000_01b3;
-fn fnv_offset() -> u64 {
-    0xcbf2_9ce4_8422_2325
+pub(crate) fn digest_entries<'a>(entries: impl IntoIterator<Item = &'a RouteEntry>) -> u64 {
+    entries.into_iter().fold(0, |digest, entry| {
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        for field in [
+            &(entry.prefix.len() as u64).to_le_bytes()[..],
+            entry.prefix.as_bytes(),
+            &(entry.next_hop.len() as u64).to_le_bytes(),
+            entry.next_hop.as_bytes(),
+            &entry.cost.to_le_bytes(),
+            &entry.version.to_le_bytes(),
+        ] {
+            for &byte in field {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        digest ^ mix64(hash)
+    })
 }
 
 fn mix64(mut z: u64) -> u64 {
@@ -170,7 +157,7 @@ impl RouteTable {
     }
 
     pub fn digest(&self) -> u64 {
-        route_digest(&self.entries())
+        digest_entries(self.entries.values())
     }
 
     /// 直连端点存在性（hybrid 直连优先判据）。

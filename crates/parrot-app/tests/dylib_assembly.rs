@@ -1,5 +1,9 @@
 #![cfg(feature = "host")]
 
+#[cfg(feature = "dylib")]
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 #[tokio::test]
 async fn cli_native_trust_flag_rejects_malformed_or_unavailable_authorization() {
     let mut values = vec!["".to_string(), "xyz".into(), "g".repeat(64)];
@@ -73,6 +77,10 @@ mod enabled {
     mod lifecycle {
         include!("dylib_assembly/lifecycle.rs");
     }
+    #[cfg(target_os = "linux")]
+    mod resource_cycles {
+        include!("dylib_assembly/resource_cycles.rs");
+    }
     mod guest_lifecycle {
         include!("dylib_assembly/guest_lifecycle.rs");
     }
@@ -89,46 +97,9 @@ mod enabled {
         planner::{plan, LocalTopology},
     };
     use sha2::{Digest, Sha256};
-    use std::{
-        path::PathBuf,
-        sync::{Arc, OnceLock},
-        time::Duration,
-    };
+    use std::{path::PathBuf, sync::Arc, time::Duration};
 
-    mod fixture_build {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../parrot-abi/tests/common/build.rs"
-        ));
-    }
-
-    fn fixture() -> &'static PathBuf {
-        static PATH: OnceLock<PathBuf> = OnceLock::new();
-        PATH.get_or_init(|| {
-            let root =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../parrot-abi/tests/fixtures");
-            let target = root.join("target");
-            let output = fixture_build::cargo()
-                .args(["build", "--locked", "--release", "--target-dir"])
-                .arg(&target)
-                .current_dir(&root)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "fixture build: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            target
-                .join("release")
-                .join(format!(
-                    "libparrot_abi_hostcomp.{}",
-                    std::env::consts::DLL_EXTENSION
-                ))
-                .canonicalize()
-                .unwrap()
-        })
-    }
+    use super::native_fixture::fixture;
     struct Setup {
         temp: tempfile::TempDir,
         engine: Arc<ThreadActorSystem>,
@@ -217,6 +188,29 @@ mod enabled {
             .0
     }
     struct NoGateway;
+
+    native_test!(
+        native_replies_release_unused_capacity,
+        reply_capacity_contract
+    );
+    async fn reply_capacity_contract() {
+        let setup = Setup::new();
+        let actors = setup.spawn(&["/user/native-reply-capacity"]).await.unwrap();
+        let mut replies = Vec::new();
+        for size in [0, 1, 257, MAX_MESSAGE_BYTES] {
+            let payload = vec![size as u8; size];
+            let reply = ask(&actors[0], "echo", &payload).await;
+            assert_eq!(reply.as_slice(), payload.as_slice());
+            assert_eq!(
+                reply.capacity(),
+                size,
+                "unused native reply capacity escaped"
+            );
+            replies.push(reply);
+        }
+        setup.engine.shutdown_internal().await.unwrap();
+        assert_eq!(replies[2], [1; 257]);
+    }
 
     native_test!(
         native_constructor_exact_output_preserves_legacy_bytes_and_special_values,
@@ -483,7 +477,20 @@ mod enabled {
         }
         context.drain(&deployer).await.unwrap();
         context.drain(&deployer).await.unwrap();
-        for actor in context.component_refs("guest").unwrap() {
+        for (index, public) in context.component_refs("guest").unwrap().iter().enumerate() {
+            assert!(matches!(
+                public
+                    .ask(DylibAsk {
+                        type_key: "echo".into(),
+                        payload: vec![]
+                    })
+                    .await,
+                Err(parrot_api::errors::ActorError::Stopped)
+            ));
+            let actor = setup
+                .engine
+                .get_actor_ref(&format!("/user/guest-{index}"))
+                .unwrap();
             let error = actor
                 .ask(DylibAsk {
                     type_key: "echo".into(),
@@ -968,6 +975,78 @@ mod enabled {
         native_message_and_cleanup_gates_do_not_block_async_runtime,
         runtime_progress_contract
     );
+    native_test!(
+        drain_fences_numbered_requests_and_cancelled_enqueue_reopens_admission,
+        producer_drain_contract
+    );
+    async fn producer_drain_contract() {
+        use futures::FutureExt;
+        use parrot_app::{assemble::ParrotAppHook, hook_phase};
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut setup = Setup::new();
+            let gate = setup.gate("message_gate");
+            let _release = ReleaseConstructor(gate.clone());
+            let actor = setup.spawn(&["/user/gated"]).await.unwrap().pop().unwrap();
+            let producer = setup.engine.resolve_actor("/user/gated").unwrap();
+            let deliver = |id| {
+                producer.deliver(Box::new(DylibTell {
+                    type_key: "record".into(),
+                    payload: vec![id],
+                }))
+            };
+            let drain = || actor.send(Box::new(ParrotAppHook(hook_phase::STOP)));
+            actor
+                .deliver(Box::new(DylibTell {
+                    type_key: "gate".into(),
+                    payload: vec![],
+                }))
+                .await
+                .unwrap();
+            setup.wait_for("message-enter:/user/gated").await;
+            deliver(10).await.unwrap();
+            let mut cancelled = drain();
+            assert!(cancelled.as_mut().now_or_never().is_none());
+            let rejected_before_cancel = deliver(20).await.is_err();
+            drop(cancelled);
+            deliver(11).await.unwrap();
+            let mut receipt = drain();
+            assert!(receipt.as_mut().now_or_never().is_none());
+            let rejected_while_draining = deliver(21).await.is_err();
+            std::fs::write(gate, b"release").unwrap();
+            let ack = receipt.await.unwrap().downcast::<ParrotAppHook>().unwrap();
+            assert_eq!(ack.0, hook_phase::STOP);
+            assert!(deliver(22).await.is_err());
+            actor.stop().await.unwrap();
+            assert!(
+                rejected_before_cancel && rejected_while_draining,
+                "a producer crossed the pending drain"
+            );
+            let events = setup.events();
+            let events: Vec<_> = events
+                .lines()
+                .map(|s| s.split_once(':').unwrap().0)
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    "construct-enter",
+                    "construct",
+                    "message-enter",
+                    "message",
+                    "record-10",
+                    "record-11",
+                    "drain-enter",
+                    "drain",
+                    "destroy"
+                ]
+            );
+            assert!(setup.engine.resolve_actor("/user/gated").is_none());
+            setup.engine.shutdown_internal().await.unwrap();
+        })
+        .await
+        .expect("native producer drain deadline");
+    }
+
     async fn runtime_progress_contract() {
         let mut setup = Setup::new();
         let message_gate = setup.gate("message_gate");
@@ -1546,13 +1625,25 @@ mod enabled {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    struct UnloadProbe(Arc<[std::sync::atomic::AtomicU64; 9]>);
+    struct UnloadProbe(Arc<[std::sync::atomic::AtomicU64; 10]>);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl UnloadProbe {
-        fn new(setup: &mut Setup, block_constructor: bool) -> Self {
+        fn state(block_constructor: bool) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             let probe = Self(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
             probe.0[1].store(u64::from(!block_constructor), Ordering::SeqCst);
+            probe
+        }
+        fn config(&self) -> toml::Table {
+            let mut config = toml::Table::new();
+            config.insert(
+                "probe_address".into(),
+                toml::Value::Integer(i64::try_from(self.0.as_ptr() as usize).unwrap()),
+            );
+            config
+        }
+        fn new(setup: &mut Setup, block_constructor: bool) -> Self {
+            let probe = Self::state(block_constructor);
             let image = setup
                 .temp
                 .path()
@@ -1592,11 +1683,7 @@ mod enabled {
                 ThreadPropsSpawner::new(setup.engine.clone()).with_trusted_dylib(&digest)
             }
             .unwrap();
-            setup.config.clear();
-            setup.config.insert(
-                "probe_address".into(),
-                toml::Value::Integer(i64::try_from(probe.0.as_ptr() as usize).unwrap()),
-            );
+            setup.config = probe.config();
             probe
         }
         fn value(&self, slot: usize) -> u64 {
@@ -1771,6 +1858,54 @@ mod enabled {
                 });
             },
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_test!(
+        last_native_ask_and_its_caller_can_retire_independently,
+        last_ask_retirement
+    );
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn last_ask_retirement() {
+        use futures::FutureExt;
+        use std::sync::atomic::Ordering;
+
+        for cancel_caller in [false, true] {
+            let mut setup = Setup::new();
+            let probe = UnloadProbe::new(&mut setup, false);
+            let actor = setup.spawn(&["/user/unload"]).await.unwrap().pop().unwrap();
+            probe.0[1].store(0, Ordering::SeqCst);
+            let sender = actor.clone_boxed();
+            let ask = tokio::spawn(async move { ask(&sender, "hold", b"last reply").await });
+            probe.wait_for(9).await;
+            let mut stop = actor.stop();
+            assert!(stop.as_mut().now_or_never().is_none());
+            let live_ask = if cancel_caller {
+                ask.abort();
+                assert!(ask.await.unwrap_err().is_cancelled());
+                None
+            } else {
+                Some(ask)
+            };
+            assert_eq!(probe.value(9), 1, "last call is inside the guest");
+            assert_eq!((probe.value(3), probe.value(4), probe.value(5)), (0, 0, 0));
+            probe.release(1);
+            if let Some(ask) = live_ask {
+                assert_eq!(ask.await.unwrap(), b"last reply");
+            }
+            probe.wait_for(5).await;
+            assert_eq!(probe.value(9), 2, "guest completed the admitted call once");
+            assert_eq!((probe.value(3), probe.value(4)), (1, 1));
+            assert!(
+                stop.as_mut().now_or_never().is_none(),
+                "finalizer still held"
+            );
+            probe.release(6);
+            stop.await.unwrap();
+            probe.retired(&setup).await;
+            setup.engine.shutdown_internal().await.unwrap();
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

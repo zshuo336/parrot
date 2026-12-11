@@ -1,5 +1,5 @@
 /**
- * golden vectors 逐字节对齐（docs/vectors/wire1.json）+ 半包语义（DEV_03 §2.4）。
+ * golden vectors 逐字节对齐（protocol/vectors/wire1.json）+ 半包语义（DEV_03 §2.4）。
  * 运行：node --test tests/（node:test 原生——零 jest 依赖）
  */
 import { readFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 test('shared error payload corpus', () => {
-  const rows = readFileSync(new URL('../../../docs/vectors/error-payloads.tsv', import.meta.url), 'utf8')
+  const rows = readFileSync(new URL('../../../protocol/vectors/error-payloads.tsv', import.meta.url), 'utf8')
     .split('\n').filter(line => line && !line.startsWith('#')).map(line => line.split('\t'));
   assert.equal(rows.length, 30);
   for (const [name, result, payload, code, detail] of rows) {

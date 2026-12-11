@@ -53,6 +53,10 @@ impl Drop for Probe {
 enum Op {
     Identity,
     Hang,
+    Block(
+        tokio::sync::oneshot::Sender<ThreadId>,
+        std::sync::mpsc::Receiver<()>,
+    ),
 }
 impl Actor for Probe {
     type Config = Box<dyn Any + Send>;
@@ -80,6 +84,11 @@ impl Actor for Probe {
                     self.0.started.fetch_add(1, Ordering::SeqCst);
                     std::future::pending().await
                 }
+                Op::Block(entered, release) => {
+                    let _ = entered.send(std::thread::current().id());
+                    let _ = release.recv_timeout(WAIT);
+                    Ok(Box::new(()) as BoxedMessage)
+                }
             }
         })
     }
@@ -99,7 +108,7 @@ fn actix_settings() -> ActixSystemSettings {
     }
 }
 
-async fn exercise_thread(system: &ThreadActorSystem) {
+async fn exercise_thread(system: &ThreadActorSystem, local_queues: bool) {
     let metrics = system.scheduler_metrics().unwrap();
     assert_eq!(metrics.pool_size, 2);
     assert_eq!(metrics.queue_capacity, 7);
@@ -117,19 +126,67 @@ async fn exercise_thread(system: &ThreadActorSystem) {
         .unwrap()
         .unwrap();
     assert!(reply.downcast::<(ThreadId, ThreadId)>().is_ok());
+    let peer = system
+        .spawn(
+            Box::new(Probe(plan.clone())),
+            Box::new(()),
+            SpawnOptions::at("/configured-peer"),
+        )
+        .await
+        .unwrap();
+    let mut releases = Vec::new();
+    let mut owners = HashSet::new();
+    for reference in [&actor, &peer] {
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        reference
+            .deliver(Box::new(Op::Block(entered, wait)))
+            .await
+            .unwrap();
+        releases.push(release);
+        owners.insert(
+            tokio::time::timeout(WAIT / 2, observed)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        owners.len(),
+        2,
+        "two blocking handlers must execute concurrently"
+    );
+    let metrics = system.scheduler_metrics().unwrap();
+    assert_eq!(
+        metrics.local_selections + metrics.work_steals > 0,
+        local_queues,
+        "startup did not forward the queue placement strategy"
+    );
+    drop(releases);
     tokio::time::timeout(WAIT, AsyncEngineRuntime::shutdown(system))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(plan.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(plan.dropped.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
 async fn thread_generic_settings_reach_scheduler_on_every_startup_entry() {
+    for strategy in [
+        LoadBalancingStrategy::RoundRobin,
+        LoadBalancingStrategy::Random,
+        LoadBalancingStrategy::LeastLoaded,
+    ] {
+        check_thread_startup(strategy).await;
+    }
+}
+async fn check_thread_startup(strategy: LoadBalancingStrategy) {
+    let local_queues = !matches!(strategy, LoadBalancingStrategy::RoundRobin);
     for entry in 0..4 {
         let mut config = ActorSystemConfig::default();
         config.runtime_config.worker_threads = Some(2);
         config.runtime_config.scheduler_config.task_queue_capacity = 7;
+        config.runtime_config.scheduler_config.load_balancing = strategy.clone();
         if entry == 0 {
             let system = Arc::new(
                 <ThreadActorSystem as ActorSystem>::start(config)
@@ -137,7 +194,7 @@ async fn thread_generic_settings_reach_scheduler_on_every_startup_entry() {
                     .unwrap(),
             );
             system.set_self_weak(Arc::downgrade(&system));
-            exercise_thread(&system).await;
+            exercise_thread(&system, local_queues).await;
         } else {
             let facade = match entry {
                 1 => ParrotActorSystem::start(config),
@@ -151,6 +208,7 @@ async fn thread_generic_settings_reach_scheduler_on_every_startup_entry() {
                 (runtime.as_ref() as &dyn Any)
                     .downcast_ref::<ThreadActorSystem>()
                     .unwrap(),
+                local_queues,
             )
             .await;
             facade.shutdown_runtime().await.unwrap();
@@ -315,7 +373,7 @@ fn invalid(config: &mut ActorSystemConfig, case: usize) -> &'static str {
             "io_threads"
         }
         2 => {
-            config.runtime_config.io_threads = Some(1);
+            config.runtime_config.io_threads = Some(4097);
             "io_threads"
         }
         3 => {
@@ -364,8 +422,10 @@ async fn rejects_configuration(actix: bool, hostile: bool) {
     let entries = if actix { 1 } else { 4 };
     for entry in 0..entries {
         for case in 0..12 {
-            if actix && matches!(case, 4 | 5) {
-                // Actix owns worker placement and now implements both policies.
+            if matches!(case, 4 | 5) {
+                // Thread and Actix both route these policies through their
+                // native scheduler; they are covered by positive placement
+                // contracts below rather than the invalid-input matrix.
                 continue;
             }
             let dropped = Arc::new(AtomicUsize::new(0));
@@ -467,34 +527,85 @@ async fn actix_rejects_scheduler_capacity_without_substituting_mailbox_capacity(
 }
 
 #[tokio::test]
-async fn borrowed_executor_rejects_settings_it_cannot_apply() {
-    for case in 0..4 {
-        let mut config = RuntimeConfig::default();
-        let field = match case {
-            0 => {
-                config.worker_threads = Some(1);
-                "worker_threads"
-            }
-            1 => {
-                config.io_threads = Some(1);
-                "io_threads"
-            }
-            2 => {
-                config.scheduler_config.load_balancing = LoadBalancingStrategy::Random;
-                "load_balancing"
-            }
-            _ => {
-                config.scheduler_config.load_balancing = LoadBalancingStrategy::LeastLoaded;
-                "load_balancing"
-            }
+async fn tokio_runtime_applies_explicit_counts_and_supports_placement_policies() {
+    let host = tokio::runtime::Handle::current().id();
+    for config in [
+        RuntimeConfig {
+            worker_threads: Some(1),
+            ..RuntimeConfig::default()
+        },
+        RuntimeConfig {
+            io_threads: Some(1),
+            ..RuntimeConfig::default()
+        },
+    ] {
+        let separate_io = config.io_threads.is_some();
+        let runtime = TokioActorRuntime::start(config)
+            .await
+            .expect("explicit Tokio thread settings must be applied");
+        let identity = || async {
+            let handle = tokio::runtime::Handle::current();
+            (handle.id(), handle.metrics().num_workers())
         };
-        let result = TokioActorRuntime::start(config).await;
-        if let Ok(runtime) = result {
-            runtime.shutdown().await.unwrap();
-            panic!("borrowed executor silently accepted {field}");
+        let (actor, actor_workers) = runtime.spawn(identity()).await.unwrap();
+        let (io, io_workers) = runtime.spawn_io(identity()).await.unwrap();
+        assert_ne!(actor, host);
+        assert_ne!(io, host);
+        assert_eq!(actor == io, !separate_io);
+        assert_eq!(io_workers, 1);
+        if !separate_io {
+            assert_eq!(actor_workers, 1);
         }
-        let error = result.unwrap_err();
-        assert!(matches!(error, ActorError::InitializationError(_)));
-        assert!(error.to_string().contains(field), "{error}");
+        runtime.shutdown().await.unwrap();
+    }
+    for strategy in [
+        LoadBalancingStrategy::Random,
+        LoadBalancingStrategy::LeastLoaded,
+    ] {
+        let runtime = TokioActorRuntime::start(RuntimeConfig {
+            worker_threads: Some(2),
+            scheduler_config: parrot_api::runtime::SchedulerConfig {
+                load_balancing: strategy.clone(),
+                ..Default::default()
+            },
+            ..RuntimeConfig::default()
+        })
+        .await
+        .expect("Tokio placement policy must create an owned worker pool");
+        let worker = || async {
+            let handle = tokio::runtime::Handle::current();
+            assert_eq!(handle.metrics().num_workers(), 1);
+            let id = std::thread::current().id();
+            tokio::task::yield_now().await;
+            assert_eq!(std::thread::current().id(), id);
+            (handle.id(), id)
+        };
+        if matches!(strategy, LoadBalancingStrategy::Random) {
+            fastrand::seed(42);
+            let mut owners = HashSet::new();
+            for _ in 0..64 {
+                owners.insert(runtime.spawn(worker()).await.unwrap());
+            }
+            assert_eq!(owners.len(), 2);
+            assert!(owners.iter().all(|(runtime, _)| *runtime != host));
+        } else {
+            let (entered, observed) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let busy = runtime.spawn(async move {
+                entered.send(worker().await).unwrap();
+                held.await.unwrap();
+            });
+            tokio::pin!(busy);
+            assert!(futures::poll!(&mut busy).is_pending());
+            let occupied = tokio::time::timeout(WAIT, observed).await.unwrap().unwrap();
+            let available = runtime.spawn(worker()).await.unwrap();
+            assert_ne!(occupied.0, host);
+            assert_ne!(available.0, host);
+            assert_ne!(occupied.1, available.1);
+            assert_eq!(runtime.spawn(worker()).await.unwrap(), available);
+            release.send(()).unwrap();
+            busy.await.unwrap();
+        }
+        runtime.shutdown().await.unwrap();
     }
 }

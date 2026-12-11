@@ -53,7 +53,7 @@ async fn stale_selection_does_not_retire_replacement(drain: bool, selector: &str
     let old = executor.owner.records.lock().unwrap()[&command.name]
         .instances
         .clone();
-    let mut redeploy = Box::pin(executor.deploy_owned(2, command.clone()));
+    let mut redeploy = Box::pin(executor.deploy_owned(2, command.clone(), DeployMode::Deploy));
     assert!(futures::poll!(&mut redeploy).is_pending());
     let mut stale = Box::pin(async {
         if drain {

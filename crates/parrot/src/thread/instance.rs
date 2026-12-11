@@ -330,7 +330,7 @@ impl ThreadActorSystem {
                         &publication.finished,
                         StopOutcome::Stopped,
                     );
-                    let _ = sender.send(Ok(()));
+                    crate::constructor::deliver_creation_reply(sender, Ok(()));
                 }
                 result
             })
@@ -487,13 +487,9 @@ impl ThreadActorSystem {
             let config = config.with_reservation(&reservation);
             let parent = parent.with_reservation(&reservation);
             let engine = engine.with_reservation(&reservation);
-            let cohort = cohort.or_else(|| {
-                parent
-                    .value()
-                    .is_none()
-                    .then(|| self.root_cohorts.guardian())
-                    .flatten()
-            });
+            let cohort = self
+                .root_cohorts
+                .admission(cohort, parent.value().is_none());
             let path = path.unwrap_or_else(|| format!("/user/{}", uuid::Uuid::new_v4().simple()));
             let defaults = export_engine.then(|| Arc::new(std::sync::OnceLock::new()));
             let admit = |lifetime: Arc<crate::children::ChildLifetime>| {
@@ -543,6 +539,7 @@ impl ThreadActorSystem {
                     } else if registry.contains_key(&path) {
                         Err(SpawnError::ActorPathAlreadyExists(path.clone()))
                     } else {
+                        self.bind_publishing_root(&path, &pending.lifetime);
                         registry
                             .insert(path.clone(), ActorRegistryEntry::Instance(pending.clone()));
                         Ok(())
@@ -747,7 +744,7 @@ impl ThreadActorSystem {
                     if let Some(sender) = reply.take_failure() {
                         pending.control.cancel();
                         crate::owned_payload::publish_watch(&pending.finished, StopOutcome::TimedOut("instance creation exceeded deadline".into()));
-                        let _ = sender.send(Err(SpawnError::Timeout("instance creation exceeded deadline".into())));
+                        crate::constructor::deliver_creation_reply(sender, Err(SpawnError::Timeout("instance creation exceeded deadline".into())));
                     }
                     work.await
                 }
@@ -757,7 +754,7 @@ impl ThreadActorSystem {
                 SpawnError::Timeout(_) => parrot_api::supervisor::DeathReason::Killed,
                 error => parrot_api::supervisor::DeathReason::Failed(error.to_string()),
             });
-            if let Some(sender) = reply.take_failure() { let _ = sender.send(result); }
+            if let Some(sender) = reply.take_failure() { crate::constructor::deliver_creation_reply(sender, result); }
             if let Some(reason) = reason {
                 // Closing admission is not a termination event. Notify existing
                 // observers only after both unpublished inputs really retire.
@@ -1257,6 +1254,128 @@ mod direct_receipt_contracts {
         drop(advance);
         tokio::time::resume();
     }
+    #[derive(Default)]
+    struct FailingWake(AtomicUsize);
+
+    impl std::task::Wake for FailingWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("injected creation receipt wake failure");
+        }
+    }
+
+    #[test]
+    fn creation_receipt_wake_failure_preserves_live_actor() {
+        let (runtime, system, release, blocker) = setup();
+        let counts = Arc::new(Counts::default());
+        let mut creation = Box::pin(system.spawn_at(
+            Echo(counts.clone()),
+            "/direct-receipt",
+            None,
+            Default::default(),
+        ));
+        let pending = queue_mode(&runtime, &system, &mut creation, true);
+        let lifetime = pending.upgrade().unwrap().lifetime.clone();
+        let wake = Arc::new(FailingWake::default());
+        {
+            let _entered = runtime.enter();
+            assert!(
+                creation
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&Waker::from(wake.clone())))
+                    .is_pending()
+            );
+            tokio::time::resume();
+        }
+        release.send(()).unwrap();
+        runtime.block_on(async {
+            blocker.await.unwrap();
+            // The creation future retains its cancellation guard until the receipt
+            // is read. Keep the failing waker installed until publication wakes it.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while wake.0.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("publication did not notify the caller");
+            let actor = tokio::time::timeout(Duration::from_secs(3), creation)
+                .await
+                .expect("published receipt was lost")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while pending.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("publication owner did not finish");
+            assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+            let reply = actor
+                .send_with_timeout(Box::new(42u64), Some(Duration::from_secs(3)))
+                .await
+                .unwrap();
+            assert_eq!(*reply.downcast::<u64>().unwrap(), 42);
+            assert!(
+                futures::poll!(Box::pin(lifetime.wait())).is_pending(),
+                "a live actor received a terminal lifetime receipt"
+            );
+            system.stop_actor("/direct-receipt").await.unwrap();
+            lifetime.wait().await.unwrap();
+            system.shutdown_internal().await.unwrap();
+            assert_eq!(counts.dropped.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn creation_receipt_wake_failure_preserves_timeout_cleanup() {
+        let (runtime, system, release, blocker) = setup();
+        let counts = Arc::new(Counts::default());
+        let mut creation = Box::pin(system.spawn_at(
+            Echo(counts.clone()),
+            "/direct-receipt",
+            None,
+            Default::default(),
+        ));
+        let pending = queue_mode(&runtime, &system, &mut creation, true);
+        let lifetime = pending.upgrade().unwrap().lifetime.clone();
+        let wake = Arc::new(FailingWake::default());
+        {
+            let _entered = runtime.enter();
+            assert!(
+                creation
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&Waker::from(wake.clone())))
+                    .is_pending()
+            );
+        }
+        expire_without_driving(&runtime);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while wake.0.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("deadline did not notify the caller");
+            assert!(matches!(creation.await, Err(SpawnError::Timeout(_))));
+            assert_eq!(system.actor_count(), 1);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), lifetime.wait())
+                .await
+                .expect("timeout notification abandoned input retirement")
+                .unwrap();
+            assert_eq!(system.actor_count(), 0);
+            assert_eq!(counts.dropped.load(Ordering::SeqCst), 1);
+            system.shutdown_internal().await.unwrap();
+        });
+    }
+
     #[test]
     fn successful_publication_returns_without_owner_repoll_and_survives_late_deadline() {
         successful_publication_returns_without_owner_repoll_and_survives_late_deadline_mode(false);

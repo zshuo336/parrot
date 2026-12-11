@@ -3,7 +3,7 @@ use std::{io::Read, path::Path};
 
 pub(super) const MAX_FILE_BYTES: usize = 1024 * 1024;
 
-pub(super) async fn load_policy_file<T: Send + 'static>(
+pub(crate) async fn load_policy_file<T: Send + 'static>(
     path: impl AsRef<Path>,
     label: &'static str,
     parse: fn(&str) -> Result<T, DeployError>,
@@ -40,6 +40,9 @@ pub(super) async fn load_policy_file<T: Send + 'static>(
         file.take(MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| invalid(&error.to_string()))?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(invalid("file exceeds 1 MiB"));
+        }
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("expected UTF-8 TOML"))?;
         parse(text)
     })

@@ -10,9 +10,17 @@ fn record_startup<T>(
     root: TraceContext,
     startup: impl Future<Output = Result<T, Error>>,
 ) -> impl Future<Output = Result<T, Error>> {
+    record_operation(root, "/application/startup", startup)
+}
+
+fn record_operation<T, E>(
+    root: TraceContext,
+    path: &'static str,
+    operation: impl Future<Output = Result<T, E>>,
+) -> impl Future<Output = Result<T, E>> {
     parrot_api::trace::scope(Some(root), async move {
-        let recording = SpanGuard::current(SpanKind::Application, "/application/startup");
-        let result = startup.await;
+        let recording = SpanGuard::current(SpanKind::Application, path);
+        let result = operation.await;
         recording.finish(if result.is_ok() {
             SpanStatus::Ok
         } else {
@@ -36,6 +44,7 @@ pub(super) fn configuration(
     let mut config = TraceExportConfig::new(endpoint, service_name);
     config.allow_insecure_http = tracing.allow_insecure_http;
     config.capacity = tracing.capacity;
+    config.sample_per_million = tracing.sample_per_million;
     config.interval = Duration::from_millis(tracing.interval_ms);
     config.request_timeout = Duration::from_millis(tracing.request_timeout_ms);
     config.max_attempts = tracing.max_attempts;
@@ -119,6 +128,18 @@ impl Session {
         // Its scoped guard records cancellation or unwinding on disposal.
         record_startup(self.exporter.root(), startup)
     }
+    pub(super) fn replay<T, E>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        record_operation(self.exporter.root(), "/application/replay", operation)
+    }
+    pub(super) fn teardown<T, E>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        record_operation(self.exporter.root(), "/application/teardown", operation)
+    }
     pub(super) async fn finish(self) -> Result<(), Error> {
         let Self {
             mut exporter,
@@ -157,6 +178,7 @@ impl Session {
                 "complete": complete, "end": format!("{:?}", report.end),
                 "accepted_spans": report.status.accepted_spans,
                 "completed": counts.completed, "in_flight": counts.in_flight,
+                "sampled_out": counts.sampled_out,
                 "overwritten": counts.overwritten, "rejected_after_close": counts.rejected_after_close,
                 "targets_truncated": counts.targets_truncated,
                 "retained": snapshot.retained, "terminal": snapshot.terminal,

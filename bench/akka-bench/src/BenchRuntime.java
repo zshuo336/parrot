@@ -18,7 +18,22 @@ final class BenchRuntime implements AutoCloseable {
 
   record Fence(CompletableFuture<Snapshot> reply) implements Msg {}
 
-  record Gate(CompletableFuture<Void> entered, CountDownLatch release) implements Msg {}
+  record Gate(CompletableFuture<Void> entered, CountDownLatch release) implements Msg {
+    Gate(Handle owner) {
+      this(owner.track(new CompletableFuture<>()), new CountDownLatch(1));
+    }
+
+    void awaitEntry() throws Exception {
+      try {
+        get(entered);
+      } catch (Exception e) {
+        // The caller will never receive the gate to release it.
+        release.countDown();
+        entered.cancel(false);
+        throw e;
+      }
+    }
+  }
 
   record Chunk(long total, long size, long salt, CompletableFuture<Long> reply, Gate afterFirst)
       implements Msg {}
@@ -126,9 +141,9 @@ final class BenchRuntime implements AutoCloseable {
     }
 
     Gate gate() throws Exception {
-      Gate g = new Gate(new CompletableFuture<>(), new CountDownLatch(1));
+      Gate g = new Gate(this);
       ref.tell(g);
-      get(g.entered);
+      g.awaitEntry();
       return g;
     }
 

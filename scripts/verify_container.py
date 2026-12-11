@@ -12,6 +12,8 @@ import subprocess
 import time
 import uuid
 
+from image_license import verify_image_license
+
 
 def require(condition, message):
     # Keep acceptance checks active even when Python is run with -O.
@@ -63,7 +65,7 @@ def verify(image):
                 args += ["-e", "PARROT_SEEDS=" + seeds]
             # Record before creating: a client timeout can occur after creation.
             containers.append(full)
-            docker(*args, image)
+            docker(*args, identity)
 
         deadline = time.monotonic() + 120
         while True:
@@ -78,13 +80,14 @@ def verify(image):
                 docker("exec", name, "id", "-u").stdout.strip() == "1000",
                 f"{name} must run as UID 1000",
             )
+        verify_image_license(identity, docker)
         print("PASS: three non-root containers passed image HEALTHCHECK", flush=True)
 
         probe = network + "-probe"
         containers.append(probe)
         result = docker(
             "run", "--name", probe, "--network", network,
-            "--entrypoint", "/usr/local/bin/parrot-probe", image,
+            "--entrypoint", "/usr/local/bin/parrot-probe", identity,
             "node-a=node-a:9801", "node-b=node-b:9801", "--full", "--insecure-development", timeout=150,
         )
         print(result.stdout, flush=True)
@@ -94,7 +97,7 @@ def verify(image):
         containers.append(negative)
         result = docker(
             "run", "--name", negative, "--network", network,
-            "--entrypoint", "/usr/local/bin/parrot-probe", image,
+            "--entrypoint", "/usr/local/bin/parrot-probe", identity,
             "node-a=node-a:9801", "unjoined=unjoined:9801", "--smoke", "--insecure-development",
             timeout=60, check=False,
         )

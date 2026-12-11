@@ -302,10 +302,15 @@ pub trait Actor: Send + 'static {
     ///   A `None` return reports an unhandled-message error; it does not retry
     ///   the consumed message through `receive_message`.
     /// - `true`: the Actix engine skips the sync probe entirely and routes
-    ///   every message through `receive_message`. The handler may `.await`
+    ///   ordinary messages through `receive_message`. The handler may `.await`
     ///   freely (real IO); the actor stays logically serial — subsequent
     ///   messages queue behind the in-flight one — while the arbiter thread
     ///   is released to poll other actors during the await.
+    ///
+    /// The dynamic Actix adapter calls this selector on the owning arbiter
+    /// with the message's trace context. A selector panic follows the actor's
+    /// message failure policy. Stream and child termination events use their
+    /// dedicated callbacks without consulting this selector.
     ///
     /// The thread engine always uses `receive_message`. Setting this to `true`
     /// selects the same business handler on both engines; scheduling and
@@ -539,6 +544,34 @@ mod engine_context_handle_tests {
         assert!(h.downcast_ref::<()>().is_some());
         assert!(h.downcast_ref::<FakeEngineCtx>().is_none());
     }
+
+    #[test]
+    fn raw_handle_preserves_an_owned_value_across_reborrow_and_unwind() {
+        let mut ctx = FakeEngineCtx {
+            counter: 7,
+            label: String::from("created"),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let raw = NonNull::from(&mut ctx as &mut dyn Any);
+            // SAFETY: only the handle accesses ctx until this closure unwinds.
+            let mut handle = unsafe { EngineContextHandle::from_raw(raw) };
+            assert!(handle.downcast_mut::<String>().is_none());
+            let value = handle.downcast_mut::<FakeEngineCtx>().unwrap();
+            value.counter += 3;
+            value.label.push_str("/handled");
+            assert_eq!(handle.downcast_ref::<FakeEngineCtx>().unwrap().counter, 10);
+            panic!("exit the handler");
+        }));
+        let panic = result.expect_err("the handler should unwind");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"exit the handler"));
+        assert_eq!(ctx.counter, 10);
+        assert_eq!(ctx.label, "created/handled");
+    }
+}
+
+#[cfg(test)]
+mod actor_default_tests {
+    use super::*;
 
     // -----------------------------------------------------------------------
     // Trait default-method coverage (100% of Actor's default surface)

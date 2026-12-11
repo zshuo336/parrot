@@ -1,7 +1,7 @@
 %% B4（DEV_09）：admin-v2 erlang 方言测试。
 %%
 %% 三段：
-%%   1. wire 编解码：docs/vectors/admin_v2.json 冻结向量逐字节互锁
+%%   1. wire 编解码：protocol/vectors/admin_v2.json 冻结向量逐字节互锁
 %%      （Rust bincode ↔ Erlang 重实现——四方言事实源）
 %%   2. 四命令纯逻辑：deploy/stop/drain/status（登记表 + 前缀匹配）
 %%   3. 热加载全链：真实网关进程 + socket——test_hot_v1/v2 两个 beam
@@ -61,7 +61,7 @@ run() ->
         N -> io:format("~n~p FAILED~n", [N]), halt(1)
     end.
 
-%% ============ 1. 冻结向量（docs/vectors/admin_v2.json） ============
+%% ============ 1. 冻结向量（protocol/vectors/admin_v2.json） ============
 
 golden(Name) ->
     [#{<<"payload">>:=Payload}]=[Row || Row <- parrot_test_vectors:admin(),

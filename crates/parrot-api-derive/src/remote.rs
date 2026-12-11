@@ -40,6 +40,7 @@ fn explicit_key(attrs: &[syn::Attribute]) -> syn::Result<Option<LitStr>> {
 
 fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = &input.ident;
+    let api = crate::api_path();
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
             &input.generics,
@@ -62,33 +63,33 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     };
     let (encode, decode) = if protobuf {
         (
-            quote!(::parrot_api::message::protobuf_remote_serialize(typed)),
-            quote!(::parrot_api::message::protobuf_remote_deserialize(bytes)?),
+            quote!(#api::message::protobuf_remote_serialize(typed)),
+            quote!(#api::message::protobuf_remote_deserialize(bytes)?),
         )
     } else {
         (
-            quote!(::parrot_api::message::serde_remote_serialize(typed)),
-            quote!(::parrot_api::message::serde_remote_deserialize(bytes)?),
+            quote!(#api::message::serde_remote_serialize(typed)),
+            quote!(#api::message::serde_remote_deserialize(bytes)?),
         )
     };
     let where_clause = &input.generics.where_clause;
     Ok(quote! {
-        impl ::parrot_api::message::RemoteMessage for #name #where_clause {
+        impl #api::message::RemoteMessage for #name #where_clause {
             const TYPE_KEY: &'static str = #key;
         }
 
-        ::parrot_api::message::inventory::submit! {
-            ::parrot_api::message::CodecRegistration {
-                type_key: <#name as ::parrot_api::message::RemoteMessage>::TYPE_KEY,
+        #api::message::inventory::submit! {
+            #api::message::CodecRegistration {
+                type_key: <#name as #api::message::RemoteMessage>::TYPE_KEY,
                 type_id: ::std::any::TypeId::of::<#name>(),
-                encode: |msg: &::parrot_api::types::BoxedMessage| -> ::std::result::Result<::std::vec::Vec<u8>, ::std::string::String> {
+                encode: |msg: &#api::types::BoxedMessage| -> ::std::result::Result<::std::vec::Vec<u8>, ::std::string::String> {
                     let typed = msg.downcast_ref::<#name>()
                         .ok_or_else(|| ::core::concat!("downcast failed for ", ::core::stringify!(#name)).to_string())?;
                     #encode
                 },
-                decode: |bytes: &[u8]| -> ::std::result::Result<::parrot_api::types::BoxedMessage, ::std::string::String> {
+                decode: |bytes: &[u8]| -> ::std::result::Result<#api::types::BoxedMessage, ::std::string::String> {
                     let typed: #name = #decode;
-                    ::std::result::Result::Ok(::std::boxed::Box::new(typed) as ::parrot_api::types::BoxedMessage)
+                    ::std::result::Result::Ok(::std::boxed::Box::new(typed) as #api::types::BoxedMessage)
                 },
             }
         }

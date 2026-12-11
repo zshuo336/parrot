@@ -1,5 +1,9 @@
 # Parrot Actor Framework
 
+Parrot's own code, examples, tests and documentation are licensed under
+[AGPL-3.0-only](LICENSE). Third-party components retain their original licenses;
+see the [license scope and distribution policy](protocol/contracts/LICENSE_POLICY.md).
+
 Parrot is a Rust actor framework with a shared API, Actix and thread runtime implementations, a remote protocol stack, and application orchestration across Rust, JVM, Erlang, and Python gateways.
 
 The project is under active development. Local actor runtimes and remote request/reply paths have executable contracts; cluster recovery, control-plane authorization, and some orchestration capabilities remain incomplete. See the [review and repair ledger](docs/review/independent-2026-10-08/REVIEW_AND_REPAIR.md) for verified behavior and outstanding work. Design documents describe both implemented behavior and planned capabilities.
@@ -21,7 +25,7 @@ Actix: count=5
 Thread: count=5
 ```
 
-External path/git consumers using `parrot`, `parrot-remote` (including the app and node
+External path/git consumers using `parrot-api`, `parrot`, `parrot-remote` (including the app and node
 crates), or native ABI loading, must select this repository's Tokio
 copy in their own workspace root. Cargo does not inherit a dependency's root
 patches. Add `[patch.crates-io]` with `tokio = { path = "path/to/parrot/vendor/tokio" }`
@@ -59,6 +63,16 @@ Thread and Actix root factories register before construction, bound constructor 
 For call-time admission of dynamic Thread instances, `try_spawn_typed_with_config` returns original inputs on overload and retains accepted creation capacity through cancelled cleanup. Run `cargo run --locked -p parrot --example bounded_instance_creation`; see [instance admission](docs/INSTANCE_CREATION_ADMISSION.md) for the opt-in limit and remaining ownership boundaries.
 
 For engine-neutral async actors, run `cargo run --locked -p parrot --example neutral_runtime` (instances, factories and parent-owned children). Run `cargo run --locked -p parrot --example facade_runtime` for the existing facade with native and application-defined runtimes, named creation, actual lookup and shared shutdown. See the [engine migration guide](docs/ENGINE_MIGRATION_GUIDE.md) for selection, replacement, cancellation and capability boundaries.
+
+For static protocols, `ParrotActorSystem::spawn_typed` and `spawn_typed_factory`
+return the native `TypedActorRef` on Thread or Actix. Named `_on` variants and
+explicit supervision variants capture the selected engine before polling,
+including nested facades; messages keep their concrete typed mailbox. See
+[static facade creation](docs/ENGINE_MIGRATION_GUIDE.md#static-protocols-through-the-facade).
+The matching `spawn_typed_single*` methods use the existing single-protocol
+adapter. `native_root_cohort` / `native_root_cohort_on` create a
+`FacadeRootCohort` accepting typed and dynamic members, plus Actix Local members,
+under one native policy and recovery barrier. See [root groups](docs/ROOT_COHORTS.md).
 
 More examples live in [crates/parrot/examples](crates/parrot/examples). Some are interactive or require services; they are not all finite smoke tests. The [websearch application](apps/websearch/README.md) has a separate build and integration workflow.
 
@@ -112,9 +126,39 @@ make test-app-polyglot
 
 These targets fail on missing prerequisites. Workspace tests alone do not establish gateway, Linux/container, release-performance, or deployment acceptance. CI runs separate jobs for some of these scopes; the repair ledger records actual results and remaining gaps.
 
+To test receipt recovery across two machines, build the integration test on both
+hosts with `cargo test --locked -p parrot-remote --test component_receipt_recovery --no-run`.
+Use each host's test executable in the command below. The source host needs OpenSSL
+and SSH access to the Linux target, which runs the executable in a compatible Docker
+image. The driver checks both named tests and the ASK/TELL recovery assertions.
+
+```sh
+python3 scripts/check_component_receipts_cross_host.py --host "$LINUX_HOST" \
+  --local-binary "$LOCAL_TEST" --linux-binary "$LINUX_TEST" --image "$LINUX_IMAGE"
+```
+
 The [A5 registration performance contract](docs/A5_PERFORMANCE.md) distinguishes the current reference-host floor (>50000 registrations/s) from the original, still unmet >300000/s target. Both execute the full 20000-actor workload, validate 40000 replies, and require actual retirement. Passing the current floor does not establish the original target or portable performance across hardware.
 
 ## Observability
+
+For a route from a sender through two Hubs to a worker, run each Hub with
+`parrot-app run --manifest <hub-manifest> --record <new-capture>`. On the Hub
+connected to the worker, add `--publish-route-prefix parrot://target.test/user`.
+Prefix publication requires an mTLS Hub or Border with membership gossip enabled.
+The advertised route follows the worker connection.
+
+To replay the selected source and actor locally, supply each complete Hub capture
+in network order. The replay host must provide the actor used in the manifest.
+
+```sh
+parrot-app replay --manifest fresh.toml --input first.jsonl --report result.json \
+  --select-routed-wire hub.test source.test parrot://target.test/user/counter endpoint.key \
+  --next-routed-hub second.test second.jsonl --direction rx
+```
+
+`rx` reports the first Hub's inbound sequence and correlation ID. `tx` reports
+the last Hub's outbound observation. Run `make test-app-routed-replay` to exercise
+the CLI with an application-owned counter over TCP and QUIC.
 
 For running gateways, build the tools and pass explicit node endpoints:
 

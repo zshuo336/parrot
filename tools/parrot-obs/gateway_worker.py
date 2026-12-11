@@ -91,6 +91,13 @@ def run(control):
     cfg = json.loads(bytes(buf).split(b'\n', 1)[0])
     if 'command_os_bytes' in cfg:
         cfg['command'] = [os.fsdecode(bytes(arg)) for arg in cfg['command_os_bytes']]
+    # Rust sends native path bytes. The Python manager already supplies strings.
+    for key in ('cwd', 'log'):
+        if isinstance(cfg[key], list):
+            cfg[key] = os.fsdecode(bytes(cfg[key]))
+    for key, value in cfg.get('env', {}).items():
+        if isinstance(value, list):
+            cfg['env'][key] = os.fsdecode(bytes(value))
     control.settimeout(1)
     send_lock = threading.Lock()
 

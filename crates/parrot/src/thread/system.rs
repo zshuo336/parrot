@@ -56,9 +56,12 @@ use crate::thread::scheduler::ThreadSchedulerFactory;
 use crate::thread::scheduler::dedicated_thread::TypedThreadSchedulerExt;
 use parrot_api::message::Message;
 
+mod ingress;
 #[cfg(test)]
 #[path = "system/last_owner_contracts.rs"]
 mod last_owner_contracts;
+mod retirement;
+pub use ingress::{InboundRoots, IngressAdmission};
 
 /// Adapter for the public type-erased actor API.
 ///
@@ -76,6 +79,14 @@ pub(super) struct BoxedThreadActor {
 }
 
 impl parrot_api::engine::AsyncEngineRuntime for ThreadActorSystem {
+    fn shutdown_would_wait_for_current_task(&self) -> bool {
+        self.io.as_ref().is_some_and(|io| io.is_current())
+    }
+    fn io_runtime(&self) -> Option<&dyn parrot_api::engine::AsyncIoRuntime> {
+        self.io
+            .as_ref()
+            .map(|_| self as &dyn parrot_api::engine::AsyncIoRuntime)
+    }
     fn cohort_runtime(&self) -> Option<&dyn parrot_api::engine::AsyncCohortRuntime> {
         Some(self)
     }
@@ -450,6 +461,7 @@ impl Message for Terminated {
 /// `Weak<ThreadActorSystem>` is distributed to contexts so actors can spawn
 /// children and register watches without creating reference cycles.
 pub struct ThreadActorSystem {
+    pub(crate) io: Option<Arc<crate::io_runtime::IoRuntime>>,
     pub(crate) operation_timeouts: parrot_api::system::SystemTimeouts,
     pub(crate) root_cohorts: Arc<crate::root_cohort::RootCohorts>,
     // A per-system scheduling rendezvous for deterministic stop-race tests.
@@ -461,6 +473,7 @@ pub struct ThreadActorSystem {
 
     /// Registry of all active actors
     pub(crate) registry: Arc<RwLock<HashMap<String, ActorRegistryEntry>>>,
+    factory_roots: Mutex<HashMap<String, Arc<ingress::FactoryGate>>>,
 
     /// Scheduler group (shared pool + dedicated threads)
     pub(crate) scheduler_group: Arc<SchedulerGroup>,
@@ -525,6 +538,53 @@ impl fmt::Debug for ThreadActorSystem {
 }
 
 impl ThreadActorSystem {
+    /// Start a managed native engine with explicit actor and independent I/O
+    /// workers. Scalar runtime settings use the same validation as the facade.
+    pub fn with_runtime_config(
+        mut settings: ThreadActorSystemConfig,
+        runtime: parrot_api::runtime::RuntimeConfig,
+    ) -> BoxedFuture<'static, Result<Arc<Self>, parrot_api::system::SystemError>> {
+        Box::pin(async move {
+            let mut timeouts = parrot_api::system::SystemTimeouts::default();
+            crate::system::startup::apply_thread_runtime_config(
+                &mut settings,
+                &mut timeouts,
+                &runtime,
+            )?;
+            Self::with_guardian_and_timeouts_and_strategy(
+                settings,
+                Default::default(),
+                timeouts,
+                runtime.scheduler_config.load_balancing,
+                runtime.io_threads,
+            )
+            .await
+        })
+    }
+
+    async fn configure_io(
+        &mut self,
+        count: Option<usize>,
+    ) -> Result<(), parrot_api::system::SystemError> {
+        if let Some(count) = count {
+            match crate::io_runtime::IoRuntime::new(
+                count,
+                self.retirement_runtime(),
+                &self.cleanup_slots,
+            )
+            .await
+            {
+                Ok(io) => self.io = Some(io),
+                Err(error) => {
+                    self.shutdown_internal()
+                        .await
+                        .map_err(crate::error_receipt::public_system_error)?;
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn retirement_runtime(&self) -> &Handle {
         self.root_cohorts.retirement_runtime()
     }
@@ -537,10 +597,28 @@ impl ThreadActorSystem {
         Self::with_guardian_and_timeouts(config, guardian, Default::default())
     }
 
-    pub(crate) fn with_guardian_and_timeouts(
+    /// Start with native scheduling settings, a root supervision policy, and explicit
+    /// creation, handler and shutdown deadlines. Zero retains the native defaults.
+    pub fn with_guardian_and_timeouts(
+        config: ThreadActorSystemConfig,
+        guardian: parrot_api::system::GuardianConfig,
+        timeouts: parrot_api::system::SystemTimeouts,
+    ) -> BoxedFuture<'static, Result<Arc<Self>, parrot_api::system::SystemError>> {
+        Self::with_guardian_and_timeouts_and_strategy(
+            config,
+            guardian,
+            timeouts,
+            parrot_api::runtime::LoadBalancingStrategy::RoundRobin,
+            None,
+        )
+    }
+
+    pub(crate) fn with_guardian_and_timeouts_and_strategy(
         mut config: ThreadActorSystemConfig,
         guardian: parrot_api::system::GuardianConfig,
         timeouts: parrot_api::system::SystemTimeouts,
+        worker_strategy: parrot_api::runtime::LoadBalancingStrategy,
+        io_threads: Option<usize>,
     ) -> BoxedFuture<'static, Result<Arc<Self>, parrot_api::system::SystemError>> {
         let guardian = crate::owned_payload::OwnedPayload::unbound(guardian);
         Box::pin(parrot_api::trace::capture(async move {
@@ -553,9 +631,13 @@ impl ThreadActorSystem {
             }
             let strategy = crate::root_cohort::guardian_strategy(guardian).await?;
             let strategy = crate::owned_payload::OwnedPayload::unbound(strategy);
-            let system = match Self::try_new(config) {
+            let system = match Self::try_new_with_strategy(config, worker_strategy) {
                 Ok(mut system) => {
                     system.operation_timeouts = timeouts;
+                    if let Err(error) = system.configure_io(io_threads).await {
+                        strategy.retire().await?;
+                        return Err(error);
+                    }
                     let system = Arc::new(system);
                     system.set_self_weak(Arc::downgrade(&system));
                     system
@@ -595,12 +677,22 @@ impl ThreadActorSystem {
 
     /// Return configuration/runtime errors before allocating or spawning workers.
     pub fn try_new(config: ThreadActorSystemConfig) -> Result<Self, SystemError> {
+        Self::try_new_with_strategy(
+            config,
+            parrot_api::runtime::LoadBalancingStrategy::RoundRobin,
+        )
+    }
+
+    fn try_new_with_strategy(
+        config: ThreadActorSystemConfig,
+        worker_strategy: parrot_api::runtime::LoadBalancingStrategy,
+    ) -> Result<Self, SystemError> {
         config
             .validate()
             .map_err(|error| SystemError::ConfigError(error.to_string()))?;
         let runtime = Handle::try_current()
             .map_err(|error| SystemError::ThreadSetupError(error.to_string()))?;
-        Self::try_with_runtime_handle(config, runtime)
+        Self::try_with_runtime_handle_and_strategy(config, runtime, worker_strategy)
     }
 
     /// Create a new system bound to a specific runtime handle.
@@ -617,6 +709,18 @@ impl ThreadActorSystem {
     pub fn try_with_runtime_handle(
         config: ThreadActorSystemConfig,
         runtime_handle: Handle,
+    ) -> Result<Self, SystemError> {
+        Self::try_with_runtime_handle_and_strategy(
+            config,
+            runtime_handle,
+            parrot_api::runtime::LoadBalancingStrategy::RoundRobin,
+        )
+    }
+
+    fn try_with_runtime_handle_and_strategy(
+        config: ThreadActorSystemConfig,
+        runtime_handle: Handle,
+        worker_strategy: parrot_api::runtime::LoadBalancingStrategy,
     ) -> Result<Self, SystemError> {
         config
             .validate()
@@ -645,11 +749,14 @@ impl ThreadActorSystem {
             max_threads: config.max_dedicated_threads,
             ..Default::default()
         };
-        let scheduler_group = Arc::new(
-            factory.try_create_scheduler_group(Some(pool_config), Some(dedicated_config))?,
-        );
+        let scheduler_group = Arc::new(factory.try_create_scheduler_group_with_strategy(
+            Some(pool_config),
+            Some(dedicated_config),
+            worker_strategy,
+        )?);
 
         Ok(Self {
+            io: None,
             operation_timeouts: Default::default(),
             root_cohorts,
             typed_slots: Arc::new(tokio::sync::Semaphore::new(config.shared_pool_size.max(1))),
@@ -663,6 +770,7 @@ impl ThreadActorSystem {
             )),
             config,
             registry: Arc::new(RwLock::new(HashMap::new())),
+            factory_roots: Mutex::default(),
             scheduler_group,
             runtime_handle,
             shutdown_signal: Arc::new(Notify::new()),
@@ -1117,9 +1225,17 @@ impl ThreadActorSystem {
                 .unwrap_or_else(|| self.config.default_scheduling_mode.clone());
             let mailbox: Arc<dyn Mailbox> = match &mode {
                 SchedulingMode::DedicatedThread => {
-                    Arc::new(SpscRingbufMailbox::new(capacity, actor_path.clone()))
+                    Arc::new(SpscRingbufMailbox::with_business_seal(
+                        capacity,
+                        actor_path.clone(),
+                        lifetime.business_seal(),
+                    ))
                 }
-                _ => Arc::new(MpscMailbox::new(capacity, actor_path.clone())),
+                _ => Arc::new(MpscMailbox::with_business_seal(
+                    capacity,
+                    actor_path.clone(),
+                    lifetime.business_seal(),
+                )),
             };
             let mailbox: Arc<dyn Mailbox> = match &thread_config.message_admission {
                 Some(policy) => Arc::new(crate::thread::mailbox::admission::AdmissionMailbox::new(
@@ -1154,6 +1270,7 @@ impl ThreadActorSystem {
             context.set_mailbox(Arc::downgrade(&mailbox) as WeakMailboxRef);
 
             let children = context.owned_children.clone();
+            children.bind_thread_lifetime(&lifetime);
             let initialization_deadline = if self.operation_timeouts.actor_creation.is_zero() {
                 None
             } else {
@@ -1270,7 +1387,7 @@ impl ThreadActorSystem {
                         stop_completion: transition.as_ref().and_then(|t| t.0.clone()),
                         retirement_completion: transition.as_ref().and_then(|t| t.1.clone()),
                         children,
-                        lifetime,
+                        lifetime: lifetime.clone(),
                         supervision: supervision.clone(),
                         restart_cancel: transition.as_ref().and_then(|t| t.2.clone()),
                     })),
@@ -1298,8 +1415,32 @@ impl ThreadActorSystem {
                             .try_sharded()
                             .map_err(|error| SpawnError::SchedulerError(error.to_string()))
                             .and_then(|scheduler| {
+                                let expected = Arc::downgrade(&mailbox);
+                                let name = path.to_owned();
+                                let mut lifetime_done = lifetime.retirement_receipt();
+                                let close = Box::pin(async move {
+                                    if let Some(system) = system_weak.upgrade() {
+                                        let stop = system.request_stop_matching(&name, |entry| {
+                                            entry.dynamic().is_some_and(|entry| {
+                                                expected.ptr_eq(&Arc::downgrade(&entry.mailbox))
+                                            })
+                                        });
+                                        drop(system);
+                                        if let Ok((_, retired)) = stop {
+                                            let _ = await_stop(retired).await;
+                                        }
+                                    } else {
+                                        // The last system owner reserves stops in Drop.
+                                        let _ = lifetime_done.wait_for(Option::is_some).await;
+                                    }
+                                });
                                 scheduler
-                                    .schedule_affinity(path, mailbox.clone(), affinity_key)
+                                    .register_affinity(
+                                        path,
+                                        mailbox.clone(),
+                                        affinity_key,
+                                        Some(close),
+                                    )
                                     .map_err(SpawnError::SchedulerError)
                             }),
                         SchedulingMode::SharedPool { .. } => self
@@ -1466,6 +1607,62 @@ impl ThreadActorSystem {
             .map(ActorRegistryEntry::actor_ref)
     }
 
+    /// Resolve a live child through its actual ownership chain. The root
+    /// identity comes from the deployment's original death-watch handle.
+    /// The returned identity is stable for the logical actor's lifetime.
+    pub fn owned_descendant(
+        &self,
+        root: &str,
+        root_id: uuid::Uuid,
+        path: &str,
+    ) -> Option<(uuid::Uuid, Arc<dyn ActorRef>)> {
+        let tail = path.strip_prefix(root)?.strip_prefix('/')?;
+        if tail.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        let mut current = path;
+        let mut child: Option<Arc<crate::children::ChildLifetime>> = None;
+        let mut target = None;
+        loop {
+            let registry = self.registry.read().unwrap();
+            let entry = registry.get(current)?;
+            let (life, scope, watch) = match entry {
+                ActorRegistryEntry::Dynamic(actor) => {
+                    if target.is_none() {
+                        target = Some((actor.lifetime.id, actor.actor_ref.clone()));
+                    }
+                    (
+                        actor.lifetime.clone(),
+                        actor.children.clone(),
+                        actor.watches.common.id(),
+                    )
+                }
+                ActorRegistryEntry::Typed(actor) => {
+                    let control = actor.control.clone();
+                    let reference = actor.actor_ref.clone();
+                    // A typed generation owns its own context lock. Release the
+                    // registry before consulting it or retiring any snapshots.
+                    drop(registry);
+                    let ownership = control.ownership();
+                    target.get_or_insert_with(|| (ownership.0.id, reference));
+                    ownership
+                }
+                _ => return None,
+            };
+            if life.is_stopping()
+                || scope.is_closed()
+                || child.as_ref().is_some_and(|c| !c.belongs_to(&scope))
+            {
+                return None;
+            }
+            if current == root {
+                return (watch == root_id).then_some(target).flatten();
+            }
+            child = Some(life);
+            current = current.rsplit_once('/')?.0;
+        }
+    }
+
     /// Look up an actor's mailbox by path.
     pub fn get_mailbox(&self, path: &str) -> Option<Arc<dyn Mailbox>> {
         self.registry
@@ -1473,6 +1670,26 @@ impl ThreadActorSystem {
             .unwrap()
             .get(path)
             .and_then(|e| e.dynamic().map(|e| e.mailbox.clone()))
+    }
+
+    /// Fence retained references to this dynamic generation and wait for its
+    /// worker's receipt. Looking up the mailbox and checking identity together
+    /// protects a replacement that has already reused the same path.
+    pub async fn drain_dynamic_generation(
+        &self,
+        path: &str,
+        watch_id: uuid::Uuid,
+    ) -> Option<Result<(), crate::thread::error::MailboxError>> {
+        self.generation_mailbox(path, watch_id)?
+            .drain_business()
+            .await
+    }
+
+    /// The returned handle remains bound to this mailbox if the path is reused.
+    pub fn generation_mailbox(&self, path: &str, watch_id: uuid::Uuid) -> Option<Arc<dyn Mailbox>> {
+        let registry = self.registry.read().unwrap();
+        let actor = registry.get(path)?.dynamic()?;
+        (actor.watches.common.id() == watch_id).then(|| actor.mailbox.clone())
     }
 
     /// Stop an actor with the system's configured deadline. Concurrent callers
@@ -1608,24 +1825,32 @@ impl ThreadActorSystem {
                 let schedulers = self.scheduler_group.clone();
                 let timeout = self.config.shutdown_timeout;
                 let slots = self.cleanup_slots.clone();
+                let progress = Arc::new(super::stop_deadline::Progress::default());
                 self.retirement_runtime()
                     .spawn(parrot_api::trace::capture(async move {
                         let work = async {
                             let (children_result, result) = tokio::join!(
-                                children.join(),
-                                stop_actor_resources(
+                                async {
+                                    let result = children.join().await;
+                                    progress.children_finished();
+                                    result
+                                },
+                                stop_actor_resources_tracked(
                                     &path,
                                     mailbox.clone(),
                                     mode,
                                     schedulers,
                                     slots,
-                                    deadline
+                                    deadline,
+                                    progress.clone(),
                                 )
                             );
+                            progress.enter(super::stop_deadline::Phase::PolicyDisposal);
                             let policy_disposal = lifetime
                                 .dispose_policy()
                                 .await
                                 .map_err(SystemError::policy_disposal);
+                            progress.enter(super::stop_deadline::Phase::FactoryDisposal);
                             let factory_disposal = match factory {
                                 Some(factory) => factory.dispose().await,
                                 None => Ok(()),
@@ -1659,6 +1884,7 @@ impl ThreadActorSystem {
                                 path: path.clone(),
                                 reason: reason.clone(),
                             };
+                            progress.enter(super::stop_deadline::Phase::TerminationNotification);
                             let (_, notified) = tokio::join!(
                                 watches.common.terminated(
                                     event,
@@ -1673,6 +1899,7 @@ impl ThreadActorSystem {
                                         .saturating_duration_since(tokio::time::Instant::now())
                                 )
                             );
+                            progress.enter(super::stop_deadline::Phase::RegistryRemoval);
                             {
                                 let mut registry = registry.write().unwrap();
                                 if registry
@@ -1683,15 +1910,14 @@ impl ThreadActorSystem {
                                     registry.remove(&path);
                                 }
                             }
+                            progress.enter(super::stop_deadline::Phase::Finished);
                             result.and(notified)
                         };
                         let (result, timed_out) =
                             super::stop_deadline::join_until(work, deadline, || {
                                 crate::owned_payload::publish_watch(
                                     &sender,
-                                    StopOutcome::TimedOut(format!(
-                                        "actor {path} stop exceeded configured deadline"
-                                    )),
+                                    StopOutcome::TimedOut(progress.timeout_detail(&path)),
                                 );
                             })
                             .await;
@@ -1822,6 +2048,11 @@ impl ThreadActorSystem {
     /// Join one owned shutdown operation. Every caller observes completion;
     /// dropping a caller does not cancel resource cleanup or erase errors.
     pub async fn shutdown_internal(&self) -> Result<(), SystemError> {
+        if self.io.as_ref().is_some_and(|io| io.is_current()) {
+            return Err(SystemError::ShutdownError(
+                "I/O task cannot wait for its own system shutdown".into(),
+            ));
+        }
         let completion = {
             let mut state = self.shutdown_completion.lock().unwrap();
             if let Some(completion) = state.as_ref() {
@@ -1861,6 +2092,10 @@ impl ThreadActorSystem {
         &self,
         deadline: tokio::time::Instant,
     ) -> parrot_api::types::BoxedFuture<'static, Result<(), SystemError>> {
+        let io = self.io.clone();
+        if let Some(io) = &io {
+            io.close();
+        }
         self.root_cohorts.close();
         let root_cohorts = self.root_cohorts.clone();
         // Reserve all stops while the registry still retains every generation.
@@ -1882,6 +2117,12 @@ impl ThreadActorSystem {
         Box::pin(async move {
             let results = futures::future::join_all(completions.into_iter().map(await_stop)).await;
             let cohorts = root_cohorts.join().await;
+            let io = match io {
+                Some(io) => io.shutdown().await.map_err(|error| {
+                    SystemError::ShutdownError(crate::error_receipt::actor_summary(&error))
+                }),
+                None => Ok(()),
+            };
             // Affinity schedulers remain alive until every actor was disposed.
             let cleanup_deadline = deadline.max(tokio::time::Instant::now() + timeout);
             let sharded = scheduler_group.sharded_scheduler.lock().unwrap().clone();
@@ -1930,6 +2171,7 @@ impl ThreadActorSystem {
                 shared,
                 dedicated,
                 shards,
+                io,
                 cohorts.map_err(|error| {
                     SystemError::ShutdownError(crate::error_receipt::actor_summary(&error))
                 }),
@@ -1969,11 +2211,33 @@ pub(crate) async fn stop_actor_resources(
     slots: Arc<tokio::sync::Semaphore>,
     deadline: tokio::time::Instant,
 ) -> Result<(), SystemError> {
+    stop_actor_resources_tracked(
+        path,
+        mailbox,
+        mode,
+        schedulers,
+        slots,
+        deadline,
+        Arc::new(super::stop_deadline::Progress::default()),
+    )
+    .await
+}
+
+async fn stop_actor_resources_tracked(
+    path: &str,
+    mailbox: Arc<dyn Mailbox>,
+    mode: SchedulingMode,
+    schedulers: Arc<SchedulerGroup>,
+    slots: Arc<tokio::sync::Semaphore>,
+    deadline: tokio::time::Instant,
+    progress: Arc<super::stop_deadline::Progress>,
+) -> Result<(), SystemError> {
     mailbox.seal();
     let processor = mailbox.get_processor();
     if let Some(processor) = &processor {
         processor.cancel_context_tasks();
     }
+    progress.enter(super::stop_deadline::Phase::MailboxDrain);
     let mut drained = drain_mailbox(mailbox, slots.clone());
     let drain = tokio::select! {
         biased;
@@ -1985,10 +2249,19 @@ pub(crate) async fn stop_actor_resources(
             Err(SystemError::Timeout(format!("actor {path} mailbox disposal exceeded deadline")))
         }
     };
+    progress.enter(super::stop_deadline::Phase::StopHook);
+    let mut pending_retirement = None;
     let stopped = match (&processor, drain) {
         (Some(processor), Ok(())) => tokio::time::timeout_at(
             deadline,
-            schedulers.stop_hook(path, &mode, processor.clone(), slots.clone(), deadline),
+            schedulers.stop_hook(
+                path,
+                &mode,
+                processor.clone(),
+                slots.clone(),
+                deadline,
+                &mut pending_retirement,
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -1998,10 +2271,16 @@ pub(crate) async fn stop_actor_resources(
         }),
         (_, result) => result,
     };
+    progress.enter(super::stop_deadline::Phase::SchedulerRetirement);
     let retired = if let Some(processor) = processor {
-        schedulers
-            .retire_actor(path, &mode, processor, slots, deadline)
-            .await
+        if let Some(retired) = pending_retirement {
+            let _ = retired.await;
+            processor.retirement().await
+        } else {
+            schedulers
+                .retire_actor(path, &mode, processor, slots, deadline)
+                .await
+        }
     } else {
         Ok(())
     };
@@ -2010,6 +2289,7 @@ pub(crate) async fn stop_actor_resources(
         let _ = sharded.deschedule(path);
     }
     // A destructor panic is material even when an earlier hook also failed.
+    progress.enter(super::stop_deadline::Phase::ResourcesFinished);
     retired.and(stopped)
 }
 
@@ -2344,6 +2624,9 @@ impl ArcActorRef {
 
 #[async_trait]
 impl ActorRef for ArcActorRef {
+    fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
+        self.0.published_state()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.0.retirement_status()
     }
@@ -2395,6 +2678,9 @@ impl ActorRef for ArcActorRef {
         self.0.clone_boxed()
     }
 
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.0.mailbox_id()
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.0.death_watch()
     }
@@ -2445,6 +2731,13 @@ impl ActorSystem for ThreadActorSystem {
                     ));
                 }
             };
+            let worker_strategy = config
+                .value()
+                .runtime_config
+                .scheduler_config
+                .load_balancing
+                .clone();
+            let io_threads = config.value().runtime_config.io_threads;
             let guardian =
                 crate::owned_payload::OwnedPayload::unbound(config.take().guardian_config);
             let strategy = crate::root_cohort::guardian_strategy(guardian).await?;
@@ -2455,9 +2748,17 @@ impl ActorSystem for ThreadActorSystem {
                 timeouts.system_shutdown
             };
 
-            let system = match Self::try_with_runtime_handle(thread_config, runtime_handle) {
+            let system = match Self::try_with_runtime_handle_and_strategy(
+                thread_config,
+                runtime_handle,
+                worker_strategy,
+            ) {
                 Ok(mut system) => {
                     system.operation_timeouts = timeouts;
+                    if let Err(error) = system.configure_io(io_threads).await {
+                        strategy.retire().await?;
+                        return Err(error);
+                    }
                     system
                 }
                 Err(error) => {
@@ -2612,6 +2913,7 @@ impl ActorSystem for ThreadActorSystem {
                         .dedicated_scheduler
                         .metrics_thread_count()
                         .saturating_add(shards.map_or(0, |s| s.owned_thread_count()))
+                        .saturating_add(self.io.as_ref().map_or(0, |io| io.worker_count()))
                 },
             },
         }
@@ -2621,6 +2923,18 @@ impl ActorSystem for ThreadActorSystem {
         self.shutdown_internal()
             .await
             .map_err(crate::error_receipt::public_system_error)
+    }
+}
+
+impl parrot_api::engine::AsyncIoRuntime for ThreadActorSystem {
+    fn run_io(
+        &self,
+        future: BoxedFuture<'static, ActorResult<BoxedMessage>>,
+    ) -> BoxedFuture<'static, ActorResult<BoxedMessage>> {
+        match &self.io {
+            Some(io) => io.run(future, None),
+            None => crate::io_runtime::reject(future),
+        }
     }
 }
 

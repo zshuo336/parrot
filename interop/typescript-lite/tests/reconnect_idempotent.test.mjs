@@ -6,7 +6,7 @@ const decode=bytes=>{const d=new FrameDecoder();d.feed(bytes);return d.nextFrame
 async function until(predicate) { const end=Date.now()+2000; while(!predicate()) {if(Date.now()>end)throw new Error('fixture event missing');await delay(2);} }
 test('actual reconnect replays each unique registration once on the new socket',async()=>{
   const sockets=[];
-  const node=await ParrotLite.connect({url:'ws://fixture',nodeId:'client',reconnectDelayMs:5,connectTimeoutMs:100,wsFactory:()=>{
+  const node=await ParrotLite.connect({url:'ws://fixture',nodeId:'client',reconnectDelayMs:5,wsFactory:()=>{
     const ws={readyState:0,bufferedAmount:0,sent:[],onopen:null,onclose:null,onmessage:null,onerror:null,
       send(bytes){this.sent.push(decode(bytes));if(decode(bytes).ft===FT.HANDSHAKE)queueMicrotask(()=>this.onmessage?.({data:buildFrame(FT.HANDSHAKE_ACK,1n,'','',handshakeAckBody('peer')).buffer}));},
       close(){this.readyState=3;this.onclose?.();}};

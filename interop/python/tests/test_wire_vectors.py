@@ -1,4 +1,4 @@
-"""golden vectors 对齐（docs/vectors/wire1.json 逐字节）+ 半包语义。"""
+"""golden vectors 对齐（protocol/vectors/wire1.json 逐字节）+ 半包语义。"""
 
 import json
 import pathlib
@@ -19,7 +19,7 @@ from parrot_protocol import (
 )
 
 VECTORS = json.loads(
-    (pathlib.Path(__file__).resolve().parents[3] / "docs" / "vectors" / "wire1.json").read_text()
+    (pathlib.Path(__file__).resolve().parents[3] / "protocol" / "vectors" / "wire1.json").read_text()
 )
 
 
@@ -146,7 +146,7 @@ def test_err_payload_roundtrip_all_codes():
 
 
 ERROR_CASES = [line.split('\t') for line in
-               (pathlib.Path(__file__).resolve().parents[3] / 'docs/vectors/error-payloads.tsv')
+               (pathlib.Path(__file__).resolve().parents[3] / 'protocol/vectors/error-payloads.tsv')
                .read_text().splitlines() if not line.startswith('#')]
 assert len(ERROR_CASES) == 30
 

@@ -8,6 +8,7 @@
 use std::{
     cell::Cell,
     future::Future,
+    num::NonZeroU64,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -27,12 +28,13 @@ pub use recording::{
     SpanStatus, TraceRecorder, MAX_RECORD_CAPACITY, MAX_TARGET_BYTES,
 };
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
     trace_id: [u8; 16],
     span_id: [u8; 8],
     parent_span_id: Option<[u8; 8]>,
     recorder: Option<TraceRecorder>,
+    wire_cid: Option<NonZeroU64>,
 }
 
 /// Immutable identity shared by one operation's polls and owned cleanup.
@@ -144,6 +146,7 @@ impl TraceContext {
             span_id: parent.span_id,
             parent_span_id: None,
             recorder,
+            wire_cid: None,
         }))
     }
     /// Identify this operation as the parent of a subsequent remote operation.
@@ -161,6 +164,7 @@ impl TraceContext {
             span_id: span_id(),
             parent_span_id: None,
             recorder: None,
+            wire_cid: None,
         }))
     }
 
@@ -170,6 +174,7 @@ impl TraceContext {
             span_id: span_id(),
             parent_span_id: None,
             recorder: Some(recorder),
+            wire_cid: None,
         }))
     }
 
@@ -180,7 +185,15 @@ impl TraceContext {
             span_id: span_id(),
             parent_span_id: Some(self.0.span_id),
             recorder: self.0.recorder.clone(),
+            wire_cid: self.0.wire_cid,
         }))
+    }
+
+    /// Associate local descendants with this hop's Wire request. Exporting a
+    /// causal parent to the next hop carries only the trace and span identities.
+    pub fn with_wire_cid(mut self, cid: NonZeroU64) -> Self {
+        Arc::make_mut(&mut self.0).wire_cid = Some(cid);
+        self
     }
 
     pub fn trace_id(&self) -> [u8; 16] {

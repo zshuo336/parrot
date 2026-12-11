@@ -123,6 +123,7 @@ def test_continuous_export_frees_capacity_and_matches_handler_identity():
                 wait_for(lambda: rec.export_status()['exported'] == i + 1)
             status = rec.finish_export(5)
             assert status['ok'] and not status['running'] and status['dropped'] == 0
+            assert status['complete'] is True
             assert status['exported'] == 6 and rec.snapshot()['records'] == []
             assert {(s['traceId'], s['spanId']) for s in sink.spans()} == {
                 (p.trace_id.hex(), p.span_id.hex()) for p in identities}

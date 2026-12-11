@@ -16,7 +16,7 @@ import java.nio.charset.{CharacterCodingException, CodingErrorAction}
   *   0xFD + u64 LE     （更大）
   * serde 形态：enum externally tagged = [varint 变体索引][各字段顺序体]；
   * Option = 0x00/0x01+T；String/Vec = varint len + 元素。
-  * 冻结向量：docs/vectors/admin_v2.json（只增不改——修改 = 协议 break）。
+  * 冻结向量：protocol/vectors/admin_v2.json（只增不改——修改 = 协议 break）。
   */
 object AdminV2Codec {
 

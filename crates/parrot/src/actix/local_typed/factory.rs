@@ -560,9 +560,10 @@ where
             factory.release_reservation();
             drop(initialization_context);
             let mut prefer_stream = true;
+            let mut interrupts = std::pin::pin!(control.typed_interrupts());
             loop {
                 let work = match control
-                    .wait_typed_stage(
+                    .wait_typed_stage_with(
                         async {
                             let receiver = inputs.receiver.as_ref().expect("typed mailbox");
                             if inputs.local_streams.is_empty() {
@@ -594,6 +595,7 @@ where
                             }
                         },
                         &runtime,
+                        interrupts.as_mut(),
                     )
                     .await
                 {
@@ -622,7 +624,7 @@ where
                 };
                 if let super::LocalWork::Stream(Some(event)) = work {
                     let dispatched = match control
-                        .wait_typed_stage(
+                        .wait_typed_stage_with(
                             super::dispatch_local_event(
                                 inputs.actor.as_mut().expect("live actor"),
                                 &mut inputs.local_streams,
@@ -633,6 +635,7 @@ where
                                 control.message_timeout,
                             ),
                             &runtime,
+                            interrupts.as_mut(),
                         )
                         .await
                     {
@@ -676,7 +679,7 @@ where
                 };
                 control.channel.notify_capacity();
                 let dispatched = match control
-                    .wait_typed_stage(
+                    .wait_typed_stage_with(
                         super::dispatch(
                             inputs.actor.as_mut().expect("live actor"),
                             message,
@@ -691,6 +694,7 @@ where
                             .with_timeout(control.message_timeout),
                         ),
                         &runtime,
+                        interrupts.as_mut(),
                     )
                     .await
                 {

@@ -19,6 +19,20 @@ use std::sync::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
+/// Publishing a oneshot commits the value before invoking the caller's waker.
+/// A notification panic must not unwind the owner responsible for retirement.
+pub(crate) fn deliver_creation_reply<T>(sender: tokio::sync::oneshot::Sender<T>, result: T) {
+    let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = sender.send(result);
+    }));
+    if let Err(payload) = notified {
+        let message = panic_message(payload);
+        crate::owned_payload::cleanup_diagnostic(|| {
+            tracing::warn!(error = %message, "Creation receipt waker panicked");
+        });
+    }
+}
+
 struct WorkerPermit(Option<OwnedSemaphorePermit>);
 impl WorkerPermit {
     fn new(permit: OwnedSemaphorePermit) -> Self {

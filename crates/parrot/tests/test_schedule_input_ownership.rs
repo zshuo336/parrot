@@ -95,6 +95,56 @@ struct ActixProbe;
 impl actix::Actor for ActixProbe {
     type Context = actix::Context<Self>;
 }
+
+async fn keep_timer_handle<C: ActorContext + ActorContextScheduler>(context: C, periodic: bool) {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let handle = context
+        .schedule(
+            Payload {
+                drops: drops.clone(),
+                panic: false,
+            },
+            Duration::from_secs(3600),
+            periodic.then_some(Duration::from_secs(3600)),
+        )
+        .await
+        .unwrap();
+    let copy = handle.clone();
+    drop(context);
+    // Both cancellation handles remain live while the generation releases its message.
+    wait_count(&drops, 1).await;
+    handle.cancel();
+    copy.cancel();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn thread_retained_timer_handle_allows_owner_drop() {
+    for periodic in [false, true] {
+        let mut context = ThreadContext::<ThreadProbe>::new_for_test("/timer-owner");
+        context.set_self_ref(Box::new(Target {
+            drops: Arc::default(),
+            panic: false,
+        }));
+        keep_timer_handle(context, periodic).await;
+    }
+}
+
+#[actix::test]
+async fn actix_retained_timer_handle_allows_owner_drop() {
+    use actix::Actor as _;
+    for periodic in [false, true] {
+        let target = Target {
+            drops: Arc::default(),
+            panic: false,
+        };
+        let context = ActixContext::new(
+            ActixProbe.start(),
+            ActorPath::new(Arc::new(target), "/timer-owner".into()),
+        );
+        keep_timer_handle(context, periodic).await;
+    }
+}
 async fn wait_count(count: &AtomicUsize, expected: usize) {
     tokio::time::timeout(Duration::from_secs(2), async {
         while count.load(Ordering::SeqCst) != expected {

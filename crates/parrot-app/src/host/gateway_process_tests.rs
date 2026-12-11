@@ -316,20 +316,37 @@ async fn unproven_group_retirement_preserves_private_compilation() {
         return;
     }
 
+    // A regression in error-path reaping must fail this isolated contract rather
+    // than leave the whole host test binary waiting indefinitely on output().
+    unsafe {
+        libc::alarm(30);
+    }
     for keep_caller_reference in [false, true] {
         let fixture = Fixture::new();
         let artifacts = Arc::new(PrivateArtifacts::new(tempfile::tempdir().unwrap()));
         let path = artifacts.path().to_owned();
         std::fs::write(path.join("owned.beam"), b"compiled artifact").unwrap();
         let budget = Arc::new(GatewayProcessBudget::new(1).unwrap());
-        let mut child = OwnedGateway::spawn_admitted(
-            &fixture.command("ordinary"),
-            &root(),
-            false,
-            Some(artifacts.clone()),
-            Some(budget.reserve().unwrap()),
+        let engine = ThreadActorSystem::shared(Default::default());
+        let remote = RemoteActorSystem::new(
+            parrot_remote::RemoteConfig::tcp("retirement-retry", None),
+            Arc::new(HostLookup { ts: engine.clone() }),
         )
         .unwrap();
+        let factory = ProcessGatewayFactory::new_with_routes_and_budget(
+            root(),
+            remote,
+            Arc::default(),
+            budget.clone(),
+        );
+        let mut child = factory
+            .spawn_owned(
+                "worker",
+                &fixture.command("ordinary"),
+                false,
+                Some(artifacts.clone()),
+            )
+            .unwrap();
         let caller_artifacts = keep_caller_reference.then_some(artifacts);
         fixture.ready().await;
         assert!(!fixture.port_released());
@@ -351,6 +368,29 @@ async fn unproven_group_retirement_preserves_private_compilation() {
             Some(b"compiled artifact".as_slice()),
             "unproven retirement deleted private compilation"
         );
+        let first = factory.procs().kill_all().await.unwrap_err().to_string();
+        assert!(
+            first.contains("worker") && first.contains("Permission denied"),
+            "{first}"
+        );
+        let second = factory
+            .procs()
+            .kill_all()
+            .await
+            .expect_err("shutdown retry discarded the failed worker receipt")
+            .to_string();
+        assert_eq!(first, second);
+        let error = factory
+            .procs()
+            .wait_component("worker")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Permission denied"), "{error}");
+        engine.shutdown_internal().await.unwrap();
+    }
+    unsafe {
+        libc::alarm(0);
     }
 }
 
@@ -368,11 +408,14 @@ async fn gateway_cancelled_cleanup_is_awaited_again_and_preserves_peer() {
         .lock()
         .unwrap()
         .push(("first".into(), child.completion()));
-    processes
-        .procs
-        .lock()
-        .unwrap()
-        .insert("first".into(), ("node".into(), child));
+    processes.procs.lock().unwrap().insert(
+        "first".into(),
+        GatewayDeployment {
+            node: "node".into(),
+            process: child,
+            pending_instances: 1,
+        },
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(100), processes.kill_all())
             .await
@@ -472,7 +515,12 @@ async fn gateway_host_sigkill_retires_descendants() {
 
 #[tokio::test]
 async fn gateway_factory_startup_timeout_and_cancel_retain_cleanup() {
-    for cancel in [false, true] {
+    enum Interrupt {
+        Timeout,
+        Abort,
+        Shutdown,
+    }
+    for interrupt in [Interrupt::Timeout, Interrupt::Abort, Interrupt::Shutdown] {
         let fixture = Fixture::new();
         let repo = fixture.directory.path();
         std::fs::create_dir_all(repo.join("tools/parrot-obs")).unwrap();
@@ -503,7 +551,13 @@ async fn gateway_factory_startup_timeout_and_cancel_retain_cleanup() {
             Arc::default(),
             budget.clone(),
         )
-        .with_startup_timeout(Duration::from_secs(1));
+        .with_startup_timeout(Duration::from_secs(
+            if matches!(interrupt, Interrupt::Timeout) {
+                1
+            } else {
+                45
+            },
+        ));
         let component = ComponentSpec {
             name: "fixture".into(),
             engine: EngineKind::Ray,
@@ -521,14 +575,15 @@ async fn gateway_factory_startup_timeout_and_cancel_retain_cleanup() {
             hooks: Default::default(),
         };
         let owned_factory = factory.clone();
+        let starting = component.clone();
         let task = tokio::spawn(async move {
             owned_factory
-                .start_gateway(&component, &["/user/fixture".into()], "1.0.0")
+                .start_gateway(&starting, &["/user/fixture".into()], "1.0.0")
                 .await
         });
         fixture.ready().await;
         assert_eq!(budget.in_use(), 1);
-        if cancel {
+        if matches!(interrupt, Interrupt::Abort) {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
             assert_eq!(
@@ -536,6 +591,36 @@ async fn gateway_factory_startup_timeout_and_cancel_retain_cleanup() {
                 1,
                 "cancelled startup released a live group"
             );
+        } else if matches!(interrupt, Interrupt::Shutdown) {
+            // Cancel the first shutdown waiter while the gateway still owns a
+            // real process and listener. Admission and retirement must persist.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), factory.procs.kill_all())
+                    .await
+                    .is_err()
+            );
+            let late = tokio::time::timeout(
+                Duration::from_secs(1),
+                factory.start_gateway(&component, &["/user/fixture".into()], "1.0.0"),
+            )
+            .await;
+            let closed = matches!(&late, Ok(Err(e)) if e.to_string().contains("shut down"));
+            // Clean up the old implementation too, before asserting the failure.
+            if !closed {
+                task.abort();
+            }
+            factory.procs.kill_all().await.unwrap();
+            fixture.assert_retired();
+            assert!(
+                closed,
+                "shutdown left startup admission waiting on the deployment lock"
+            );
+            assert!(task
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("shut down"));
         } else {
             assert!(task.await.unwrap().is_err());
         }

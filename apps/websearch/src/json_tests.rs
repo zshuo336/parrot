@@ -319,3 +319,29 @@ async fn http_connection_budget_releases_capacity_after_idle_peer_closes() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn source_download_allows_progress_beyond_page_deadline_and_retires_stalled_writer() {
+    use tokio::io::AsyncReadExt;
+    let (mut writer, mut reader) = tokio::io::duplex(512 * 1024);
+    let sending = tokio::spawn(async move { send_source(&mut writer).await });
+    let mut response = Vec::new();
+    let mut part = vec![0; 512 * 1024];
+    loop {
+        let n = reader.read(&mut part).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        response.extend_from_slice(&part[..n]);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    sending.await.unwrap();
+    let body = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(response[body..].len(), SOURCE_ARCHIVE.len());
+    assert!(response[body..] == *SOURCE_ARCHIVE);
+
+    let (mut writer, _idle_reader) = tokio::io::duplex(1024);
+    tokio::time::timeout(Duration::from_secs(16), send_source(&mut writer))
+        .await
+        .expect("idle download did not retire");
+}

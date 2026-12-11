@@ -122,7 +122,7 @@ test('shared loader executes appended rows and binary data', () => {
 });
 
 test('shared loader explicit invalid repository cannot fall back', () => {
-  const defaultPath = fileURLToPath(new URL('../../../docs/vectors/wire1.json', import.meta.url));
+  const defaultPath = fileURLToPath(new URL('../../../protocol/vectors/wire1.json', import.meta.url));
   assert.throws(() => loadSharedVectors({ env: { PARROT_REPO: '' }, defaultPath }), /empty configured/);
   assert.throws(() => loadSharedVectors({ env: { PARROT_REPO: new URL('./missing-repo/', import.meta.url).pathname }, defaultPath }), /ENOENT/);
 });

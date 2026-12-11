@@ -6,7 +6,9 @@
 //! 三态（07 §6.4）：Fresh（TTL 60s 内）/ Stale（过期但可用 + 降级标记）/
 //! Invalid（INVALIDATE 置位——必须重解析）。
 
-use std::collections::HashMap;
+use crate::transport::FrameSender;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 缓存三态。
@@ -32,13 +34,32 @@ pub struct CacheEntry {
     pub lru: u64,
 }
 
+impl CacheEntry {
+    fn state_at(&self, now: Instant, stale_window: Duration) -> CacheState {
+        let age = now.saturating_duration_since(self.fetched_at);
+        if self.state == CacheState::Invalid {
+            CacheState::Invalid
+        } else if age <= self.ttl {
+            CacheState::Fresh
+        } else if age <= stale_window {
+            CacheState::Stale
+        } else {
+            CacheState::Invalid
+        }
+    }
+}
+
 /// 目录解析缓存（前缀/节点 → 端点集）。
 ///
 /// S2（DEV_06 §2）：工作集管理——容量上限 + LRU 淘汰 + 命中/穿透统计。
 pub struct ResolveCache {
-    entries: HashMap<String, CacheEntry>,
-    /// Version fences retained for keys invalidated while no value was cached.
-    invalidation_floor: HashMap<String, u64>,
+    entries: HashMap<Arc<str>, Record>,
+    directories: HashMap<Arc<str>, Arc<str>>,
+    // Invalid records sort first; the sequence orders each class by recency.
+    order: BTreeMap<(bool, u64), Arc<str>>,
+    byte_limit: usize,
+    used_bytes: usize,
+    values: usize,
     /// Fresh 窗口（TTL）。
     pub ttl: Duration,
     /// Stale 续服务窗口（Directory 全灭兜底——07 §9）。
@@ -52,14 +73,38 @@ pub struct ResolveCache {
     misses: u64,
 }
 
+struct Record {
+    entry: CacheEntry,
+    floor_only: bool,
+    bytes: usize,
+    directory: Option<Box<DirectorySource>>,
+}
+
+struct DirectorySource {
+    node: Arc<str>,
+    issuer: FrameSender,
+}
+
+impl Record {
+    fn rank(&self) -> (bool, u64) {
+        (self.entry.state != CacheState::Invalid, self.entry.lru)
+    }
+}
+
 impl Default for ResolveCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
-            invalidation_floor: HashMap::new(),
+            directories: HashMap::new(),
+            order: BTreeMap::new(),
+            byte_limit: parrot_config::Defaults::resolve_cache_bytes(),
+            used_bytes: 0,
+            values: 0,
             ttl: Duration::from_secs(60),
-            stale_window: Duration::from_secs(300),
-            capacity: 65_536,
+            stale_window: Duration::from_secs(
+                parrot_config::Defaults::resolve_cache_stale_window_s(),
+            ),
+            capacity: parrot_config::Defaults::resolve_cache_capacity(),
             lru_clock: 0,
             hits: 0,
             misses: 0,
@@ -94,10 +139,25 @@ impl ResolveCache {
 
     /// S2：容量显式构造。
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_limits(capacity, parrot_config::Defaults::resolve_cache_bytes())
+    }
+
+    pub fn with_limits(capacity: usize, byte_limit: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            byte_limit,
             ..Default::default()
         }
+    }
+
+    /// Record sizes, key bytes and allocated endpoint storage. Allocator
+    /// overhead and map indexes are separately bounded by the record limit.
+    pub fn retained_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub(crate) fn version_floor(&self, key: &str) -> u64 {
+        self.entries.get(key).map_or(0, |r| r.entry.version)
     }
 
     /// S2：命中统计快照。
@@ -115,40 +175,85 @@ impl ResolveCache {
         // Rebase before overflow: cache lookup is administrative data-plane
         // work and must never panic after a long-lived process wraps its LRU.
         if self.lru_clock == u64::MAX {
-            let mut order: Vec<(String, u64)> = self
-                .entries
-                .iter()
-                .map(|(k, e)| (k.clone(), e.lru))
-                .collect();
-            order.sort_by_key(|(_, lru)| *lru);
-            let mut next = 0u64;
-            for (key, _) in order {
-                next = next.saturating_add(1);
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.lru = next;
-                }
+            self.lru_clock = 0;
+            for (_, key) in std::mem::take(&mut self.order) {
+                self.lru_clock += 1;
+                let record = self.entries.get_mut(&key).expect("indexed cache entry");
+                record.entry.lru = self.lru_clock;
+                self.order.insert(record.rank(), key);
             }
-            self.lru_clock = next;
         }
         self.lru_clock = self.lru_clock.saturating_add(1);
         self.lru_clock
     }
 
-    /// S2：容量溢出 → 淘汰最久未用条目（Invalid 优先——即失效者先走）。
-    fn evict_if_full(&mut self) {
-        while self.entries.len() > self.capacity {
-            // 双优先级：Valid 态排后（保留），Invalid 态最久未用者先走
-            let victim = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| (e.state != CacheState::Invalid, e.lru, e.fetched_at))
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(k) => {
-                    self.entries.remove(&k);
+    fn remove(&mut self, key: &str) {
+        if let Some(record) = self.entries.remove(key) {
+            if let Some(source) = &record.directory {
+                if self
+                    .directories
+                    .get(&source.node)
+                    .is_some_and(|owner| owner.as_ref() == key)
+                {
+                    self.directories.remove(&source.node);
                 }
-                None => break,
             }
+            self.order.remove(&record.rank());
+            self.used_bytes -= record.bytes;
+            self.values -= usize::from(!record.floor_only);
+        }
+    }
+
+    fn store(
+        &mut self,
+        key: &str,
+        mut entry: CacheEntry,
+        mut floor_only: bool,
+        mut directory: Option<Box<DirectorySource>>,
+    ) {
+        let base = key.len() + std::mem::size_of::<Record>();
+        let mut bytes = base
+            + directory
+                .as_ref()
+                .map_or(0, |s| s.node.len() + std::mem::size_of::<DirectorySource>())
+            + entry.endpoints.capacity() * std::mem::size_of::<String>()
+            + entry.endpoints.iter().map(String::capacity).sum::<usize>();
+        self.remove(key);
+        if bytes > self.byte_limit {
+            // Return the authoritative result to the caller, but retire an
+            // older cached route even when the replacement cannot be retained.
+            entry.endpoints = Vec::new();
+            entry.state = CacheState::Invalid;
+            floor_only = true;
+            directory = None;
+            bytes = base;
+        }
+        if bytes > self.byte_limit || self.capacity == 0 {
+            return;
+        }
+        entry.lru = self.tick_lru();
+        let key: Arc<str> = Arc::from(key);
+        if let Some(source) = &directory {
+            self.directories.insert(source.node.clone(), key.clone());
+        }
+        let record = Record {
+            entry,
+            floor_only,
+            bytes,
+            directory,
+        };
+        self.order.insert(record.rank(), key.clone());
+        self.entries.insert(key, record);
+        self.used_bytes += bytes;
+        self.values += usize::from(!floor_only);
+        while self.entries.len() > self.capacity || self.used_bytes > self.byte_limit {
+            let victim = self
+                .order
+                .first_key_value()
+                .expect("over capacity")
+                .1
+                .clone();
+            self.remove(&victim);
         }
     }
 
@@ -159,27 +264,18 @@ impl ResolveCache {
     pub fn get(&mut self, key: &str, now: Instant) -> Option<(&[String], CacheState)> {
         let lru = self.tick_lru();
         // 真 miss（key 不存在）也计穿透——命中率观测完整
-        let Some(e) = self.entries.get_mut(key) else {
+        let Some(record) = self.entries.get_mut(key) else {
             self.misses = self.misses.saturating_add(1);
             return None;
         };
-        e.lru = lru;
-        // state_of 内联（避免 &self/&mut self 交叉借用）
-        let st = match e.state {
-            CacheState::Invalid => CacheState::Invalid,
-            _ => {
-                // Restored timestamps or test clocks may move backwards.
-                // Treat a future timestamp as fresh instead of panicking.
-                let age = now.saturating_duration_since(e.fetched_at);
-                if age <= e.ttl {
-                    CacheState::Fresh
-                } else if age <= self.stale_window {
-                    CacheState::Stale
-                } else {
-                    CacheState::Invalid
-                }
-            }
-        };
+        let indexed_key = self
+            .order
+            .remove(&record.rank())
+            .expect("indexed cache entry");
+        record.entry.lru = lru;
+        self.order.insert(record.rank(), indexed_key);
+        let e = &record.entry;
+        let st = e.state_at(now, self.stale_window);
         match st {
             CacheState::Fresh | CacheState::Stale => {
                 self.hits = self.hits.saturating_add(1);
@@ -211,79 +307,118 @@ impl ResolveCache {
         ttl: Duration,
         now: Instant,
     ) {
-        let key = key.into();
-        if self
-            .entries
-            .get(&key)
-            .is_some_and(|existing| existing.version > version)
-        {
-            return;
-        }
-        if self
-            .invalidation_floor
-            .get(&key)
-            .is_some_and(|floor| version < *floor)
-        {
+        self.put_mapping(&key.into(), endpoints, version, ttl, now, None);
+    }
+
+    pub(crate) fn put_response(
+        &mut self,
+        scoped_key: &str,
+        node: &str,
+        entry: &crate::roles::directory::DirEntry,
+        issuer: &FrameSender,
+        now: Instant,
+    ) {
+        let source = issuer.is_directory_authority().then(|| {
+            Box::new(DirectorySource {
+                node: node.into(),
+                issuer: issuer.clone(),
+            })
+        });
+        self.put_mapping(
+            scoped_key,
+            entry.endpoints.clone(),
+            entry.version,
+            Duration::from_secs(entry.ttl_s.into()),
+            now,
+            source,
+        );
+    }
+
+    pub(crate) fn directory_for(&self, node: &str, now: Instant) -> Option<FrameSender> {
+        let record = self.entries.get(self.directories.get(node)?)?;
+        let source = record.directory.as_ref()?;
+        (record.entry.state_at(now, self.stale_window) != CacheState::Invalid)
+            .then(|| source.issuer.clone())
+    }
+
+    pub(crate) fn matches_connection(&self, key: &str, issuer: &FrameSender) -> bool {
+        self.entries
+            .get(key)
+            .and_then(|r| r.directory.as_ref())
+            .is_some_and(|s| s.issuer.same_connection(issuer))
+    }
+
+    fn put_mapping(
+        &mut self,
+        key: &str,
+        endpoints: Vec<String>,
+        version: u64,
+        ttl: Duration,
+        now: Instant,
+        directory: Option<Box<DirectorySource>>,
+    ) {
+        if version < self.version_floor(key) {
             return;
         }
         if ttl.is_zero() {
-            self.entries.remove(&key);
-            self.invalidate_versioned(&key, version);
+            self.store_invalid(key, version, true);
             return;
         }
-        let lru = self.tick_lru();
-        self.entries.insert(
-            key.clone(),
+        self.store(
+            key,
             CacheEntry {
                 endpoints,
                 version,
                 state: CacheState::Fresh,
                 fetched_at: now,
                 ttl,
-                lru,
+                lru: 0,
             },
+            false,
+            directory,
         );
-        self.invalidation_floor.remove(&key);
-        self.evict_if_full();
     }
 
     /// INVALIDATE 推送（Directory 条目变更 → 订阅节点）。
     pub fn invalidate(&mut self, key: &str) {
-        if let Some(e) = self.entries.get_mut(key) {
-            e.state = CacheState::Invalid;
+        if let Some(r) = self.entries.get(key) {
+            self.store_invalid(key, r.entry.version, r.floor_only);
         }
+    }
+
+    fn store_invalid(&mut self, key: &str, version: u64, floor_only: bool) {
+        self.store(
+            key,
+            CacheEntry {
+                endpoints: Vec::new(),
+                version,
+                state: CacheState::Invalid,
+                fetched_at: Instant::now(),
+                ttl: Duration::ZERO,
+                lru: 0,
+            },
+            floor_only,
+            None,
+        );
     }
 
     /// Apply an invalidation only when it is at least as new as the cached
     /// directory version. Older control frames can arrive after a newer
     /// resolve response on a different connection and must not erase it.
     pub fn invalidate_versioned(&mut self, key: &str, version: u64) {
-        if let Some(e) = self.entries.get_mut(key) {
-            if version >= e.version {
-                e.state = CacheState::Invalid;
-                e.version = version;
-            }
-        }
-        // Keep a fence even when an entry is present. Otherwise an
-        // INVALIDATE(v2) followed by a stale RESOLVE_R(v1) can resurrect the
-        // old value because the entry's version check only compares against
-        // the currently stored version.
-        let floor = self.invalidation_floor.entry(key.to_owned()).or_default();
-        *floor = (*floor).max(version);
-        if self.invalidation_floor.len() > self.capacity {
-            if let Some(oldest) = self.invalidation_floor.keys().next().cloned() {
-                self.invalidation_floor.remove(&oldest);
-            }
+        if version >= self.version_floor(key) {
+            let floor_only = self.entries.get(key).is_none_or(|r| r.floor_only);
+            self.store_invalid(key, version, floor_only);
         }
     }
 
     /// 批量失效（前缀匹配——Directory BorderDeclare/Remove 级联）。
     pub fn invalidate_prefix(&mut self, prefix: &str) -> usize {
-        let hits: Vec<String> = self
+        let hits: Vec<Arc<str>> = self
             .entries
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
+            .iter()
+            .filter(|(key, r)| !r.floor_only && key.starts_with(prefix))
+            .map(|(key, _)| key.clone())
             .collect();
         for k in &hits {
             self.invalidate(k);
@@ -292,11 +427,11 @@ impl ResolveCache {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.values
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.values == 0
     }
 }
 
@@ -559,6 +694,97 @@ mod tests {
     fn s2_default_capacity() {
         let c = ResolveCache::new();
         assert_eq!(c.capacity, 65_536);
+    }
+
+    #[test]
+    fn directory_identity_index_tracks_replacement_eviction_and_byte_pressure() {
+        let now = Instant::now();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let first = FrameSender::new(tx, "one");
+        let (tx, _rx2) = tokio::sync::mpsc::channel(1);
+        let second = FrameSender::new(tx, "two");
+        let install = |cache: &mut ResolveCache, key, peer: &FrameSender| {
+            cache.put_mapping(
+                key,
+                vec!["mem://worker".into()],
+                1,
+                Duration::from_secs(1),
+                now,
+                Some(Box::new(DirectorySource {
+                    node: "worker".into(),
+                    issuer: peer.clone(),
+                })),
+            );
+        };
+        let mut c = ResolveCache::with_capacity(2);
+        install(&mut c, "one:worker", &first);
+        install(&mut c, "two:worker", &second);
+        assert!(c.matches_connection("one:worker", &first));
+        assert!(!c.matches_connection("one:worker", &second));
+        c.put("other", vec![], 1, now);
+        assert!(c
+            .directory_for("worker", now)
+            .unwrap()
+            .same_connection(&second));
+        assert!(c
+            .directory_for("worker", now + Duration::from_secs(301))
+            .is_none());
+        c.invalidate_versioned("two:worker", 2);
+        assert!(c.directories.is_empty());
+        let mut limited =
+            ResolveCache::with_limits(8, std::mem::size_of::<Record>() + "one:worker".len());
+        install(&mut limited, "one:worker", &first);
+        assert!(limited.directories.is_empty());
+        assert_eq!(limited.version_floor("one:worker"), 1);
+    }
+
+    #[test]
+    fn byte_budget_counts_reserved_storage_and_releases_it_on_replacement() {
+        let mut endpoints = Vec::with_capacity(5);
+        let mut endpoint = String::with_capacity(100);
+        endpoint.push('a');
+        endpoints.push(endpoint);
+        let base = std::mem::size_of::<Record>() + 1;
+        let limit =
+            base + endpoints.capacity() * std::mem::size_of::<String>() + endpoints[0].capacity();
+        let mut c = ResolveCache::with_limits(10, limit);
+        let now = Instant::now();
+        c.put("a", endpoints, 1, now);
+        assert_eq!(c.retained_bytes(), limit);
+        assert!(c.get("a", now).is_some());
+        c.put("a", vec!["x".repeat(limit)], 2, now);
+        assert_eq!(c.retained_bytes(), base);
+        assert!(c.is_empty());
+        c.put("a", vec![], 1, now);
+        assert!(c.get("a", now).is_none());
+        c.put("a", vec![], 2, now);
+        assert!(c.get("a", now).is_some());
+        c.invalidate_versioned("a", 3);
+        assert_eq!(c.retained_bytes(), base);
+        assert!(c.get("a", now).is_none());
+        let mut tiny = ResolveCache::with_limits(10, base - 1);
+        tiny.invalidate_versioned("a", 9);
+        assert_eq!(tiny.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn byte_pressure_evicts_invalid_then_least_recent_values_until_the_result_fits() {
+        let base = std::mem::size_of::<Record>() + 1;
+        let mut c = ResolveCache::with_limits(10, 4 * base);
+        let now = Instant::now();
+        for key in ["a", "b", "c"] {
+            c.put(key, vec![], 1, now);
+        }
+        c.invalidate_versioned("d", 11);
+        c.get("a", now).unwrap();
+        c.put("e", vec!["x".repeat(base)], 1, now);
+        assert_eq!(c.version_floor("d"), 0);
+        assert!(c.get("b", now).is_none());
+        assert!(c.get("c", now).is_none());
+        assert!(c.get("a", now).is_some());
+        assert!(c.get("e", now).is_some());
+        assert!(c.retained_bytes() <= 4 * base);
+        assert_eq!(c.len(), 2);
     }
 
     // ===== S2 深度回归（真实语义审计补充） =====

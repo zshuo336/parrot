@@ -9,6 +9,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 type Receipt = watch::Receiver<Option<Result<(), String>>>;
 
+pub(crate) mod notification;
+
 /// A cleanup executor has two different resources: workers that are actively
 /// dropping values, and owners waiting for one of those workers. The latter
 /// must have a finite bound as well; otherwise a saturated executor can retain
@@ -374,6 +376,9 @@ impl<T: Send + 'static> OwnedPayload<T> {
     pub(crate) fn value(&self) -> &T {
         self.value.as_ref().expect("unconsumed payload")
     }
+    pub(crate) fn value_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("unconsumed payload")
+    }
     pub(crate) fn protect<R: Send + 'static>(&self, value: R) -> OwnedPayload<R> {
         OwnedPayload {
             context: self.context.clone(),
@@ -590,31 +595,98 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cancelled_retirement_waiter_does_not_cancel_input_destruction() {
+    #[test]
+    fn cancelled_retirement_waiter_does_not_cancel_input_destruction() {
+        crate::test_support::isolated(
+            "owned_payload::tests::cancelled_retirement_waiter_does_not_cancel_input_destruction",
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .max_blocking_threads(1)
+                    .build()
+                    .unwrap()
+                    .block_on(check_queued_retirement());
+            },
+        );
+    }
+
+    async fn check_queued_retirement() {
+        use std::task::{Context, Wake, Waker};
+        use std::time::Duration;
+
+        struct ReceiptWake(std::sync::mpsc::Sender<()>);
+        impl Wake for ReceiptWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (worker_entered, busy) = tokio::sync::oneshot::channel();
+        let (release_worker, held) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            worker_entered.send(()).unwrap();
+            // If an assertion unwinds, dropping the sender also frees the worker.
+            let _ = held.recv();
+        });
+        busy.await.unwrap();
+
         let count = Arc::new(AtomicUsize::new(0));
         let slots = Arc::new(Semaphore::new(1));
         let permit = slots.clone().acquire_owned().await.unwrap();
+        // Tuple fields drop in order. Disconnecting this channel witnesses entry
+        // into the payload destructor, just before Hostile increments and panics.
+        let (on_drop, entered) = tokio::sync::oneshot::channel::<()>();
         let value = OwnedPayload::new(
-            Hostile(count.clone()),
+            (on_drop, Hostile(count.clone())),
             &tokio::runtime::Handle::current(),
             &slots,
         );
-        let receipt = value.receipt();
-        drop(value.retire());
-        tokio::task::yield_now().await;
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        drop(permit);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), receipt)
-            .await
-            .unwrap();
+        let mut receipt = value.receipt();
+        let mut abandoned = value.retire();
+        let (wake, notified) = std::sync::mpsc::channel();
+        let waker = Waker::from(Arc::new(ReceiptWake(wake)));
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("unpolled disposal failure")
+            receipt
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
         );
+        assert!(futures::poll!(&mut abandoned).is_pending());
+        drop(abandoned);
+        drop(permit);
+
+        // The cleanup has its permit, but its blocking worker is still occupied.
+        while slots.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            receipt
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(
+            notified.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        release_worker.send(()).unwrap();
+        worker.await.unwrap();
+
+        entered
+            .await
+            .expect_err("destructor entry drops the sender");
+        notified
+            .recv_timeout(Duration::from_secs(3))
+            .expect("destructor started but the retained observer was not woken");
+        let std::task::Poll::Ready(Err(error)) =
+            receipt.as_mut().poll(&mut Context::from_waker(&waker))
+        else {
+            panic!("the retained observer must see the destructor failure at notification");
+        };
+        assert!(error.to_string().contains("unpolled disposal failure"));
         assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(slots.available_permits(), 1);
     }
 }
 
@@ -800,24 +872,13 @@ mod receipt_contracts {
 
     #[test]
     fn global_cleanup_budget_bounds_many_independent_executors() {
-        const FLAG: &str = "PARROT_GLOBAL_CLEANUP_BUDGET_CASE";
-        if std::env::var(FLAG).as_deref() != Ok("1") {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "owned_payload::receipt_contracts::global_cleanup_budget_bounds_many_independent_executors",
-                    "--nocapture",
-                ])
-                .env(FLAG, "1")
-                .status()
-                .unwrap();
-            assert!(
-                status.success(),
-                "global cleanup budget child failed: {status}"
-            );
-            return;
-        }
+        crate::test_support::isolated(
+            "owned_payload::receipt_contracts::global_cleanup_budget_bounds_many_independent_executors",
+            check_global_cleanup_budget,
+        );
+    }
 
+    fn check_global_cleanup_budget() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(4)

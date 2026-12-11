@@ -1,6 +1,6 @@
 //! Public connection notifications preserve sibling progress and driver retirement.
 use super::*;
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use std::{
     future::Future,
     pin::Pin,

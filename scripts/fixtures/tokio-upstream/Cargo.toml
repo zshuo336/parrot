@@ -1,4 +1,6 @@
 [package]
+license = "AGPL-3.0-only"
+license-file = "../../../LICENSE"
 name = "parrot-tokio-upstream-contracts"
 version = "0.0.0"
 edition = "2021"
@@ -75,6 +77,22 @@ path = "../../../vendor/tokio/tests/task_blocking.rs"
 [[test]]
 name = "rt_spawn_blocking"
 path = "../../../vendor/tokio/tests/rt_spawn_blocking.rs"
+
+[[test]]
+name = "parrot_worker_startup"
+path = "../../../vendor/tokio/tests/parrot_worker_startup.rs"
+
+[[test]]
+name = "rt_threaded"
+path = "../../../vendor/tokio/tests/rt_threaded.rs"
+
+[[test]]
+name = "rt_panic"
+path = "../../../vendor/tokio/tests/rt_panic.rs"
+
+[[test]]
+name = "rt_shutdown_err"
+path = "../../../vendor/tokio/tests/rt_shutdown_err.rs"
 
 [patch.crates-io]
 tokio = { path = "../../../vendor/tokio" }

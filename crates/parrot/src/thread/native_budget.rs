@@ -85,9 +85,41 @@ impl<T: Send + 'static, F: FnOnce(std::thread::Result<T>) + Send> PendingJoin
     }
 }
 
+type JoinTask = Box<dyn PendingJoin>;
+
+fn complete_join(job: JoinTask) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.finish())) {
+        let message = crate::owned_payload::panic_message(payload);
+        diagnostic(|| tracing::error!(error = %message, "native join completion failed"));
+    }
+}
+
+/// The reserved worker can join under PID exhaustion. Keep the dispatcher
+/// available while that worker is in an OS join or a completion callback.
+fn dispatch_join(reserved: &mpsc::SyncSender<JoinTask>, job: JoinTask) -> Result<(), JoinTask> {
+    let job = match reserved.try_send(job) {
+        Ok(()) => return Ok(()),
+        Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => job,
+    };
+    // Hand off the job only after spawn succeeds. A failed spawn drops its
+    // closure on the caller and must not detach the original worker.
+    let (send, receive) = mpsc::sync_channel(1);
+    match std::thread::Builder::new()
+        .name("parrot-native-join".into())
+        .spawn(move || {
+            if let Ok(job) = receive.recv() {
+                complete_join(job);
+            }
+        }) {
+        Ok(_) => send.send(job).map_err(|error| error.0),
+        Err(_) => Err(job),
+    }
+}
+
 struct JoinFallback {
-    sender: mpsc::Sender<Box<dyn PendingJoin>>,
+    sender: mpsc::Sender<JoinTask>,
     _thread: std::thread::JoinHandle<()>,
+    _reserved_worker: std::thread::JoinHandle<()>,
 }
 
 impl JoinFallback {
@@ -97,14 +129,43 @@ impl JoinFallback {
         if let Some(owner) = &*shared {
             return Ok(owner.clone());
         }
-        let (sender, receiver) = mpsc::channel::<Box<dyn PendingJoin>>();
-        let thread = std::thread::Builder::new()
-            .name("parrot-native-join-owner".into())
-            .spawn(move || {
-                let mut pending: Vec<Box<dyn PendingJoin>> = Vec::new();
+        let owner = Arc::new(Self::start(|name, job| {
+            std::thread::Builder::new().name(name.into()).spawn(job)
+        })?);
+        *shared = Some(owner.clone());
+        Ok(owner)
+    }
+
+    fn start(
+        mut spawn: impl FnMut(
+            &'static str,
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> Result<Self, SystemError> {
+        let (reserved, work) = mpsc::sync_channel(0);
+        let reserved_worker = spawn(
+            "parrot-native-join-reserved",
+            Box::new(move || {
+                while let Ok(job) = work.recv() {
+                    complete_join(job);
+                }
+            }),
+        )
+        .map_err(|error| {
+            SystemError::ThreadSetupError(format!(
+                "native join worker initialization failed: {error}"
+            ))
+        })?;
+        let (sender, receiver) = mpsc::channel::<JoinTask>();
+        let thread = spawn(
+            "parrot-native-join-owner",
+            Box::new(move || {
+                let mut pending: Vec<JoinTask> = Vec::new();
                 loop {
                     let received = if pending.is_empty() {
-                        receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                        receiver
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                     } else {
                         receiver.recv_timeout(std::time::Duration::from_millis(1))
                     };
@@ -126,26 +187,36 @@ impl JoinFallback {
                             continue;
                         }
                         let job = pending.swap_remove(index);
-                        if let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.finish()))
-                        {
-                            let message = crate::owned_payload::panic_message(payload);
-                            diagnostic(|| tracing::error!(error = %message, "native join completion failed"));
+                        if let Err(job) = dispatch_join(&reserved, job) {
+                            pending.push(job);
+                            break;
                         }
                     }
                 }
-            })
-            .map_err(|error| {
-                SystemError::ThreadSetupError(format!(
-                    "native join owner initialization failed: {error}"
-                ))
-            })?;
-        let owner = Arc::new(Self {
+            }),
+        )
+        .map_err(|error| {
+            // The failed spawn dropped the dispatcher's sender. Wait for the
+            // reserved worker to leave recv and exit before reporting failure.
+            // Its join handle remains available on the success path below.
+            SystemError::ThreadSetupError(format!(
+                "native join owner initialization failed: {error}"
+            ))
+        });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                if let Err(payload) = reserved_worker.join() {
+                    let _ = crate::owned_payload::panic_message(payload);
+                }
+                return Err(error);
+            }
+        };
+        Ok(Self {
             sender,
             _thread: thread,
-        });
-        *shared = Some(owner.clone());
-        Ok(owner)
+            _reserved_worker: reserved_worker,
+        })
     }
 }
 
@@ -153,9 +224,14 @@ pub(crate) fn prepare_join_fallback() -> Result<(), SystemError> {
     JoinFallback::shared().map(|_| ())
 }
 
-/// Transfer an already admitted native owner without allocating another OS
-/// thread. Production callers retain native reservations through this join;
-/// those process-wide reservations also bound the number of queued owners.
+/// Establish the independent join executor before starting the OS worker.
+pub(super) fn join_runtime() -> Result<tokio::runtime::Handle, SystemError> {
+    crate::root_cohort::lifecycle_runtime()
+        .map_err(|error| SystemError::ThreadSetupError(error.to_string()))
+}
+
+/// Transfer an admitted owner to the process dispatcher. Its native reservation
+/// bounds queued and concurrent joins and remains held until the actual join.
 pub(crate) fn defer_join<T: Send + 'static>(
     thread: std::thread::JoinHandle<T>,
     finished: impl FnOnce(std::thread::Result<T>) + Send + 'static,
@@ -277,6 +353,9 @@ fn diagnostic(report: impl FnOnce()) {
 
 #[cfg(test)]
 mod fallback_contracts;
+
+#[cfg(all(test, target_os = "linux"))]
+mod pid_exhaustion_contract;
 
 #[cfg(test)]
 mod tests {

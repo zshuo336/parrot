@@ -16,14 +16,14 @@ use parrot_api::types::BoxedActorRef;
 use parrot_remote::system::RemoteActorSystem;
 use parrot_remote::LocalLookup;
 
-use crate::assemble::{DeployError, GatewayFactory, ParrotSpawner};
+use crate::assemble::{ApplicationAdmission, DeployError, GatewayFactory, ParrotSpawner};
 use crate::limits::ApplicationLimits;
 use crate::manifest::{ArtifactRef, ComponentSpec, EngineKind};
 
 mod cleanup;
-#[cfg(any(feature = "wasm", feature = "dylib"))]
-mod operator_policy;
+pub(crate) mod operator_policy;
 mod references;
+pub(crate) mod routed_components;
 use references::OwnedReferences;
 mod gateway_admission;
 mod gateway_artifacts;
@@ -39,6 +39,7 @@ pub mod cloud_proxy;
 pub mod dylib;
 #[cfg(all(test, unix))]
 mod gateway_process_tests;
+mod inbox;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
@@ -76,6 +77,8 @@ parrot_api::message::inventory::collect!(ThreadPropsFactory);
 pub struct ThreadPropsSpawner {
     engine: Arc<ThreadActorSystem>,
     remote: Option<Arc<RemoteActorSystem>>,
+    application_routes: Option<Arc<GatewayRoutes>>,
+    application_admission: Option<ApplicationAdmission>,
     cleanup: Arc<cleanup::Registry>,
     limits: ApplicationLimits,
     #[cfg(feature = "wasm")]
@@ -173,6 +176,15 @@ impl ThreadPropsSpawner {
         self.wasm = Arc::new(self.wasm.with_limits(config, limits));
         self
     }
+    /// Charge subsequent Wasm deployments to this shared linear-memory budget.
+    #[cfg(feature = "wasm")]
+    pub fn with_wasm_memory_budget(
+        mut self,
+        budget: parrot_wasm::runtime::LinearMemoryBudget,
+    ) -> Self {
+        self.wasm = Arc::new(self.wasm.with_memory_budget(budget));
+        self
+    }
     /// Replace optional guest messaging authority for subsequent deployments.
     /// Grants bind exact actor path, verified artifact, destination and codec.
     /// Existing clones keep their policy. CLI/Node hosts require an explicit
@@ -203,6 +215,8 @@ impl ThreadPropsSpawner {
             limits: ApplicationLimits::default(),
             engine,
             remote: None,
+            application_routes: None,
+            application_admission: None,
             #[cfg(feature = "wasm")]
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
@@ -223,15 +237,75 @@ impl ThreadPropsSpawner {
             limits: ApplicationLimits::default(),
             engine,
             remote: Some(remote),
+            application_routes: None,
+            application_admission: None,
             #[cfg(feature = "wasm")]
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
             dylib: Arc::new(dylib::DylibHost::default()),
         }
     }
+
+    /// Use the same path registry as the remote system's ApplicationLookup.
+    pub fn with_application_routes(mut self, routes: Arc<GatewayRoutes>) -> Self {
+        self.application_routes = Some(routes);
+        self
+    }
 }
 #[async_trait::async_trait]
 impl ParrotSpawner for ThreadPropsSpawner {
+    fn spawn_application_artifact<'a>(
+        &'a self,
+        artifact: &'a ArtifactRef,
+        paths: &'a [String],
+        config: Option<&'a toml::Table>,
+        admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        let mut scoped = self.clone();
+        scoped.application_admission = Some(admission);
+        Box::pin(async move { scoped.spawn_artifact(artifact, paths, config).await })
+    }
+    fn mirror_mailbox_receipt(
+        &self,
+        path: &str,
+        owner: &Arc<dyn parrot_api::address::ActorRef>,
+    ) -> Option<parrot_api::types::BoxedFuture<'static, Result<(), DeployError>>> {
+        let watch = owner.death_watch()?.id();
+        let mut mailbox = self.engine.generation_mailbox(path, watch)?;
+        let engine = self.engine.clone();
+        let owner = owner.clone();
+        let path = path.to_owned();
+        Some(Box::pin(async move {
+            loop {
+                let result = mailbox.wait_for_prior_messages().await;
+                if let Some(current) = engine.generation_mailbox(&path, watch) {
+                    if !Arc::ptr_eq(&mailbox, &current) {
+                        mailbox = current;
+                        continue;
+                    }
+                    if result.is_ok() {
+                        return Ok(());
+                    }
+                    // A concurrent DropOldest producer can evict the marker.
+                    // Only a worker reply fences earlier mailbox processing.
+                    if !mailbox.is_closed().await {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                }
+                // The original worker disappeared or closed concurrently.
+                // Join its owned retirement, never stop a new owner of the path.
+                return parrot_api::address::stop_for_owned_cleanup(&*owner)
+                    .await
+                    .map_err(|error| {
+                        DeployError::Engine(format!(
+                            "mirror mailbox {path} retirement: {}",
+                            crate::disposal::actor_error_detail(error)
+                        ))
+                    });
+            }
+        }))
+    }
     async fn hook_target(&self, path: &str) -> Result<BoxedActorRef, DeployError> {
         self.engine
             .get_actor_ref(path)
@@ -308,7 +382,14 @@ impl ParrotSpawner for ThreadPropsSpawner {
             .check_host_request(artifact, paths, config)
             .map_err(|error| DeployError::Config(error.to_string()))?;
         self.validate_artifact(artifact)?;
-        let cleanup = self.cleanup.reserve(paths)?;
+        let mut cleanup = self.cleanup.reserve(paths)?;
+        if let Some(admission) = &self.application_admission {
+            cleanup.ingress = Some(
+                self.engine
+                    .reserve_inbound_roots(paths, admission.flag().clone())
+                    .map_err(|reason| DeployError::Engine(reason.into()))?,
+            );
+        }
         let runtime = self.engine.runtime_handle().clone();
         let owner = self.clone();
         let artifact = artifact.clone();
@@ -320,10 +401,7 @@ impl ParrotSpawner for ThreadPropsSpawner {
         // The extra acknowledgement also covers cancellation after send succeeds
         // but before the result is polled: a buffered result is not a transfer.
         runtime.spawn(parrot_api::trace::scope(creation_context, async move {
-            match owner
-                .spawn_owned_artifact(&reply, &artifact, &cleanup, config.as_ref())
-                .await
-            {
+            match owner.spawn_owned_artifact(&reply, &artifact, &cleanup, config.as_ref()).await {
                 Ok(owned) => {
                     // Factory references are application code too. Preserve the
                     // originals if preparing the caller's views panics, so the
@@ -425,6 +503,31 @@ impl ThreadPropsSpawner {
         if reply.is_closed() {
             return Err(DeployError::Engine("props caller cancelled".into()));
         }
+        if let Some(config) = crate::durable::inbox::BackendConfig::parse(factory, config) {
+            let [path] = paths.as_slice() else {
+                return Err(DeployError::Config(
+                    "one transactional inbox requires one instance".into(),
+                ));
+            };
+            let (Some(remote), Some(routes)) = (&self.remote, &self.application_routes) else {
+                return Err(DeployError::Config(
+                    "transactional inbox requires application host routes".into(),
+                ));
+            };
+            let config = config.map_err(DeployError::Config)?;
+            let actor = inbox::spawn(
+                &self.engine,
+                &remote.config.node_id,
+                routes,
+                path,
+                config,
+                self.application_admission.clone(),
+            )
+            .await?;
+            let mut owned = OwnedReferences::with_capacity(1);
+            cleanup.record(&mut owned, actor).await?;
+            return Ok(owned);
+        }
         if factory == crate::durable::CLOUD_PROXY_FACTORY {
             if paths.len() != 1 {
                 return Err(DeployError::Config("one cloud proxy owns exactly one durable stream; use separate components for separate streams".into()));
@@ -437,7 +540,7 @@ impl ThreadPropsSpawner {
             let actor =
                 cloud_proxy::CloudProxy::spawn(&self.engine, remote, &paths[0], config).await?;
             let mut owned = OwnedReferences::with_capacity(1);
-            owned.push(actor);
+            cleanup.record(&mut owned, actor).await?;
             return Ok(owned);
         }
         let factory = parrot_api::message::inventory::iter::<ThreadPropsFactory>()
@@ -467,7 +570,7 @@ impl ThreadPropsSpawner {
                 )))
             });
             match result {
-                Ok(actor) => owned.push(actor),
+                Ok(actor) => cleanup.record(&mut owned, actor).await?,
                 Err(error) => {
                     let detail = crate::disposal::actor_error_detail(error);
                     return Err(cleanup
@@ -492,8 +595,30 @@ pub struct HostLookup {
     pub ts: Arc<ThreadActorSystem>,
 }
 
+fn mirror_descendant(
+    engine: &ThreadActorSystem,
+    root: &str,
+    root_id: uuid::Uuid,
+    path: &str,
+    recipient: uuid::Uuid,
+) -> bool {
+    engine
+        .owned_descendant(root, root_id, path)
+        .and_then(|(_, child)| child.death_watch())
+        .is_some_and(|watch| watch.id() == recipient)
+}
+
 #[async_trait::async_trait]
 impl LocalLookup for HostLookup {
+    fn owns_mirror_descendant(
+        &self,
+        root: &str,
+        root_id: uuid::Uuid,
+        path: &str,
+        recipient: uuid::Uuid,
+    ) -> bool {
+        mirror_descendant(&self.ts, root, root_id, path, recipient)
+    }
     async fn lookup(&self, path: &str) -> Option<Box<dyn parrot_api::address::ActorRef>> {
         // registry 直查（thread 引擎本地段）
         self.ts
@@ -504,15 +629,30 @@ impl LocalLookup for HostLookup {
 
 /// Exact application paths published by successfully deployed gateways.
 #[derive(Default)]
-pub struct GatewayRoutes(std::sync::RwLock<std::collections::HashMap<String, String>>);
+pub struct GatewayRoutes {
+    pub(crate) routed: routed_components::RoutedComponents,
+    // A standalone CLI owns its entire listener. Embedded hosts can share
+    // routes across independent assemblies and gate each gateway separately.
+    host_admission: Option<ApplicationAdmission>,
+    forwarding: std::sync::RwLock<std::collections::HashMap<String, GatewayRoute>>,
+    inboxes: inbox::Routes,
+}
 impl GatewayRoutes {
-    fn remove_node(&self, node: &str) {
-        let prefix = format!("parrot://{node}/");
-        self.0
-            .write()
-            .unwrap()
-            .retain(|_, target| !target.starts_with(&prefix));
+    pub(crate) fn for_run(admission: ApplicationAdmission) -> Self {
+        Self {
+            host_admission: Some(admission),
+            ..Self::default()
+        }
     }
+    fn host_open(&self) -> bool {
+        self.host_admission
+            .as_ref()
+            .is_none_or(ApplicationAdmission::is_open)
+    }
+}
+struct GatewayRoute {
+    target: String,
+    admission: ApplicationAdmission,
 }
 
 /// Host-local actors and opaque gateway routes share the application's address.
@@ -522,15 +662,52 @@ pub struct ApplicationLookup {
 }
 #[async_trait::async_trait]
 impl LocalLookup for ApplicationLookup {
+    fn owns_mirror_descendant(
+        &self,
+        root: &str,
+        root_id: uuid::Uuid,
+        path: &str,
+        recipient: uuid::Uuid,
+    ) -> bool {
+        mirror_descendant(&self.ts, root, root_id, path, recipient)
+    }
     async fn lookup(&self, path: &str) -> Option<BoxedActorRef> {
-        HostLookup {
-            ts: self.ts.clone(),
+        if !self.routes.host_open() {
+            return None;
         }
-        .lookup(path)
-        .await
+        if self.routes.routed.owns(path) {
+            return self.routes.routed.lookup(path);
+        }
+        let (actor, tree) = self.ts.inbound_actor(path)?;
+        tree.is_open().then(|| {
+            Box::new(crate::wiring::WiredRef::inbound(
+                actor,
+                self.routes.host_admission.clone(),
+                tree,
+            )) as BoxedActorRef
+        })
     }
     fn forwarding_target(&self, path: &str) -> Option<String> {
-        self.routes.0.read().unwrap().get(path).cloned()
+        if !self.routes.host_open() || self.routes.routed.owns(path) {
+            return None;
+        }
+        self.routes
+            .forwarding
+            .read()
+            .unwrap()
+            .get(path)
+            .filter(|route| route.admission.is_open())
+            .map(|route| route.target.clone())
+    }
+    fn durable_receiver(
+        &self,
+        path: &str,
+    ) -> Option<Arc<dyn parrot_remote::durable::DurableReceiver>> {
+        if self.routes.host_open() && !self.routes.routed.owns(path) {
+            self.routes.inboxes.get(path)
+        } else {
+            None
+        }
     }
 }
 
@@ -538,8 +715,19 @@ impl LocalLookup for ApplicationLookup {
 #[derive(Debug)]
 struct ArcActorRef(Arc<dyn parrot_api::address::ActorRef>);
 
+/// Box an already-owned actor identity without invoking its clone callback.
+pub fn shared_actor_ref(actor: Arc<dyn parrot_api::address::ActorRef>) -> BoxedActorRef {
+    Box::new(ArcActorRef(actor))
+}
+
 #[async_trait::async_trait]
 impl parrot_api::address::ActorRef for ArcActorRef {
+    fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
+        self.0.published_state()
+    }
+    fn business_drain(&self) -> Option<parrot_api::address::BusinessDrain> {
+        self.0.business_drain()
+    }
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.0.retirement_status()
     }
@@ -599,6 +787,9 @@ impl parrot_api::address::ActorRef for ArcActorRef {
     fn clone_boxed(&self) -> BoxedActorRef {
         Box::new(Self(self.0.clone()))
     }
+    fn mailbox_id(&self) -> Option<parrot_api::address::MailboxId> {
+        self.0.mailbox_id()
+    }
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.0.death_watch()
     }
@@ -613,22 +804,39 @@ impl parrot_api::address::ActorRef for ArcActorRef {
 #[derive(Default)]
 pub struct GatewayProcesses {
     budget: Arc<GatewayProcessBudget>,
-    procs: std::sync::Mutex<std::collections::HashMap<String, (String, OwnedGateway)>>,
+    procs: std::sync::Mutex<std::collections::HashMap<String, GatewayDeployment>>,
     retirements: std::sync::Mutex<Vec<(String, gateway_process::Completion)>>,
     operation: tokio::sync::Mutex<()>,
-    closed: std::sync::atomic::AtomicBool,
+    closed: tokio::sync::watch::Sender<bool>,
     routes: Arc<GatewayRoutes>,
+}
+struct GatewayDeployment {
+    node: String,
+    process: OwnedGateway,
+    pending_instances: usize,
 }
 impl GatewayProcesses {
     pub fn budget(&self) -> Arc<GatewayProcessBudget> {
         self.budget.clone()
     }
     pub async fn kill_all(&self) -> Result<(), DeployError> {
+        {
+            // Seal routing and cancel active startup before waiting for its lock.
+            let mut routes = self.routes.forwarding.write().unwrap();
+            self.closed.send_replace(true);
+            let procs = self.procs.lock().unwrap();
+            let nodes: std::collections::HashSet<_> =
+                procs.values().map(|owned| owned.node.as_str()).collect();
+            routes.retain(|_, target| {
+                let owner = target
+                    .target
+                    .strip_prefix("parrot://")
+                    .and_then(|target| target.split_once('/'));
+                owner.is_none_or(|(node, _)| !nodes.contains(node))
+            });
+        }
         let _operation = self.operation.lock().await;
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
         let children = std::mem::take(&mut *self.procs.lock().unwrap());
-        self.routes.0.write().unwrap().clear();
         // Drop all senders before awaiting any completion. Cancellation cannot
         // strand peers, and a later kill_all also waits for earlier retirements.
         drop(children);
@@ -639,19 +847,36 @@ impl GatewayProcesses {
                 errors.push(format!("{name}: {error}"));
             }
         }
-        self.retirements.lock().unwrap().clear();
+        // A later shutdown or component stop must still see an unproven reap.
+        self.retirements
+            .lock()
+            .unwrap()
+            .retain(|(_, receipt)| !matches!(&*receipt.borrow(), Some(Ok(()))));
         if errors.is_empty() {
             Ok(())
         } else {
             Err(DeployError::Engine(errors.join("; ")))
         }
     }
-    fn take_component(&self, name: &str) -> Option<(String, OwnedGateway)> {
+    fn take_component(&self, name: &str) -> Option<GatewayDeployment> {
+        let mut routes = self.routes.forwarding.write().unwrap();
         let child = self.procs.lock().unwrap().remove(name);
-        if let Some((node, _)) = &child {
-            self.routes.remove_node(node);
+        if let Some(owned) = &child {
+            let prefix = format!("parrot://{}/", owned.node);
+            routes.retain(|_, route| !route.target.starts_with(&prefix));
         }
         child
+    }
+    async fn while_open<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, DeployError>>,
+    ) -> Result<T, DeployError> {
+        let mut shutdown = self.closed.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|closed| *closed) => Err(DeployError::Engine("gateway factory is shut down".into())),
+            result = operation => result,
+        }
     }
     async fn wait_component(&self, name: &str) -> Result<(), DeployError> {
         let completions: Vec<_> = self
@@ -761,7 +986,7 @@ impl ProcessGatewayFactory {
             .lock()
             .unwrap()
             .get(name)
-            .map(|(node, _)| node.clone())
+            .map(|owned| owned.node.clone())
     }
 
     fn spawn_owned(
@@ -874,6 +1099,8 @@ impl ProcessGatewayFactory {
                         "parrot_gw.erl",
                         "parrot_trace.erl",
                         "parrot_component_runtime.erl",
+                        "parrot_tls_crl.erl",
+                        "parrot_tls_runtime.erl",
                         "parrot_beam_snapshot.erl",
                         "parrot_beam_guest.erl",
                         "parrot_beam_host.erl",
@@ -1032,6 +1259,118 @@ impl GatewayFactory for ProcessGatewayFactory {
         paths: &[String],
         version: &str,
     ) -> Result<Vec<BoxedActorRef>, DeployError> {
+        self.start_application_gateway(comp, paths, version, ApplicationAdmission::open())
+            .await
+    }
+    fn start_application_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        paths: &'a [String],
+        version: &'a str,
+        admission: ApplicationAdmission,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<Vec<BoxedActorRef>, DeployError>> {
+        Box::pin(
+            self.procs
+                .while_open(self.start_component(comp, paths, version, admission)),
+        )
+    }
+    async fn stop_gateway(&self, comp: &ComponentSpec) -> Result<(), DeployError> {
+        let _operation = self.procs.operation.lock().await;
+        // Take ownership before the first RPC await: cancellation drops this
+        // handle and requests retirement even if the remote stop never replies.
+        let Some(mut child) = self.procs.take_component(&comp.name) else {
+            return self.procs.wait_component(&comp.name).await;
+        };
+        let stopped = self
+            .procs
+            .while_open(async {
+                self.remote
+                    .stop_component(&child.node, &format!("/user/{}", comp.name))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| DeployError::Engine(e.to_string()))
+            })
+            .await;
+        let reaped = reap(&mut child.process).await;
+        match (stopped, reaped) {
+            (Err(stop), Err(reap)) => Err(DeployError::Engine(format!("{stop}; cleanup: {reap}"))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn shutdown_gateway<'a>(
+        &'a self,
+        comp: &'a ComponentSpec,
+        timeout: std::time::Duration,
+    ) -> parrot_api::types::BoxedFuture<'a, Result<(), DeployError>> {
+        Box::pin(self.drain_gateway(comp, timeout))
+    }
+}
+
+impl ProcessGatewayFactory {
+    async fn drain_gateway(
+        &self,
+        comp: &ComponentSpec,
+        timeout: std::time::Duration,
+    ) -> Result<(), DeployError> {
+        let _operation = self.procs.operation.lock().await;
+        let deployment = {
+            let mut routes = self.procs.routes.forwarding.write().unwrap();
+            let processes = self.procs.procs.lock().unwrap();
+            processes.get(&comp.name).map(|owned| {
+                let prefix = format!("parrot://{}/", owned.node);
+                routes.retain(|_, route| !route.target.starts_with(&prefix));
+                (owned.node.clone(), owned.pending_instances)
+            })
+        };
+        let Some((node, pending)) = deployment else {
+            return self.procs.wait_component(&comp.name).await;
+        };
+        let (drained, aborted) = self
+            .procs
+            .while_open(async {
+                self.remote
+                    .drain_component(
+                        &node,
+                        &format!("/user/{}", comp.name),
+                        timeout.min(std::time::Duration::from_secs(60)),
+                    )
+                    .await
+                    .map_err(|e| DeployError::Engine(e.to_string()))
+            })
+            .await?;
+        if drained.checked_add(aborted) != Some(pending) {
+            return Err(DeployError::Engine(format!("drain {}: expected {pending} instances, received {drained} drained and {aborted} aborted", comp.name)));
+        }
+        if aborted != 0 {
+            // The peer already retired the successful subset. Keep ownership
+            // and require a receipt for the remaining instances on retry.
+            self.procs
+                .procs
+                .lock()
+                .unwrap()
+                .get_mut(&comp.name)
+                .expect("serialized deployment")
+                .pending_instances = aborted;
+            return Err(DeployError::Engine(format!(
+                "drain {}: {aborted} instance(s) without confirmed business completion",
+                comp.name
+            )));
+        }
+        let mut child = self
+            .procs
+            .take_component(&comp.name)
+            .expect("serialized deployment");
+        reap(&mut child.process).await
+    }
+    async fn start_component(
+        &self,
+        comp: &ComponentSpec,
+        paths: &[String],
+        version: &str,
+        admission: ApplicationAdmission,
+    ) -> Result<Vec<BoxedActorRef>, DeployError> {
         self.application_limits
             .check_host_request(&comp.artifact, paths, comp.config.as_ref())
             .map_err(|error| DeployError::Config(error.to_string()))?;
@@ -1054,9 +1393,6 @@ impl GatewayFactory for ProcessGatewayFactory {
             ));
         }
         let _operation = self.procs.operation.lock().await;
-        if self.procs.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(DeployError::Engine("gateway factory is shut down".into()));
-        }
         if self.procs.procs.lock().unwrap().contains_key(&comp.name) {
             return Err(DeployError::Engine(format!(
                 "component {} is already deployed",
@@ -1064,10 +1400,14 @@ impl GatewayFactory for ProcessGatewayFactory {
             )));
         }
         self.procs.wait_component(&comp.name).await?;
-        if paths
-            .iter()
-            .any(|path| self.procs.routes.0.read().unwrap().contains_key(path))
-        {
+        if paths.iter().any(|path| {
+            self.procs
+                .routes
+                .forwarding
+                .read()
+                .unwrap()
+                .contains_key(path)
+        }) {
             return Err(DeployError::Config(
                 "gateway application path already deployed".into(),
             ));
@@ -1115,46 +1455,39 @@ impl GatewayFactory for ProcessGatewayFactory {
                 .collect()
         }
         .await;
-        match result {
+        let error = match result {
             Ok(refs) => {
-                let mut routes = self.procs.routes.0.write().unwrap();
-                for path in paths {
-                    routes.insert(path.clone(), format!("parrot://{node_id}{path}"));
+                let mut routes = self.procs.routes.forwarding.write().unwrap();
+                if *self.procs.closed.borrow() {
+                    DeployError::Engine("gateway factory is shut down".into())
+                } else if paths.iter().any(|path| routes.contains_key(path)) {
+                    DeployError::Config("gateway application path already deployed".into())
+                } else {
+                    for path in paths {
+                        routes.insert(
+                            path.clone(),
+                            GatewayRoute {
+                                target: format!("parrot://{node_id}{path}"),
+                                admission: admission.clone(),
+                            },
+                        );
+                    }
+                    self.procs.procs.lock().unwrap().insert(
+                        comp.name.clone(),
+                        GatewayDeployment {
+                            node: node_id,
+                            process: child,
+                            pending_instances: paths.len(),
+                        },
+                    );
+                    return Ok(refs);
                 }
-                self.procs
-                    .procs
-                    .lock()
-                    .unwrap()
-                    .insert(comp.name.clone(), (node_id, child));
-                Ok(refs)
             }
-            Err(error) => {
-                let cleanup = reap(&mut child).await;
-                Err(match cleanup {
-                    Ok(()) => error,
-                    Err(e) => DeployError::Engine(format!("{error}; cleanup: {e}")),
-                })
-            }
-        }
-    }
-    async fn stop_gateway(&self, comp: &ComponentSpec) -> Result<(), DeployError> {
-        let _operation = self.procs.operation.lock().await;
-        // Take ownership before the first RPC await: cancellation drops this
-        // handle and requests retirement even if the remote stop never replies.
-        let Some((node, mut child)) = self.procs.take_component(&comp.name) else {
-            return self.procs.wait_component(&comp.name).await;
+            Err(error) => error,
         };
-        let stopped = self
-            .remote
-            .stop_component(&node, &format!("/user/{}", comp.name))
-            .await
-            .map(|_| ())
-            .map_err(|e| DeployError::Engine(e.to_string()));
-        let reaped = reap(&mut child).await;
-        match (stopped, reaped) {
-            (Err(stop), Err(reap)) => Err(DeployError::Engine(format!("{stop}; cleanup: {reap}"))),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            _ => Ok(()),
-        }
+        Err(match reap(&mut child).await {
+            Ok(()) => error,
+            Err(e) => DeployError::Engine(format!("{error}; cleanup: {e}")),
+        })
     }
 }

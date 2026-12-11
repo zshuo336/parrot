@@ -7,7 +7,7 @@ from .ray_environments import host_environment, validate_environment
 from .ray_artifacts import MAX_OWNED_BYTES, Snapshot, source_directory
 from .ray_job import DeploymentJob
 from .trace import capture_parent
-from .ray_gw import _ComponentRuntime, ParrotDispatcher, _detail, _logical_path, _kill_and_confirm, _require_trace_finish
+from .ray_gw import _ComponentRuntime, ParrotDispatcher, _actor_death_type, _detail, _logical_path, _kill_and_confirm, _require_trace_finish
 
 MAX_HOSTS = 64
 
@@ -19,6 +19,12 @@ class _DeploymentHost(_ComponentRuntime):
         sys.path.insert(0, root)
         sys.dont_write_bytecode = True
         super().__init__(ParrotDispatcher(), prepared_root=root)
+
+    def ask(self, path, key, payload, *, _trace_operation='ask'):
+        try:
+            return super().ask(path, key, payload, _trace_operation=_trace_operation)
+        except Exception as error:
+            return self._handler_error(error)
 
 
 class IsolatedRuntime(_ComponentRuntime):
@@ -160,12 +166,12 @@ class IsolatedRuntime(_ComponentRuntime):
                     ref = deployment['host'].retire_paths.remote(name, selected, timeout_ms)
                     try:
                         result = self.ray.get(ref) if deadline is None else self.ray.get(ref, timeout=max(0,deadline-time.monotonic()))
-                    except self.ray.exceptions.ActorDiedError as error:
+                    except Exception as error:
                         # RayTaskError may inherit the exception raised by user
                         # code. Only Ray's own death report establishes this
                         # host's terminal state; remaining workers still protect
                         # their source through the snapshot's file leases.
-                        if type(error) is not self.ray.exceptions.ActorDiedError:
+                        if type(error) is not _actor_death_type(self.ray):
                             raise
                         deployment['dead'] = True
                         if (self._trace_config is not None and self._trace_config.export is not None
@@ -208,8 +214,10 @@ class IsolatedRuntime(_ComponentRuntime):
             return self.ray.get(host.trace_acknowledge.remote(path, span_ids), timeout=10)
 
     def trace_export_status(self, path=None):
+        if path is None:
+            return super().trace_export_status()
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
+            entry = self._entries.get(_logical_path(path))
             if entry is None:
                 return super().trace_export_status(path)
             deployment = self._deployments[entry['owner']]
@@ -218,8 +226,10 @@ class IsolatedRuntime(_ComponentRuntime):
             return self.ray.get(deployment['host'].trace_export_status.remote(path), timeout=10)
 
     def trace_flush(self, path=None, timeout=5.0):
+        if path is None:
+            return super().trace_flush(timeout=timeout)
         with self._lock:
-            entry = self._entries.get(_logical_path(path)) if path is not None else None
+            entry = self._entries.get(_logical_path(path))
             if entry is None:
                 return super().trace_flush(path, timeout)
             deployment = self._deployments[entry['owner']]
@@ -239,14 +249,12 @@ class IsolatedRuntime(_ComponentRuntime):
             return self.ray.get(host.ask.remote(path, key, payload) if parent is None else
                                 host.ask_traced.remote(path, key, payload, parent))
 
-    def deliver(self, path, key, payload):
+    def _deliver_result(self, path, key, payload):
         with self._lock:
             if self._closing:
-                return
+                return dict(ok=False, code=3, detail='gateway runtime is closing')
             entry = self._entries.get(_logical_path(path))
             if entry is None or entry['state'] != 'running':
-                return super().deliver(path, key, payload)
+                return super()._deliver_result(path, key, payload)
             host = self._deployments[entry['owner']]['host']
-            parent = capture_parent()
-            self.ray.get(host.deliver.remote(path, key, payload) if parent is None else
-                         host.deliver_traced.remote(path, key, payload, parent))
+            return self.ray.get(host.deliver_with_ack.remote(path, key, payload, capture_parent()))

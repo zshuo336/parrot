@@ -1,7 +1,7 @@
 // parrot-actor WIT world —— C2（DEV_09 §3.3 / 09 §4.2）冻结件。
 //
 // 冻结纪律：本文件一旦合入即视为公共 API（semver 管理）；修改 = 破坏性
-// 变更，须走 protocol break 评审（与 docs/vectors/admin_v2.json 同规）。
+// 变更，须走 protocol break 评审（与 protocol/vectors/admin_v2.json 同规）。
 //
 // 包名裁定：TECH_DESIGN_09 §4.2 原文 `parrot:component@0.1.0`（DEV_09
 // 施工文档 §3.3 写 parrot:actor——以设计文档为准，包名 component）。

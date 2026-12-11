@@ -122,7 +122,7 @@ async fn exercise(factory: bool, scenario: Scenario) {
     } else {
         (Some(make_actor()), None)
     };
-    let (sender, receiver) = parrot_api::typed_channel::typed_channel::<Probe>(64);
+    let (sender, receiver) = flume::bounded::<ManagedEnvelope<Probe>>(64);
     let (finished, retirement) = tokio::sync::oneshot::channel();
     let inputs = TypedInputs {
         actor,
@@ -154,17 +154,19 @@ async fn exercise(factory: bool, scenario: Scenario) {
     )
     .await
     .unwrap();
-    let (reply, responses) = flume::unbounded();
-    let enqueue = |range: std::ops::Range<usize>| {
+    let mut responses = Vec::new();
+    let mut enqueue = |range: std::ops::Range<usize>| {
         for id in range {
+            let (reply, receive) = parrot_api::typed_channel::ManagedReply::channel();
+            responses.push(receive);
             assert!(
                 sender
-                    .try_send(TypedEnvelope {
+                    .try_send(ManagedEnvelope {
                         msg: Work {
                             id,
                             observed: observed.clone()
                         },
-                        reply: Some(reply.clone()),
+                        reply: Some(reply),
                         trace_context: None
                     })
                     .is_ok()
@@ -225,15 +227,17 @@ async fn exercise(factory: bool, scenario: Scenario) {
         *observed.completed.lock().unwrap(),
         (0..handled).collect::<Vec<_>>()
     );
-    assert_eq!(
-        responses
-            .try_iter()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>(),
-        (0..handled).collect::<Vec<_>>()
-    );
+    assert_eq!(responses.len(), sent);
+    for (id, mut reply) in responses.into_iter().enumerate() {
+        if id < handled {
+            assert_eq!(reply.try_recv().unwrap().unwrap(), id);
+        } else {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
     assert_eq!(observed.messages_retired.load(Ordering::SeqCst), sent);
     assert_eq!(observed.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(observed.stopped.load(Ordering::SeqCst), 1);

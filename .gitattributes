@@ -1,0 +1,2 @@
+# Preserve the exact upstream bytes pinned by the embedded license index.
+interop/jvm/src/main/resources/META-INF/parrot/notices/*/** -text -whitespace

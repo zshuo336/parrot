@@ -238,6 +238,7 @@ impl ThreadActorSystem {
         let deadline = tokio::time::Instant::now() + self.creation_timeout();
         let mut pending = None;
         let admitted = scope.spawn(|lifetime| {
+            let reference = reference.with_retirement(&lifetime);
             // No user callback/destructor executes under the topology lock.
             let entry = Arc::new(PendingInstance {
                 _admission: Some(reservation.clone()),
@@ -562,7 +563,9 @@ impl ThreadActorSystem {
                         pending.control.cancel();
                         let error = "child instance creation exceeded deadline".to_string();
                         crate::owned_payload::publish_watch(&pending.finished, StopOutcome::TimedOut(error.clone()));
-                        if let Some(send) = send.take() { let _ = send.send(Err(CreationError::Timeout(error))); }
+                        if let Some(send) = send.take() {
+                            crate::constructor::deliver_creation_reply(send, Err(CreationError::Timeout(error)));
+                        }
                         work.await
                     }
                 }
@@ -579,7 +582,7 @@ impl ThreadActorSystem {
                 error => DeathReason::Failed(error.to_string()),
             });
             if let Some(send) = send {
-                let _ = send.send(result);
+                crate::constructor::deliver_creation_reply(send, result);
             }
             let watchers = async {
                 if let Some(reason) = reason {
@@ -662,7 +665,16 @@ mod tests {
         ThreadActorRef<Echo>,
         Arc<crate::children::ChildScope>,
     ) {
-        let system = ThreadActorSystem::shared(Default::default());
+        setup_with_config(Default::default()).await
+    }
+    async fn setup_with_config(
+        config: super::super::config::ThreadActorSystemConfig,
+    ) -> (
+        Arc<ThreadActorSystem>,
+        ThreadActorRef<Echo>,
+        Arc<crate::children::ChildScope>,
+    ) {
+        let system = ThreadActorSystem::shared(config);
         let parent = system
             .spawn_root_typed_thread(Echo, EmptyConfig)
             .await
@@ -723,6 +735,97 @@ mod tests {
         ) -> ActorResult<BoxedActorRef> {
             Err(ActorError::Stopped)
         }
+    }
+    #[tokio::test]
+    async fn child_creation_timeout_retires_inputs_after_caller_wake_panics() {
+        use std::{
+            future::Future,
+            task::{Context, Wake, Waker},
+            time::Duration,
+        };
+        struct Observer(tokio::sync::Notify);
+        impl Wake for Observer {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+                panic!("injected child creation wake failure");
+            }
+        }
+        let (system, parent, scope) =
+            setup_with_config(super::super::config::ThreadActorSystemConfig {
+                shutdown_timeout: Duration::from_secs(1),
+                ..Default::default()
+            })
+            .await;
+        let permits = system
+            .factory_slots
+            .clone()
+            .acquire_many_owned(system.factory_slots.available_permits() as u32)
+            .await
+            .unwrap();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let actor = Box::new(ErasedSpawnBox(Box::new(Bridge {
+            panic_validation: false,
+            panic_drop: false,
+            drop_gate: None,
+            payload: Some(TypedSpawnPayload::new(Echo)),
+            dropped: dropped.clone(),
+        })));
+        let mut creation = Box::pin(system.spawn_child_erased(
+            actor,
+            Box::new(EmptyConfig),
+            None,
+            parent.clone_boxed(),
+            parent.path(),
+            &scope,
+        ));
+        let observer = Arc::new(Observer(tokio::sync::Notify::new()));
+        let waker = Waker::from(observer.clone());
+        assert!(
+            creation
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let child = scope
+            .view()
+            .get(0)
+            .expect("child reserved before validation");
+        assert!(matches!(
+            child.retirement_status(),
+            parrot_api::address::RetirementStatus::Pending
+        ));
+        tokio::time::timeout(Duration::from_secs(5), observer.0.notified())
+            .await
+            .unwrap();
+        assert!(matches!(creation.await, Err(ActorError::TimeoutDetail(_))));
+        drop(permits);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while matches!(
+                child.retirement_status(),
+                parrot_api::address::RetirementStatus::Pending
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("child retirement was abandoned after deadline notification");
+        assert!(matches!(
+            child.retirement_status(),
+            parrot_api::address::RetirementStatus::Retired(Ok(()))
+        ));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(system.actor_count(), 1);
+        assert!(scope.view().get(0).is_none());
+        assert_eq!(
+            *parent
+                .send(Box::new(42_u64))
+                .await
+                .unwrap()
+                .downcast::<u64>()
+                .unwrap(),
+            42
+        );
+        system.shutdown_internal().await.unwrap();
     }
     #[tokio::test]
     async fn custom_child_validation_panic_retires_every_input_and_parent_remains_live() {

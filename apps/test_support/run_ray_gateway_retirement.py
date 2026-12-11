@@ -33,7 +33,7 @@ def parrot_entry(ctx):
 CHILD = r'''import json, os, sys, threading, time
 from pathlib import Path
 import ray
-from parrot_protocol.ray_gw import serve, GatewayCleanupError
+from parrot_protocol.ray_gw import serve, GatewayCleanupError, _actor_death_type
 from parrot_protocol.ray_startup import graceful_sigterm, initialize
 directory = Path(sys.argv[1])
 mode = sys.argv[2]
@@ -94,7 +94,7 @@ with graceful_sigterm():
             dead=[]
             for actor, method in [(a,a.ready) for a in coordinators]+[(a,a.ping) for a in native]:
                 try: ray.get(method.remote(),timeout=3)
-                except ray.exceptions.ActorDiedError: dead.append(True)
+                except _actor_death_type(ray): dead.append(True)
                 else: raise RuntimeError('gateway actor survived serve exit')
             for pid in drivers:
                 try:os.kill(pid,0)

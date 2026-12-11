@@ -75,6 +75,39 @@ impl Default for WalLimits {
     }
 }
 impl WalLimits {
+    pub(crate) fn with_completion_capacity(self, facts_per_delivery: usize) -> Self {
+        let capacity = |limit: usize| {
+            limit
+                .saturating_mul(facts_per_delivery)
+                .min(isize::MAX as usize - 1)
+        };
+        Self {
+            max_pending_records: capacity(self.max_pending_records),
+            max_pending_bytes: capacity(self.max_pending_bytes),
+            ..self
+        }
+    }
+    pub(crate) fn reserve_receipt_fact(
+        self,
+        count: usize,
+        used: usize,
+        record: &WalRecord,
+        key: &str,
+        payload_len: usize,
+    ) -> Result<usize, String> {
+        if payload_len > self.max_record_bytes {
+            return Err("receipt payload exceeds record budget".into());
+        }
+        if count >= self.max_pending_records {
+            return Err("mirror path logical count budget exceeded".into());
+        }
+        let header = record_memory(record) - record.payload.len() - record.type_key.len();
+        [header, key.len(), payload_len]
+            .into_iter()
+            .try_fold(used, usize::checked_add)
+            .filter(|n| *n <= self.max_pending_bytes)
+            .ok_or_else(|| "mirror path logical byte budget exceeded".into())
+    }
     fn validate(self, segment_max: u64) -> Result<(), String> {
         if segment_max == 0
             || self.max_disk_bytes == 0
@@ -165,8 +198,22 @@ impl Wal {
         segment_max: u64,
         limits: WalLimits,
     ) -> Result<Self, String> {
+        Self::open_selected(
+            dir.as_ref(),
+            segment_max,
+            limits,
+            |root| Ok(root.to_owned()),
+        )
+    }
+
+    /// Select the active segment directory after acquiring the stable root lock.
+    pub(crate) fn open_selected(
+        dir: &Path,
+        segment_max: u64,
+        limits: WalLimits,
+        select: impl FnOnce(&Path) -> Result<PathBuf, String>,
+    ) -> Result<Self, String> {
         limits.validate(segment_max)?;
-        let dir = dir.as_ref().to_path_buf();
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -174,9 +221,7 @@ impl Wal {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder
-            .create(&dir)
-            .map_err(|e| format!("wal mkdir: {e}"))?;
+        builder.create(dir).map_err(|e| format!("wal mkdir: {e}"))?;
         let lock_path = dir.join(".parrot-wal.lock");
         let file = open_regular(&lock_path, OpenKind::Lock)?;
         file.try_lock()
@@ -185,6 +230,7 @@ impl Wal {
             file,
             pid: std::process::id(),
         };
+        let dir = select(dir)?;
         let segments = list_segments(&dir, limits.max_segments)?;
         let mut disk_bytes = 0u64;
         for &sid in &segments {
@@ -535,6 +581,91 @@ impl Wal {
     pub fn pending_len(&self) -> Result<usize, String> {
         Ok(self.state()?.pending.len())
     }
+    /// Receipt journals have no ACKs or wrappers. Inspect their physical frames
+    /// before interpreting history so a generic WAL control record cannot hide data.
+    pub(crate) fn visit_receipt_frames(
+        &self,
+        mut visit: impl FnMut(WalRecord) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _guard = self.state()?;
+        for sid in list_segments(&self.dir, self.limits.max_segments)? {
+            scan_segment(
+                &segment_path(&self.dir, sid),
+                self.limits,
+                false,
+                &mut visit,
+            )?;
+        }
+        Ok(())
+    }
+    pub(crate) fn reserve_receipt_fact(
+        &self,
+        count: usize,
+        used: usize,
+        record: &WalRecord,
+        key: &str,
+        payload_len: usize,
+    ) -> Result<usize, String> {
+        self.limits
+            .reserve_receipt_fact(count, used, record, key, payload_len)
+    }
+    /// The consumed handle holds the stable writer lock until every published
+    /// replacement is synced. Each segment must be independently replay-equivalent.
+    pub(crate) fn repack_receipt_segments(
+        self,
+        mut pack: impl FnMut(Vec<WalRecord>) -> Result<Vec<WalRecord>, String>,
+    ) -> Result<(usize, u64, u64), String> {
+        self.sync()?;
+        let temporary = self.dir.join(".mirror-pack.next");
+        match std::fs::symlink_metadata(&temporary) {
+            Ok(meta) if meta.is_file() => {
+                std::fs::remove_file(&temporary).map_err(|e| e.to_string())?
+            }
+            Ok(_) => return Err("invalid mirror packing temporary file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let (mut replaced, mut before, mut after) = (0, 0, 0);
+        for sid in list_segments(&self.dir, self.limits.max_segments)? {
+            let path = segment_path(&self.dir, sid);
+            let mut input = Vec::new();
+            let scan = scan_segment(&path, self.limits, false, |r| {
+                input.push(r);
+                Ok(())
+            })?;
+            let output = pack(input)?;
+            let size = output.iter().try_fold(0u64, |n, r| {
+                Ok::<_, String>(n + encoded_size(r, self.limits)? as u64)
+            })?;
+            before += scan.length;
+            if size >= scan.length {
+                after += scan.length;
+                continue;
+            }
+            let mut temp = open_regular(&temporary, OpenKind::New)?;
+            for r in &output {
+                temp.write_all(&encode_record(r, self.limits)?)
+                    .map_err(|e| e.to_string())?;
+            }
+            temp.sync_all().map_err(|e| e.to_string())?;
+            drop(temp);
+            let mut expected = output.iter();
+            scan_segment(&temporary, self.limits, false, |r| {
+                if expected.next() != Some(&r) {
+                    return Err("mirror packing verification failed".into());
+                }
+                Ok(())
+            })?;
+            if expected.next().is_some() {
+                return Err("incomplete mirror packing".into());
+            }
+            std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+            sync_dir(&self.dir)?;
+            replaced += 1;
+            after += size;
+        }
+        Ok((replaced, before, after))
+    }
 }
 fn reserve_watermark(
     previous: usize,
@@ -813,12 +944,16 @@ mod envelope;
 mod submission;
 pub use envelope::{DurableEnvelope, DURABLE_KEY, DURABLE_RECEIPT_KEY};
 mod inbox;
+pub use inbox::transfer as inbox_transfer;
 pub use inbox::{
-    DurableReceiver, InboxError, InboxHandle, InboxLimits, InboxSnapshot, TransactionalInbox,
+    DeliveryInspection, DeliveryOutcome, DurableReceiver, InboxCompletion, InboxError, InboxHandle,
+    InboxLimits, InboxSnapshot, InboxStateMigration, StreamRetirement, TransactionalInbox,
 };
 
 mod outbox;
-pub use outbox::{DurableOutbox, OutboxConfig, OutboxError, OutboxHandle, OutboxStatus};
+pub use outbox::{
+    DurableOutbox, OutboxConfig, OutboxError, OutboxHandle, OutboxStatus, SubmissionReceipt,
+};
 
 mod dedup;
 pub use dedup::{DedupDecision, DedupError, DedupLimits, DedupPermit, DedupStats, DedupTable};

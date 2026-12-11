@@ -24,6 +24,85 @@ pub mod tlv_tag {
     /// 缺省/空 = 不可直拨，hub 不注入 ROUTE_HINT）。
     pub const DIRECT_ADDR: u8 = 8;
     pub const CHOSEN_CODEC: u8 = 9;
+    /// Receiver requests source attestations from this authenticated peer.
+    pub const ACTOR_ORIGIN: u8 = 10;
+    pub const DIRECT_SERIAL: u8 = 11;
+    pub const DIRECTORY_REPLICAS: u8 = 12;
+    pub const PREFIX_ROUTES: u8 = 13;
+    pub const COMPONENT_RECEIPTS: u8 = 14;
+    pub const INSTANCE_SHADOW: u8 = 15;
+    pub const LEGACY_MIRROR_CONFIRMATION: u8 = 16;
+    pub const TELL_WINDOW: u8 = 17;
+    pub const PATH_SHADOW_DRAIN: u8 = 18;
+    pub const PATH_MAILBOX_ID: u8 = 19;
+    pub const PATH_TARGET_JOURNAL: u8 = 20;
+    pub const MIRROR_STATE: u8 = 21;
+    pub const MIRROR_PLAYBACK: u8 = 22;
+    /// Negotiate 256 entries per snapshot under the existing 64 KiB wire limit.
+    pub const LARGE_PREFIX_VIEW: u8 = 23;
+    pub const MEMBERSHIP_RECORD_DIGEST: u8 = 24;
+}
+
+/// The durable group and its immutable transport roster. Each digest is
+/// fixed-width, so a peer can advertise at most 17 bounded member identities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectoryReplicas {
+    bytes: std::sync::Arc<[u8]>,
+    pub(crate) cache_scope: std::sync::Arc<str>,
+}
+
+impl DirectoryReplicas {
+    pub(crate) fn new(group: &str, local: &str, peers: &[String]) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut members: Vec<_> = peers
+            .iter()
+            .map(String::as_str)
+            .chain([local])
+            .map(|id| Sha256::digest(id.as_bytes()))
+            .collect();
+        members.sort_unstable();
+        let mut data = Sha256::digest(group.as_bytes()).to_vec();
+        for member in members {
+            data.extend_from_slice(&member);
+        }
+        Self::from_bytes(&data)
+    }
+
+    fn from_bytes(data: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            bytes: data.into(),
+            cache_scope: hex::encode(Sha256::digest(data)).into(),
+        }
+    }
+
+    pub(crate) fn encode(&self, buf: &mut BytesMut) {
+        put_tlv(buf, tlv_tag::DIRECTORY_REPLICAS, &self.bytes).expect("bounded Directory roster");
+    }
+
+    fn decode(
+        fields: &TlvFields<'_>,
+        role: TopologyRole,
+        id: &str,
+    ) -> Result<Option<Self>, HandshakeError> {
+        use sha2::{Digest, Sha256};
+        let tag = tlv_tag::DIRECTORY_REPLICAS;
+        let Some(data) = take_one(fields, tag)? else {
+            return Ok(None);
+        };
+        if role != TopologyRole::Directory
+            || !(64..=18 * 32).contains(&data.len())
+            || !data.len().is_multiple_of(32)
+        {
+            return Err(HandshakeError::InvalidValue(tag));
+        }
+        let members = data[32..].as_chunks::<32>().0;
+        let expected: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        if members.binary_search(&expected).is_err() || !members.iter().is_sorted_by(|a, b| a < b) {
+            return Err(HandshakeError::InvalidValue(tag));
+        }
+        Ok(Some(Self::from_bytes(data)))
+    }
 }
 
 pub mod caps {
@@ -71,6 +150,24 @@ pub mod caps {
     pub const RECEPTIONIST_ROUTES: u32 = 1 << 21;
     /// Existing bounded ASK/TELL/REPLY BATCH envelope, negotiated on each link.
     pub const BATCH_FRAMES: u32 = 1 << 22;
+    /// Reserved for the development v1 protocol without receiver-instance fencing.
+    pub const ORDERED_TELL_V1: u32 = 1 << 23;
+    /// Receiver-instance-bound ordered TELL v2 sessions and retirement receipts.
+    pub const ORDERED_TELL: u32 = 1 << 24;
+    /// Optional ordered v2 Recover control, forwarded only by capable links.
+    pub const ORDERED_RECOVERY: u32 = 1 << 25;
+    /// Correlated receiver queue admission for routed ordered data.
+    pub const ORDERED_ADMISSION: u32 = 1 << 26;
+    /// Resolve an application alias through authorized ordered relay hops.
+    pub const ORDERED_ENDPOINT: u32 = 1 << 27;
+    /// Receiver-confirmed alias edges for nested ordered forwarding and close.
+    pub const ORDERED_ROUTE: u32 = 1 << 28;
+    /// Independently fence a destination actor's ordered stream.
+    pub const ORDERED_ACTOR: u32 = 1 << 29;
+    /// Authenticated node plus runtime actor identity in ordered sessions.
+    pub const ORDERED_SENDER: u32 = 1 << 30;
+    /// Accept batched ordered data and admissions with intact member envelopes and CIDs.
+    pub const ORDERED_BATCH: u32 = 1 << 31;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -96,6 +193,18 @@ pub enum TopologyRole {
     Hub = 1,
     Border = 2,
     Directory = 3,
+}
+
+impl From<parrot_config::TopologyRoleValue> for TopologyRole {
+    fn from(role: parrot_config::TopologyRoleValue) -> Self {
+        use parrot_config::TopologyRoleValue;
+        match role {
+            TopologyRoleValue::Normal => Self::Normal,
+            TopologyRoleValue::Hub => Self::Hub,
+            TopologyRoleValue::Border => Self::Border,
+            TopologyRoleValue::Directory => Self::Directory,
+        }
+    }
 }
 
 impl TopologyRole {
@@ -216,12 +325,12 @@ struct TlvField<'a> {
     duplicate: bool,
 }
 
-// Only tags 1..=9 are defined. Storage is independent of untrusted TLV count;
+// Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::CHOSEN_CODEC as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::MEMBERSHIP_RECORD_DIGEST as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
-    let mut out = [TlvField::default(); tlv_tag::CHOSEN_CODEC as usize + 1];
+    let mut out = TlvFields::default();
     let mut i = 0usize;
     while i < payload.len() {
         let tag = payload[i];
@@ -233,8 +342,7 @@ fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
         if start + len > payload.len() {
             return Err(HandshakeError::Truncated(tag, len, payload.len() - start));
         }
-        if (tlv_tag::NODE_ID..=tlv_tag::CHOSEN_CODEC).contains(&tag) {
-            let field = &mut out[tag as usize];
+        if let Some(field) = out.get_mut(tag as usize) {
             if field.value.is_some() {
                 field.duplicate = true;
             } else {
@@ -260,6 +368,137 @@ fn decode_string(bytes: &[u8], tag: u8) -> Result<String, HandshakeError> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
         .map_err(|_| HandshakeError::Utf8(tag))
+}
+
+pub(crate) fn request_actor_origin(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::ACTOR_ORIGIN, 1, 0, 1]);
+}
+
+fn actor_origin(tlvs: &TlvFields<'_>) -> Result<bool, HandshakeError> {
+    version_one(tlvs, tlv_tag::ACTOR_ORIGIN)
+}
+
+pub(crate) fn offer_direct_serial(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::DIRECT_SERIAL, 1, 0, 1]);
+}
+
+pub(crate) fn offer_membership_record_digest(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::MEMBERSHIP_RECORD_DIGEST, 1, 0, 1]);
+}
+
+pub(crate) fn offer_large_prefix_view(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::LARGE_PREFIX_VIEW, 1, 0, 1]);
+}
+
+pub(crate) fn offer_prefix_routes(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::PREFIX_ROUTES, 1, 0, 1]);
+}
+
+pub(crate) fn offer_component_receipts(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::COMPONENT_RECEIPTS, 1, 0, 1]);
+}
+
+pub(crate) fn offer_instance_shadow(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::INSTANCE_SHADOW, 1, 0, 1]);
+}
+pub(crate) fn offer_mirror_state(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::MIRROR_STATE, 1, 0, 1]);
+}
+pub(crate) fn offer_mirror_playback(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::MIRROR_PLAYBACK, 1, 0, 1]);
+}
+
+pub(crate) fn offer_legacy_mirror_confirmation(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::LEGACY_MIRROR_CONFIRMATION, 1, 0, 1]);
+}
+
+pub(crate) fn offer_path_shadow_drain(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::PATH_SHADOW_DRAIN, 1, 0, 1]);
+}
+pub(crate) fn offer_path_mailbox_id(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::PATH_MAILBOX_ID, 1, 0, 1]);
+}
+pub(crate) fn offer_path_target_journal(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::PATH_TARGET_JOURNAL, 1, 0, 1]);
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Extensions {
+    pub mirror_state: bool,
+    pub mirror_playback: bool,
+    pub tell_window: Option<crate::transport::tell_window::Limits>,
+    pub legacy_mirror_confirmation: bool,
+    pub path_shadow_drain: bool,
+    pub path_mailbox_id: bool,
+    pub path_target_journal: bool,
+    pub instance_shadow: bool,
+    pub component_receipts: bool,
+    pub actor_origin: bool,
+    pub direct_serial: bool,
+    pub replicas: Option<DirectoryReplicas>,
+    pub prefix_routes: bool,
+    pub large_prefix_view: bool,
+    pub membership_record_digest: bool,
+}
+
+impl Extensions {
+    fn decode(tlvs: &TlvFields<'_>, common: &HandshakeBody) -> Result<Self, HandshakeError> {
+        Ok(Self {
+            mirror_state: version_one(tlvs, tlv_tag::MIRROR_STATE)?,
+            mirror_playback: version_one(tlvs, tlv_tag::MIRROR_PLAYBACK)?,
+            tell_window: decode_tell_window(tlvs)?,
+            component_receipts: version_one(tlvs, tlv_tag::COMPONENT_RECEIPTS)?,
+            instance_shadow: version_one(tlvs, tlv_tag::INSTANCE_SHADOW)?,
+            legacy_mirror_confirmation: version_one(tlvs, tlv_tag::LEGACY_MIRROR_CONFIRMATION)?,
+            path_shadow_drain: version_one(tlvs, tlv_tag::PATH_SHADOW_DRAIN)?,
+            path_mailbox_id: version_one(tlvs, tlv_tag::PATH_MAILBOX_ID)?,
+            path_target_journal: version_one(tlvs, tlv_tag::PATH_TARGET_JOURNAL)?,
+            actor_origin: actor_origin(tlvs)?,
+            direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
+            replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,
+            prefix_routes: version_one(tlvs, tlv_tag::PREFIX_ROUTES)?,
+            membership_record_digest: version_one(tlvs, tlv_tag::MEMBERSHIP_RECORD_DIGEST)?,
+            large_prefix_view: version_one(tlvs, tlv_tag::LARGE_PREFIX_VIEW)?,
+        })
+    }
+}
+
+fn version_one(tlvs: &TlvFields<'_>, tag: u8) -> Result<bool, HandshakeError> {
+    match take_one(tlvs, tag)? {
+        None => Ok(false),
+        Some([1]) => Ok(true),
+        _ => Err(HandshakeError::InvalidValue(tag)),
+    }
+}
+
+pub(crate) fn offer_tell_window(buf: &mut BytesMut, limits: crate::transport::tell_window::Limits) {
+    buf.put_slice(&[tlv_tag::TELL_WINDOW, 9, 0, 1]);
+    buf.put_u32_le(limits.frames);
+    buf.put_u32_le(limits.bytes);
+}
+
+fn decode_tell_window(
+    tlvs: &TlvFields<'_>,
+) -> Result<Option<crate::transport::tell_window::Limits>, HandshakeError> {
+    let tag = tlv_tag::TELL_WINDOW;
+    let Some(data) = take_one(tlvs, tag)? else {
+        return Ok(None);
+    };
+    if data.len() != 9 || data[0] != 1 {
+        return Err(HandshakeError::InvalidValue(tag));
+    }
+    let frames = u32::from_le_bytes(data[1..5].try_into().unwrap());
+    let bytes = u32::from_le_bytes(data[5..9].try_into().unwrap());
+    if !(1..=32).contains(&frames)
+        || bytes == 0
+        || bytes as usize > tokio::sync::Semaphore::MAX_PERMITS
+    {
+        return Err(HandshakeError::InvalidValue(tag));
+    }
+    Ok(Some(crate::transport::tell_window::Limits {
+        frames,
+        bytes,
+    }))
 }
 
 fn decode_common(tlvs: &TlvFields<'_>) -> Result<HandshakeBody, HandshakeError> {
@@ -377,11 +616,16 @@ impl HandshakeBody {
     }
 
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
+        Self::decode_extensions(payload).map(|v| v.0)
+    }
+    pub(crate) fn decode_extensions(payload: &[u8]) -> Result<(Self, Extensions), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         if take_one(&tlvs, tlv_tag::CHOSEN_CODEC)?.is_some() {
             return Err(HandshakeError::InvalidValue(tlv_tag::CHOSEN_CODEC));
         }
-        decode_common(&tlvs)
+        let common = decode_common(&tlvs)?;
+        let extensions = Extensions::decode(&tlvs, &common)?;
+        Ok((common, extensions))
     }
 }
 
@@ -415,6 +659,9 @@ impl HandshakeAckBody {
     }
 
     pub fn decode_tlv(payload: &[u8]) -> Result<Self, HandshakeError> {
+        Self::decode_extensions(payload).map(|v| v.0)
+    }
+    pub(crate) fn decode_extensions(payload: &[u8]) -> Result<(Self, Extensions), HandshakeError> {
         let tlvs = read_tlv(payload)?;
         let common = decode_common(&tlvs)?;
         let chosen = match take_one(&tlvs, tlv_tag::CHOSEN_CODEC)? {
@@ -422,17 +669,21 @@ impl HandshakeAckBody {
             None => "bin".to_owned(),
         };
         validate_chosen(&chosen, common.capabilities)?;
-        Ok(Self {
-            node_id: common.node_id,
-            realm: common.realm,
-            cluster: common.cluster,
-            capabilities: common.capabilities,
-            max_frame_len: common.max_frame_len,
-            topology_role: common.topology_role,
-            hop_limit: common.hop_limit,
-            direct_addr: common.direct_addr,
-            chosen_codec: chosen,
-        })
+        let extensions = Extensions::decode(&tlvs, &common)?;
+        Ok((
+            Self {
+                node_id: common.node_id,
+                realm: common.realm,
+                cluster: common.cluster,
+                capabilities: common.capabilities,
+                max_frame_len: common.max_frame_len,
+                topology_role: common.topology_role,
+                hop_limit: common.hop_limit,
+                direct_addr: common.direct_addr,
+                chosen_codec: chosen,
+            },
+            extensions,
+        ))
     }
 }
 
@@ -495,6 +746,254 @@ mod tests {
         put_tlv(&mut buf, 99, b"future").unwrap();
         let decoded = HandshakeBody::decode_tlv(&buf).unwrap();
         assert_eq!(decoded, b);
+    }
+
+    #[test]
+    fn wide_direct_hello_and_ack_require_a_single_version_one_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                body.extend_from_slice(&[tlv_tag::CHOSEN_CODEC, 3, 0, b'b', b'i', b'n']);
+            }
+            let read = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.direct_serial)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.direct_serial)
+                }
+            };
+            assert_eq!(read(&body), Ok(false));
+            offer_direct_serial(&mut body);
+            assert_eq!(read(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                read(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::DIRECT_SERIAL))
+            );
+            offer_direct_serial(&mut body);
+            assert_eq!(
+                read(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::DIRECT_SERIAL))
+            );
+        }
+    }
+
+    #[test]
+    fn directory_rosters_bind_group_members_and_authenticated_identity() {
+        let mut hello = sample();
+        hello.topology_role = TopologyRole::Directory;
+        let mut body = BytesMut::new();
+        hello.encode_tlv(&mut body).unwrap();
+        let a = DirectoryReplicas::new("g", &hello.node_id, &["other".into()]);
+        let b = DirectoryReplicas::new("g", "other", std::slice::from_ref(&hello.node_id));
+        assert_eq!(a, b);
+        assert_ne!(
+            DirectoryReplicas::new("other-group", &hello.node_id, &["other".into()]),
+            a
+        );
+        let decode = |r: &DirectoryReplicas| {
+            let mut data = body.clone();
+            r.encode(&mut data);
+            HandshakeBody::decode_extensions(&data).map(|v| v.1.replicas)
+        };
+        assert_eq!(decode(&a), Ok(Some(a.clone())));
+        for roster in [
+            DirectoryReplicas::new("g", "stranger", &[]),
+            DirectoryReplicas::new("g", &hello.node_id, std::slice::from_ref(&hello.node_id)),
+        ] {
+            assert_eq!(
+                decode(&roster),
+                Err(HandshakeError::InvalidValue(tlv_tag::DIRECTORY_REPLICAS))
+            );
+        }
+        a.encode(&mut body);
+        a.encode(&mut body);
+        assert_eq!(
+            HandshakeBody::decode_tlv(&body),
+            Err(HandshakeError::DuplicateTag(tlv_tag::DIRECTORY_REPLICAS))
+        );
+    }
+
+    #[test]
+    fn mirror_state_requires_its_own_versioned_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |b: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(b).map(|(_, e)| e.mirror_state)
+                } else {
+                    HandshakeBody::decode_extensions(b).map(|(_, e)| e.mirror_state)
+                }
+            };
+            offer_instance_shadow(&mut body);
+            assert_eq!(decode(&body), Ok(false));
+            offer_mirror_state(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            offer_mirror_state(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::MIRROR_STATE))
+            );
+        }
+    }
+
+    #[test]
+    fn instance_shadow_offer_is_independent_of_component_receipts() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.instance_shadow)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.instance_shadow)
+                }
+            };
+            offer_component_receipts(&mut body);
+            assert_eq!(decode(&body), Ok(false));
+            offer_instance_shadow(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::INSTANCE_SHADOW))
+            );
+            offer_instance_shadow(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::INSTANCE_SHADOW))
+            );
+        }
+    }
+    #[test]
+    fn component_receipt_hello_and_ack_require_one_version_one_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.component_receipts)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.component_receipts)
+                }
+            };
+            assert_eq!(decode(&body), Ok(false));
+            offer_component_receipts(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::COMPONENT_RECEIPTS))
+            );
+            offer_component_receipts(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::COMPONENT_RECEIPTS))
+            );
+        }
+    }
+    #[test]
+    fn prefix_route_hello_and_ack_require_one_version_one_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.prefix_routes)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.prefix_routes)
+                }
+            };
+            assert_eq!(decode(&body), Ok(false));
+            offer_prefix_routes(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::PREFIX_ROUTES))
+            );
+            offer_prefix_routes(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::PREFIX_ROUTES))
+            );
+        }
+    }
+
+    #[test]
+    fn larger_prefix_view_requires_a_separate_versioned_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let decode = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.large_prefix_view)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.large_prefix_view)
+                }
+            };
+            offer_prefix_routes(&mut body);
+            assert_eq!(decode(&body), Ok(false));
+            offer_large_prefix_view(&mut body);
+            assert_eq!(decode(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::LARGE_PREFIX_VIEW))
+            );
+            offer_large_prefix_view(&mut body);
+            assert_eq!(
+                decode(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::LARGE_PREFIX_VIEW))
+            );
+        }
+    }
+
+    #[test]
+    fn actor_origin_tlv_is_optional_versioned_and_unique() {
+        let mut buf = BytesMut::new();
+        sample().encode_tlv(&mut buf).unwrap();
+        assert!(
+            !HandshakeBody::decode_extensions(&buf)
+                .unwrap()
+                .1
+                .actor_origin
+        );
+        request_actor_origin(&mut buf);
+        assert!(
+            HandshakeBody::decode_extensions(&buf)
+                .unwrap()
+                .1
+                .actor_origin
+        );
+        let mut invalid = buf.clone();
+        *invalid.last_mut().unwrap() = 0;
+        assert!(matches!(
+            HandshakeBody::decode_tlv(&invalid),
+            Err(HandshakeError::InvalidValue(tlv_tag::ACTOR_ORIGIN))
+        ));
+        request_actor_origin(&mut buf);
+        assert!(matches!(
+            HandshakeBody::decode_tlv(&buf),
+            Err(HandshakeError::DuplicateTag(tlv_tag::ACTOR_ORIGIN))
+        ));
     }
 
     #[test]

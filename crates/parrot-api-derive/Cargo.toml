@@ -1,4 +1,6 @@
 [package]
+license = "AGPL-3.0-only"
+license-file = "../../LICENSE"
 name = "parrot-api-derive"
 version = "0.1.0"
 edition = "2021"
@@ -10,6 +12,7 @@ proc-macro = true
 syn = { version = "2.0", features = ["full", "extra-traits"] }
 quote = "1.0"
 proc-macro2 = "1.0"
+proc-macro-crate = "3.3"
 darling = "0.20"
 
 [dev-dependencies]

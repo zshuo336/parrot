@@ -231,7 +231,7 @@ async fn config_path_retains_a_literal_option_prefix() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("--config=selected.toml"),
-        "[remote.node]\nnode_id='prefix-probe'\n[remote.security]\nmode='insecure-development'\n",
+        "[remote.node]\nnode_id='prefix-probe'\nseeds=['tcp://unused@unused.invalid:9801']\n[remote.security]\nmode='insecure-development'\n",
     )
     .unwrap();
     std::fs::write(directory.path().join("selected.toml"), "wrong file").unwrap();
@@ -260,4 +260,37 @@ async fn config_path_retains_a_literal_option_prefix() {
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("parrot-probe SMOKE PASS"));
     assert_eq!(remaining, 4, "probe leaked its temporary actors");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_config_path_is_used_verbatim() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let mut node = Node::start("path-target", "").await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .join(OsString::from_vec(b"client-\xff.toml".to_vec()));
+    std::fs::write(
+        &path,
+        "[remote.node]\nnode_id='path-probe'\n[remote.security]\nmode='insecure-development'\n",
+    )
+    .unwrap();
+    let mut flag = OsString::from("--config=");
+    flag.push(path);
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new(env!("CARGO_BIN_EXE_parrot-probe"))
+            .arg(format!("path-target={}", node.endpoint))
+            .arg("--smoke")
+            .arg(flag)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    node.stop().await;
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("parrot-probe SMOKE PASS"));
 }

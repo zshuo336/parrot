@@ -1,6 +1,9 @@
 """Actual Ray failure/ordering/lifetime contracts, never assert-dependent."""
 
 import concurrent.futures as cf
+from contextlib import redirect_stdout
+from io import StringIO
+from dataclasses import replace
 import threading
 import time
 import ray
@@ -17,7 +20,7 @@ def expect_error(kind, action):
     raise RuntimeError("expected an exception, got a normal return")
 
 
-def run_contracts():
+def run_contracts(benchmark):
     passed = []
 
     def check(name, action):
@@ -61,6 +64,22 @@ def run_contracts():
             expect_error(RuntimeError, lambda: row("bad", 1, value, [], True))
 
     check("invalid-wall-rejected", walls)
+
+    def report_values():
+        output = StringIO()
+        with redirect_stdout(output):
+            empty = row("slow", 1, 4000, [], True)
+            zero = row("zero", 1, 1, [0], True)
+            row("one-nanosecond", 1, 1, [0.001], True)
+        slow_line, zero_line, tiny_line = output.getvalue().splitlines()
+        equal(float(slow_line.split("tput=")[1].split("/s")[0]), 0.00025)
+        rt.require("samples=0 | p99=n/a" in slow_line, slow_line)
+        equal(empty["latency_us"]["p99"], None)
+        rt.require("samples=1 | p99=0ms" in zero_line, zero_line)
+        equal(zero["latency_us"]["p99"], 0)
+        equal(float(tiny_line.split("p99=")[1].split("ms")[0]), 0.000001)
+
+    check("slow-rate-and-missing-latency", report_values)
 
     def ranks():
         s = lat_stats([20, 10])
@@ -303,4 +322,21 @@ def run_contracts():
             )
 
     check("all-actors-physically-retired", all_retired)
+
+    def duplicate_worker_identity():
+        class RepeatedIdentityScope(rt.Scope):
+            def create_many(self, *args, **kwargs):
+                handles = super().create_many(*args, **kwargs)
+                # Only the observed receipts are wrong. Retire the real owners.
+                return [replace(h, identity=handles[0].identity) for h in handles]
+
+        with RepeatedIdentityScope() as scope:
+            try:
+                benchmark.herd(scope)
+            except RuntimeError as error:
+                equal(str(error), "herd worker identities are not distinct")
+            else:
+                raise RuntimeError("herd accepted repeated worker identities")
+
+    check("duplicate-herd-worker-identity-rejected", duplicate_worker_identity)
     print("CONTRACTS=" + str(len(passed)), flush=True)

@@ -1,0 +1,31 @@
+# name	result	payload_hex	code	detail_hex
+code-1	accept	01000000	1	
+code-2	accept	02000000	2	
+code-3	accept	03000000	3	
+code-4	accept	04000000	4	
+code-5	accept	05000000	5	
+code-6	accept	06000000	6	
+code-7	accept	07000000	7	
+code-8	accept	08000000	8	
+code-9	accept	09000000	9	
+code-10	accept	0a000000	10	
+code-11	accept	0b000000	11	
+code-12	accept	0c000000	12	
+code-13	accept	0d000000	13	
+unicode	accept	0d000000e99499e8afaff09f9982	13	e99499e8afaff09f9982
+nul	accept	0d000000610062	13	610062
+bom	accept	0d000000efbbbf78	13	efbbbf78
+short-0	reject		-	
+short-1	reject	03	-	
+short-2	reject	0300	-	
+short-3	reject	030000	-	
+unknown-0	reject	00000000	-	
+unknown-14	reject	0e000000	-	
+unknown-65535	reject	ffff0000	-	
+reserved-1	reject	03000100	-	
+reserved-256	reject	03000001	-	
+continuation	reject	03000000ff	-	
+overlong	reject	03000000c080	-	
+surrogate	reject	03000000eda080	-	
+above-unicode	reject	03000000f4908080	-	
+truncated	reject	03000000f09f99	-	

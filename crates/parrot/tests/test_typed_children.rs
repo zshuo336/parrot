@@ -21,9 +21,16 @@ use std::{
     time::Duration,
 };
 
+#[path = "support/isolated.rs"]
+mod isolated;
+
 type Ref = TypedActorRef<Family, Op>;
 enum Op {
     Info,
+    PauseThenFail(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
     Spawn(usize),
     Context,
     Fail,
@@ -50,6 +57,7 @@ impl ParrotMsgVariant<Family> for Op {
 struct Stats {
     events: Mutex<Vec<(String, &'static str)>>,
     contexts: Mutex<Vec<TypedContext>>,
+    init_threads: Mutex<Vec<(std::thread::ThreadId, String)>>,
     drops: AtomicUsize,
 }
 struct Family {
@@ -96,6 +104,12 @@ impl ParrotTypedDispatch for Family {
                 .unwrap()
                 .push((self.path.clone(), "init"));
             self.stats.contexts.lock().unwrap().push(ctx.clone());
+            let thread = std::thread::current();
+            self.stats
+                .init_threads
+                .lock()
+                .unwrap()
+                .push((thread.id(), thread.name().unwrap_or_default().to_owned()));
             if self.depth > 0 {
                 let child = ctx
                     .spawn_typed_child::<_, Op>(Family::new(self.stats.clone(), self.depth - 1))
@@ -132,6 +146,13 @@ impl ParrotTypedDispatch for Family {
     ) -> BoxedFuture<'a, ActorResult<Reply>> {
         Box::pin(async move {
             match msg {
+                Op::PauseThenFail(entered, resume) => {
+                    entered.send(()).unwrap();
+                    resume.await.unwrap();
+                    Err(ActorError::MessageHandlingError(
+                        "restart after drain seal".into(),
+                    ))
+                }
                 Op::Info => Ok(Reply::Info(
                     ctx.path().to_owned(),
                     ctx.parent().map(|p| p.path().to_string()),
@@ -155,6 +176,22 @@ impl ParrotTypedDispatch for Family {
 }
 fn system() -> Arc<ThreadActorSystem> {
     ThreadActorSystem::shared(Default::default())
+}
+
+fn dedicated_system() -> Arc<ThreadActorSystem> {
+    ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+        default_scheduling_mode: parrot::thread::config::SchedulingMode::DedicatedThread,
+        ..Default::default()
+    })
+}
+
+fn sharded_system() -> Arc<ThreadActorSystem> {
+    ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+        default_scheduling_mode: parrot::thread::config::SchedulingMode::Sharded {
+            affinity_key: "typed-subtree".into(),
+        },
+        ..Default::default()
+    })
 }
 async fn info(actor: &Ref) -> (String, Option<String>, usize) {
     match actor.ask(Op::Info).await.unwrap() {
@@ -193,7 +230,200 @@ fn one(decision: SupervisionDecision) -> SupervisorStrategyType {
 
 #[tokio::test]
 async fn typed_context_reports_real_parent_and_recursively_retires_descendants_before_hooks() {
-    let s = system();
+    recursive_retirement(system(), None).await;
+}
+
+#[tokio::test]
+async fn dedicated_typed_root_recursively_retires_its_live_subtree() {
+    recursive_retirement(dedicated_system(), Some(("parrot-dedicated-", 3))).await;
+}
+
+#[tokio::test]
+async fn sharded_typed_root_recursively_retires_its_live_subtree() {
+    recursive_retirement(sharded_system(), Some(("parrot-shard-", 1))).await;
+}
+
+fn native_tree_host_exit(
+    name: &str,
+    mode: parrot::thread::config::SchedulingMode,
+    prefix: &str,
+    factory_tree: bool,
+) {
+    isolated::run(
+        name,
+        "PARROT_NATIVE_TREE_HOST_EXIT",
+        Duration::from_secs(15),
+        || {
+            let runtime = || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+            };
+            let host = runtime();
+            let stats = Arc::new(Stats::default());
+            let factory_drops = Arc::new(AtomicUsize::new(0));
+            let (system, actors, paths) = host.block_on(async {
+                let system = ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+                    default_scheduling_mode: mode,
+                    shared_pool_size: 1,
+                    shared_burst_workers_max: 0,
+                    ..Default::default()
+                });
+                let (root, branch, leaf) = if factory_tree {
+                    struct Capture(Arc<AtomicUsize>);
+                    impl Drop for Capture {
+                        fn drop(&mut self) {
+                            self.0.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    let factory = || {
+                        let capture = Capture(factory_drops.clone());
+                        let stats = stats.clone();
+                        move || {
+                            let _ = &capture;
+                            Family::new(stats.clone(), 0)
+                        }
+                    };
+                    let root = system
+                        .spawn_typed_factory::<_, Op, _>(factory(), "/host-tree")
+                        .await
+                        .unwrap();
+                    let branch = context(&root)
+                        .await
+                        .spawn_typed_child_factory::<_, Op, _>(factory())
+                        .await
+                        .unwrap();
+                    let leaf = context(&branch)
+                        .await
+                        .spawn_typed_child_factory::<_, Op, _>(factory())
+                        .await
+                        .unwrap();
+                    (root, branch, leaf)
+                } else {
+                    let root = system
+                        .spawn_typed::<_, Op>(Family::new(stats.clone(), 0), "/host-tree")
+                        .await
+                        .unwrap();
+                    let branch = child(&root, 0).await;
+                    let leaf = child(&branch, 0).await;
+                    (root, branch, leaf)
+                };
+                let (root_path, parent, children) = info(&root).await;
+                assert!(parent.is_none());
+                assert_eq!(children, 1);
+                let (branch_path, parent, children) = info(&branch).await;
+                assert_eq!(parent.as_deref(), Some(root_path.as_str()));
+                assert_eq!(children, 1);
+                let (leaf_path, parent, children) = info(&leaf).await;
+                assert_eq!(parent.as_deref(), Some(branch_path.as_str()));
+                assert_eq!(children, 0);
+                let owners = stats.init_threads.lock().unwrap();
+                assert_eq!(owners.len(), 3);
+                assert!(
+                    owners.iter().all(|(_, thread)| thread.starts_with(prefix)),
+                    "{owners:?}"
+                );
+                (
+                    system,
+                    [root, branch, leaf],
+                    [root_path, branch_path, leaf_path],
+                )
+            });
+            assert_eq!(factory_drops.load(Ordering::SeqCst), 0);
+            drop(host);
+            runtime().block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    for actor in &actors {
+                        loop {
+                            use parrot_api::address::RetirementStatus;
+                            match actor.retirement_status() {
+                                RetirementStatus::Retired(outcome) => {
+                                    outcome.unwrap();
+                                    break;
+                                }
+                                RetirementStatus::Pending => tokio::task::yield_now().await,
+                                RetirementStatus::Unsupported => {
+                                    panic!("managed actor must expose retirement")
+                                }
+                            }
+                        }
+                        assert!(!actor.is_alive());
+                        assert!(actor.ask(Op::Info).await.is_err());
+                    }
+                })
+                .await
+                .expect("original host exit must retire the live native subtree");
+                assert_eq!(system.actor_count(), 0);
+                assert_eq!(stats.drops.load(Ordering::SeqCst), 3);
+                assert_eq!(factory_drops.load(Ordering::SeqCst), if factory_tree { 3 } else { 0 });
+                for path in paths {
+                    assert_eq!(
+                        stats
+                            .events
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(actor, event)| actor == &path && *event == "drop")
+                            .count(),
+                        1
+                    );
+                }
+                for _ in 0..2 {
+                    let result = system.shutdown_internal().await;
+                    assert!(matches!(result, Err(parrot::thread::error::SystemError::ShutdownError(ref text))
+                        if text == "1 shared cleanup failure(s): shared task unexpectedly cancelled"), "{result:?}");
+                }
+            });
+        },
+    );
+}
+
+#[test]
+fn dedicated_typed_subtree_retires_after_host_exit_with_live_references() {
+    native_tree_host_exit(
+        "dedicated_typed_subtree_retires_after_host_exit_with_live_references",
+        parrot::thread::config::SchedulingMode::DedicatedThread,
+        "parrot-dedicated-",
+        false,
+    );
+}
+
+#[test]
+fn sharded_typed_subtree_retires_after_host_exit_with_live_references() {
+    native_tree_host_exit(
+        "sharded_typed_subtree_retires_after_host_exit_with_live_references",
+        parrot::thread::config::SchedulingMode::Sharded {
+            affinity_key: "host-tree".into(),
+        },
+        "parrot-shard-",
+        false,
+    );
+}
+
+#[test]
+fn dedicated_factory_subtree_retires_after_host_exit_with_live_references() {
+    native_tree_host_exit(
+        "dedicated_factory_subtree_retires_after_host_exit_with_live_references",
+        parrot::thread::config::SchedulingMode::DedicatedThread,
+        "parrot-dedicated-",
+        true,
+    );
+}
+
+#[test]
+fn sharded_factory_subtree_retires_after_host_exit_with_live_references() {
+    native_tree_host_exit(
+        "sharded_factory_subtree_retires_after_host_exit_with_live_references",
+        parrot::thread::config::SchedulingMode::Sharded {
+            affinity_key: "host-tree".into(),
+        },
+        "parrot-shard-",
+        true,
+    );
+}
+
+async fn recursive_retirement(s: Arc<ThreadActorSystem>, placement: Option<(&str, usize)>) {
     let stats = Arc::new(Stats::default());
     let root = s
         .spawn_typed::<_, Op>(Family::new(stats.clone(), 2), "/tree")
@@ -203,6 +433,16 @@ async fn typed_context_reports_real_parent_and_recursively_retires_descendants_b
     assert_eq!(s.actor_count(), 3);
     let contexts = stats.contexts.lock().unwrap().clone();
     assert_eq!(contexts.len(), 3);
+    if let Some((prefix, count)) = placement {
+        let owners = stats.init_threads.lock().unwrap();
+        assert_eq!(owners.len(), 3);
+        assert!(
+            owners.iter().all(|(_, name)| name.starts_with(prefix)),
+            "{owners:?}"
+        );
+        let threads: std::collections::HashSet<_> = owners.iter().map(|(id, _)| *id).collect();
+        assert_eq!(threads.len(), count, "{owners:?}");
+    }
     for pair in contexts.windows(2) {
         assert_eq!(pair[1].parent().unwrap().path(), pair[0].path());
         assert!(pair[1].path().starts_with(&format!("{}/", pair[0].path())));
@@ -211,15 +451,17 @@ async fn typed_context_reports_real_parent_and_recursively_retires_descendants_b
     assert_eq!(s.actor_count(), 0);
     assert_eq!(stats.drops.load(Ordering::SeqCst), 3);
     let events = stats.events.lock().unwrap().clone();
-    let child_drop = events
-        .iter()
-        .position(|(p, e)| p == contexts[2].path() && *e == "drop")
-        .unwrap();
-    let parent_hook = events
-        .iter()
-        .position(|(p, e)| p == contexts[1].path() && *e == "hook")
-        .unwrap();
-    assert!(child_drop < parent_hook);
+    for pair in contexts.windows(2) {
+        let child_drop = events
+            .iter()
+            .position(|(path, event)| path == pair[1].path() && *event == "drop")
+            .unwrap();
+        let parent_hook = events
+            .iter()
+            .position(|(path, event)| path == pair[0].path() && *event == "hook")
+            .unwrap();
+        assert!(child_drop < parent_hook, "{events:?}");
+    }
     for ctx in contexts {
         assert!(
             ctx.spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0))
@@ -348,7 +590,88 @@ async fn typed_explicit_child_policy_overrides_parent_and_escalation_reaches_act
 }
 #[tokio::test]
 async fn typed_root_restart_retires_old_children_and_old_context_cannot_stop_replacement() {
-    let s = system();
+    restart_with_live_child(system(), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_drain_releases_waiting_sender_and_survives_restart() {
+    use parrot::thread::config::SchedulingMode;
+    for mode in [
+        SchedulingMode::SharedPool {
+            max_messages_per_run: 2,
+        },
+        SchedulingMode::DedicatedThread,
+        SchedulingMode::Sharded {
+            affinity_key: "sealed".into(),
+        },
+    ] {
+        let system = ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+            default_scheduling_mode: mode,
+            default_mailbox_capacity: 1,
+            ..Default::default()
+        });
+        let stats = Arc::new(Stats::default());
+        let made = stats.clone();
+        let root = system
+            .spawn_typed_factory::<_, Op, _>(move || Family::new(made.clone(), 0), "/sealed")
+            .await
+            .unwrap();
+        let watch = root.clone().into_dyn().death_watch().unwrap().id();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        root.tell(Op::PauseThenFail(entered, resume)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut queued = Box::pin(root.ask(Op::Info));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut waiting = Box::pin(root.tell(Op::Info));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        system.seal_dynamic_tree("/sealed", watch).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .unwrap(),
+            Err(ActorError::Stopped)
+        ));
+        release.send(()).unwrap();
+        assert!(matches!(queued.await.unwrap(), Reply::Info(_, _, 0)));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            system.drain_dynamic_tree("/sealed", watch),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let generation = {
+            let contexts = stats.contexts.lock().unwrap();
+            assert_eq!(contexts.len(), 2);
+            contexts[1].clone()
+        };
+        assert!(matches!(
+            generation
+                .spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0))
+                .await,
+            Err(ActorError::Stopped)
+        ));
+        assert!(matches!(root.ask(Op::Info).await, Err(ActorError::Stopped)));
+        root.stop().await.unwrap();
+        system.shutdown_internal().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dedicated_factory_restart_replaces_child_and_rejects_stale_context() {
+    restart_with_live_child(dedicated_system(), Some("parrot-dedicated-")).await;
+}
+
+#[tokio::test]
+async fn sharded_factory_restart_replaces_child_and_rejects_stale_context() {
+    restart_with_live_child(sharded_system(), Some("parrot-shard-")).await;
+}
+
+async fn restart_with_live_child(s: Arc<ThreadActorSystem>, placement: Option<&str>) {
     let stats = Arc::new(Stats::default());
     let made = stats.clone();
     let root = s
@@ -361,6 +684,29 @@ async fn typed_root_restart_retires_old_children_and_old_context_cannot_stop_rep
     assert!(root.ask(Op::Fail).await.is_err());
     assert_eq!(info(&root).await.2, 1);
     absent(&s, &old_child).await;
+    let next = context(&root).await;
+    let next_child = next.children().get(0).unwrap().path().to_string();
+    assert_ne!(old_child, next_child);
+    assert_eq!(s.actor_count(), 2);
+    if let Some(prefix) = placement {
+        let owners = stats.init_threads.lock().unwrap();
+        assert_eq!(owners.len(), 4);
+        assert!(
+            owners.iter().all(|(_, name)| name.starts_with(prefix)),
+            "{owners:?}"
+        );
+        assert_eq!(owners[0].0, owners[2].0, "factory parent changed worker");
+        if prefix == "parrot-shard-" {
+            assert!(owners.iter().all(|(id, _)| *id == owners[0].0));
+        } else {
+            assert_ne!(owners[1].0, owners[0].0);
+            assert_ne!(owners[3].0, owners[2].0);
+            assert_ne!(
+                owners[1].0, owners[3].0,
+                "replacement reused the retired child worker"
+            );
+        }
+    }
     assert!(
         old.spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0))
             .await
@@ -368,6 +714,7 @@ async fn typed_root_restart_retires_old_children_and_old_context_cannot_stop_rep
     );
     old.stop();
     assert_eq!(info(&root).await.0, "/replace");
+    assert_eq!(next.children().get(0).unwrap().path(), next_child);
     root.stop().await.unwrap();
     assert_eq!(s.actor_count(), 0);
     s.shutdown_internal().await.unwrap();
@@ -495,8 +842,19 @@ async fn typed_child_capacity_is_released_only_by_actual_retirement() {
         .await
         .unwrap();
     let ctx = context(&root).await;
+    let gate = Arc::new(DropGate::default());
+    let _release = ReleaseGate(gate.clone());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let blocked = ctx
+        .spawn_typed_child::<_, Ping>(BlockedChild {
+            gate: gate.clone(),
+            drops: drops.clone(),
+        })
+        .await
+        .unwrap();
+    blocked.ask(Ping).await.unwrap();
     let mut children = Vec::new();
-    for _ in 0..1024 {
+    for _ in 0..1023 {
         children.push(
             ctx.spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0))
                 .await
@@ -510,11 +868,46 @@ async fn typed_child_capacity_is_released_only_by_actual_retirement() {
             .is_err()
     );
     assert_eq!(s.actor_count(), 1025);
-    children.pop().unwrap().stop().await.unwrap();
-    let replacement = ctx
-        .spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0))
+    let mut stop = Box::pin(blocked.stop());
+    assert!(futures::poll!(&mut stop).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
         .await
         .unwrap();
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(ctx.children().len(), 1024);
+    assert_eq!(s.actor_count(), 1025);
+    assert!(matches!(
+        ctx.spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0)).await,
+        Err(ActorError::InternalError(message))
+            if message == "child capacity exhausted (1024 live children or pending termination notifications)"
+    ));
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(3), stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    // The stop receipt may wake us before the separate notification owner
+    // releases its capacity. Only that documented rejection permits a retry.
+    let replacement = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ctx
+                .spawn_typed_child::<_, Op>(Family::new(stats.clone(), 0))
+                .await
+            {
+                Ok(actor) => break actor,
+                Err(ActorError::InternalError(message))
+                    if message == "child capacity exhausted (1024 live children or pending termination notifications)" =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("unexpected child admission failure: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("retired child did not release capacity");
     assert_eq!(ctx.children().len(), 1024);
     assert!(replacement.is_alive());
     root.stop().await.unwrap();
@@ -577,6 +970,145 @@ impl ParrotMsgVariant<BlockedChild> for Ping {
         Ok(())
     }
 }
+
+#[test]
+fn named_instance_and_factory_retire_on_original_engine_after_host_exit() {
+    use parrot::thread::config::SchedulingMode;
+    isolated::run(
+        "named_instance_and_factory_retire_on_original_engine_after_host_exit",
+        "PARROT_NAMED_TREE_HOST_EXIT",
+        Duration::from_secs(40),
+        || {
+            for mode in [
+                SchedulingMode::DedicatedThread,
+                SchedulingMode::Sharded {
+                    affinity_key: "replacement".into(),
+                },
+            ] {
+                for factory in [false, true] {
+                    check_named_host_exit(mode.clone(), factory);
+                }
+            }
+        },
+    );
+}
+
+fn check_named_host_exit(mode: parrot::thread::config::SchedulingMode, factory: bool) {
+    use parrot::system::ParrotActorSystem;
+    use parrot_api::address::RetirementStatus;
+
+    let make_system = || {
+        ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+            default_scheduling_mode: mode.clone(),
+            shared_pool_size: 1,
+            shared_burst_workers_max: 0,
+            ..Default::default()
+        })
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let host = runtime();
+    let observer = runtime();
+    let gate = Arc::new(DropGate::default());
+    let _release = ReleaseGate(gate.clone());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let old_stats = Arc::new(Stats::default());
+    let (facade, original, root, child) = host.block_on(async {
+        let facade = ParrotActorSystem::new(Default::default()).await.unwrap();
+        let original = make_system();
+        facade
+            .register_thread_system("named".into(), original.clone(), false)
+            .await
+            .unwrap();
+        let stats = old_stats.clone();
+        let root = if factory {
+            facade
+                .spawn_typed_factory_on::<_, Op, _>(
+                    "named",
+                    move || Family::new(stats.clone(), 0),
+                    "/same",
+                )
+                .await
+        } else {
+            facade
+                .spawn_typed_on::<_, Op>("named", Family::new(stats, 0), "/same")
+                .await
+        }
+        .unwrap();
+        let child = context(&root)
+            .await
+            .spawn_typed_child::<_, Ping>(BlockedChild {
+                gate: gate.clone(),
+                drops: drops.clone(),
+            })
+            .await
+            .unwrap();
+        child.ask(Ping).await.unwrap();
+        assert_eq!(info(&root).await, ("/same".into(), None, 1));
+        (facade, original, root, child)
+    });
+
+    let new_stats = Arc::new(Stats::default());
+    let replacement = observer.block_on(async {
+        facade
+            .register_thread_system("named".into(), make_system(), false)
+            .await
+            .unwrap();
+        let new = facade
+            .spawn_typed_on::<_, Op>("named", Family::new(new_stats.clone(), 0), "/same")
+            .await
+            .unwrap();
+        assert_eq!(info(&new).await, ("/same".into(), None, 0));
+        assert_eq!(info(&root).await.2, 1);
+        new
+    });
+    drop(host);
+    observer.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(3), gate.entered.notified()).await.unwrap();
+                        let root_stop = root.stop();
+                        let child_stop = child.stop();
+                        tokio::pin!(root_stop, child_stop);
+                        assert!(futures::poll!(&mut root_stop).is_pending());
+                        assert!(futures::poll!(&mut child_stop).is_pending());
+                        assert!(matches!(child.retirement_status(), RetirementStatus::Pending));
+                        assert_eq!(drops.load(Ordering::SeqCst), 0);
+                        assert_eq!(info(&replacement).await, ("/same".into(), None, 0));
+                        gate.release();
+                        let (parent_result, child_result) = tokio::time::timeout(Duration::from_secs(4), async {
+                            tokio::join!(root_stop, child_stop)
+                        }).await.unwrap();
+                        for (result, path) in [(parent_result, root.path()), (child_result, child.path())] {
+                            let error = result.unwrap_err();
+                            let ActorError::Other(source) = error else { panic!("{error:?}") };
+                            let Some(parrot::thread::error::SystemError::ActorCreationError(detail)) =
+                                source.downcast_ref::<parrot::thread::error::SystemError>() else { panic!("{source:?}") };
+                            let prefix = format!("typed actor {path} execution failed without a disposal receipt: Err(JoinError::Cancelled(Id(");
+                            assert!(detail.strip_prefix(&prefix).and_then(|text| text.strip_suffix(")))"))
+                                .is_some_and(|id| id.parse::<u64>().is_ok()), "{detail}");
+                        }
+                        assert!(matches!(root.retirement_status(), RetirementStatus::Retired(Ok(()))));
+                        assert!(matches!(child.retirement_status(), RetirementStatus::Retired(Ok(()))));
+                        assert_eq!(drops.load(Ordering::SeqCst), 1);
+                        assert_eq!(old_stats.drops.load(Ordering::SeqCst), 1);
+                        assert_eq!(original.actor_count(), 0);
+                        assert!(root.ask(Op::Info).await.is_err());
+                        assert!(child.ask(Ping).await.is_err());
+                        assert_eq!(info(&replacement).await, ("/same".into(), None, 0));
+                        assert_eq!(new_stats.drops.load(Ordering::SeqCst), 0);
+                        replacement.stop().await.unwrap();
+                        assert_eq!(new_stats.drops.load(Ordering::SeqCst), 1);
+                        facade.shutdown_runtime().await.unwrap();
+                        let shutdown = original.shutdown_internal().await;
+                        assert!(matches!(&shutdown,
+                            Err(parrot::thread::error::SystemError::ShutdownError(message))
+                            if message == "1 shared cleanup failure(s): shared task unexpectedly cancelled"), "{shutdown:?}");
+                    });
+}
+
 #[tokio::test]
 async fn typed_parent_timeout_keeps_both_paths_until_blocked_child_really_retires() {
     let s = ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
@@ -1014,7 +1546,7 @@ fn host_shutdown_isolates_parent_and_child_policy_capture_panics() {
             .unwrap();
         let stats = Arc::new(Stats::default());
         let captures = Arc::new(AtomicUsize::new(0));
-        let (system, actor) = runtime.block_on(async {
+        let (system, actors, paths) = runtime.block_on(async {
             let system = system();
             let actor = system
                 .spawn_typed_with_strategy::<_, Op>(
@@ -1025,7 +1557,19 @@ fn host_shutdown_isolates_parent_and_child_policy_capture_panics() {
                 .await
                 .unwrap();
             actor.ask(Op::Policy(policy(&captures))).await.unwrap();
-            (system, actor)
+            let branch = child(&actor, 0).await;
+            let leaf = child(&branch, 0).await;
+            let paths = [
+                info(&actor).await.0,
+                info(&branch).await.0,
+                info(&leaf).await.0,
+            ];
+            assert_eq!(info(&actor).await.2, 1);
+            assert_eq!(info(&branch).await.1, Some(paths[0].clone()));
+            assert_eq!(info(&branch).await.2, 1);
+            assert_eq!(info(&leaf).await.1, Some(paths[1].clone()));
+            assert_eq!(system.actor_count(), 3);
+            (system, [actor, branch, leaf], paths)
         });
         runtime.shutdown_timeout(Duration::from_secs(1));
         println!("POLICY_HOST_STOPPED");
@@ -1035,7 +1579,7 @@ fn host_shutdown_isolates_parent_and_child_policy_capture_panics() {
         // owner. Its receipt must follow both isolated policy destructors.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            match actor.retirement_status() {
+            match actors[0].retirement_status() {
                 parrot_api::address::RetirementStatus::Retired(result) => {
                     assert!(
                         result
@@ -1057,9 +1601,31 @@ fn host_shutdown_isolates_parent_and_child_policy_capture_panics() {
                 }
             }
         }
+        for actor in &actors[1..] {
+            assert!(matches!(
+                actor.retirement_status(),
+                parrot_api::address::RetirementStatus::Retired(_)
+            ));
+        }
+        assert!(actors.iter().all(|actor| !actor.is_alive()));
         assert_eq!(captures.load(Ordering::SeqCst), 2);
-        assert_eq!(stats.drops.load(Ordering::SeqCst), 1);
-        drop(actor);
+        assert_eq!(stats.drops.load(Ordering::SeqCst), 3);
+        let events = stats.events.lock().unwrap().clone();
+        // Host cancellation releases finite inputs, but cannot run normal
+        // asynchronous stop hooks or impose child-before-parent destruction.
+        for path in &paths {
+            for event in ["init", "drop"] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|(p, e)| p == path && *e == event)
+                        .count(),
+                    1,
+                    "{path}: expected one {event}, got {events:?}"
+                );
+            }
+        }
+        drop(actors);
         println!("POLICY_HOST_RETIRED");
         return;
     }
@@ -1095,6 +1661,13 @@ fn host_shutdown_isolates_parent_and_child_policy_capture_panics() {
 mod descendant_sources {
     use super::*;
     use std::error::Error;
+    enum Backend {
+        Actix,
+        Shared,
+        Dedicated,
+        Sharded,
+    }
+    use Backend::*;
     struct Spec {
         formats: AtomicUsize,
         sources: AtomicUsize,
@@ -1178,7 +1751,7 @@ mod descendant_sources {
         );
     }
     async fn run(
-        actix: bool,
+        backend: Backend,
         factory: bool,
         depth: usize,
         hostile_display: bool,
@@ -1196,9 +1769,30 @@ mod descendant_sources {
             gate: tokio::sync::Semaphore::new(0),
         });
         let stats = Arc::new(Stats::default());
-        let mut thread = None;
         let mut actix_system = None;
-        let root = if actix {
+        let thread = match backend {
+            Actix => None,
+            Shared => Some(system()),
+            Dedicated => Some(dedicated_system()),
+            Sharded => Some(sharded_system()),
+        };
+        let root = if let Some(system) = &thread {
+            if factory {
+                let stats = stats.clone();
+                system
+                    .spawn_typed_factory::<_, Op, _>(
+                        move || Family::new(stats.clone(), depth),
+                        "/source-tree",
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                system
+                    .spawn_typed::<_, Op>(Family::new(stats.clone(), depth), "/source-tree")
+                    .await
+                    .unwrap()
+            }
+        } else {
             let system = Arc::new(
                 parrot::actix::ActixActorSystem::with_arbiter_count(1)
                     .await
@@ -1221,27 +1815,23 @@ mod descendant_sources {
             };
             actix_system = Some(system);
             root
-        } else {
-            let system = ThreadActorSystem::shared(Default::default());
-            let root = if factory {
-                let stats = stats.clone();
-                system
-                    .spawn_typed_factory::<_, Op, _>(
-                        move || Family::new(stats.clone(), depth),
-                        "/source-tree",
-                    )
-                    .await
-                    .unwrap()
-            } else {
-                system
-                    .spawn_typed::<_, Op>(Family::new(stats.clone(), depth), "/source-tree")
-                    .await
-                    .unwrap()
-            };
-            thread = Some(system);
-            root
         };
         info(&root).await;
+        let placement = match backend {
+            Dedicated => Some(("parrot-dedicated-", depth + 1)),
+            Sharded => Some(("parrot-shard-", 1)),
+            _ => None,
+        };
+        if let Some((prefix, count)) = placement {
+            let owners = stats.init_threads.lock().unwrap();
+            assert_eq!(owners.len(), depth + 1);
+            assert!(
+                owners.iter().all(|(_, name)| name.starts_with(prefix)),
+                "{owners:?}"
+            );
+            let threads: std::collections::HashSet<_> = owners.iter().map(|(id, _)| *id).collect();
+            assert_eq!(threads.len(), count, "{owners:?}");
+        }
         let parent = stats.contexts.lock().unwrap().last().unwrap().clone();
         let leaf = if factory {
             let spec = spec.clone();
@@ -1265,6 +1855,9 @@ mod descendant_sources {
             .unwrap();
         let first = if cancel {
             drop(first);
+            assert!(futures::poll!(&mut second).is_pending());
+            assert_eq!(spec.actor_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(stats.drops.load(Ordering::SeqCst), 0);
             None
         } else {
             Some(first)
@@ -1333,82 +1926,98 @@ mod descendant_sources {
     }
     #[actix::test]
     async fn thread_instance_depth_1_retains_source() {
-        run(false, false, 1, false, false, true).await;
+        run(Shared, false, 1, false, false, true).await;
     }
     #[actix::test]
     async fn thread_instance_depth_3_retains_source() {
-        run(false, false, 3, false, false, true).await;
+        run(Shared, false, 3, false, false, true).await;
     }
     #[actix::test]
     async fn thread_factory_depth_1_retains_source() {
-        run(false, true, 1, false, false, true).await;
+        run(Shared, true, 1, false, false, true).await;
     }
     #[actix::test]
     async fn thread_factory_depth_3_retains_source() {
-        run(false, true, 3, false, false, true).await;
+        run(Shared, true, 3, false, false, true).await;
     }
     #[actix::test]
     async fn thread_hostile_display() {
-        run(false, false, 2, true, false, true).await;
+        run(Shared, false, 2, true, false, true).await;
     }
     #[actix::test]
     async fn thread_cancelled_waiter() {
-        run(false, false, 2, false, true, true).await;
+        run(Shared, false, 2, false, true, true).await;
+    }
+    #[tokio::test]
+    async fn dedicated_instance_cancelled_waiter() {
+        run(Dedicated, false, 2, false, true, true).await;
+    }
+    #[tokio::test]
+    async fn sharded_instance_cancelled_waiter() {
+        run(Sharded, false, 2, false, true, true).await;
+    }
+    #[tokio::test]
+    async fn dedicated_factory_cancelled_waiter() {
+        run(Dedicated, true, 2, false, true, true).await;
+    }
+    #[tokio::test]
+    async fn sharded_factory_cancelled_waiter() {
+        run(Sharded, true, 2, false, true, true).await;
     }
     #[actix::test]
     async fn thread_healthy() {
-        run(false, false, 2, false, false, false).await;
+        run(Shared, false, 2, false, false, false).await;
     }
     #[actix::test]
     async fn actix_instance_depth_1_retains_source() {
-        run(true, false, 1, false, false, true).await;
+        run(Actix, false, 1, false, false, true).await;
     }
     #[actix::test]
     async fn actix_instance_depth_3_retains_source() {
-        run(true, false, 3, false, false, true).await;
+        run(Actix, false, 3, false, false, true).await;
     }
     #[actix::test]
     async fn actix_factory_depth_1_retains_source() {
-        run(true, true, 1, false, false, true).await;
+        run(Actix, true, 1, false, false, true).await;
     }
     #[actix::test]
     async fn actix_factory_depth_3_retains_source() {
-        run(true, true, 3, false, false, true).await;
+        run(Actix, true, 3, false, false, true).await;
     }
     #[actix::test]
     async fn actix_hostile_display() {
-        run(true, false, 2, true, false, true).await;
+        run(Actix, false, 2, true, false, true).await;
     }
     #[actix::test]
     async fn actix_cancelled_waiter() {
-        run(true, false, 2, false, true, true).await;
+        run(Actix, false, 2, false, true, true).await;
     }
     #[actix::test]
     async fn actix_healthy() {
-        run(true, false, 2, false, false, false).await;
+        run(Actix, false, 2, false, false, false).await;
     }
     #[actix::test]
     async fn thread_factory_hostile_display() {
-        run(false, true, 2, true, false, true).await;
+        run(Shared, true, 2, true, false, true).await;
     }
     #[actix::test]
     async fn thread_factory_cancelled_waiter() {
-        run(false, true, 2, false, true, true).await;
+        run(Shared, true, 2, false, true, true).await;
     }
     #[actix::test]
     async fn thread_factory_healthy() {
-        run(false, true, 2, false, false, false).await;
+        run(Shared, true, 2, false, false, false).await;
     }
     #[actix::test]
     async fn actix_factory_hostile_display() {
-        run(true, true, 2, true, false, true).await;
+        run(Actix, true, 2, true, false, true).await;
     }
     #[actix::test]
     async fn actix_factory_cancelled_waiter() {
-        run(true, true, 2, false, true, true).await;
+        run(Actix, true, 2, false, true, true).await;
     }
     #[actix::test]
     async fn actix_factory_healthy() {
-        run(true, true, 2, false, false, false).await;
+        run(Actix, true, 2, false, false, false).await;
     }
 }

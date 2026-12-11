@@ -1,6 +1,6 @@
 // golden vectors 断言（DEV_04 §5.3）——最小 assert 集（无 GoogleTest 依赖）。
 //
-// 断言 docs/vectors/wire1.json 四向量逐字节一致（与 Rust/TS/JVM/py/erl 同表）。
+// 断言 protocol/vectors/wire1.json 四向量逐字节一致（与 Rust/TS/JVM/py/erl 同表）。
 // 跑法：clang++ -std=c++17 -I. test_vectors.cpp parrot_lite.cpp -o t && ./t
 
 #include "parrot_lite.h"

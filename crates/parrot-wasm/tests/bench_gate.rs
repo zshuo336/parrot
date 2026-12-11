@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Explicit local microbenchmarks, not CI correctness or three-engine parity gates.
 //! Run: cargo test --release -p parrot-wasm --test bench_gate -- --ignored --nocapture
 //! Measures direct Wasm calls without actor dispatch or a Props baseline.
@@ -43,7 +44,10 @@ fn direct_wasm_echo_latency_report() {
 fn bench_message_variants_report() {
     eprintln!("debug_assertions={}", cfg!(debug_assertions));
     let rt = WasmRuntime::new_with_manual_epoch(WasmConfig::default()).unwrap();
-    let mut ctx = HostCtx::default();
+    let mut ctx = HostCtx {
+        self_path: "/user/wasm-bench".into(),
+        ..HostCtx::default()
+    };
     ctx.config_overlay.insert("k", "v");
     let mut c = rt.instantiate(&fixture_path(), ctx).unwrap();
     for (name, key, payload, expected) in [
@@ -54,7 +58,7 @@ fn bench_message_variants_report() {
             42u64.to_le_bytes().to_vec(),
         ),
         ("config", "config", b"k".to_vec(), b"v".to_vec()),
-        ("self", "self", vec![], vec![]),
+        ("self", "self", vec![], b"/user/wasm-bench".to_vec()),
     ] {
         let mut total = std::time::Duration::ZERO;
         let n = 500;
